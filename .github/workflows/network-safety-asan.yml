@@ -51,6 +51,9 @@ on:
       - 'test/test-overlay-simple-broadcast-entry.cpp'
       - 'test/test-overlay-instances.cpp'
       - 'test/test-relay-externals.cpp'
+      - 'test/test-isolation-policy.cpp'
+      - 'test/test-isolation-mode.cpp'
+      - 'validator/isolation-policy.*'
       - 'test/plumtree/**'
       - 'test/net/test-quic-sender.cpp'
       - 'test/net/quic-test-ports.py'
@@ -150,6 +153,8 @@ jobs:
           test-overlay-simple-broadcast-entry \
           test-overlay-instances \
           test-relay-externals \
+          test-isolation-policy \
+          test-isolation-mode \
           test-http-server-limits \
           test-json-rpc-transport \
           test-adnl-ext-output-backpressure \
@@ -198,6 +203,8 @@ jobs:
             "test-overlay-simple-broadcast-entry",
             "test-overlay-instances",
             "test-relay-externals",
+            "test-isolation-policy",
+            "test-isolation-mode",
             "test-http-server-limits",
             "test-json-rpc-transport",
             "test-adnl-ext-output-backpressure",

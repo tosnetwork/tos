@@ -145,7 +145,7 @@ jobs:
             test-rldp2-inbound-budget test-rldp2-inbound-transfer-bound test-rldp2-decoder-heap \
             test-download-refusal-answers test-archive-prefetch test-consensus-retry-backoff test-bridge-retirement \
             test-block-accepter test-rldp2-refusal-lifetime test-overlay-instances \
-            test-relay-externals \
+            test-relay-externals test-custom-overlay-addresses test-isolation-policy test-isolation-mode \
             test-startup-catchup-policy test-startup-catchup-importer test-startup-catchup-driver \
             test-startup-catchup-probe test-startup-catchup-manager test-startup-orphan-reconcile \
             test-liteserver-cache test-tl-cli-fixtures test-signing-ledger test-decision-log-restart
@@ -175,6 +175,15 @@ jobs:
       # once, never trusted, and one relay takes no place from another.
       - name: Verify user messages in the internal overlays
         run: ctest --test-dir build --output-on-failure --no-tests=error -R '^test-relay-externals$'
+
+      # A validator leaves the public network only while every condition holds,
+      # returns when one fails or at the operator's word, and is dialled at its
+      # registered address meanwhile.
+      - name: Verify validator isolation
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-custom-overlay-addresses$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-isolation-policy$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-isolation-mode$'
 
       # The lite-server query cache bounds the memory it owns: entry count,
       # private copies instead of slab views, idle expiry, oversized bypass.

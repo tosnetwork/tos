@@ -10,8 +10,6 @@
 #include <optional>
 #include <set>
 #include <string>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <vector>
 
 #include "adnl/adnl-peer-table.hpp"
@@ -436,9 +434,6 @@ class Net {
     CHECK(result);
     return std::move(*result);
   }
-  const std::string &directory() const {
-    return directory_;
-  }
   std::string off_file() const {
     return directory_ + "/validator-isolation-off";
   }
@@ -572,24 +567,24 @@ TEST(IsolationMode, OffIsKeptOverARestart) {
   ASSERT_EQ("option waiting", net.unmet());
 }
 
+// A directory in the place of the file, which nobody can write or unlink, not even root.
 TEST(IsolationMode, OffWorksWhenItCannotBeStored) {
-  if (geteuid() == 0) {
-    return;  // may write everywhere
-  }
   Net net;
   net.start();
   net.run(3);
-  CHECK(chmod(net.directory().c_str(), 0500) == 0);
-  auto status = net.set_isolation(false);
-  ASSERT_TRUE(status.is_error());
+  td::mkdir(net.off_file()).ensure();
+  ASSERT_TRUE(net.set_isolation(false).is_error());
   ASSERT_EQ("option not-off waiting", net.unmet());
-  CHECK(chmod(net.directory().c_str(), 0700) == 0);
-  net.set_isolation(false).ensure();
-  CHECK(chmod(net.directory().c_str(), 0500) == 0);
-  // It stays off when it cannot be removed.
+  // It stays off when it cannot be removed, and what is there counts, whatever it is.
   ASSERT_TRUE(net.set_isolation(true).is_error());
   ASSERT_EQ("option not-off waiting", net.unmet());
-  // Whether the file is there cannot be seen, so it counts as there.
   net.stop();
-  CHECK(chmod(net.directory().c_str(), 0700) == 0);
+  net.start();
+  net.run(3);
+  ASSERT_EQ("option not-off waiting", net.unmet());
+
+  td::rmdir(net.off_file()).ensure();
+  net.set_isolation(false).ensure();
+  net.set_isolation(true).ensure();
+  ASSERT_EQ("option waiting", net.unmet());
 }
