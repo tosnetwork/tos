@@ -181,6 +181,10 @@ struct LedgerFile {
     /// is a ledger that prepared nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prepared: Vec<Prepared>,
+    /// Requests proven to have expired unused, of which this ledger holds no signature.
+    /// A file without this list holds no such proof.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    expired: Vec<ProvenExpiry>,
 }
 
 /// A request that was prepared here under a name. It is no signature: it takes no slot
@@ -276,6 +280,7 @@ impl SigningLedger {
                     latest: None,
                     records: Vec::new(),
                     prepared: Vec::new(),
+                    expired: Vec::new(),
                 };
                 let ledger = Self { path, contents, _lock: lock };
                 ledger.store(&ledger.contents)?;
@@ -539,6 +544,98 @@ impl SigningLedger {
     fn append(&mut self, record: SignedRecord) -> anyhow::Result<()> {
         let mut next = self.contents.clone();
         next.records.push(record);
+        self.store(&next)?;
+        self.contents = next;
+        Ok(())
+    }
+}
+
+/// The proof that one request expired unused, kept for a machine that looked at the
+/// request without holding its signature. It is no signed record: it takes no slot, binds
+/// no operation against a new request, and gives no leave to send anything. It only keeps
+/// the answer when the nonce is used by another request later, which the nonce alone
+/// would then report as an execution.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvenExpiry {
+    pub request_hash: String,
+    pub operation: String,
+    pub slot: Slot,
+    pub deadline: u32,
+    /// The wallet state that proved it: the request's authority, its nonce unused, and
+    /// the deadline passed.
+    pub proven_by: WalletObservation,
+}
+
+impl SigningLedger {
+    /// The proof kept for a request that expired unused and was looked at without its
+    /// signature. Refused when the proof was stored under another operation id: one
+    /// request belongs to one operation.
+    pub fn proven_expiry(
+        &self,
+        request_hash: &str,
+        operation: &str,
+    ) -> anyhow::Result<Option<&ProvenExpiry>> {
+        let entry = self.contents.expired.iter().find(|entry| entry.request_hash == request_hash);
+        if let Some(entry) = entry {
+            ensure!(
+                entry.operation == operation,
+                "this request is recorded as expired under the operation {}; a file that gives \
+                 it another name is not accepted",
+                entry.operation
+            );
+        }
+        Ok(entry)
+    }
+
+    /// Keep the proof that a request expired unused, for a request this ledger holds no
+    /// signature of. The state must prove it by itself: the authority and the epoch of the
+    /// request, its nonce still unused, and the deadline passed. Nothing else is written:
+    /// neither the newest state nor any signed record changes.
+    pub fn note_expired(
+        &mut self,
+        operation: &str,
+        order: &OwnerOrder,
+        slot: &Slot,
+        deadline: u32,
+        request_hash: &str,
+        state: &WalletObservation,
+    ) -> anyhow::Result<()> {
+        check_name(operation, "the operation id")?;
+        ensure!(canonical_hash(request_hash), "a request hash is 64 lowercase hex digits");
+        ensure!(
+            canonical_hash(&slot.authority_hash) && canonical_hash(&state.authority_hash),
+            "an authority hash is 64 lowercase hex digits"
+        );
+        // The same request under another name or order is refused before anything is kept.
+        self.stored(request_hash, operation, order)?;
+        if self.proven_expiry(request_hash, operation)?.is_some() {
+            return Ok(());
+        }
+        let unsigned = SignedRecord {
+            operation: operation.to_owned(),
+            order: order.clone(),
+            slot: slot.clone(),
+            deadline,
+            request_hash: request_hash.to_owned(),
+            message_boc: String::new(),
+            proven_expired: false,
+            adopted: false,
+            before: None,
+        };
+        ensure!(
+            fate(&unsigned, state) == Fate::Expired,
+            "this wallet state does not prove that the request expired unused; nothing was \
+             recorded"
+        );
+        let mut next = self.contents.clone();
+        next.expired.push(ProvenExpiry {
+            request_hash: unsigned.request_hash,
+            operation: unsigned.operation,
+            slot: unsigned.slot,
+            deadline,
+            proven_by: state.clone(),
+        });
         self.store(&next)?;
         self.contents = next;
         Ok(())

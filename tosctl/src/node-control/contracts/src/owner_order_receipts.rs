@@ -280,6 +280,65 @@ fn withdrawn(transaction: &Transaction, attached: u64) -> anyhow::Result<u128> {
         .context("the pool's payment is smaller than the value sent with the order")
 }
 
+/// The amounts of a confirmed order in nanotos, for a program that reads the result. They
+/// are read from the same authenticated transactions as the verdict.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Amounts {
+    /// A deployment, a deposit or a transfer: the amount of the order, and what the
+    /// target account was credited with.
+    Credited { requested: u128, credited: u128 },
+    /// A withdrawal: the amount of the order, what the pool took from its own balance, and
+    /// what the wallet was credited with. The pool pays less than requested when it has no
+    /// more above its reserve; the requested amount is reported as it was ordered.
+    Withdrawn { requested: u128, pool_paid: u128, arrived: u128 },
+}
+
+/// The amounts of an order that ends at its target, read from the transaction in which
+/// the target received it. An order that names no amount has none.
+pub fn credited_amounts(
+    built: &BuiltOrder,
+    transaction: &Transaction,
+) -> anyhow::Result<Option<Amounts>> {
+    let description = ordinary(transaction)?;
+    match &built.order {
+        OwnerOrder::DeployPool { amount_nanotos, .. }
+        | OwnerOrder::Deposit { amount_nanotos, .. }
+        | OwnerOrder::Transfer { amount_nanotos, .. } => Ok(Some(Amounts::Credited {
+            requested: u128::from(*amount_nanotos),
+            credited: credited(&description),
+        })),
+        OwnerOrder::ChangeOperator { .. } => Ok(None),
+        OwnerOrder::Withdraw { .. } => bail!("a withdrawal ends at the wallet"),
+        OwnerOrder::Pause | OwnerOrder::Lock | OwnerOrder::Migrate { .. } => {
+            bail!("a control operation has no target account")
+        }
+    }
+}
+
+/// The amounts of a withdrawal, read from the pool's transaction and from the one in
+/// which its payment arrived at the wallet.
+pub fn withdrawn_amounts(
+    built: &BuiltOrder,
+    pool_transaction: &Transaction,
+    transaction: &Transaction,
+) -> anyhow::Result<Amounts> {
+    let description = ordinary(transaction)?;
+    match &built.order {
+        OwnerOrder::Withdraw { amount_nanotos, attach_nanotos, .. } => Ok(Amounts::Withdrawn {
+            requested: u128::from(*amount_nanotos),
+            pool_paid: withdrawn(pool_transaction, *attach_nanotos)?,
+            arrived: credited(&description),
+        }),
+        OwnerOrder::DeployPool { .. }
+        | OwnerOrder::Deposit { .. }
+        | OwnerOrder::ChangeOperator { .. }
+        | OwnerOrder::Transfer { .. }
+        | OwnerOrder::Pause
+        | OwnerOrder::Lock
+        | OwnerOrder::Migrate { .. } => bail!("this order ends at its first target"),
+    }
+}
+
 /// What a control request says about the wallet before and after it.
 pub struct ControlClaim<'a> {
     pub control: &'a Control,

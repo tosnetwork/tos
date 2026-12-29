@@ -581,3 +581,181 @@ fn a_ledger_with_another_spelling_of_an_authority_hash_is_refused() {
         assert_refused(SigningLedger::open(&at.path, &wallet(), false), "not 64 lowercase hex");
     }
 }
+
+/// A request hash as the tool writes it.
+fn hash(digit: char) -> String {
+    digit.to_string().repeat(64)
+}
+
+fn expired_entries(path: &Path) -> Vec<serde_json::Value> {
+    let ledger: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    ledger.get("expired").and_then(|list| list.as_array()).cloned().unwrap_or_default()
+}
+
+#[test]
+fn an_expiry_is_kept_without_a_signature_only_when_the_state_proves_it() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let start = state(100, 1_000, (3, 0));
+    ledger.observe(&start).unwrap();
+    let slot = start.slot(SlotRole::Daily);
+    let before = std::fs::read(&at.path).unwrap();
+    let note = |ledger: &mut SigningLedger, state: &WalletObservation| {
+        ledger.note_expired("one", &pay(1), &slot, 2_000, &hash('1'), state)
+    };
+
+    // One second before the deadline, a used nonce, an earlier nonce and another authority
+    // prove no expiry, and nothing is written.
+    let other = WalletObservation {
+        epoch: 1,
+        authority_hash: "bb".repeat(32),
+        ..state(101, 3_000, (0, 0))
+    };
+    let renamed =
+        WalletObservation { authority_hash: "bb".repeat(32), ..state(101, 3_000, (3, 0)) };
+    for unproven in [
+        state(101, 1_999, (3, 0)),
+        state(101, 3_000, (4, 0)),
+        state(101, 3_000, (2, 0)),
+        other,
+        renamed,
+    ] {
+        assert_refused(note(&mut ledger, &unproven), "does not prove that the request expired");
+        assert_eq!(std::fs::read(&at.path).unwrap(), before);
+    }
+    assert!(ledger.proven_expiry(&hash('1'), "one").unwrap().is_none());
+    // Names and hashes are checked like everywhere else.
+    let late = state(101, 2_000, (3, 0));
+    assert_refused(
+        ledger.note_expired("one", &pay(1), &slot, 2_000, &"1".repeat(63), &late),
+        "64 lowercase hex",
+    );
+    assert_refused(
+        ledger.note_expired("no name", &pay(1), &slot, 2_000, &hash('1'), &late),
+        "the operation id",
+    );
+    assert_eq!(std::fs::read(&at.path).unwrap(), before);
+
+    // At the deadline the wallet refuses the request for good.
+    note(&mut ledger, &late).unwrap();
+    let kept = expired_entries(&at.path);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["request_hash"], hash('1'));
+    assert_eq!(kept[0]["operation"], "one");
+    assert_eq!(kept[0]["deadline"], 2_000);
+    assert_eq!(kept[0]["slot"]["nonce"], 3);
+    assert_eq!(kept[0]["proven_by"]["seqno"], 101);
+    // It is no signed record and no newer state: nothing else in the file changed.
+    let mut now: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&at.path).unwrap()).unwrap();
+    now.as_object_mut().unwrap().remove("expired");
+    let then: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(now, then);
+    assert_eq!(ledger.latest().unwrap().seqno, 100);
+
+    // A second proof of the same expiry adds nothing; another name for the request is refused.
+    let stored = std::fs::read(&at.path).unwrap();
+    note(&mut ledger, &state(102, 2_500, (3, 0))).unwrap();
+    assert_eq!(std::fs::read(&at.path).unwrap(), stored);
+    assert_refused(ledger.proven_expiry(&hash('1'), "two"), "expired under the operation one");
+    assert_refused(
+        ledger.note_expired("two", &pay(1), &slot, 2_000, &hash('1'), &late),
+        "expired under the operation one",
+    );
+
+    // It takes no slot and no name: the operation is signed again, in the same slot.
+    ledger.observe(&late).unwrap();
+    ledger.record(record("one", pay(1), slot.clone(), 4_000)).unwrap();
+    // The nonce is used by that request, and prepared requests come and go. The proof stays.
+    ledger.observe(&state(103, 2_600, (4, 0))).unwrap();
+    for round in 0..3 {
+        ledger.note_prepared(&format!("later-{round}"), &hash('2'), 2_700).unwrap();
+    }
+    drop(ledger);
+    let ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    let entry = ledger.proven_expiry(&hash('1'), "one").unwrap().unwrap();
+    assert_eq!((entry.deadline, entry.proven_by.account_utime), (2_000, 2_000));
+}
+
+#[test]
+fn a_request_that_is_signed_under_another_name_gets_no_expiry_of_its_own() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let start = state(100, 1_000, (0, 0));
+    ledger.observe(&start).unwrap();
+    let slot = start.slot(SlotRole::Daily);
+    let signed =
+        SignedRecord { request_hash: hash('3'), ..record("one", pay(1), slot.clone(), 2_000) };
+    ledger.record(signed).unwrap();
+    let late = state(101, 2_000, (0, 0));
+    let before = std::fs::read(&at.path).unwrap();
+    assert_refused(
+        ledger.note_expired("two", &pay(1), &slot, 2_000, &hash('3'), &late),
+        "already signed as the operation one",
+    );
+    assert_refused(
+        ledger.note_expired("one", &pay(2), &slot, 2_000, &hash('3'), &late),
+        "already signed as the operation one",
+    );
+    assert_eq!(std::fs::read(&at.path).unwrap(), before);
+    // Under its own name the proof is kept, and the signed record is left as it is.
+    ledger.note_expired("one", &pay(1), &slot, 2_000, &hash('3'), &late).unwrap();
+    assert!(!ledger.stored(&hash('3'), "one", &pay(1)).unwrap().unwrap().proven_expired);
+    assert!(ledger.proven_expiry(&hash('3'), "one").unwrap().is_some());
+}
+
+#[test]
+fn a_ledger_written_before_expiries_were_kept_is_read() {
+    let at = scratch();
+    // A file as the previous version wrote it: signed records, prepared requests, and no
+    // list of expiries.
+    let previous = serde_json::json!({
+        "schema": "tos-owner-ledger-v1",
+        "wallet": {
+            "address": format!("0:{}", "01".repeat(32)),
+            "global_id": 42,
+            "namespace": "42".repeat(32),
+        },
+        "latest": {
+            "seqno": 100, "root_hash": format!("{:064x}", 100), "file_hash": "77".repeat(32),
+            "account_utime": 1_000, "active": true, "authority_hash": "aa".repeat(32),
+            "epoch": 0, "primary_nonce": 1, "rescue_nonce": 0,
+        },
+        "records": [{
+            "operation": "one",
+            "order": {"transfer": {
+                "recipient": format!("0:{}", "02".repeat(32)), "amount_nanotos": 1,
+            }},
+            "slot": {
+                "authority_hash": "aa".repeat(32), "epoch": 0, "role": "daily", "nonce": 0,
+            },
+            "deadline": 2_000,
+            "request_hash": hash('4'),
+            "message_boc": "AAAA",
+            "proven_expired": false,
+        }],
+        "prepared": [{"operation": "two", "request_hash": hash('5'), "deadline": 2_500}],
+    });
+    std::fs::write(&at.path, serde_json::to_vec_pretty(&previous).unwrap()).unwrap();
+    std::fs::set_permissions(&at.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    assert!(ledger.stored(&hash('4'), "one", &pay(1)).unwrap().is_some());
+    assert_refused(ledger.require_prepared_name("other", &hash('5')), "as the operation two");
+    assert!(ledger.proven_expiry(&hash('5'), "two").unwrap().is_none());
+
+    // What this version writes without an expiry is still a file of that format.
+    ledger.observe(&state(101, 1_100, (1, 0))).unwrap();
+    let text = std::fs::read_to_string(&at.path).unwrap();
+    assert!(!text.contains("\"expired\""), "{text}");
+    // With one, the list is there and the file is read again.
+    let slot = state(101, 1_100, (1, 0)).slot(SlotRole::Daily);
+    ledger
+        .note_expired("two", &pay(2), &slot, 2_500, &hash('5'), &state(102, 2_500, (1, 0)))
+        .unwrap();
+    drop(ledger);
+    assert_eq!(expired_entries(&at.path).len(), 1);
+    let ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    assert!(ledger.proven_expiry(&hash('5'), "two").unwrap().is_some());
+    assert!(ledger.stored(&hash('4'), "one", &pay(1)).unwrap().is_some());
+}
