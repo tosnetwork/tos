@@ -1090,6 +1090,14 @@ class IsolationRehearsal(Rehearsal):
         names = list(names)
         return dict(zip(names, await asyncio.gather(*map(one, names)), strict=True))
 
+    async def found_again(self, names: Sequence[str], until: float) -> dict[str, bool | None]:
+        """The first answer in which all addresses are there, or the last one before `until`.
+        Empty if there was no time for any."""
+        found: dict[str, bool | None] = {}
+        while time.time() < until and not (found and all(found.values())):
+            found = await self.in_dht(names)
+        return found
+
     async def relayed(self, name: str) -> float:
         """User messages this validator got from relays since its start, not before now."""
 
@@ -1800,11 +1808,19 @@ class IsolationRehearsal(Rehearsal):
             any(c.what == "returns with one relay left" and c.good for c in a7.checks),
         )
         last = max((back[0] for back in backs.values() if back), default=time.time())
-        await self.way_in_without_a_relay(a8, last, old, watching)
-        found: dict[str, bool | None] = {}
-        while time.time() < last + 120 and not (found and all(found.values())):
-            found = await self.in_dht(self.genesis_seats)
-        a8.check("addresses in the DHT within 2 min", found, "all", all(found.values()))
+        # At the same time: the way in may take longer than the two minutes for the addresses.
+        looking = asyncio.create_task(self.found_again(self.genesis_seats, last + 120))
+        try:
+            await self.way_in_without_a_relay(a8, last, old, watching)
+            found = await looking
+        finally:
+            _ = looking.cancel()
+        a8.check(
+            "addresses in the DHT within 2 min",
+            found or "not looked up",
+            "all",
+            all(found.values()) if found else None,
+        )
         interval = self.chain.interval(begun, time.time())
         a8.at_most("longest time without a new block", interval, INTERVAL)
         started = await self.start(*self.relays)

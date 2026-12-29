@@ -389,6 +389,31 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 verdict, row = await self.a8_public_nodes(**case)
                 self.assertEqual(verdict, wanted, row.checks)
 
+    async def test_addresses_are_looked_up_until_all_are_there_or_the_time_is_over(self):
+        there, gone = {"v1": True, "v2": True}, {"v1": True, "v2": False}
+        cases: list[tuple[list[dict[str, bool]], float, dict[str, bool]]] = [
+            ([gone, there, gone], 120, there),
+            ([gone] * 20, 120, gone),
+            ([there], 0, {}),
+        ]
+        for answers, limit, wanted in cases:
+            clock = Clock()
+            begun, left = clock.now, iter(answers)
+
+            async def look(_: object, clock: Clock = clock, left: Any = left) -> dict[str, bool]:
+                await clock.sleep(10)
+                return next(left)
+
+            driver: Any = self.driver("a", {"v1": Node(), "v2": Node()})
+            with (
+                self.subTest(limit=limit, wanted=wanted),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(driver, "in_dht", look),
+            ):
+                found = await driver.found_again(["v1", "v2"], begun + limit)
+                self.assertEqual(found, wanted)
+                self.assertLessEqual(clock.now, begun + limit + 10)
+
     async def test_a_round_does_not_count_an_answer_that_comes_too_late(self):
         for delay, wanted in ((59, 59), (61, None)):
             clock = Clock()
