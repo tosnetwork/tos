@@ -368,9 +368,7 @@ td::actor::Task<> FullNodeImpl::get_next_blocks_loop() {
     ++attempt;
     auto [task, promise] = td::actor::StartedTask<BlockHandle>::make_bridge();
     auto shard = get_public_shard(ShardIdFull{masterchainId});
-    if (auto overlay = choose_own_overlay(ShardIdFull{masterchainId}, shard.empty(),
-                                          {{DownloadMemory::Kind::next_blocks, handle_->id()}});
-        !overlay.empty()) {
+    if (auto overlay = choose_own_overlay(ShardIdFull{masterchainId}, shard.empty()); !overlay.empty()) {
       download_in(overlay, td::Promise<BlockHandle>{std::move(promise)},
                   [handle = handle_](DownloadRoute &route, auto promise) {
                     route.download_next_blocks(handle, std::move(promise));
@@ -766,25 +764,12 @@ td::actor::ActorId<FullNodeShard> FullNodeImpl::get_public_shard(ShardIdFull sha
   return get_shard(shard, historical);
 }
 
-td::actor::ActorId<FullNodeFastSyncOverlay> FullNodeImpl::choose_own_overlay(ShardIdFull shard, bool no_public_overlay,
-                                                                             std::optional<SmallDownload> small) {
-  if (!client_.empty()) {
+td::actor::ActorId<FullNodeFastSyncOverlay> FullNodeImpl::choose_own_overlay(ShardIdFull shard,
+                                                                             bool no_public_overlay) {
+  if (!no_public_overlay || !client_.empty()) {
     return {};
   }
-  if (no_public_overlay) {
-    return fast_sync_overlays_.choose_download_overlay(shard, /* one_is_enough = */ true);
-  }
-  // Archives and states are large, and attempts at them are few and long: one
-  // bad source could use them up. Where there is a public overlay they gain
-  // nothing here.
-  if (!small) {
-    return {};
-  }
-  auto overlay = fast_sync_overlays_.choose_download_overlay(shard, /* one_is_enough = */ false);
-  if (overlay.empty() || !download_memory_.use_own_overlay(small->first, small->second, td::Timestamp::now())) {
-    return {};
-  }
-  return overlay;
+  return fast_sync_overlays_.choose_download_overlay(shard);
 }
 
 void FullNodeImpl::get_internal_sources(adnl::AdnlNodeIdShort local_id,
@@ -795,8 +780,7 @@ void FullNodeImpl::get_internal_sources(adnl::AdnlNodeIdShort local_id,
 void FullNodeImpl::download_block(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
                                   td::Promise<ReceivedBlock> promise) {
   auto shard = get_public_shard(id.shard_full());
-  if (auto overlay = choose_own_overlay(id.shard_full(), shard.empty(), {{DownloadMemory::Kind::block, id}});
-      !overlay.empty()) {
+  if (auto overlay = choose_own_overlay(id.shard_full(), shard.empty()); !overlay.empty()) {
     download_in(overlay, std::move(promise), [=](DownloadRoute &route, auto promise) {
       route.download_block(id, priority, timeout, std::move(promise));
     });
@@ -849,9 +833,7 @@ void FullNodeImpl::download_persistent_state(BlockIdExt id, BlockIdExt mastercha
 void FullNodeImpl::download_block_proof(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
                                         td::Promise<td::BufferSlice> promise) {
   auto shard = get_public_shard(block_id.shard_full());
-  if (auto overlay =
-          choose_own_overlay(block_id.shard_full(), shard.empty(), {{DownloadMemory::Kind::proof, block_id}});
-      !overlay.empty()) {
+  if (auto overlay = choose_own_overlay(block_id.shard_full(), shard.empty()); !overlay.empty()) {
     download_in(overlay, std::move(promise), [=](DownloadRoute &route, auto promise) {
       route.download_block_proof(block_id, priority, timeout, std::move(promise));
     });
@@ -868,9 +850,7 @@ void FullNodeImpl::download_block_proof(BlockIdExt block_id, td::uint32 priority
 void FullNodeImpl::download_block_proof_link(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
                                              td::Promise<td::BufferSlice> promise) {
   auto shard = get_public_shard(block_id.shard_full(), /* historical = */ true);
-  if (auto overlay =
-          choose_own_overlay(block_id.shard_full(), shard.empty(), {{DownloadMemory::Kind::proof_link, block_id}});
-      !overlay.empty()) {
+  if (auto overlay = choose_own_overlay(block_id.shard_full(), shard.empty()); !overlay.empty()) {
     download_in(overlay, std::move(promise), [=](DownloadRoute &route, auto promise) {
       route.download_block_proof_link(block_id, priority, timeout, std::move(promise));
     });
@@ -888,9 +868,7 @@ void FullNodeImpl::download_block_proof_link(BlockIdExt block_id, td::uint32 pri
 void FullNodeImpl::get_next_key_blocks(BlockIdExt block_id, td::Timestamp timeout,
                                        td::Promise<std::vector<BlockIdExt>> promise) {
   auto shard = get_public_shard(block_id.shard_full());
-  if (auto overlay =
-          choose_own_overlay(block_id.shard_full(), shard.empty(), {{DownloadMemory::Kind::next_key_blocks, block_id}});
-      !overlay.empty()) {
+  if (auto overlay = choose_own_overlay(block_id.shard_full(), shard.empty()); !overlay.empty()) {
     download_in(overlay, std::move(promise), [=](DownloadRoute &route, auto promise) {
       route.get_next_key_blocks(block_id, timeout, std::move(promise));
     });
