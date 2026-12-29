@@ -48,6 +48,7 @@ test/pq-native/pq-network-parser-resource-test.cpp	cpp_node_tl	1	historical	one 
 test/pq-native/pq-signature-persistence-test.cpp	carrier_io	2	historical	persistence and proof-consumer gate serializes #13 and uses classical carriers only as explicit rejection inputs
 test/pq-native/pq-signature-persistence-test.cpp	cpp_factory	1	historical	explicit empty #11 fixture proves proof consumers reject classical finality under a PQ validator set
 test/pq-native/pq-signature-persistence-test.cpp	cpp_fetch	3	historical	checked structural parsing for persisted #13 and explicit carrier-incompatibility coverage
+test/registry-chain.h	raw_tag_write	1	historical	registry reader fixture writes validators_ext#12 for ConfigParam 32 to 37 in a synthetic state; a validator-set tag, not a finality carrier
 test/ro-interfaces/synthetic-mc-state.cpp	raw_tag_write	1	historical	creator statistics fixture writes validators_ext#12 (0x12) for a synthetic validator set with post-quantum descriptors
 test/validator/consensus/test-consensus.cpp	*	8	historical	legacy full-finalization regression and explicit classical TL mutation coverage
 test/tostester/src/pytosiq_core/tl/schemas/lite_api.tl	*	2	definition	tostester mirror retains the classical variants alongside the generated PQ carrier
@@ -86,4 +87,3 @@ test/pq-native/block-signature-carrier-bound-test.cpp	cpp_fetch	2	definition	lit
 test/pq-native/proof-verify-test.cpp	cpp_lite_tl	1	historical	proof-verifier negative control substitutes an ordinary classical set for the PQ carrier on a forward link and requires refusal; nothing accepts or emits it
 test/pq-native/proof-verify-test.cpp	raw_tag_write	1	historical	synthetic chain fixture writes validators_ext#12 for ConfigParam 34 in a test state; a validator-set tag, not a finality carrier
 test/proven-snapshot/pool-snapshot-fixture.cpp	raw_tag_write	1	historical	proven pool snapshot fixture writes validators_ext#12 for ConfigParam 34 in a synthetic state; a validator-set tag, not a finality carrier
-test/test-registry-snapshot.cpp	raw_tag_write	1	historical	registry reader fixture writes validators_ext#12 for ConfigParam 32 to 37 in a synthetic state; a validator-set tag, not a finality carrier
