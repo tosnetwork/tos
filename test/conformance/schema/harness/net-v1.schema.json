@@ -146,6 +146,30 @@
           "$ref": "../common-v1.schema.json#/$defs/hex",
           "description": "a boxed overlay.Certificate or overlay.MemberCertificate"
         },
+        "checks": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": [
+              "at",
+              "accept"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "at": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600,
+                "description": "seconds after now; a check asked later is answered at once"
+              },
+              "accept": {
+                "type": "boolean"
+              }
+            }
+          },
+          "description": "overlay_broadcast: the applications' answers to the checks they are asked for, in the order they are asked; a check without an answer stays open. When absent, every check is accepted"
+        },
         "ciphertext": {
           "$ref": "../common-v1.schema.json#/$defs/hex"
         },
@@ -270,6 +294,12 @@
               "message": {
                 "$ref": "../common-v1.schema.json#/$defs/hex",
                 "description": "the ADNL custom message (overlay.message prefix and object)"
+              },
+              "at": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600,
+                "description": "seconds after now at which the message arrives; 0 when absent"
               }
             }
           },
@@ -327,6 +357,12 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 1024
+        },
+        "max_unchecked_fec": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "overlay_broadcast: the FEC broadcasts of one peer a member holds unchecked; no limit when 0 or absent"
         },
         "max_unauth_size": {
           "type": "integer",
@@ -1569,7 +1605,8 @@
                   "kind": {
                     "enum": [
                       "broadcast",
-                      "message"
+                      "message",
+                      "check"
                     ]
                   },
                   "from_key": {
@@ -1587,7 +1624,7 @@
                   }
                 }
               },
-              "description": "what each member's application received"
+              "description": "what each member's application received, and with checks in the context the broadcasts it was asked to check"
             },
             "drops": {
               "type": "array",

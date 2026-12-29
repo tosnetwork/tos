@@ -122,12 +122,17 @@ jobs:
         sudo scripts/install-llvm-toolchain.sh 21 all
 
     - name: Configure with AddressSanitizer
+      # Linking one of the programs that hold the full node takes about 4 GB of
+      # memory, and ninja starts six jobs on this runner's four processors.
+      # With 16 GB of memory only two programs may link at once.
       run: |
         cmake -S . -B build-asan -G Ninja \
           -DCMAKE_C_COMPILER=clang-21 \
           -DCMAKE_CXX_COMPILER=clang++-21 \
           -DCMAKE_BUILD_TYPE=Debug \
-          -DTOS_USE_ASAN=ON
+          -DTOS_USE_ASAN=ON \
+          -DCMAKE_JOB_POOLS=link=2 \
+          -DCMAKE_JOB_POOL_LINK=link
 
     - name: Build the instrumented network-safety tests
       # These targets pull in the frozen-contract embedding, whose verify step

@@ -27,6 +27,10 @@ FixedClock::FixedClock(double now) {
   fixed_now = now;
 }
 
+void FixedClock::set(double now) {
+  fixed_now = now;
+}
+
 FixedClock::~FixedClock() {
   clock_fixed = false;
 }
