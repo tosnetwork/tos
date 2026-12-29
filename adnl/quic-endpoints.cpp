@@ -33,6 +33,31 @@ std::optional<QuicEndpoint> QuicEndpoints::previous() const {
   return latest == nullptr ? std::nullopt : latest->previous;
 }
 
+const QuicEndpointEntry *QuicEndpoints::authoritative() const {
+  if (registry) {
+    return &*registry;
+  }
+  return custom ? &*custom : nullptr;
+}
+
+td::uint64 QuicEndpoints::version_of(const td::IPAddress &address) const {
+  auto *entry = authoritative();
+  return entry != nullptr && entry->current.address == address ? entry->current.version : 0;
+}
+
+td::uint64 QuicEndpoints::version_of_source(const td::IPAddress &address) const {
+  auto *entry = authoritative();
+  if (entry == nullptr || !address.is_ipv4()) {
+    return 0;
+  }
+  auto same = [&](const td::IPAddress &known) { return known.get_ipv4() == address.get_ipv4(); };
+  if (same(entry->current.address)) {
+    return entry->current.version;
+  }
+  auto previous = entry->live_previous();
+  return previous && same(previous->address) ? previous->version : 0;
+}
+
 td::Status QuicEndpointTable::set(QuicEndpointSource source_id, td::uint64 generation, Addresses all) {
   bool is_registry = source_id == QuicEndpointSource::registry;
   if (all.size() > (is_registry ? MAX_REGISTRY_ENTRIES : MAX_CUSTOM_ENTRIES)) {
@@ -49,7 +74,9 @@ td::Status QuicEndpointTable::set(QuicEndpointSource source_id, td::uint64 gener
     return td::Status::OK();
   }
   const auto &stated = source.stated.value();
-  std::erase_if(source.entries, [&](const auto &entry) { return !stated.contains(entry.first); });
+  if (std::erase_if(source.entries, [&](const auto &entry) { return !stated.contains(entry.first); }) > 0) {
+    revision_++;
+  }
   for (const auto &[peer, address] : stated) {
     auto [it, inserted] = source.entries.try_emplace(peer);
     auto &entry = it->second;
@@ -61,6 +88,7 @@ td::Status QuicEndpointTable::set(QuicEndpointSource source_id, td::uint64 gener
       entry.previous_until = td::Timestamp::in(PREVIOUS_ADDRESS_LIFETIME);
     }
     entry.current = QuicEndpoint{.address = address, .version = ++last_version_};
+    revision_++;
   }
   return td::Status::OK();
 }
@@ -72,6 +100,18 @@ std::optional<QuicEndpointEntry> QuicEndpointTable::Source::get(AdnlNodeIdShort 
 
 QuicEndpoints QuicEndpointTable::get(AdnlNodeIdShort peer) const {
   return QuicEndpoints{.registry = registry_.get(peer), .custom = custom_.get(peer)};
+}
+
+QuicEndpointMap QuicEndpointTable::get_all() const {
+  QuicEndpointMap result;
+  for (const auto *source : {&registry_, &custom_}) {
+    for (const auto &[peer, _] : source->entries) {
+      if (!result.contains(peer)) {
+        result.emplace(peer, get(peer));
+      }
+    }
+  }
+  return result;
 }
 
 }  // namespace adnl

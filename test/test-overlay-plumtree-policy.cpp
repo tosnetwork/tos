@@ -172,7 +172,7 @@ TEST(Overlay, PublicPlumtreeSourcesAndObserver) {
           rules, "policy-test", opts);
       actors.push_back(own.get());
       td::actor::send_closure(manager, &OverlayManager::register_overlay, ids[i], overlay_id,
-                              OverlayMemberCertificate{}, std::move(own));
+                              OverlayMemberCertificate{}, std::move(own), td::uint64{0});
     }
     for (size_t i = 0; i < 3; ++i) {
       td::actor::send_closure(actors[i], &PolicyOverlay::check_flags, i < 2 ? 2u : 0u);
@@ -490,7 +490,7 @@ TEST(Overlay, PublicPeersPerAddressAreCountedAtTheConnection) {
         opts);
     overlay = own.get();
     td::actor::send_closure(manager, &OverlayManager::register_overlay, local, overlay_id, OverlayMemberCertificate{},
-                            std::move(own));
+                            std::move(own), td::uint64{0});
   });
   pump_scheduler(scheduler, 64);
   // Learns `count` new peers at one host, each with a port of its own.

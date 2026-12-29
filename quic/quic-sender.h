@@ -52,8 +52,35 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     // The last allowlist generation this server has confirmed.
     td::uint64 confirmed_generation;
   };
+  // The last proof that a pair of identities can reach each other in one direction.
+  struct PathProof {
+    // Which address of the peer it is about, see version_of and version_of_source of
+    // adnl::QuicEndpoints. 0: not one its entry states.
+    td::uint64 version;
+    // The address of the peer that was actually used.
+    td::IPAddress remote;
+    td::Timestamp at;
+  };
+  struct PathRecord {
+    adnl::AdnlNodeIdShort local;
+    adnl::AdnlNodeIdShort peer;
+    // The version of the peer's address now. A proof of a lower or other version is out of date.
+    td::uint64 current_version;
+    // We asked, the peer answered, on a connection we dialled. The version is the one the dialled
+    // address had when the answer came.
+    std::optional<PathProof> out;
+    // The peer asked, on a connection it dialled. A one-way message proves nothing, since it is not
+    // answered.
+    std::optional<PathProof> in;
+  };
+  // The records of those `peers` that have a stated address. Reading them causes no traffic.
+  void get_path_records(adnl::AdnlNodeIdShort local, std::vector<adnl::AdnlNodeIdShort> peers,
+                        td::Promise<std::vector<PathRecord>> promise);
   void get_allowlist_status(td::Promise<std::vector<ServerAllowlistStatus>> promise);
   void add_id(adnl::AdnlNodeIdShort local_id) override;
+  // The addresses at which this sender dials a node with `addr_list`, the preferred one first: its
+  // QUIC addresses, or else its plain ones with a fixed port offset.
+  static std::vector<td::IPAddress> dialed_addresses(const adnl::AdnlAddressList& addr_list);
   void log_stats(std::string reason = "stats");
 
   struct Stats {
@@ -113,6 +140,8 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     AdnlPath path{};
     // The allowlist in force when the running dial attempt started.
     td::uint64 allowlist_generation = 0;
+    // The address dialled, if this side opened the connection.
+    td::IPAddress remote{};
     // Answered when the running dial attempt has completed its handshake or closed.
     td::Promise<td::Unit> dial_attempt{};
     // The allowlist in force when an attempt last failed for a reason that counts against the peer.
@@ -158,6 +187,29 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   static constexpr double kDialBackoffGcPeriod = 60.0;
   td::Timestamp next_dial_backoff_gc_;
 
+  // The stated addresses of peers, as the peer table last told them.
+  adnl::QuicEndpointMap endpoints_;
+  struct PathProofs {
+    std::optional<PathProof> out;
+    std::optional<PathProof> in;
+  };
+  // Only for peers in endpoints_.
+  std::map<AdnlPath, PathProofs> path_proofs_;
+
+  // A live outbound connection that does not go to the peer's current address stays in use until a
+  // second one, dialled in the background, has proven that address. It is never closed before: the peer
+  // may register its address long before it moves there.
+  struct Replacement {
+    td::uint64 version;
+    // Set while the new address is dialled. This connection is in by_cid_, not in outbound_.
+    std::shared_ptr<Connection> dialling;
+    td::Timestamp next_dial_at;
+  };
+  static constexpr double kReplacementRetryPeriod = 30.0;
+  std::map<AdnlPath, Replacement> replacements_;
+  size_t running_replacements_ = 0;
+  td::Timestamp next_replacement_at_;
+
   void start_up() override;
   void tear_down() override;
   void alarm() override;
@@ -186,6 +238,14 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   void on_dial_round_failed(AdnlPath path, const std::shared_ptr<Connection>& connection, td::Status status);
   td::actor::Task<td::Unit> dial_round(AdnlPath path, std::shared_ptr<Connection> conn);
   td::actor::Task<td::Unit> dial_address(AdnlPath path, std::shared_ptr<Connection> conn, td::IPAddress address);
+  void on_endpoints_changed(adnl::QuicEndpointMap endpoints);
+  const adnl::QuicEndpointEntry* authoritative_endpoint(const adnl::AdnlNodeIdShort& peer) const;
+  // Starts the background dials that are due. `just_dialled` has a new connection to some other address
+  // than the current one, which has usually just failed then: it is dialled later, not now.
+  void update_replacements(const Connection* just_dialled = nullptr);
+  td::actor::Task<td::Unit> replace_connection(AdnlPath path, std::shared_ptr<Connection> fresh, td::IPAddress address);
+  void record_answer(const Connection& connection);
+  void record_query(const AdnlPath& path, const td::IPAddress& from);
   void finish_connection_init(const std::shared_ptr<Connection>& connection, td::Result<td::Unit> result);
 
   td::Result<td::Unit> on_connected_inner(td::actor::ActorId<QuicServer> server, QuicConnectionId cid,
@@ -198,8 +258,9 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   // the payload has been consumed: an inbound query's until its handler
   // answers, a message's until a subscriber has it, an answer's until it
   // reaches its caller.
-  void on_stream_complete(QuicConnectionId cid, QuicStreamID stream_id, td::Result<td::BufferSlice> data,
-                          td::MemoryTrackerToken memory_token, QuicInboundByteCharge charge);
+  void on_stream_complete(QuicConnectionId cid, QuicStreamID stream_id, td::IPAddress from,
+                          td::Result<td::BufferSlice> data, td::MemoryTrackerToken memory_token,
+                          QuicInboundByteCharge charge);
   void on_stream_closed(QuicConnectionId cid, QuicStreamID stream_id);
   void on_closed(QuicConnectionId cid);
 

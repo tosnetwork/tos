@@ -19,6 +19,7 @@
 // The stated QUIC addresses of peers, the order in which a dial tries them, and the DHT search a dial
 // that found them all dead may force.
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -187,6 +188,44 @@ TEST(QuicEndpointTable, OfTwoPreviousAddressesTheLaterOneCounts) {
   }
 }
 
+TEST(QuicEndpointTable, AnAddressStandsForTheVersionOfItsEntry) {
+  auto elsewhere = [](td::CSlice ip, int port) {
+    td::IPAddress result;
+    result.init_ipv4_port(ip, port).ensure();
+    return result;
+  };
+  QuicEndpointTable table;
+  ASSERT_EQ(0u, table.get(peer_id(1)).version_of(address(1)));
+  table.set(custom, 1, {{peer_id(1), elsewhere("127.0.0.7", 70)}}).ensure();
+  auto custom_version = table.get(peer_id(1)).custom->current.version;
+  ASSERT_EQ(custom_version, table.get(peer_id(1)).version_of(elsewhere("127.0.0.7", 70)));
+
+  // The registry's word counts where it has one.
+  table.set(registry, 1, {{peer_id(1), address(1)}}).ensure();
+  auto first = table.get(peer_id(1)).registry->current.version;
+  ASSERT_EQ(0u, table.get(peer_id(1)).version_of(elsewhere("127.0.0.7", 70)));
+  ASSERT_EQ(first, table.get(peer_id(1)).version_of(address(1)));
+
+  // A new port: the two differ as addresses to dial, but not as the source of a peer's own dials.
+  table.set(registry, 2, {{peer_id(1), address(2)}}).ensure();
+  auto second = table.get(peer_id(1)).registry->current.version;
+  ASSERT_EQ(0u, table.get(peer_id(1)).version_of(address(1)));
+  ASSERT_EQ(second, table.get(peer_id(1)).version_of(address(2)));
+  ASSERT_EQ(second, table.get(peer_id(1)).version_of_source(address(1)));
+  ASSERT_EQ(second, table.get(peer_id(1)).version_of_source(address(999)));
+
+  // A new IP address: the old one stands for the old version for ten minutes.
+  table.set(registry, 3, {{peer_id(1), elsewhere("127.0.0.8", 3)}}).ensure();
+  auto third = table.get(peer_id(1)).registry->current.version;
+  ASSERT_EQ(third, table.get(peer_id(1)).version_of_source(elsewhere("127.0.0.8", 999)));
+  ASSERT_EQ(second, table.get(peer_id(1)).version_of_source(address(999)));
+  ASSERT_EQ(0u, table.get(peer_id(1)).version_of_source(elsewhere("127.0.0.9", 3)));
+  ASSERT_EQ(0u, table.get(peer_id(1)).version_of_source(td::IPAddress{}));
+  td::Time::jump_in_future(td::Time::now() + kPreviousLifetime);
+  ASSERT_EQ(0u, table.get(peer_id(1)).version_of_source(address(999)));
+  ASSERT_EQ(third, table.get(peer_id(1)).version_of(elsewhere("127.0.0.8", 3)));
+}
+
 std::vector<int> ports(const std::vector<td::IPAddress> &addresses) {
   std::vector<int> result;
   for (const auto &a : addresses) {
@@ -263,22 +302,91 @@ class SearchTest {
   void release_held() {
     scheduler_.run_in_context([&] { dht->set_hold(false); });
   }
-  void run() {
-    auto until = td::Timestamp::in(0.05);
-    while (!until.is_in_past()) {
-      scheduler_.run(0.01);
+  // The tables a watcher is told, in order. They come on a thread of the scheduler.
+  class Seen {
+   public:
+    void add(adnl::QuicEndpointMap all) {
+      std::lock_guard guard(mutex_);
+      tables_.push_back(std::move(all));
     }
+    size_t size() {
+      std::lock_guard guard(mutex_);
+      return tables_.size();
+    }
+    adnl::QuicEndpointMap back() {
+      std::lock_guard guard(mutex_);
+      return tables_.back();
+    }
+
+   private:
+    std::mutex mutex_;
+    std::vector<adnl::QuicEndpointMap> tables_;
+  };
+  std::shared_ptr<Seen> watch() {
+    auto seen = std::make_shared<Seen>();
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(table_, &adnl::AdnlPeerTable::watch_quic_endpoints,
+                              [seen](adnl::QuicEndpointMap all) { seen->add(std::move(all)); });
+    });
+    run();
+    return seen;
+  }
+  void set_endpoints(QuicEndpointSource source, td::uint64 generation, QuicEndpointTable::Addresses all) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(table_, &adnl::AdnlPeerTable::set_quic_endpoints, source, generation, std::move(all),
+                              [](td::Result<td::Unit> result) { result.ensure(); });
+    });
+    run();
+  }
+  // Returns once everything asked for so far has been done. An actor handles its messages in the order
+  // they come. So after the first question the table has asked the DHT all it wanted to, after the second
+  // the DHT has answered, and after the third the table has passed the answers on.
+  void run() {
+    wait_for(table_);
+    wait_for(dht_);
+    wait_for(table_);
   }
 
   std::shared_ptr<test::ScriptedDht::State> dht = std::make_shared<test::ScriptedDht::State>();
 
  private:
+  template <class T>
+  void wait_for(const td::actor::ActorOwn<T> &actor) {
+    auto done = std::make_shared<PublishedValue<td::Unit>>();
+    scheduler_.run_in_context([&] { td::actor::send_lambda(actor, [done] { done->set(td::Unit()); }); });
+    auto deadline = td::Timestamp::in(10.0);
+    while (!done->has_value()) {
+      ASSERT_TRUE(!deadline.is_in_past());
+      scheduler_.run(0.01);
+    }
+  }
+
   std::string db_root_ = "tmp-dir-test-quic-endpoints";
   td::actor::Scheduler scheduler_;
   td::actor::ActorOwn<keyring::Keyring> keyring_;
   td::actor::ActorOwn<adnl::AdnlPeerTableImpl> table_;
   td::actor::ActorOwn<test::ScriptedDht> dht_;
 };
+
+// The registry is pushed again with every block, so only a real change is worth telling.
+TEST(QuicEndpointTable, WatchersAreToldOfChangesOnly) {
+  SearchTest test;
+  auto seen = test.watch();
+  ASSERT_EQ(1u, seen->size());
+  ASSERT_TRUE(seen->back().empty());
+  test.set_endpoints(registry, 1, {{peer_id(1), address(1)}});
+  test.set_endpoints(custom, 1, {{peer_id(1), address(11)}, {peer_id(2), address(12)}});
+  ASSERT_EQ(3u, seen->size());
+  ASSERT_EQ(2u, seen->back().size());
+  ASSERT_TRUE(seen->back().at(peer_id(1)).registry && seen->back().at(peer_id(1)).custom);
+
+  test.set_endpoints(registry, 2, {{peer_id(1), address(1)}});
+  test.set_endpoints(custom, 1, {{peer_id(1), address(11)}, {peer_id(2), address(12)}});
+  ASSERT_EQ(3u, seen->size());
+  test.set_endpoints(custom, 2, {});
+  ASSERT_EQ(4u, seen->size());
+  ASSERT_EQ(1u, seen->back().size());
+}
 
 adnl::AdnlNode make_node(int port) {
   auto key = PrivateKey{privkeys::Ed25519::random()};

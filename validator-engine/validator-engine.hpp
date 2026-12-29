@@ -55,6 +55,7 @@
 #include "control-getter-service.h"
 #include "json-rpc-server.h"
 #include "overlays.h"
+#include "transport-isolation.h"
 
 enum ValidatorEnginePermissions : td::uint32 { vep_default = 1, vep_modify = 2, vep_unsafe = 4 };
 
@@ -197,6 +198,9 @@ class ValidatorEngine : public td::actor::Actor {
   td::actor::ActorOwn<tos::quic::QuicSender> quic_;
   std::map<tos::PublicKeyHash, td::actor::ActorOwn<tos::dht::Dht>> dht_nodes_;
   tos::PublicKeyHash default_dht_node_ = tos::PublicKeyHash::zero();
+  tos::NodeTransportParts transport_parts_;
+  tos::TransportIsolationSwitch transport_isolation_{transport_parts_};
+  void transport_part_confirmed(tos::TransportParts::Part part, td::uint64 generation);
   td::actor::ActorOwn<tos::overlay::Overlays> overlay_manager_;
   td::actor::ActorOwn<tos::validator::ValidatorManagerInterface> validator_manager_;
   td::actor::ActorOwn<tos::control_getter::Service> control_getters_;
@@ -327,6 +331,9 @@ class ValidatorEngine : public td::actor::Actor {
   td::uint32 archive_shard_retries_ = tos::validator::ValidatorManagerOptions::default_archive_shard_retries();
   td::uint32 archive_prefetch_ = 0;
   bool registry_allow_private_ = false;
+  // What the manager was last told about this node, to compare with the validator registry.
+  tos::validator::RegistryLocal registry_local_;
+  void update_registry_local();
   double archive_preload_period_ = 0.0;
   bool disable_rocksdb_stats_ = false;
   bool nonfinal_ls_queries_enabled_ = false;
@@ -562,12 +569,20 @@ class ValidatorEngine : public td::actor::Actor {
   void enable_public_rebroadcast() {
     full_node_options_.public_rebroadcast_enabled_ = true;
   }
+  void set_approved_relays(std::set<tos::PublicKeyHash> relays) {
+    full_node_options_.approved_relays_ = std::move(relays);
+  }
   void set_public_rebroadcast_fanout(td::uint32 fanout) {
     full_node_options_.public_rebroadcast_fanout_ = fanout;
   }
   void set_quic_options(tos::quic::QuicServer::Options options) {
     quic_options_ = std::move(options);
   }
+  // Limits the node to a list of addresses, or opens it again; see TransportIsolationSwitch::set.
+  // A node starts open, and nothing but a call of this changes that.
+  void set_transport_isolation(tos::TransportIsolation want, td::Promise<td::Unit> quic_done,
+                               td::Promise<td::Unit> all_done);
+  void get_transport_isolation(td::Promise<tos::TransportIsolationStatus> promise);
 
   void start_up() override;
   ValidatorEngine() = default;
@@ -856,6 +871,8 @@ class ValidatorEngine : public td::actor::Actor {
   void run_control_query(tos::tos_api::engine_validator_addPqConsensusKey &query, td::BufferSlice data,
                          tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
   void run_control_query(tos::tos_api::engine_validator_delPqConsensusKey &query, td::BufferSlice data,
+                         tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
+  void run_control_query(tos::tos_api::engine_validator_getAddressStatus &query, td::BufferSlice data,
                          tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
   void run_control_query(tos::tos_api::engine_validator_checkDhtServers &query, td::BufferSlice data,
                          tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);

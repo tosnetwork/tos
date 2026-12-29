@@ -738,6 +738,8 @@ add_executable(bench-adnl-quic-message test/net/bench-adnl-quic-message.cpp)
 target_link_libraries(bench-adnl-quic-message adnl dht tl_api quic ${JEMALLOC_LIBRARIES})
 add_executable(test-quic-sender test/net/test-quic-sender.cpp)
 target_link_libraries(test-quic-sender adnl dht tl_api quic)
+add_executable(test-transport-isolation test/test-td-main.cpp test/test-transport-isolation.cpp)
+target_link_libraries(test-transport-isolation transport-isolation keyring tl_api)
 add_executable(test-quic-endpoints test/test-td-main.cpp test/test-quic-endpoints.cpp)
 target_link_libraries(test-quic-endpoints quic dht adnl tl_api)
 add_executable(test-quorum test/test-quorum.cpp)
@@ -879,7 +881,7 @@ target_link_libraries(test-config-transition PRIVATE tos_block tos_crypto tdutil
 add_executable(test-registry-snapshot test/test-td-main.cpp test/test-registry-snapshot.cpp)
 target_include_directories(test-registry-snapshot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${CMAKE_CURRENT_SOURCE_DIR}/crypto ${CMAKE_CURRENT_BINARY_DIR}/crypto)
-target_link_libraries(test-registry-snapshot PRIVATE validator-registry smc-envelope tos_block tos_crypto tdactor tdutils)
+target_link_libraries(test-registry-snapshot PRIVATE validator-registry quic adnl smc-envelope tos_block tos_crypto tdactor tdutils)
 add_dependencies(test-registry-snapshot gen_fif)
 
 add_executable(test-consensus-db-path test/test-td-main.cpp test/test-consensus-db-path.cpp)
@@ -1299,6 +1301,30 @@ target_include_directories(test-full-node-downloads PRIVATE ${CMAKE_CURRENT_SOUR
 target_link_libraries(test-full-node-downloads PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-full-node-downloads PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+# Numbered creation and deletion of overlays: the production overlay manager
+# over a simulated transport, called directly and through the actors of the
+# public and the internal overlays.
+add_executable(test-overlay-instances test/test-td-main.cpp test/test-overlay-instances.cpp
+  test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
+target_include_directories(test-overlay-instances PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-overlay-instances PRIVATE full-node validator overlay adnl adnltest dht tos_block tos_crypto
+                      tos_mldsa44 tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common
+                      git)
+target_compile_definitions(test-overlay-instances PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+# User messages of relays in the internal overlays: production full nodes and
+# overlay actors over the production overlay manager, with messages handed over
+# in memory.
+add_executable(test-relay-externals test/test-td-main.cpp test/test-relay-externals.cpp
+  test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
+target_include_directories(test-relay-externals PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-relay-externals PRIVATE full-node validator overlay adnl adnltest dht tos_block tos_crypto
+                      tos_mldsa44 tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common
+                      git)
+target_compile_definitions(test-relay-externals PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
 # The node's own build records in the production full node and its production
 # masterchain shard actor, over a stand-in overlay manager and the test's
@@ -1929,6 +1955,7 @@ tos_test(test-adnl-peer-pair-cap)
 tos_test(test-adnl-peer-pair-hardening)
 tos_test(test-adnl-network-manager)
 tos_test(test-quic-endpoints)
+tos_test(test-transport-isolation)
 tos_test(test-dht)
 tos_test(test-rldp2)
 tos_test(test-rldp2-connection-cap)
@@ -1947,6 +1974,8 @@ tos_test(test-current-validator-adnl-ids)
 tos_test(test-overlay-plumtree-repair)
 tos_test(test-overlay-broadcast-capacity)
 tos_test(test-overlay-simple-broadcast-entry)
+tos_test(test-overlay-instances)
+tos_test(test-relay-externals)
 tos_test(test-download-state-budget)
 if (NOT USE_EMSCRIPTEN AND NOT EMSCRIPTEN)
   add_test(NAME streaming-boc-cell-bounds COMMAND test-download-state-budget --cell-bounds)
@@ -2675,9 +2704,11 @@ add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
 add_test(NAME quic-sender-known-peer-address COMMAND test-quic-sender
-  -p 17000 -d tmp-dir-test-quic-known-peer-address -f KnownPeerAddress)
+  -p 35000 -d tmp-dir-test-quic-known-peer-address -f KnownPeerAddress)
 add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
   -p 13000 -d tmp-dir-test-quic-dial-backoff -f DialBackoff)
+add_test(NAME quic-sender-dialed-addresses COMMAND test-quic-sender
+  -p 13500 -d tmp-dir-test-quic-dialed-addresses -f DialedAddresses)
 add_test(NAME quic-ip-allowlist COMMAND test-quic-sender
   -p 17000 -d tmp-dir-test-quic-ip-allowlist -f QuicIpAllowlist)
 # The admission limits hold for listed addresses too: the same cases again with an allowlist in force.
@@ -2689,6 +2720,10 @@ add_test(NAME quic-source-share-allowlist COMMAND test-quic-sender
   -p 25000 -d tmp-dir-test-quic-source-share-allowlist --with-allowlist -f QuicSourceShare)
 add_test(NAME quic-dial COMMAND test-quic-sender
   -p 27000 -d tmp-dir-test-quic-dial -f Test_QuicDial_)
+add_test(NAME quic-replace COMMAND test-quic-sender
+  -p 29000 -d tmp-dir-test-quic-replace -f QuicReplace)
+add_test(NAME quic-path-record COMMAND test-quic-sender
+  -p 33000 -d tmp-dir-test-quic-path-record -f QuicPathRecord)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
 set_tests_properties(
   quic-test-ports
@@ -2716,17 +2751,23 @@ set_tests_properties(
   quic-sender-response-timeouts
   quic-sender-restart
   quic-sender-dial-backoff
+  quic-sender-dialed-addresses
   quic-ip-allowlist
   quic-half-open-allowlist
   quic-retry-first-allowlist
   quic-source-share-allowlist
   quic-dial
+  quic-replace
+  quic-path-record
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
   test-adnl-network-manager
   test-quic-endpoints
+  test-transport-isolation
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
+  test-overlay-instances
+  test-relay-externals
   test-http-server-limits
   test-json-rpc-transport
   test-node-build-record

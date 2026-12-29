@@ -143,7 +143,8 @@ class FullNodeShardImpl : public FullNodeShard {
                     td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
                     td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                     td::actor::ActorId<adnl::AdnlExtClient> client, td::actor::ActorId<FullNode> full_node, bool active,
-                    bool enable_plumtree_broadcast, std::shared_ptr<nodeinfo::DeliveryBudget> build_records = nullptr);
+                    bool enable_plumtree_broadcast, std::shared_ptr<nodeinfo::DeliveryBudget> build_records = nullptr,
+                    td::uint64 overlay_owner_number = 0);
 
  protected:
   // For a test that derives from this actor.
@@ -167,6 +168,8 @@ class FullNodeShardImpl : public FullNodeShard {
   td::actor::ActorId<ValidatorManagerInterface> validator_manager_;
   td::actor::ActorId<adnl::AdnlExtClient> client_;
   td::actor::ActorId<FullNode> full_node_;
+  // Higher than that of every shard actor the full node made before.
+  td::uint64 overlay_owner_number_;
   // The permits for node build records on their way from the overlay's
   // callback to the full node, shared with that callback. The full node
   // hands its own to the shards it creates; a shard created without one has

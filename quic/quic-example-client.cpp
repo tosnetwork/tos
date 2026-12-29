@@ -25,7 +25,7 @@ class QuicTester : public td::actor::Actor {
     }
 
     td::Status on_stream(tos::quic::QuicConnectionId cid, tos::quic::QuicStreamID sid, td::BufferSlice data,
-                         bool is_end) override {
+                         bool is_end, const td::IPAddress&) override {
       LOG(INFO) << "received " << data.size() << " bytes on stream " << sid;
       std::cout.write(data.data(), static_cast<std::streamsize>(data.size()));
       std::cout.flush();

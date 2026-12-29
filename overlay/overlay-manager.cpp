@@ -136,7 +136,14 @@ void OverlayManager::update_dht_node(td::actor::ActorId<dht::Dht> dht) {
 }
 
 void OverlayManager::register_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                      OverlayMemberCertificate cert, td::actor::ActorOwn<Overlay> overlay) {
+                                      OverlayMemberCertificate cert, td::actor::ActorOwn<Overlay> overlay,
+                                      td::uint64 owner_number) {
+  const auto *running = find_overlay(local_id, overlay_id);
+  if (running != nullptr && running->owner_number > owner_number) {
+    VLOG(OVERLAY_NOTICE) << this << ": overlay " << overlay_id << "@" << local_id << " of owner " << owner_number
+                         << " comes too late, owner " << running->owner_number << " has it";
+    return;
+  }
   auto it = overlays_.find(local_id);
   VLOG(OVERLAY_INFO) << this << ": registering overlay " << overlay_id << "@" << local_id;
   if (it == overlays_.end()) {
@@ -153,7 +160,7 @@ void OverlayManager::register_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdS
                             adnl::Adnl::int_to_bytestring(tos_api::overlay_queryWithExtra::ID),
                             std::make_unique<AdnlCallback>(actor_id(this)));
   }
-  overlays_[local_id][overlay_id] = OverlayDescription{std::move(overlay), std::move(cert)};
+  overlays_[local_id][overlay_id] = OverlayDescription{std::move(overlay), std::move(cert), owner_number};
 
   auto buffered = buffered_requests_.extract_for_overlay(local_id, overlay_id);
   if (!buffered.empty()) {
@@ -210,6 +217,24 @@ void OverlayManager::delete_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdSho
   }
 }
 
+const OverlayManager::OverlayDescription *OverlayManager::find_overlay(adnl::AdnlNodeIdShort local_id,
+                                                                       OverlayIdShort overlay_id) const {
+  auto it = overlays_.find(local_id);
+  if (it == overlays_.end()) {
+    return nullptr;
+  }
+  auto it2 = it->second.find(overlay_id);
+  return it2 == it->second.end() ? nullptr : &it2->second;
+}
+
+void OverlayManager::delete_numbered_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
+                                             td::uint64 owner_number) {
+  const auto *running = find_overlay(local_id, overlay_id);
+  if (running != nullptr && running->owner_number == owner_number) {
+    delete_overlay(local_id, overlay_id);
+  }
+}
+
 void OverlayManager::create_public_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
                                            std::unique_ptr<Callback> callback, OverlayPrivacyRules rules,
                                            td::string scope) {
@@ -222,10 +247,12 @@ void OverlayManager::create_public_overlay_ex(adnl::AdnlNodeIdShort local_id, Ov
                                               td::string scope, OverlayOptions opts) {
   CHECK(!dht_node_.empty());
   auto id = overlay_id.compute_short_id();
+  const auto owner_number = opts.owner_number_;
   register_overlay(
       local_id, id, OverlayMemberCertificate{},
       Overlay::create_public(keyring_, adnl_, quic_, actor_id(this), dht_node_, local_id, std::move(overlay_id),
-                             std::move(callback), std::move(rules), scope, std::move(opts)));
+                             std::move(callback), std::move(rules), scope, std::move(opts)),
+      owner_number);
 }
 
 void OverlayManager::create_private_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
@@ -254,11 +281,13 @@ void OverlayManager::create_semiprivate_overlay(adnl::AdnlNodeIdShort local_id, 
                                                 std::unique_ptr<Callback> callback, OverlayPrivacyRules rules,
                                                 td::string scope, OverlayOptions opts) {
   auto id = overlay_id.compute_short_id();
+  const auto owner_number = opts.owner_number_;
   register_overlay(
       local_id, id, certificate,
       Overlay::create_semiprivate(keyring_, adnl_, quic_, actor_id(this), dht_node_, local_id, std::move(overlay_id),
                                   std::move(nodes), std::move(root_public_keys), certificate, std::move(callback),
-                                  std::move(rules), std::move(scope), std::move(opts)));
+                                  std::move(rules), std::move(scope), std::move(opts)),
+      owner_number);
 }
 
 void OverlayManager::receive_message(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort dst, td::BufferSlice data) {

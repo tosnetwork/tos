@@ -37,26 +37,31 @@ class CustomOverlayRelay {
     hooks_ = std::move(hooks);
   }
 
-  void offer_candidate(const BlockIdExt &block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
+  // Both return whether the broadcast was forwarded.
+  bool offer_candidate(const BlockIdExt &block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
                        const td::BufferSlice &data) {
     if (!has_targets()) {
-      return;
+      return false;
     }
     if (!data_is_block(block_id, data.as_slice())) {
-      return;
+      return false;
     }
-    if (claim(candidates_, candidate_key(block_id, cc_seqno, validator_set_hash))) {
-      hooks_.send_candidate(block_id, cc_seqno, validator_set_hash, data);
+    if (!claim(candidates_, candidate_key(block_id, cc_seqno, validator_set_hash))) {
+      return false;
     }
+    hooks_.send_candidate(block_id, cc_seqno, validator_set_hash, data);
+    return true;
   }
 
-  void offer_finality(const BlockFinalityBroadcast &finality) {
+  bool offer_finality(const BlockFinalityBroadcast &finality) {
     if (!has_targets() || finality.sig_set.is_null()) {
-      return;
+      return false;
     }
-    if (claim(finality_, finality_key(finality.block_id, *finality.sig_set))) {
-      hooks_.send_finality(finality);
+    if (!claim(finality_, finality_key(finality.block_id, *finality.sig_set))) {
+      return false;
     }
+    hooks_.send_finality(finality);
+    return true;
   }
 
   static td::Bits256 finality_key(const BlockIdExt &block_id, const block::BlockSignatureSet &sig_set) {

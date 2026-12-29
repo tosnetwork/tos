@@ -296,6 +296,10 @@ class OverlayMemberCertificate {
 };
 
 struct OverlayOptions {
+  // The number of the actor this overlay is created for. An overlay with a
+  // lower number does not take the place of this one, and
+  // `delete_numbered_overlay` deletes only the number it names.
+  td::uint64 owner_number_ = 0;
   // Framing added to the authorized broadcast size by the transport.
   static constexpr td::uint64 peer_mtu_envelope() {
     return 1024;
@@ -322,6 +326,11 @@ struct OverlayOptions {
   double broadcast_speed_multiplier_ = 1.0;
   bool private_ping_peers_ = false;
   td::uint32 max_pending_peers_ = 100;
+  // FEC broadcasts of senders that need the application's check, held for one
+  // peer: those it began that lack parts or wait for the answer to the check.
+  // Zero is no limit. With a limit, a broadcast that fails the check is also
+  // dropped at once instead of after its lifetime.
+  td::uint32 max_unchecked_fec_broadcasts_per_peer_ = 0;
 
   // Empty: all permanent peers. Non-empty: restrict to these permanent peers.
   std::set<adnl::AdnlNodeIdShort> twostep_intermediate_nodes_ = {};
@@ -466,6 +475,15 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
                                          std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
                                          OverlayPrivacyRules rules, std::string scope, OverlayOptions opts) = 0;
   virtual void delete_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id) = 0;
+  // Deletes the overlay only if it was created with this number.
+  virtual void delete_numbered_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
+                                       td::uint64 owner_number) {
+    delete_overlay(local_id, overlay_id);
+  }
+  // Answers once everything the caller has asked for before is done.
+  virtual void confirm_previous(td::Promise<td::Unit> done) {
+    done.set_value(td::Unit());
+  }
 
   virtual void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id,
                           std::string name, td::Promise<td::BufferSlice> promise, td::Timestamp timeout,

@@ -17,7 +17,10 @@ use crate::{operator_reads::*, operator_requests::*};
 use adnl::client::{AdnlClient, AdnlClientConfig, AdnlClientConfigJson};
 use anyhow::Context;
 use chain_block::{BlockIdExt, UInt256};
-use std::time::Instant;
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    time::Instant,
+};
 use tl_api::{
     AnyBoxedSerialize, TLObject, serialize_boxed,
     tos::{self, engine::validator::ControlQueryError, rpc::engine::validator::ControlQuery},
@@ -557,6 +560,29 @@ impl ToFromTL for GetStatsRqRs {
     }
 }
 
+struct GetAddressStatusRqRs {}
+
+impl ToFromTL for GetAddressStatusRqRs {
+    type Rq = ();
+    type Rs = Option<SocketAddrV4>;
+
+    fn serialize(_: &Self::Rq) -> anyhow::Result<TLObject> {
+        Ok(tos::rpc::engine::validator::GetAddressStatus {}.into_tl_object())
+    }
+
+    fn deserialize(rs: TLObject) -> anyhow::Result<Self::Rs> {
+        let status = downcast::<tl_api::tos::engine::validator::AddressStatus>(rs)?;
+        if *status.configured_port() == 0 {
+            return Ok(None);
+        }
+        let port = u16::try_from(*status.configured_port())
+            .context("the node reports an address with an impossible port")?;
+        // The IP address travels as the same 32 bits.
+        let ip = Ipv4Addr::from(status.configured_ip().to_be_bytes());
+        Ok(Some(SocketAddrV4::new(ip, port)))
+    }
+}
+
 struct AddQuicAddrRqRs {}
 
 impl ToFromTL for AddQuicAddrRqRs {
@@ -955,6 +981,10 @@ impl ClientAPI for ControlClientAdnl {
 
     async fn get_stats(&mut self) -> anyhow::Result<NodeStats> {
         self.do_rq::<GetStatsRqRs>(&()).await
+    }
+
+    async fn get_advertised_address(&mut self) -> anyhow::Result<Option<SocketAddrV4>> {
+        self.do_rq::<GetAddressStatusRqRs>(&()).await
     }
 
     async fn add_liteserver(&mut self, rq: &AddLiteserverRq) -> anyhow::Result<()> {

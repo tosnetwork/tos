@@ -249,6 +249,8 @@ add_library(validator-registry STATIC
   latest-only.h
   registry-snapshot.cpp
   registry-snapshot.h
+  registry-status.cpp
+  registry-status.h
   registry-watcher.cpp
   registry-watcher.hpp
 )
@@ -257,7 +259,7 @@ target_include_directories(validator-registry PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/..
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/../crypto
 )
-target_link_libraries(validator-registry PUBLIC tos_block keys tl_api tdactor tdutils)
+target_link_libraries(validator-registry PUBLIC tos_block keys tl_api metrics-core tdactor tdutils)
 
 # Which seats this node reports its build for, and when: the eligibility of
 # the node's own seats and the schedule of its records. No actor, no clock.

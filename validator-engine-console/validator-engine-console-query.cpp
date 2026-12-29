@@ -848,6 +848,44 @@ td::Status GetPqConsensusKeysQuery::receive(td::BufferSlice data) {
   return td::Status::OK();
 }
 
+td::Status ShowRegistryQuery::run() {
+  TRY_STATUS(tokenizer_.check_endl());
+  return td::Status::OK();
+}
+
+td::Status ShowRegistryQuery::send() {
+  auto b = tos::create_serialize_tl_object<tos::tos_api::engine_validator_getAddressStatus>();
+  td::actor::send_closure(console_, &ValidatorEngineConsole::envelope_send_query, std::move(b), create_promise());
+  return td::Status::OK();
+}
+
+td::Status ShowRegistryQuery::receive(td::BufferSlice data) {
+  TRY_RESULT_PREFIX(f, tos::fetch_tl_object<tos::tos_api::engine_validator_addressStatus>(data.as_slice(), true),
+                    "received incorrect answer: ");
+  auto address = [](td::int32 ip, td::int32 port) {
+    return port == 0 ? std::string("none")
+                     : PSTRING() << td::IPAddress::ipv4_to_str(static_cast<td::uint32>(ip)) << ":" << port;
+  };
+  auto out = td::TerminalIO::out();
+  out << "status=" << f->status_ << " block=" << static_cast<td::uint32>(f->mc_seqno_)
+      << " dial_only=" << (f->dial_only_ ? "yes" : "no") << "\n";
+  out << "contract=" << (f->contract_.is_zero() ? std::string("none") : "-1:" + f->contract_.to_hex())
+      << " balance=" << f->balance_ << "\n";
+  for (const auto &id : f->not_registered_) {
+    out << "not_registered=" << id.to_hex() << "\n";
+  }
+  if (f->validator_id_.is_zero()) {
+    out << "this node is not bound to a validator\n";
+    return td::Status::OK();
+  }
+  out << "validator=" << f->validator_id_.to_hex()
+      << " operator=" << (f->operator_.is_zero() ? std::string("none") : "-1:" + f->operator_.to_hex()) << "\n";
+  out << "registered=" << address(f->registered_ip_, f->registered_port_)
+      << " configured=" << address(f->configured_ip_, f->configured_port_)
+      << " reason=" << (f->reason_.empty() ? "none" : f->reason_) << "\n";
+  return td::Status::OK();
+}
+
 td::Status AddPqConsensusKeyQuery::run() {
   TRY_RESULT_ASSIGN(file_, tokenizer_.get_token<std::string>());
   TRY_RESULT_ASSIGN(valid_from_, tokenizer_.get_token<td::uint32>());

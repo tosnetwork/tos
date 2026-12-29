@@ -1498,6 +1498,7 @@ void ValidatorEngine::alarm() {
           });
       td::actor::send_closure(validator_manager_, &tos::validator::ValidatorManagerInterface::get_top_masterchain_state,
                               std::move(P));
+      update_registry_local();
     }
     if (state_.not_null()) {
       bool need_write = false;
@@ -2467,16 +2468,17 @@ void ValidatorEngine::started_adnl() {
 
 void ValidatorEngine::add_dht(tos::PublicKeyHash id) {
   if (dht_server_) {
-    dht_nodes_[id] =
-        tos::dht::Dht::create(tos::adnl::AdnlNodeIdShort{id}, db_root_, dht_config_, keyring_.get(), adnl_.get())
-            .ensure()
-            .move_as_ok();
+    dht_nodes_[id] = tos::dht::Dht::create(tos::adnl::AdnlNodeIdShort{id}, db_root_, dht_config_, keyring_.get(),
+                                           adnl_.get(), transport_isolation_.dht_setting())
+                         .ensure()
+                         .move_as_ok();
   } else {
-    dht_nodes_[id] = tos::dht::Dht::create_client(tos::adnl::AdnlNodeIdShort{id}, db_root_, dht_config_,
-                                                  keyring_.get(), adnl_.get())
+    dht_nodes_[id] = tos::dht::Dht::create_client(tos::adnl::AdnlNodeIdShort{id}, db_root_, dht_config_, keyring_.get(),
+                                                  adnl_.get(), transport_isolation_.dht_setting())
                          .ensure()
                          .move_as_ok();
   }
+  transport_parts_.add_dht_node(dht_nodes_[id].get());
 
   if (default_dht_node_.is_zero()) {
     default_dht_node_ = id;
@@ -2492,6 +2494,7 @@ void ValidatorEngine::start_dht() {
     LOG(ERROR) << "trying to work without DHT";
   } else {
     td::actor::send_closure(adnl_, &tos::adnl::Adnl::register_dht_node, dht_nodes_[default_dht_node_].get());
+    transport_parts_.set_default_dht_node(dht_nodes_[default_dht_node_].get());
   }
 
   started_dht();
@@ -2509,7 +2512,39 @@ void ValidatorEngine::start_quic() {
   td::actor::send_closure(quic_.get(), &tos::quic::QuicSender::set_quic_options, quic_options_);
   td::actor::send_closure(exporter_.get(), &tos::PrometheusExporter::register_collector<tos::quic::QuicSender>, "quic",
                           quic_.get());
+  transport_parts_.start(quic_.get(), adnl_network_manager_.get(), peer_table,
+                         [SelfId = actor_id(this)](tos::TransportParts::Part part, td::uint64 generation) {
+                           td::actor::send_closure(SelfId, &ValidatorEngine::transport_part_confirmed, part,
+                                                   generation);
+                         });
   started_quic();
+}
+
+void ValidatorEngine::set_transport_isolation(tos::TransportIsolation want, td::Promise<td::Unit> quic_done,
+                                              td::Promise<td::Unit> all_done) {
+  if (!transport_parts_.is_started()) {
+    quic_done.set_error(td::Status::Error(tos::ErrorCode::notready, "not started"));
+    all_done.set_error(td::Status::Error(tos::ErrorCode::notready, "not started"));
+    return;
+  }
+  transport_isolation_.set(std::move(want), std::move(quic_done), std::move(all_done));
+}
+
+void ValidatorEngine::get_transport_isolation(td::Promise<tos::TransportIsolationStatus> promise) {
+  if (!transport_parts_.is_started()) {
+    promise.set_error(td::Status::Error(tos::ErrorCode::notready, "not started"));
+    return;
+  }
+  transport_parts_.get_status(tos::TransportIsolationStatus{.generation = transport_isolation_.generation(),
+                                                            .enabled = transport_isolation_.enabled(),
+                                                            .quic_servers = {},
+                                                            .adnl_ports = {},
+                                                            .dht_enabled = transport_isolation_.dht_enabled()},
+                              std::move(promise));
+}
+
+void ValidatorEngine::transport_part_confirmed(tos::TransportParts::Part part, td::uint64 generation) {
+  transport_isolation_.confirmed(part, generation);
 }
 
 void ValidatorEngine::started_quic() {
@@ -3138,12 +3173,16 @@ void ValidatorEngine::try_del_dht_node(tos::PublicKeyHash pub, td::Promise<> pro
     auto d = dht_nodes_[default_dht_node_].get();
     CHECK(!d.empty());
     td::actor::send_closure(adnl_, &tos::adnl::Adnl::register_dht_node, d);
+    transport_parts_.set_default_dht_node(d);
     td::actor::send_closure(overlay_manager_, &tos::overlay::Overlays::update_dht_node, d);
     if (!full_node_.empty()) {
       td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::update_dht_node, d);
     }
   }
-  dht_nodes_.erase(pub);
+  if (auto it = dht_nodes_.find(pub); it != dht_nodes_.end()) {
+    transport_parts_.del_dht_node(it->second.get());
+    dht_nodes_.erase(it);
+  }
 
   write_config(std::move(promise));
 }
@@ -5163,6 +5202,46 @@ void ValidatorEngine::finish_del_pq_consensus_key(tos::ConsensusKeyId key_id, td
     return;
   }
   promise.set_value(tos::create_serialize_tl_object<tos::tos_api::engine_validator_success>());
+}
+
+void ValidatorEngine::update_registry_local() {
+  tos::validator::RegistryLocal local;
+  if (config_.pq_consensus) {
+    local.validator_id = config_.pq_consensus->validator_id;
+  }
+  for (const auto &[id, cat] : config_.adnl_ids) {
+    auto &addresses = local.quic_addresses[tos::adnl::AdnlNodeIdShort{id}];
+    // The list this identity announces, as add_adnl() hands it over.
+    if (auto it = addr_lists_.find(cat); it != addr_lists_.end()) {
+      addresses = tos::quic::QuicSender::dialed_addresses(it->second);
+    }
+  }
+  if (!(local == registry_local_)) {
+    registry_local_ = local;
+    td::actor::send_closure(validator_manager_, &tos::validator::ValidatorManagerInterface::set_registry_local,
+                            std::move(local));
+  }
+}
+
+void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_getAddressStatus &query, td::BufferSlice data,
+                                        tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
+  if (!(perm & ValidatorEnginePermissions::vep_default)) {
+    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::error, "not authorized")));
+    return;
+  }
+  if (validator_manager_.empty()) {
+    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
+    return;
+  }
+  td::actor::send_closure(
+      validator_manager_, &tos::validator::ValidatorManagerInterface::get_registry_report,
+      [promise = std::move(promise)](td::Result<tos::validator::RegistryReport> R) mutable {
+        if (R.is_error()) {
+          promise.set_value(create_control_query_error(R.move_as_error()));
+          return;
+        }
+        promise.set_value(tos::serialize_tl_object(tos::validator::create_address_status(R.ok()), true));
+      });
 }
 
 void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_checkDhtServers &query, td::BufferSlice data,
@@ -7444,6 +7523,22 @@ int main(int argc, char *argv[]) {
                          });
                          return td::Status::OK();
                        });
+  std::set<tos::PublicKeyHash> approved_relays;
+  p.add_checked_option(
+      '\0', "public-relay",
+      "<adnl-id>: a relay this node's operator approves of, by its full-node ADNL id in hexadecimal. User messages "
+      "from "
+      "it have places of their own among those being checked, and the node notes when it was last seen in the internal "
+      "overlay. Repeatable, at most 16.",
+      [&](td::Slice arg) {
+        TRY_STATUS_PREFIX(tos::validator::fullnode::FullNodeOptions::add_approved_relay(approved_relays, arg),
+                          "public-relay: ");
+        // Runs after parsing; the last one hands over the whole list.
+        acts.push_back([&x, &approved_relays] {
+          td::actor::send_closure(x, &ValidatorEngine::set_approved_relays, approved_relays);
+        });
+        return td::Status::OK();
+      });
   p.add_checked_option(
       '\0', "quic-flood-control", "per-IP limit for QUIC connections (-1 to disable)", [&](td::Slice arg) {
         TRY_RESULT(l, td::to_integer_safe<int64_t>(arg));

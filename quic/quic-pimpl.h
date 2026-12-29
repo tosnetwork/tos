@@ -197,6 +197,9 @@ struct QuicConnectionPImpl {
       QuicStreamID sid = 0;
       td::BufferSlice data;
       bool fin = false;
+      // Where the datagram with these bytes came from. The connection's own
+      // path follows a peer that moved only after the whole datagram is read.
+      td::IPAddress from;
     };
 
     virtual void set_connection_id(QuicConnectionId cid) = 0;
@@ -264,6 +267,8 @@ struct QuicConnectionPImpl {
   td::IPAddress local_address_;
   td::IPAddress remote_address_;
   std::unique_ptr<Callback> callback_;
+  // Source of the datagram being read.
+  td::IPAddress reading_from_{};
   QuicConnectionOptions options_;
 
   QuicConnectionId primary_scid_{};

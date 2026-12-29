@@ -33,10 +33,12 @@
 #include "nodeinfo/build-record-sender.h"
 #include "td/utils/LRUCache.h"
 
+#include "external-message-dedup.h"
 #include "full-node-custom-overlays.hpp"
 #include "full-node-fast-sync-overlays.hpp"
 #include "full-node-relay-dedup.h"
 #include "rate-limiter.h"
+#include "rebroadcaster-metrics.h"
 #include "validator-transport-authority.h"
 
 namespace tos {
@@ -46,6 +48,8 @@ namespace validator {
 namespace fullnode {
 
 class FullNodeImpl : public FullNode {
+  friend struct FastSyncSelectionTest;
+
  public:
   void update_dht_node(td::actor::ActorId<dht::Dht> dht) override {
     dht_ = dht;
@@ -134,6 +138,28 @@ class FullNodeImpl : public FullNode {
 
   void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) override;
   void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) override;
+  void internal_member_seen(PublicKeyHash member) override;
+  // Every approved relay with the seconds since it was last seen in the
+  // internal masterchain overlay, or nothing if it never was. That it was seen
+  // means that it runs, that its member certificate is valid and that it
+  // reaches this node. It does not mean that it forwards anything.
+  std::map<PublicKeyHash, std::optional<double>> relay_status() const;
+
+  void shard_actor_gone(td::uint64 number) override;
+
+  // The node starts in the public overlays. After `leave_public_overlays` it is
+  // in none of them until `join_public_overlays`. `done` is answered once every
+  // overlay is deleted; an error means that the node has not left, has been told
+  // to join again, or has been asked to leave once more. A network without a
+  // validator registry has no other way to reach the validators, so there the
+  // node does not leave. Joining starts at once and has no answer.
+  void leave_public_overlays(td::Promise<td::Unit> done);
+  void join_public_overlays();
+
+  void check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) override;
+  const ExternalMessageStats& external_message_stats() const {
+    return external_message_stats_;
+  }
   void set_validator_telemetry_filename(std::string value) override;
 
   void receive_build_record(nodeinfo::Delivery delivery, nodeinfo::DeliveryBudget::Permit permit) override;
@@ -147,10 +173,13 @@ class FullNodeImpl : public FullNode {
   void observe_build_record_reception();
   void collect(metrics::MetricsPromise promise) override;
   std::optional<metrics::CollectionReservation> reservation() const override {
-    return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies + nodeinfo::kSendMetricFamilies,
+    return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies + nodeinfo::kSendMetricFamilies +
+                                                     RebroadcasterMetrics::kFamilies + kExternalMessageMetricFamilies,
                                                  nodeinfo::kMetricResults + nodeinfo::kMetricFamilies +
-                                                     nodeinfo::kSendResultCount + nodeinfo::kSendMetricFamilies,
-                                                 1, 64, 96);
+                                                     nodeinfo::kSendResultCount + nodeinfo::kSendMetricFamilies +
+                                                     RebroadcasterMetrics::kMetrics + ExternalMessageStats::kRefusals +
+                                                     kExternalMessageMetricFamilies,
+                                                 RebroadcasterMetrics::kMaxLabels, 64, 96);
   }
 
   void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
@@ -201,6 +230,13 @@ class FullNodeImpl : public FullNode {
   td::actor::ActorId<FullNodeShard> get_shard(AccountIdPrefixFull dst);
   td::actor::ActorId<FullNodeShard> get_shard(ShardIdFull shard, bool historical = false);
   std::map<ShardIdFull, ShardInfo> shards_;
+  td::uint64 last_shard_actor_number_ = 0;
+  // Every shard actor whose overlay may still exist: running or stopping.
+  std::set<td::uint64> shard_actors_;
+  bool public_overlays_left_ = false;
+  td::Promise<td::Unit> leave_done_;
+  void finish_leaving();
+  bool has_validator_registry_ = false;
   int wc_monitor_min_split_ = 0;
 
   td::actor::ActorId<keyring::Keyring> keyring_;
@@ -254,14 +290,24 @@ class FullNodeImpl : public FullNode {
 
   FullNodeFastSyncOverlays fast_sync_overlays_;
 
+  static constexpr std::size_t kExternalMessageMetricFamilies = 2;
+  // Approved relays only.
+  std::map<PublicKeyHash, double> relays_seen_at_;
+  ExternalMessageDedup external_messages_;
+  ExternalMessageStats external_message_stats_;
+  ExternalMessageDedup::Sender external_message_sender(PublicKeyHash src) const;
+  void admit_external_message(PublicKeyHash src, td::BufferSlice data, td::Promise<td::Unit> promise);
+  void external_message_checked(ExternalMessageDedup::Token token, td::Result<td::Unit> result);
+  void send_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data);
+
   struct CustomOverlayInfo {
     CustomOverlayParams params_;
     std::map<adnl::AdnlNodeIdShort, td::actor::ActorOwn<FullNodeCustomOverlay>> actors_;  // our local id -> actor
   };
   std::map<std::string, CustomOverlayInfo> custom_overlays_;
-  void relay_verified_finality(BlockFinalityBroadcast finality) {
-    public_relay_.offer_finality(finality);
-  }
+  void relay_verified_finality(BlockFinalityBroadcast finality, BroadcastSource source);
+  static RebroadcasterMetrics::Source rebroadcast_source(BroadcastSource source);
+  RebroadcasterMetrics rebroadcaster_metrics_;
   CustomOverlayRelay public_relay_{10000};
   CustomOverlayRelay custom_overlays_relay_{10000};
 
@@ -280,8 +326,11 @@ class FullNodeImpl : public FullNode {
   td::actor::ActorOwn<TokenManager> out_msg_queue_query_token_manager_ =
       td::actor::create_actor<TokenManager>("tokens", /* max_tokens = */ 1);
 
+  // One for the node: the public overlays and the validators' own overlays spend
+  // the same allowances, so serving on the latter adds nothing to what this
+  // node may be made to read and send.
   std::shared_ptr<FullNodeRateLimiter> limiter_;
-  // Shared by every shard actor, like the limiter, so the answers to its
+  // Shared by the same actors, like the limiter, so the answers to its
   // refusals are bounded once for the node. Its counts are exported.
   std::shared_ptr<RefusalAnswerBudget> refusal_answers_ = std::make_shared<RefusalAnswerBudget>(
       default_refusal_answer_limits(), td::Timestamp::now(), &health::node_state.refusal_answers);

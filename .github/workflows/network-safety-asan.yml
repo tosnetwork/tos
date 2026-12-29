@@ -49,6 +49,8 @@ on:
       - 'test/test-adnl-peer-pair-hardening.cpp'
       - 'test/test-overlay-broadcast-capacity.cpp'
       - 'test/test-overlay-simple-broadcast-entry.cpp'
+      - 'test/test-overlay-instances.cpp'
+      - 'test/test-relay-externals.cpp'
       - 'test/plumtree/**'
       - 'test/net/test-quic-sender.cpp'
       - 'test/net/quic-test-ports.py'
@@ -61,6 +63,7 @@ on:
       - 'test/test-full-node-build-record-send.cpp'
       - 'validator/validator-transport-authority.h'
       - 'validator-engine/json-rpc-contract.*'
+      - 'validator-engine/transport-isolation.*'
       - 'common/global-version.h'
       - 'test/test-node-build-record-receive.cpp'
       - 'test/test-full-node-build-record.cpp'
@@ -141,8 +144,11 @@ jobs:
           test-adnl-peer-pair-hardening \
           test-adnl-network-manager \
           test-quic-endpoints \
+          test-transport-isolation \
           test-overlay-broadcast-capacity \
           test-overlay-simple-broadcast-entry \
+          test-overlay-instances \
+          test-relay-externals \
           test-http-server-limits \
           test-json-rpc-transport \
           test-adnl-ext-output-backpressure \
@@ -179,12 +185,17 @@ jobs:
             "quic-retry-first-allowlist",
             "quic-source-share-allowlist",
             "quic-dial",
+            "quic-replace",
+            "quic-path-record",
             "test-adnl-peer-pair-cap",
             "test-adnl-peer-pair-hardening",
             "test-adnl-network-manager",
             "test-quic-endpoints",
+            "test-transport-isolation",
             "test-overlay-broadcast-capacity",
             "test-overlay-simple-broadcast-entry",
+            "test-overlay-instances",
+            "test-relay-externals",
             "test-http-server-limits",
             "test-json-rpc-transport",
             "test-adnl-ext-output-backpressure",

@@ -42,7 +42,13 @@ td::Result<AdnlNode> parse_node_from_dht(AdnlNodeIdShort peer, const dht::DhtVal
 
 void AdnlPeerTableImpl::set_quic_endpoints(QuicEndpointSource source, td::uint64 generation,
                                            std::map<AdnlNodeIdShort, td::IPAddress> all, td::Promise<td::Unit> done) {
+  auto revision = quic_endpoints_.revision();
   TRY_STATUS_PROMISE(done, quic_endpoints_.set(source, generation, std::move(all)));
+  if (quic_endpoints_.revision() != revision) {
+    for (const auto &on_change : quic_endpoint_watchers_) {
+      on_change(quic_endpoints_.get_all());
+    }
+  }
   done.set_value(td::Unit());
 }
 
@@ -56,6 +62,11 @@ void AdnlPeerTableImpl::get_quic_endpoints(AdnlNodeIdShort peer_id, td::Promise<
   auto endpoints = quic_endpoints_.get(peer_id);
   endpoints.search_allowed = quic_search_allowed_.value();
   promise.set_value(std::move(endpoints));
+}
+
+void AdnlPeerTableImpl::watch_quic_endpoints(std::function<void(QuicEndpointMap)> on_change) {
+  on_change(quic_endpoints_.get_all());
+  quic_endpoint_watchers_.push_back(std::move(on_change));
 }
 
 void AdnlPeerTableImpl::search_quic_peer(AdnlNodeIdShort peer_id, td::Promise<AdnlNode> promise) {

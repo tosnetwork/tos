@@ -82,6 +82,10 @@ impl CommandManager {
                 cmd.run().await?;
                 Ok(None)
             }
+            Commands::Registry(cmd) => {
+                cmd.run().await?;
+                Ok(None)
+            }
             Commands::Node(cmd) => {
                 cmd.run().await?;
                 Ok(None)

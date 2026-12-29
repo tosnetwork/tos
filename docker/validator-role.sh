@@ -215,6 +215,7 @@ LONG_OPTIONS_WITH_ARGUMENT="
   json-rpc-cache-ttl
   json-rpc-trusted-proxy
   json-rpc-source-budget
+  public-relay
   public-rebroadcast-fanout
   quic-flood-control
   persistent-state-download-cap
