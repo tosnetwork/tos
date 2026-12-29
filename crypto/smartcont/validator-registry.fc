@@ -92,10 +92,11 @@ const int validators_ext_tag = 0x12;
 const int gas::without_sweep = 60000;
 const int gas::with_sweep = 500000;
 ;; For a relay change: everything but the signatures, and each signature by its suite.
-;; Measured with 21 validators and a list of 32 rows: 110,000 at most for the first, 11,010 for
-;; a signature of ML-DSA-44 and 21,966 for one of ML-DSA-87. Ids chosen to make the dictionary
-;; deep can need 372,000; whoever attaches more then still gets the change through.
-const int gas::relay_change = 150000;
+;; Measured with 21 validators: 11,010 for a signature of ML-DSA-44 and 21,966 for one of
+;; ML-DSA-87. The first is 392,000 for the most expensive list: a new relay beside 32 removed
+;; ones that are all forgotten, with ids that make the dictionary a chain of 33 levels.
+;; With 21 wide signatures the sum stays below the 1,000,000 a transaction has.
+const int gas::relay_change = 420000;
 const int gas::signature = 13000;
 const int gas::wide_signature = 25000;
 
@@ -244,6 +245,8 @@ cell clean_relays(cell relays) impure inline_ref {
 ;; The bytes of a stored key or signature: length:uint32 bytes:^Cell. The instruction that
 ;; checks a signature requires both to be canonical chains of the size of the suite, so they
 ;; are not walked here as well. That would cost four times the check itself.
+;; The length is not read. It is not part of what was signed, and the instruction measures the
+;; bytes itself, so another value there changes nothing.
 cell stored_bytes(cell stored) inline {
   slice cs = stored.pq::parse_ordinary();
   cs~skip_bits(32);

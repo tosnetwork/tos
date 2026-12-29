@@ -70,7 +70,8 @@ only, so an operator that has been replaced does not come back.
 
 | Exit code | Meaning |
 | --- | --- |
-| 9 | The body is too short or too long |
+| 9 | The body is too short or too long, or the bytes of a signature have the wrong number or encoding |
+| 63 | The cell of a relay change, or that of a signature, is exotic |
 | 100 | Unknown operation |
 | 102 | Only one of the IPv4 address and the port is zero |
 | 103 | The contract data has another tag |
@@ -115,6 +116,9 @@ the message arrives, so its present weight and key count. `signed_set` and `sign
 the hash of the set and the position it had when it signed. They only complete the signed
 bytes, so a signature stays good through elections while the validator is in the set with the
 same key. One wrong signature refuses the whole message.
+
+The `signature` cell is `length:uint32 bytes:^Cell`. The contract does not read the length: the
+bytes have to be exactly those of the suite, in the one permitted encoding, whatever it says.
 
 **How long a file is good.** From `created_at` until 7 days later.
 
@@ -285,10 +289,12 @@ message:
 | 15 | 221,113 | 342,953 | 425,453 |
 | 21 | 287,241 | 441,817 | 557,317 |
 
-The value is checked in advance for 150,000 gas and for each signature for 13,000, or 25,000
-with one of the wider suites. ADNL ids that are chosen to make the list expensive can need
-more: 834,825 with 21 signatures of ML-DSA-87, below the 1,000,000 a transaction has. Send
-0.5 TOS then; the rest comes back.
+The value is checked in advance for 420,000 gas and for each signature for 13,000, or 25,000
+with one of the wider suites: 0.243 TOS with 5 signatures of ML-DSA-44, 0.473 TOS with 21 of
+ML-DSA-87. `get_min_relay_change_value` gives the least value. It is enough for every list and up
+to 21 signatures, and most of it comes back: the first number covers ADNL ids that are chosen to
+make the list as expensive as possible. Such a change took 856,551 gas with 21 signatures of
+ML-DSA-87; a transaction has 1,000,000.
 
 **The size of the message is the limit, not the gas.** The external message to the wallet of
 the sender may have 65,535 bytes (`max_ext_msg_size` in parameter 43), with the signature of

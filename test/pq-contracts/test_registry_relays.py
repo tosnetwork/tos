@@ -9,9 +9,11 @@ message what holds for all of them: a refusal changes no data, the sender gets b
 but the gas and one forwarding fee, and the registry pays nothing but its rent.
 """
 
+import functools
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from collections import namedtuple
 from pathlib import Path
 
@@ -19,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import pqtest  # noqa: E402
 import test_validator_registry as registry  # noqa: E402
+from cells import LibraryReference  # noqa: E402
 from pqtest import MLDSA44, MLDSA65, MLDSA87, ROOT, Cell, make_dict  # noqa: E402
 from test_validator_registry import (  # noqa: E402
     BAD_ADDRESS,
@@ -56,6 +59,7 @@ from test_validator_registry import (  # noqa: E402
     table,
 )
 
+EXOTIC_CELL = 63
 BAD_RELAY_CHANGE = 104
 OTHER_REGISTRY = 106
 NOT_VALID_NOW = 107
@@ -71,7 +75,7 @@ SETS_OF_21 = 21
 SUITE_NAMES = {MLDSA44: "ML-DSA-44", MLDSA65: "ML-DSA-65", MLDSA87: "ML-DSA-87"}
 
 # The contract's own allowances: what a relay change has to pay for in advance.
-GAS_CHANGE = 150_000
+GAS_CHANGE = 420_000
 GAS_SIGNATURE = {MLDSA44: 13_000, MLDSA65: 25_000, MLDSA87: 25_000}
 GAS_LIMIT = 1_000_000  # of an ordinary masterchain account, configuration parameter 20
 MAX_EXTERNAL_MESSAGE = 65_535  # bytes, configuration parameter 43
@@ -142,6 +146,17 @@ class RelayChain(registry.Chain):
         body = relay_submission(change, signatures)
         cell = message(sender, REGISTRY, body, value, options.pop("bounce", True))
         return self.registry_receives(cell, exit_code, **options)
+
+    def least_value(self, suite, count):
+        """What the contract itself answers, at the prices of this chain."""
+        numbers = [count, 0] if suite == MLDSA44 else [0, count]
+        configuration = make_dict(self.configuration, 32)
+        with unittest.mock.patch.object(native, "config", lambda *_: configuration):
+            code, stack = pqtest.get_method(
+                CODE, table(), REGISTRY, "get_min_relay_change_value", numbers, 17
+            )
+        self.test.assertEqual((code, len(stack)), (0, 1))
+        return stack[0]
 
     def move(self, sender, adnl_id, ipv4, port=PORT, exit_code=0):
         cell = message(sender, REGISTRY, relay_address(adnl_id, ipv4, port), TOS // 2)
@@ -322,6 +337,60 @@ class Validators(RelayTest):
             ),
         ):
             chain.submit(change, {0: entry}, code)
+
+    def test_the_length_beside_a_signature_is_not_read(self):
+        # The instruction measures the bytes. A wrong length neither helps nor hurts.
+        change = add(T)
+        for length in (0, 2419, 2421, 2**32 - 1):
+            chain = self.chain(1)
+            good = chain.signature(0, change)
+            other = Cell().uint(length, 32).ref(good.refs[0].refs[0])
+            chain.submit(change, {0: changed(good, signature=other)})
+            self.assertIn(RELAY, chain.relays())
+
+    def test_the_bytes_of_a_signature_have_one_encoding(self):
+        chain = self.chain(1)
+        change = add(T)
+        good = chain.signature(0, change)
+        whole = good.refs[0].refs[0]
+        self.assertEqual(len(whole.bits), 127 * 8)
+
+        def with_bytes(chain_of):
+            return changed(good, signature=Cell().uint(2420, 32).ref(chain_of))
+
+        # The same bytes, cut elsewhere: the first cell has one byte less, the second is new.
+        shifted = Cell(whole.bits[:-8], [Cell(whole.bits[-8:], whole.refs)])
+        # A cell without bytes after the last one.
+        cells = [whole]
+        while cells[-1].refs:
+            cells.append(cells[-1].refs[0])
+        longer = Cell()
+        for cell in reversed(cells):
+            longer = Cell(cell.bits, [longer])
+        library = LibraryReference(int.from_bytes(whole.hash, "big"))
+        exotic_tail = Cell(
+            whole.bits, [LibraryReference(int.from_bytes(whole.refs[0].hash, "big"))]
+        )
+        for name, entry in {
+            "cut elsewhere": with_bytes(shifted),
+            "an empty last cell": with_bytes(longer),
+            "a second reference": with_bytes(Cell(whole.bits, [*whole.refs, Cell()])),
+            "not whole bytes": with_bytes(Cell(whole.bits[:-1], whole.refs)),
+            "exotic": with_bytes(library),
+            "exotic further on": with_bytes(exotic_tail),
+            "exotic outside": changed(good, signature=library),
+        }.items():
+            # The transaction holds the message, so reading it back meets the exotic cell too.
+            reads = functools.partial(native.from_boc, allow_library=True)
+            patches = [
+                unittest.mock.patch.object(module, "from_boc", reads)
+                for module in (native, registry)
+            ]
+            with self.subTest(name), patches[0], patches[1]:
+                code = EXOTIC_CELL if name == "exotic outside" else CELL_UNDERFLOW
+                chain.submit(change, {0: entry}, code)
+        self.assertEqual(chain.relays(), {})
+        chain.submit(change, {0: with_bytes(whole)})
 
     def test_an_unexpected_validator_set(self):
         chain = self.chain(1)
@@ -789,26 +858,36 @@ class Costs(RelayTest):
         chain.advance(1)
         gas["remove a relay, 4 signatures"] = chain.submit(remove(T + 1), 4)["gas"]
         REPORT["6 validators, ML-DSA-44"] = gas
-        self.assertLess(max(gas.values()), 90_000)
+        self.assertLess(max(gas.values()), 50_000)
 
-    def test_ids_chosen_to_make_the_list_expensive(self):
-        # Each id differs from the rest at one bit further on, so the dictionary is a chain of
-        # 32 levels. The least value is not enough then, but a transaction has gas for it,
-        # beside all 21 signatures of the most expensive suite.
-        old = {1 << (255 - i): (0, 0, 0, T - LIFETIME) for i in range(MAX_RELAY_ROWS)}
-        chain = self.chain(seats(SETS_OF_21, suite=MLDSA87), old, version=17)
-        change = remove(T, min(old))
-        signed = chain.signatures(change, range(SETS_OF_21))
-        before = chain.accounts[REGISTRY]
-        body = relay_submission(change, signed)
-        value = least_value(MLDSA87, SETS_OF_21)
-        tx = chain.send(message(STRANGER, REGISTRY, body, value))
-        self.assertEqual((tx["exit"], chain.relays()), (OUT_OF_GAS, old))
-        chain.accounts[REGISTRY] = before
-        tx = chain.submit(change, signed)
-        REPORT["most expensive list, 21 ML-DSA-87 signatures"] = tx["gas"]
-        self.assertLess(tx["gas"], GAS_LIMIT)
-        self.assertEqual(chain.relays(), {min(old): (0, 0, 0, T)})
+    def test_the_least_value_is_enough_for_the_most_expensive_list(self):
+        # Each id differs from the rest at one bit further on, so the dictionary is a chain. All
+        # 32 rows are forgotten, the deepest first, while the new one is the deepest of all.
+        ids = [1 << (255 - i) for i in range(MAX_RELAY_ROWS + 1)]
+        old = {v: (0, 0, 0, T - LIFETIME) for v in ids[:-1]}
+        change = remove(T, ids[-1])
+        for suite, name in SUITE_NAMES.items():
+            for validators, count in ((1, 1), (SETS_OF_21, 11), (SETS_OF_21, SETS_OF_21)):
+                with self.subTest(name, validators=validators, signatures=count):
+                    chain = self.chain(seats(validators, suite=suite), old, version=17)
+                    signed = chain.signatures(change, range(count))
+                    value = chain.least_value(suite, count)
+                    chain.submit(change, signed, VALUE_TOO_LOW, value=value - 1)
+                    tx = chain.submit(change, signed, value=value)
+                    self.assertEqual(chain.relays(), {ids[-1]: (0, 0, 0, T)})
+                    self.assertLess(value, GAS_LIMIT * GAS_PRICE)
+                    REPORT[f"most expensive list, {count} {name} signatures"] = tx["gas"]
+
+    def test_more_than_the_change_needs_comes_back(self):
+        # registry_receives checks that the sender pays for the gas and nothing else.
+        costs = set()
+        for value in (least_value(MLDSA44, 5), TOS // 2, 5 * TOS):
+            chain = self.chain(6)
+            tx = chain.submit(add(T), 5, value=value)
+            costs.add((tx["gas"], value - tx["returned"]))
+        ((gas, cost),) = costs
+        self.assertEqual(cost, gas * GAS_PRICE + FORWARD_PRICE)
+        self.assertLess(gas, 50_000)
 
     def test_most_signatures_in_one_external_message(self):
         for suite, name in SUITE_NAMES.items():

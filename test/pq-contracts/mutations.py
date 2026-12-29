@@ -858,6 +858,13 @@ MUTATIONS = [
         RELAYS_SUITE,
     ),
     (
+        "relay-gas-of-the-worst-list",
+        REGISTRY,
+        "const int gas::relay_change = 420000;\n",
+        "const int gas::relay_change = 380000;\n",
+        RELAYS_SUITE,
+    ),
+    (
         "relay-value-of-each-signature",
         REGISTRY,
         "      throw_unless(error::value_too_low, msg_value >= required_value(gas));\n",

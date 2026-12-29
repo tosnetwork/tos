@@ -161,7 +161,7 @@ const std::vector<RegistryDeployment> &known_registries() {
   // compiled contract.
   static const std::vector<RegistryDeployment> result = [] {
     RegistryDeployment first;
-    CHECK(first.code_hash.from_hex("4824292ad86ee785609e64d8df0a2a81d358c32531a1221bc4a283e0771a0400") == 256);
+    CHECK(first.code_hash.from_hex("333968807e12ed8cd79cb03d4b900133aa6d45c254e6e040805d5da4d00fd9f7") == 256);
     first.code_depth = 11;
     first.salt = 0;
     return std::vector<RegistryDeployment>{first};

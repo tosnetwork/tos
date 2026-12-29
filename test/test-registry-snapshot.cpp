@@ -400,7 +400,7 @@ TEST(RegistrySnapshot, a_contract_at_another_address_is_refused) {
   };
   auto chain = Chain::with(kFour, {});
   td::Bits256 prefilled;
-  CHECK(prefilled.from_hex("8d0df63df07cd7d6c2d80c3fea32e010bd2b3aebeb4e49f7b6fe931382416383") == 256);
+  CHECK(prefilled.from_hex("dcaa7249c6dff244ccb1cf8b9de4578af52a69e2a9ff314f8ca8a68065f99743") == 256);
   expect_refused(chain, prefilled, registry_data(kFourRows));
   // A salt that this version does not know yet.
   expect_refused(chain, registry_address(1), registry_data(kFourRows, 1));
