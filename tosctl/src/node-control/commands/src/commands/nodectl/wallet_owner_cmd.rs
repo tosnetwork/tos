@@ -59,6 +59,12 @@ use std::{
 };
 use wallet_pq_signer::{Purpose, Role, vault};
 use zeroize::Zeroizing;
+// What a payment to a masterchain account or to a wallet named by its identity adds.
+use super::wallet_self_pay_cmd::schema_profile;
+use contracts::{
+    owner_order_receipts::credit_only_step, owner_orders::RecipientBirth,
+    proven_getters::ProvenPresence,
+};
 
 const CONFIG_SCHEMA: &str = "tos-owner-config-v1";
 const REQUEST_SCHEMA: &str = "tos-owner-request-v1";
@@ -183,6 +189,10 @@ struct SignCmd {
     /// machine, can still be used.
     #[arg(long)]
     new_ledger: bool,
+    /// For a transfer made with --to-identity: the recipient's identity file as this
+    /// machine got it by a way you trust. The request must pay exactly that wallet.
+    #[arg(long)]
+    recipient_identity: Option<PathBuf>,
 }
 
 #[derive(Clone, clap::Args)]
@@ -254,10 +264,22 @@ enum OrderArgs {
         #[arg(long, default_value_t = DEFAULT_CHANGE_ATTACH)]
         attach_nanotos: u64,
     },
-    /// Pay an account in workchain 0
+    /// Pay an active account of workchain 0 or the masterchain, or a wallet by its identity
     Transfer {
+        /// An account that is active: 0:<64 hex digits> or -1:<64 hex digits>. The
+        /// payment comes back when the account does not take it.
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            conflicts_with = "to_identity",
+            required_unless_present = "to_identity"
+        )]
+        to: Option<String>,
+        /// Instead of --to: the public identity file of the wallet to pay, as its
+        /// `wallet create` wrote it. The address is computed from it. The wallet need not
+        /// be active yet, and the payment does not come back.
         #[arg(long)]
-        to: String,
+        to_identity: Option<PathBuf>,
         #[arg(long, value_parser = clap::value_parser!(u64).range(AMOUNT))]
         amount_nanotos: u64,
     },
@@ -289,9 +311,14 @@ fn order_of(args: &OrderArgs, address: &MsgAddressInt) -> anyhow::Result<OwnerOr
         OrderArgs::ChangeOperator { pool, new_operator, attach_nanotos } => {
             OwnerOrder::ChangeOperator { pool, new_operator, attach_nanotos }
         }
-        OrderArgs::Transfer { to, amount_nanotos } => {
-            OwnerOrder::Transfer { recipient: to, amount_nanotos }
-        }
+        OrderArgs::Transfer { to, to_identity, amount_nanotos } => match (to, to_identity) {
+            (Some(recipient), None) => OwnerOrder::Transfer { recipient, amount_nanotos },
+            (None, Some(file)) => {
+                OwnerOrder::TransferToIdentity { recipient: read_recipient(&file)?, amount_nanotos }
+            }
+            (Some(_), Some(_)) => bail!("give --to or --to-identity, not both"),
+            (None, None) => bail!("name the recipient with --to or with --to-identity"),
+        },
         OrderArgs::Pause => OwnerOrder::Pause,
         OrderArgs::Lock => OwnerOrder::Lock,
         OrderArgs::Migrate { successor, policy } => {
@@ -396,6 +423,10 @@ struct RequestFile {
     terms: Terms,
     checkpoint: Checkpoint,
     request_boc: String,
+    /// Only for a payment to an identity: what the online machine saw of the recipient's
+    /// account. The signature does not cover it and the signing machine cannot check it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_reported: Option<RecipientReport>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1029,6 +1060,7 @@ async fn new_keys(cmd: &NewKeysCmd, vault_url: &str) -> anyhow::Result<()> {
 async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
     let mut trusted = Trusted::load(&cmd.files, clock)?;
     let order = order_of(&cmd.order, trusted.wallet.address())?;
+    require_recipient_network(&order, &trusted.wallet)?;
     check_name(&cmd.operation, "the operation id")?;
     // The contract takes an operation on the wallet itself from the rescue key only.
     let rescue = cmd.rescue || order.is_control();
@@ -1080,6 +1112,10 @@ async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
     if let Some(planned) = &planned {
         check_destination(&trusted, &order, planned, &at).await?;
     }
+    let recipient_reported = match &planned {
+        Some(planned) => recipient_report(&trusted, &order, planned, &at).await?,
+        None => None,
+    };
 
     let deadline = new_deadline(proof_time(&wallet), cmd.valid_for)?;
     let proven = trusted.installed(&wallet)?;
@@ -1101,6 +1137,7 @@ async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
             file_hash: checkpoint.file_hash,
         },
         request_boc: STANDARD.encode(write_boc(&evaluated.request)?),
+        recipient_reported,
     };
     // Before the request leaves: the name it was prepared under stays with it here.
     ledger.note_prepared(&cmd.operation, &hash_text(&evaluated.request), deadline)?;
@@ -1133,14 +1170,17 @@ async fn check_destination(
     match order {
         OwnerOrder::Transfer { .. } => {
             trusted.online()?.read_account(&planned.destination, at).await.context(
-                "the recipient is not proven to be an active account; the transfer would come back",
+                "the recipient is not proven to be an active account; a wallet that is not \
+                 active yet is paid by --to-identity",
             )?;
         }
         OwnerOrder::DeployPool { .. } => {
             let read = trusted.online()?.read_account(&planned.destination, at).await;
             ensure!(read.is_err(), "this pool is already deployed; use a deposit");
         }
-        OwnerOrder::Deposit { .. }
+        // A wallet named by its identity may have no account yet: `recipient_report` asks.
+        OwnerOrder::TransferToIdentity { .. }
+        | OwnerOrder::Deposit { .. }
         | OwnerOrder::Withdraw { .. }
         | OwnerOrder::ChangeOperator { .. }
         | OwnerOrder::Pause
@@ -1228,6 +1268,9 @@ async fn sign(
         "the request is not for the wallet state its proof shows"
     );
     require_same_request(&received, &evaluated.request)?;
+    // Before the ledger is asked: a request for another wallet than the trusted file names
+    // gets nothing from this machine, not even a signature it made earlier.
+    let recipient_lines = recipient_lines(cmd, &request, &evaluated)?;
 
     let request_hash = hash_text(&evaluated.request);
     if let Some(record) = ledger.stored(&request_hash, &request.operation, &request.order)? {
@@ -1256,6 +1299,7 @@ async fn sign(
         prove_possession(&trusted, &store, successor).await?;
     }
     print!("{}", screen(&trusted, &request.operation, &evaluated, &wallet, &request_hash, now));
+    print!("{recipient_lines}");
     if request.order == OwnerOrder::Lock {
         println!("Type '{LOCK_ANSWER}' to go on with the lock, or anything else to stop.");
         confirm(LOCK_ANSWER)?;
@@ -1534,6 +1578,21 @@ struct Outcome {
     pool_paid_nanotos: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     arrived_nanotos: Option<String>,
+    /// "credit-only" for a payment to a wallet named by its identity: the result rests on
+    /// the credit at the recipient and not on anything the recipient executed. The four
+    /// fields below come with it, also when the payment failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settlement: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sent_nanotos: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_charged_nanotos: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipient_executed: Option<bool>,
+    /// The recipient's account right after its transaction: uninit, active, frozen or
+    /// nonexist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipient_status: Option<&'static str>,
 }
 
 /// What a signed file orders, rebuilt without a look at the chain.
@@ -1648,7 +1707,14 @@ async fn submit(
             Some(Amounts::Withdrawn { requested, pool_paid, arrived }) => {
                 (amount(*requested), None, amount(*pool_paid), amount(*arrived))
             }
+            Some(Amounts::CreditOnly(credit)) => {
+                (amount(credit.requested), amount(credit.credited), None, None)
+            }
             None => (None, None, None, None),
+        };
+        let credit = match &run.amounts {
+            Some(Amounts::CreditOnly(credit)) => Some(credit),
+            Some(Amounts::Credited { .. } | Amounts::Withdrawn { .. }) | None => None,
         };
         Outcome {
             operation: signed.operation.clone(),
@@ -1662,6 +1728,11 @@ async fn submit(
             credited_nanotos: credited,
             pool_paid_nanotos: pool_paid,
             arrived_nanotos: arrived,
+            settlement: credit.map(|_| "credit-only"),
+            sent_nanotos: credit.and_then(|credit| amount(credit.sent)),
+            storage_charged_nanotos: credit.and_then(|credit| amount(credit.storage_charged)),
+            recipient_executed: credit.map(|credit| credit.executed),
+            recipient_status: credit.map(|credit| credit.status),
         }
     };
     // The ledger is asked first. It refuses a file that gives a known payment another name,
@@ -2004,6 +2075,10 @@ async fn receipts(
         WalletStep::Sent(cell) => cell,
         WalletStep::NotSent(reason) => return Ok((Verdict::Failed(reason), None)),
     };
+    if let OwnerOrder::TransferToIdentity { .. } = &built.order {
+        // The recipient may run no code at all: only its credit is asked for.
+        return credit_only_receipt(provider, rpc, built, &sent).await;
+    }
     let target = read(&built.destination).await?;
     let arrival = find(&target, &sent, "the target account").await?;
     let step =
@@ -2077,7 +2152,7 @@ fn order_name(order: &OwnerOrder) -> &'static str {
         OwnerOrder::Deposit { .. } => "deposit",
         OwnerOrder::Withdraw { .. } => "withdraw",
         OwnerOrder::ChangeOperator { .. } => "change-operator",
-        OwnerOrder::Transfer { .. } => "transfer",
+        OwnerOrder::Transfer { .. } | OwnerOrder::TransferToIdentity { .. } => "transfer",
         OwnerOrder::Pause => "pause",
         OwnerOrder::Lock => "lock",
         OwnerOrder::Migrate { .. } => "migrate",
@@ -2126,6 +2201,258 @@ fn check_request(trusted: &Trusted, directory: &Path) -> anyhow::Result<(SignedF
         message_boc: String::new(),
     };
     Ok((given, Rebuilt { built, request, message: None, bytes: None }))
+}
+
+/// What the online machine saw of the account of a wallet that is paid by its identity.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RecipientReport {
+    Active,
+    /// Uninitialized, or no account at all.
+    NotActive,
+}
+
+/// The parts of a wallet's public identity file that its address follows from. The
+/// sections that change during the wallet's life say nothing about the address and are
+/// not read; anything else in the file is refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipientFile {
+    schema: String,
+    address: String,
+    global_id: i32,
+    namespace: String,
+    wallet_id: u32,
+    primary_key: String,
+    rescue_key: String,
+    #[serde(default, rename = "name")]
+    _name: serde::de::IgnoredAny,
+    #[serde(default, rename = "pools")]
+    _pools: serde::de::IgnoredAny,
+    #[serde(default, rename = "current")]
+    _current: serde::de::IgnoredAny,
+    #[serde(default, rename = "candidate")]
+    _candidate: serde::de::IgnoredAny,
+}
+
+/// Read the birth identity of a wallet to pay from its public identity file, and refuse a
+/// file whose address is not the one that identity produces.
+fn read_recipient(path: &Path) -> anyhow::Result<RecipientBirth> {
+    let file: RecipientFile = read_json(path)?;
+    let recipient = RecipientBirth {
+        version: schema_profile(&file.schema)?.state_version(),
+        global_id: file.global_id,
+        namespace: file.namespace,
+        wallet_id: file.wallet_id,
+        primary_key: file.primary_key,
+        rescue_key: file.rescue_key,
+    };
+    let address = recipient
+        .address()
+        .with_context(|| format!("{path:?} is not the identity file of a wallet"))?;
+    ensure!(
+        address.to_string() == file.address,
+        "the identity file does not give the address its birth identity produces"
+    );
+    Ok(recipient)
+}
+
+/// A wallet of another network has another address there, and this wallet cannot pay it.
+fn require_recipient_network(order: &OwnerOrder, wallet: &OwnerWallet) -> anyhow::Result<()> {
+    if let OwnerOrder::TransferToIdentity { recipient, .. } = order {
+        let (ours, theirs) = (wallet.birth(), recipient.birth()?);
+        ensure!(
+            theirs.global_id == ours.global_id && theirs.namespace == ours.namespace,
+            "the identity file belongs to another network"
+        );
+    }
+    Ok(())
+}
+
+/// For a payment to an identity: prove the state of the recipient's account at the
+/// request's block. No account and an uninitialized account are both expected for a new
+/// wallet. A frozen account takes the money and keeps it out of reach, so it is refused.
+async fn recipient_report(
+    trusted: &Trusted,
+    order: &OwnerOrder,
+    planned: &BuiltOrder,
+    at: &ReadPolicy,
+) -> anyhow::Result<Option<RecipientReport>> {
+    let amount = match order {
+        OwnerOrder::TransferToIdentity { amount_nanotos, .. } => *amount_nanotos,
+        OwnerOrder::DeployPool { .. }
+        | OwnerOrder::Deposit { .. }
+        | OwnerOrder::Withdraw { .. }
+        | OwnerOrder::ChangeOperator { .. }
+        | OwnerOrder::Transfer { .. }
+        | OwnerOrder::Pause
+        | OwnerOrder::Lock
+        | OwnerOrder::Migrate { .. } => return Ok(None),
+    };
+    let presence = trusted
+        .online()?
+        .read_account_presence(&planned.destination, at)
+        .await
+        .context("the state of the recipient's account is not proven; nothing was prepared")?;
+    let state = match presence {
+        ProvenPresence::Absent => return Ok(Some(RecipientReport::NotActive)),
+        ProvenPresence::Present(state) => state,
+    };
+    match state.account().status() {
+        AccountStatus::AccStateActive => {
+            require_above_storage_debt(state.account(), amount)?;
+            Ok(Some(RecipientReport::Active))
+        }
+        AccountStatus::AccStateUninit => {
+            require_above_storage_debt(state.account(), amount)?;
+            Ok(Some(RecipientReport::NotActive))
+        }
+        AccountStatus::AccStateFrozen => bail!(
+            "the recipient's account is frozen: a payment would be credited to it and stay \
+             out of reach. Nothing was prepared; have the recipient's owner restore the account"
+        ),
+        AccountStatus::AccStateNonexist => {
+            bail!("the proof of the recipient's account describes no account")
+        }
+    }
+}
+
+/// What a payment to an account with a storage debt must exceed that debt by. The same
+/// 1 TOS that a pool keeps: it leaves the account a balance after the debt and after the
+/// storage fee that has accrued since the account last paid, which the proven state does
+/// not state as a debt yet.
+const STORAGE_DEBT_MARGIN_NANOTOS: u64 = contracts::owner_orders::POOL_RESERVE_NANOTOS;
+
+/// Refuse a payment that the recipient's proven storage debt would consume. The storage
+/// phase takes the debt right after the credit; an account that is left empty is deleted
+/// in that transaction, and a deleted account has no history that could show the receipt.
+fn require_above_storage_debt(recipient: &chain_block::Account, amount: u64) -> anyhow::Result<()> {
+    let debt = recipient.due_payment().map_or(0, |debt| debt.as_u128());
+    if debt == 0 {
+        return Ok(());
+    }
+    let least = debt
+        .checked_add(u128::from(STORAGE_DEBT_MARGIN_NANOTOS))
+        .context("the recipient's storage debt is out of range")?;
+    ensure!(
+        u128::from(amount) >= least,
+        "the recipient owes {debt} nanotos of storage; a payment of {amount} nanotos would be \
+         consumed by that debt and the account could be deleted. Send at least {least} \
+         nanotos. Nothing was prepared"
+    );
+    Ok(())
+}
+
+/// The lines about the recipient that follow the screen of a payment to an identity, and
+/// the comparison with the recipient's identity file that this machine trusts.
+///
+/// The address on the screen was computed from the identity in the request. That proves
+/// that the address belongs to that identity, not that the identity is the one the owner
+/// means: somebody may have put another wallet's whole identity into the request. Only a
+/// reference from elsewhere tells, and the trusted file is such a reference.
+fn recipient_lines(
+    cmd: &SignCmd,
+    request: &RequestFile,
+    evaluated: &Evaluated,
+) -> anyhow::Result<String> {
+    let (recipient, built) = match (&request.order, &evaluated.built) {
+        (OwnerOrder::TransferToIdentity { recipient, .. }, Built::Order(built)) => {
+            (recipient, built)
+        }
+        (
+            OwnerOrder::TransferToIdentity { .. }
+            | OwnerOrder::DeployPool { .. }
+            | OwnerOrder::Deposit { .. }
+            | OwnerOrder::Withdraw { .. }
+            | OwnerOrder::ChangeOperator { .. }
+            | OwnerOrder::Transfer { .. }
+            | OwnerOrder::Pause
+            | OwnerOrder::Lock
+            | OwnerOrder::Migrate { .. },
+            Built::Order(_) | Built::Control { .. },
+        ) => {
+            ensure!(
+                cmd.recipient_identity.is_none(),
+                "--recipient-identity belongs to a transfer made with --to-identity; this \
+                 request is not one. Nothing was signed"
+            );
+            ensure!(
+                request.recipient_reported.is_none(),
+                "the request reports the state of a recipient, but it is not a payment to an \
+                 identity; nothing was signed"
+            );
+            return Ok(String::new());
+        }
+    };
+    let report = request.recipient_reported.context(
+        "the request does not say what the online machine saw of the recipient; prepare it again",
+    )?;
+    let mut lines = vec![(
+        "recipient state",
+        match report {
+            RecipientReport::NotActive => {
+                "the online machine reports the recipient as not active yet (not verified on \
+                 this machine)"
+                    .to_owned()
+            }
+            RecipientReport::Active => "the online machine reports the recipient as active (not \
+                                        verified on this machine)"
+                .to_owned(),
+        },
+    )];
+    match &cmd.recipient_identity {
+        Some(path) => {
+            let named = read_recipient(path).context("the trusted recipient file is not usable")?;
+            ensure!(
+                named == *recipient && named.address()? == built.destination,
+                "the request pays another wallet than the trusted recipient file names"
+            );
+            lines.push((
+                "recipient check",
+                format!(
+                    "recipient matches the trusted file {}",
+                    plain(&path.display().to_string())
+                ),
+            ));
+        }
+        None => lines.push((
+            "WARNING",
+            "no trusted recipient file was given: compare the address with a reference you \
+             obtained yourself"
+                .to_owned(),
+        )),
+    }
+    let mut text = String::new();
+    for (name, value) in lines {
+        text.push_str(&format!("{name:>20}  {value}\n"));
+    }
+    text.push('\n');
+    Ok(text)
+}
+
+/// The result of a payment to a wallet named by its identity: the recipient's transaction
+/// that took in the very message the wallet sent, and what that transaction credited.
+async fn credit_only_receipt(
+    provider: &ProvenGetterProvider,
+    rpc: &ClientJsonRpc,
+    built: &BuiltOrder,
+    sent: &Cell,
+) -> anyhow::Result<(Verdict, Option<Amounts>)> {
+    let recipient =
+        match provider.read_account_presence(&built.destination, &ReadPolicy::Live).await? {
+            ProvenPresence::Present(state) => state,
+            // An account that was deleted has no history to start from.
+            ProvenPresence::Absent => bail!(
+                "the recipient has no account now, so the transaction that received the \
+                 payment cannot be found"
+            ),
+        };
+    let arrival =
+        ProvenTransaction::find_inbound_rpc(&recipient, sent, HISTORY_LIMIT, LOOKUP_TIMEOUT, rpc)
+            .await
+            .context("the transaction of the recipient is not found")?;
+    let (verdict, amounts) = credit_only_step(built, sent, arrival.transaction())?;
+    Ok((verdict, Some(Amounts::CreditOnly(amounts))))
 }
 
 #[cfg(all(test, feature = "owner-order-tests"))]

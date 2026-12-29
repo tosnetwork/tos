@@ -207,7 +207,9 @@ activate it: that payment is unknown to the signing ledger.
 | `submit` | online | Sends exactly the signed bytes and reads the result at the target account |
 
 The orders are `deploy-pool` (with the first deposit), `deposit`, `withdraw`,
-`change-operator` and `transfer` (to an active account in workchain 0). Three more
+`change-operator` and `transfer` (to an active account in workchain 0 or in the
+masterchain, or to another self-pay wallet named by its identity file; see
+[Pay an account or another wallet](#pay-an-account-or-another-wallet)). Three more
 operations change the wallet itself: `pause`, `lock` and `migrate`. They go the same way;
 see [Pause, lock and new keys](#pause-lock-and-new-keys).
 
@@ -298,6 +300,7 @@ deploy-pool --pool main --amount-nanotos 250000000000000
 withdraw --pool main --amount-nanotos 1000000000000
 change-operator --pool main --new-operator "$NEW_OPERATOR"
 transfer --to "$RECIPIENT_RAW_ADDRESS" --amount-nanotos 1000000000
+transfer --to-identity their-wallet-identity.json --amount-nanotos 1000000000
 ```
 
 `--operation` is your own name for one piece of business, up to 64 letters, digits, dots,
@@ -337,6 +340,133 @@ request. It verifies the proofs against its own zerostate anchor, takes the auth
 epoch and the nonce from them, builds the complete request again, and signs only when the
 received bytes are identical. A different destination, amount, mode or flag, a second action,
 attached code, another currency or a trailing byte is refused.
+
+### Pay an account or another wallet
+
+`transfer` names its recipient in one of two ways. They exclude each other.
+
+| Form | Recipient | If the recipient does not take it |
+| --- | --- | --- |
+| `--to 0:<64 hex digits>` | An account in workchain 0 that is proven active when the request is prepared | The payment comes back (bounceable) |
+| `--to -1:<64 hex digits>` | The same in the masterchain | The payment comes back (bounceable) |
+| `--to-identity <file>` | Another self-pay wallet of this network, named by its public identity file. It may be active, not initialized, or have no account yet | **The payment does not come back** (not bounceable) |
+
+A typed address must be written in lowercase hex. `prepare` refuses a typed address that is
+not proven to be an active account, in either workchain, with `the recipient is not proven
+to be an active account; a wallet that is not active yet is paid by --to-identity`. It
+refuses every other workchain, and a payment of the wallet to itself. The title of the order
+on the signing screen names the workchain: `transfer in workchain 0`, or `transfer to the
+masterchain (workchain -1)`.
+
+#### A wallet named by its identity file
+
+Use this for a wallet that has not been used yet, such as a new owner wallet that needs its
+first funds. Such a wallet has no code on the chain, so nothing could send a mistaken
+payment back. The address is therefore never typed. Give `prepare` the public identity file
+that the recipient's `wallet create` wrote:
+
+```sh
+"$wallet_tosctl" wallet owner prepare --quantum-identity wallet-identity.json \
+  --owner-config owner-online.json --operation 2027-01-fund-new-owner --output request-2 \
+  transfer --to-identity their-wallet-identity.json --amount-nanotos 5000000000
+```
+
+From that file only the birth identity is read: the format (which fixes the wallet version),
+`global_id`, `namespace`, `wallet_id`, and the first daily key and first rescue key
+(`primary_key`, `rescue_key`). These six items fix the address for good. The tool computes
+the address from them and refuses the file when its `address` is another one (`the identity
+file does not give the address its birth identity produces`) or when it belongs to another
+network than the paying wallet (`the identity file belongs to another network`). The
+sections `name`, `pools`, `current` and `candidate` are not read; any other field is
+refused.
+
+`prepare` proves the state of the recipient's account at the block of the request. It
+accepts an active account, an account that is not initialized, and proven absence of any
+account. It refuses a frozen account: the payment would be credited to it and stay out of
+reach. When the proven account owes storage fees, it also refuses an amount below that
+debt plus 1 TOS, and names the debt and the least amount: `the recipient owes <d> nanotos
+of storage; a payment of <a> nanotos would be consumed by that debt and the account could be
+deleted. Send at least <m> nanotos`. A smaller payment would go to the debt, and the
+network deletes an account that is not initialized and left empty.
+
+The request carries the six items and no address. The signing machine computes the address
+again from them and shows:
+
+```
+              order  transfer to a wallet named by its birth identity (workchain 0)
+          recipient  0:<the address computed on this machine>
+recipient birth daily key (SHA-256)  <fingerprint of the first daily key>
+recipient birth rescue key  <the first rescue key>
+               NOTE  these are the keys the address was created from; after a key change the wallet obeys other keys
+            WARNING  not bounceable: this payment will not come back
+       wallet sends  5.000000000 TOS (5000000000 nanotos) to 0:<address>, mode 3, not bounceable
+    ...
+    recipient state  the online machine reports the recipient as not active yet (not verified on this machine)
+            WARNING  no trusted recipient file was given: compare the address with a reference you obtained yourself
+```
+
+**What you must compare, and against what.** The computation proves that the address
+belongs to the identity in the request. It does not prove that this identity is the wallet
+you mean to pay: whoever controls the online machine can put the complete, valid identity
+of another wallet into the request, and everything on the screen is then consistent for that
+other wallet. Only a reference that did not travel with the request tells the two apart:
+
+- Best: put the recipient's identity file on the signing machine yourself, by a way you
+  trust (the same care as for the owner configuration), and give it to `sign`:
+
+  ```sh
+  "$wallet_tosctl" wallet owner sign --quantum-identity wallet-identity.json \
+    --owner-config owner-offline.json --request request-2 --output signed-2.json \
+    --recipient-identity trusted/their-wallet-identity.json
+  ```
+
+  `sign` then compares the address and all six birth items with the request. A difference
+  in any of them ends with `the request pays another wallet than the trusted recipient file
+  names` and nothing is signed. When they agree the screen says `recipient matches the
+  trusted file <path>`. The option is refused for a request that was not made with
+  `--to-identity`.
+- Without that file: compare the address on the screen, character by character, with the
+  address you obtained from the recipient yourself, for example read to you from the
+  screen of the machine that created that wallet. The two fingerprints help to recognise
+  the wallet; the address is what the money goes to.
+
+The keys on the screen are the wallet's birth keys. They are shown because the address
+follows from them. A wallet whose keys were replaced since still has this address and
+obeys other keys.
+
+The line about the recipient's state repeats what the online machine wrote into the request
+(`recipient_reported`: `active` or `not_active`). The signature does not cover it and the
+signing machine cannot check it. It is information, not a safeguard.
+
+#### How such a payment is settled: credit only
+
+A wallet that is not active runs no code when it is paid, so there is no executed
+transaction to wait for. For a payment made with `--to-identity`, and only for it, `submit`
+proves two facts and nothing else:
+
+1. the transaction in which the paying wallet used this request sent exactly the message of
+   this order, and
+2. the recipient's account has a transaction whose inbound message is that same message.
+
+It then reads the result from transaction 2. A balance that grew, or the fact that nothing
+came back, proves nothing and is never used.
+
+| Result | When |
+| --- | --- |
+| `confirmed` | Transaction 2 was found, it credited more than 0, and the account is `uninit` or `active` afterwards |
+| `failed` | Transaction 2 was found and credited 0, or left the account `frozen` or `nonexist`. Also when the wallet's own transaction is proven to have sent nothing. The money does not come back; read `detail` before you pay again |
+| `unknown` | Transaction 1 or 2 was not found: not yet there, further back than the 256 transactions searched, the endpoint does not serve the history, or the recipient has no account now |
+
+The storage phase of transaction 2 runs after the credit and takes what the account owes:
+the fee since it last paid and any earlier debt. The payment is credited in full and the
+charge is reported beside it; the recipient keeps `credited_nanotos` less
+`storage_charged_nanotos`. Read both numbers. When an old debt consumes the whole payment,
+the network deletes the empty account in the same transaction; such an account has no
+history to read, and the result stays `unknown`. `prepare` refuses the payments it can
+foresee this for (see [Limits](#limits)).
+
+An ordinary transfer (`--to`) is judged as before: the recipient's transaction must have
+executed completely.
 
 ### Results
 
@@ -392,7 +522,23 @@ A `confirmed` order that moves an amount adds it in nanotos, as decimal text:
 | `deploy-pool`, `deposit`, `transfer` | `requested_nanotos`: the amount of the order. `credited_nanotos`: what the target account was credited with |
 | `withdraw` | `requested_nanotos`: the amount of the order. `pool_paid_nanotos`: what the pool took from its own balance. `arrived_nanotos`: what the wallet was credited with, which also holds the rest of the attached value |
 
-Other orders and other results have none of these four fields. A withdrawal of more than the
+A transfer made with `--to-identity` is settled by its credit alone and says so. It adds
+these fields whenever the recipient's transaction was found, for `confirmed` and for
+`failed`:
+
+| Field | Value |
+| --- | --- |
+| `settlement` | `"credit-only"` |
+| `requested_nanotos` | The amount of the order |
+| `sent_nanotos` | The value the message carried when it arrived |
+| `credited_nanotos` | What the recipient's transaction credited |
+| `storage_charged_nanotos` | The storage fee and earlier storage debt that the same transaction took from the recipient's balance |
+| `recipient_executed` | `true` when the recipient ran its code to the end; `false` for a wallet that is not active |
+| `recipient_status` | The recipient's account right after the transaction: `uninit`, `active`, `frozen` or `nonexist` |
+
+`order` is `transfer` for both forms; `settlement` is absent for an ordinary transfer.
+
+Other orders and other results have none of these fields. A withdrawal of more than the
 pool can pay is `confirmed` with a smaller `pool_paid_nanotos`. To take everything, order an
 amount that no pool holds: `requested_nanotos` repeats it as it was ordered, so the line
 still shows that everything was asked for.
@@ -653,6 +799,19 @@ the same. Neither is a confirmation of a change.
   wallet's present keys from the chain when every such file is lost, and restoring a frozen
   account, are not supported by these commands yet.
 - `pause`, `lock` and `migrate` need a v2 or v3 wallet; v1 wallets are refused.
+- A transfer pays workchain 0 and the masterchain only. A typed address must be an active
+  account; an account that is not active is paid only as a self-pay wallet, by its
+  identity file.
+- A payment made with `--to-identity` cannot come back, whatever the recipient's state.
+  The signing machine cannot verify that state, and without `--recipient-identity` it
+  cannot verify that the identity in the request is the wallet you mean.
+- `prepare` refuses a payment that a proven storage debt would consume. It cannot see a
+  debt that arises between `prepare` and the execution. When the recipient's account is
+  deleted in the transaction that credits it (such a debt that the payment does not
+  cover), or later, the account has no history to read and the result stays `unknown`. The payment is gone all the same. Look at the paying
+  wallet's transaction in a block explorer, and do not pay again before you know why.
+- The proof of the recipient's state at `prepare` is not carried to the signing machine.
+  A recipient can be frozen between `prepare` and `submit`; the result is then `failed`.
 - `submit` can confirm a pause, a lock or a migration only on the machine that sent it,
   because it compares with the state it read before sending. Elsewhere the answer is
   `unknown`, and the identity file follows at the next request, as described above.

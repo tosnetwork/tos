@@ -382,6 +382,16 @@ impl Identity {
     }
 }
 
+/// The wallet version that an identity file of this format describes.
+pub(super) fn schema_profile(schema: &str) -> anyhow::Result<Profile> {
+    match schema {
+        SCHEMA_V1 => Ok(Profile::MlDsa44),
+        SCHEMA_V2 => Ok(Profile::MlDsa87),
+        SCHEMA_V3 => Ok(Profile::MlDsa65),
+        _ => anyhow::bail!("unsupported Quantum identity format"),
+    }
+}
+
 pub(super) fn role_id(address: &str, role: Role) -> SecretId {
     let name = format!("self-pay:{address}:{}", vault::role_tag(role));
     SecretId::new(name.as_str())
