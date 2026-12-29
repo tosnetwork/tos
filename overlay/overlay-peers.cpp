@@ -264,7 +264,10 @@ void OverlayImpl::add_peer(OverlayNode node, bool verified, bool checked_signatu
     }
   }
 
-  if (overlay_type_ == OverlayType::CertificatedMembers) {
+  const bool authorized = authorized_semiprivate_nodes_.contains(node.adnl_id_short());
+  if (authorized) {
+    node.clear_certificate();
+  } else if (overlay_type_ == OverlayType::CertificatedMembers) {
     auto R = validate_peer_certificate(node.adnl_id_short(), *node.certificate());
     if (R.is_error()) {
       VLOG(OVERLAY_WARNING) << this << ": bad peer certificate node=" << node.adnl_id_short() << ": "
@@ -280,7 +283,8 @@ void OverlayImpl::add_peer(OverlayNode node, bool verified, bool checked_signatu
     VLOG(OVERLAY_DEBUG) << this << ": updating peer " << id << " up to version " << node.version();
     V->update(std::move(node));
   } else if (verified) {
-    CHECK(overlay_type_ != OverlayType::CertificatedMembers || (node.certificate() && !node.certificate()->empty()));
+    CHECK(overlay_type_ != OverlayType::CertificatedMembers || authorized ||
+          (node.certificate() && !node.certificate()->empty()));
     OverlayPeer peer(std::move(node));
     if (overlay_type_ == OverlayType::Public) {
       if (!admission_ipv4) {
@@ -481,7 +485,8 @@ void OverlayImpl::send_random_peers_cont(adnl::AdnlNodeIdShort src, OverlayNode 
                                          td::Promise<td::BufferSlice> promise) {
   std::vector<tl_object_ptr<tos_api::overlay_node>> vec;
   if (announce_self_) {
-    if (overlay_type_ == OverlayType::Public || is_persistent_node(local_id_) || !node.certificate()->empty()) {
+    if (overlay_type_ == OverlayType::Public || is_persistent_node(local_id_) || !node.certificate()->empty() ||
+        authorized_semiprivate_nodes_.contains(local_id_)) {
       vec.emplace_back(node.tl());
     }
   }
@@ -726,6 +731,8 @@ bool OverlayImpl::check_src_peer(const adnl::AdnlNodeIdShort &src,
     return true;
   } else if (overlay_type_ == OverlayType::FixedMemberList) {
     return peer_list_.peers_.get(src);
+  } else if (authorized_semiprivate_nodes_.contains(src)) {
+    return true;
   } else {
     OverlayMemberCertificate cert(certificate);
     if (cert.empty()) {
@@ -886,7 +893,8 @@ size_t OverlayImpl::plumtree_neighbours_cnt() const {
 }
 
 void OverlayImpl::update_root_member_list(std::vector<adnl::AdnlNodeIdShort> ids,
-                                          std::vector<PublicKeyHash> root_public_keys, OverlayMemberCertificate cert) {
+                                          std::vector<PublicKeyHash> root_public_keys, OverlayMemberCertificate cert,
+                                          OverlayPrivacyRules rules) {
   protected_peers_guard_ = adnl::Adnl::ProtectedPeersGuard{adnl_, local_id_, ids};
   auto expected_size = (td::uint32)(ids.size() + root_public_keys.size() * opts_.max_slaves_in_semiprivate_overlay_);
   opts_.max_peers_ = std::max(opts_.max_peers_, expected_size);
@@ -905,7 +913,7 @@ void OverlayImpl::update_root_member_list(std::vector<adnl::AdnlNodeIdShort> ids
     peer.set_permanent(std::binary_search(ids.begin(), ids.end(), key));
     if (peer.is_permanent_member()) {
       peer.clear_certificate();
-    } else {
+    } else if (!authorized_semiprivate_nodes_.contains(key)) {
       auto S = validate_peer_certificate(peer.get_id(), peer.certificate());
       if (S.is_error()) {
         to_del.push_back(peer.get_id());
@@ -928,7 +936,25 @@ void OverlayImpl::update_root_member_list(std::vector<adnl::AdnlNodeIdShort> ids
 
   update_member_certificate(std::move(cert));
   update_neighbours(0);
-  cleanup_authorized_key_limiters();
+  set_privacy_rules(std::move(rules));
+}
+
+void OverlayImpl::update_semiprivate_authorized_nodes(std::vector<adnl::AdnlNodeIdShort> add,
+                                                      std::vector<adnl::AdnlNodeIdShort> remove) {
+  CHECK(overlay_type_ == OverlayType::CertificatedMembers);
+  for (const auto &id : add) {
+    authorized_semiprivate_nodes_.insert(id);
+    if (auto P = peer_list_.peers_.get(id)) {
+      P->clear_certificate();
+    }
+  }
+  // What was accepted from a removed node is finished; nothing more is accepted from it. A permanent member stays one.
+  for (const auto &id : remove) {
+    authorized_semiprivate_nodes_.erase(id);
+    peer_list_.pending_peers_.remove(id);
+    del_peer(id);
+  }
+  update_neighbours(0);
 }
 
 void OverlayImpl::update_member_certificate(OverlayMemberCertificate cert) {
@@ -947,7 +973,7 @@ void OverlayImpl::update_member_certificate(OverlayMemberCertificate cert) {
 }
 
 bool OverlayImpl::has_valid_membership_certificate() {
-  if (overlay_type_ != OverlayType::CertificatedMembers) {
+  if (overlay_type_ != OverlayType::CertificatedMembers || authorized_semiprivate_nodes_.contains(local_id_)) {
     return true;
   }
 

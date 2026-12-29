@@ -99,7 +99,10 @@ class OverlayManager : public Overlays {
                                  OverlayMemberCertificate certificate) override;
   void update_root_member_list(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                std::vector<adnl::AdnlNodeIdShort> nodes, std::vector<PublicKeyHash> root_public_keys,
-                               OverlayMemberCertificate certificate) override;
+                               OverlayMemberCertificate certificate, OverlayPrivacyRules rules) override;
+  void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
+                                           std::vector<adnl::AdnlNodeIdShort> add,
+                                           std::vector<adnl::AdnlNodeIdShort> remove) override;
   void set_test_plumtree_neighbours(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                     std::vector<adnl::AdnlNodeIdShort> neighbours);
 

@@ -347,7 +347,9 @@ class OverlayImpl : public Overlay {
   void update_peer_ip_str(adnl::AdnlNodeIdShort peer_id, td::string ip_str) override;
 
   void update_root_member_list(std::vector<adnl::AdnlNodeIdShort> ids, std::vector<PublicKeyHash> root_public_keys,
-                               OverlayMemberCertificate cert) override;
+                               OverlayMemberCertificate cert, OverlayPrivacyRules rules) override;
+  void update_semiprivate_authorized_nodes(std::vector<adnl::AdnlNodeIdShort> add,
+                                           std::vector<adnl::AdnlNodeIdShort> remove) override;
   void set_test_plumtree_neighbours(std::vector<adnl::AdnlNodeIdShort> neighbours) override;
   void get_plumtree_stats_records(
       td::Promise<std::vector<tl_object_ptr<tos_api::overlay_plumtreeStatsRecord>>> promise) override;
@@ -635,6 +637,8 @@ class OverlayImpl : public Overlay {
   td::RateLimiterWindow receive_peers_rate_limiter_;
   td::RateLimiterWindow process_pending_peers_rate_limiter_{60.0, 60};
   std::set<adnl::AdnlNodeIdShort> processing_pending_peers_;
+  // Whether one of them may be a member is decided by this list alone: no certificate of theirs is read or kept.
+  std::set<adnl::AdnlNodeIdShort> authorized_semiprivate_nodes_;
 
   void cleanup_authorized_key_limiters();
 
