@@ -116,36 +116,33 @@ def slowest(took: Iterable[float | None], limit: float) -> float | None:
 
 
 class Looks:
-    """What was seen of each of several while they were waited for, and when it was seen. It is all
-    there at any moment, also if the wait is broken off."""
+    """Whether something happened in time, for each of several by itself: when it was first seen
+    there, and when it was last seen missing before that. What comes later does not matter. It is
+    all there at any moment, also if the wait is broken off."""
 
     def __init__(self, names: Iterable[str], since: float, limit: float):
         self.since: float = since
         self.limit: float = limit
-        self.seen: dict[str, list[tuple[float, bool]]] = {name: [] for name in names}
+        self.names: list[str] = list(names)
+        self.came: dict[str, float] = {}
+        self.missing: dict[str, float] = {}
 
     def add(self, name: str, at: float, good: bool):
-        self.seen[name].append((at, good))
-
-    def came(self, name: str) -> float | None:
-        """Since when it is as it should be, according to the last looks."""
-        last = None
-        for at, good in reversed(self.seen[name]):
-            if not good:
-                break
-            last = at
-        return last
+        if name in self.came:
+            return
+        (self.came if good else self.missing)[name] = at
 
     @property
-    def complete(self) -> bool:
-        return all(self.came(name) is not None for name in self.seen)
+    def open(self) -> list[str]:
+        """Those that nobody has seen there yet."""
+        return [name for name in self.names if name not in self.came]
 
     def took(self) -> float | None:
         """How long the slowest of them took, by the rule above."""
         times: list[float | None] = []
-        for name, seen in self.seen.items():
-            missing = max((at for at, good in seen if not good), default=None)
-            took = how_long(self.since, self.limit, self.came(name), missing)
+        for name in self.names:
+            came, missing = self.came.get(name), self.missing.get(name)
+            took = how_long(self.since, self.limit, came, missing)
             times.append(took and max(0, took))
         return slowest(times, self.limit)
 

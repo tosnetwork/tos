@@ -907,6 +907,16 @@ class IsolationRehearsal(Rehearsal):
         while (left := moment - time.time()) > 0:
             await asyncio.sleep(min(left, 5))
 
+    # A stage asks one of two questions about several nodes, and they must not be mixed up.
+    #
+    # "Did it happen in time?" is `wait_for`. For each node it is enough that it was seen once
+    # within the limit, whenever that was. What the others said at that moment, or what it says
+    # later, does not matter.
+    #
+    # "Is it so now?" is `isolated`, before a stage that needs isolated validators. All of them have
+    # to say so at the same moment, and an old answer is none. How long each one took to get there
+    # is the first question, and `entered_in_time` and the logs answer it.
+
     async def wait_for(
         self,
         row: Row,
@@ -917,9 +927,9 @@ class IsolationRehearsal(Rehearsal):
         limit: float,
         judge: Callable[[Row, float | None], None] | None = None,
     ) -> float | None:
-        """Asks all of them at once, again and again, until all say yes in one round. `look` says
-        None, or fails, when it could not look, and gives a time when it saw something earlier. How
-        long it took is judged once, also if the run is stopped before, by what was seen until then.
+        """Did it happen in time? Asks again and again, all at once, until each one has said yes.
+        `look` says None, or fails, when it could not look, and gives a time when it saw something
+        earlier. It is judged once, also if the run is stopped before, by what was seen until then.
         After the limit one more no is enough; without any answer it goes on asking for a while."""
         looks = Looks(names, since, limit)
 
@@ -929,7 +939,7 @@ class IsolationRehearsal(Rehearsal):
             else:
                 judge(row, looks.took())
 
-        async def one(name: str) -> bool:
+        async def one(name: str):
             asked = time.time()
             with suppress(Exception):
                 seen = await look(name)
@@ -937,15 +947,13 @@ class IsolationRehearsal(Rehearsal):
                     seen = (time.time() if seen else asked, seen)
                 if seen is not None:
                     looks.add(name, *seen)
-                    return seen[1]
-            return False
 
         with self.if_stopped(row, judge_it):
             while True:
                 asked = time.time()
-                all_now = all(await asyncio.gather(*map(one, looks.seen)))
+                _ = await asyncio.gather(*map(one, looks.open))
                 late = in_time(looks.took(), limit) is False
-                if all_now or late or asked >= since + limit + min(limit, SINGLE):
+                if not looks.open or late or asked >= since + limit + min(limit, SINGLE):
                     break
                 await asyncio.sleep(0.5)
         judge_it(row)
@@ -1003,31 +1011,47 @@ class IsolationRehearsal(Rehearsal):
     # Questions the rows ask.
 
     async def isolated(self, row: Row, names: Iterable[str], since: float, timeout: float = 900):
-        """Waits until all are, and says when each one took the first step and the last."""
+        """Are all of them isolated now? Waits until they are, and only then the stage goes on. Says
+        when each one took the first step and the last, by its log."""
         names = list(names)
+        deadline = time.time() + timeout
         times: dict[str, tuple[float, float]] = {}
 
-        async def entered(name: str) -> tuple[float, bool] | None:
+        def now(name: str) -> bool | None:
+            """By its last answer, unless that is old. Only what it says after the limit is a no."""
             machine = self.machines[name]
-            first, last = machine.left_for_isolation(since), machine.limited(since)
-            if not machine.states:
-                return None
-            # Somebody else asks for them. This one may be old.
-            at, state, transport, _ = machine.states[-1]
-            if state != "isolated" or transport != "limited":
-                return at, False
-            if first is None or last is None:
-                return (at, False) if machine.log_complete else None
             if machine.state() is None:
-                # It may have gone back since then.
                 return None
-            times[name] = (first, last)
-            return at, True
+            at, state, transport, _ = machine.states[-1]
+            first, last = machine.left_for_isolation(since), machine.limited(since)
+            if state == "isolated" and transport == "limited":
+                if first is not None and last is not None:
+                    times[name] = (first, last)
+                    return True
+                if not machine.log_complete:
+                    return None
+            return False if at >= deadline else None
 
-        what = f"until the isolation of {', '.join(names)}"
-        await self.needed(row, what, names, entered, time.time(), timeout)
-        if any(self.machines[name].state() is None for name in names):
-            raise NoEvidence(f"nobody knows whether all are still isolated: {', '.join(names)}")
+        def judge(row: Row, together: bool | None = None):
+            said = {name: now(name) for name in names}
+            good = together or (False if False in said.values() else None)
+            shown = "yes" if together else f"at the end {said}"
+            row.check(f"isolated at the same time: {', '.join(names)}", shown, "yes", good)
+            return good
+
+        with self.if_stopped(row, judge):
+            while True:
+                asked = time.time()
+                said = [now(name) for name in names]
+                together = all(said) and asked <= deadline
+                if together or False in said or asked >= deadline + LONGEST_GAP:
+                    break
+                await asyncio.sleep(0.5)
+        good = judge(row, together)
+        if good is None:
+            raise NoEvidence(f"not seen isolated at the same time: {', '.join(names)}")
+        if not good:
+            raise Stopped(f"not isolated in time: {', '.join(names)}")
         self.note(f"isolated: {', '.join(names)}")
         return times
 
@@ -2327,25 +2351,24 @@ class IsolationRehearsal(Rehearsal):
 
         def judge(row: Row):
             for looks in parts:
-                row.at_most(f"{what}, {', '.join(looks.seen)}", looks.took(), limit)
+                row.at_most(f"{what}, {', '.join(looks.names)}", looks.took(), limit)
 
         # A little longer, for one more look at the end.
         latest = since + max(limit, 60) + LONGEST_GAP
         with self.if_stopped(row, judge):
-            while time.time() < latest and not all(looks.complete for looks in parts):
+            while time.time() < latest and any(looks.open for looks in parts):
                 own = self.machines[name].fresh_progress()
                 others = [machine.fresh_progress() for machine in self.running_others(name)]
                 level = level_with(own, others, since)
                 for looks in parts:
-                    for part in looks.seen:
+                    for part in looks.names:
                         good = level[part]
-                        # It is enough that it was level once.
-                        if own is not None and good is not None and not looks.complete:
+                        if own is not None and good is not None:
                             looks.add(part, own.at, good)
                 await asyncio.sleep(0.3)
         judge(row)
-        reached = [looks.came(part) for looks in parts for part in looks.seen]
-        return max(at for at in reached if at) if all(reached) else None
+        reached = [at for looks in parts for at in looks.came.values()]
+        return max(reached) if len(reached) == len(parts) else None
 
     async def b2_b3_pause(self):
         b2, b3, rest = self.row("B2"), self.row("B3"), self.others("v4")

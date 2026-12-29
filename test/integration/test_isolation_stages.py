@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from itertools import pairwise
@@ -709,22 +710,29 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("there after a hole", [gone, *[unknown] * 12, there], 120, None),
             ("there too late", [*[gone] * 13, there], 120, False),
             ("only one look", [gone], 0, False),
+            # Each was seen in time, but never both in one look.
+            (
+                "one after the other",
+                [{"v1": True, "v2": False}, *[{"v1": False, "v2": True}] * 30],
+                120,
+                True,
+            ),
         ]
         for name, answers, limit, wanted in cases:
-            clock = Clock()
-            begun, left = clock.now, iter(answers)
+            clock = SharedClock()
+            begun = clock.now
 
-            # Both are asked at once.
+            # Both are asked at once, and each one until it is there.
             async def look(
                 names: list[str],
                 clock: Clock = clock,
-                left: Any = left,
-                now: dict[str, Any] = {},  # noqa: B006
+                answers: list[dict[str, Any]] = answers,
+                looks: Counter[str] = Counter(),  # noqa: B008
             ) -> dict[str, Any]:
-                if names == ["v1"]:
-                    now |= next(left)
-                    await clock.sleep(10)
-                return {name: now[name] for name in names}
+                answer = answers[min(looks[names[0]], len(answers) - 1)]
+                looks.update(names)
+                await clock.sleep(10)
+                return {name: answer[name] for name in names}
 
             driver: Any = self.driver("a", {"v1": Node(), "v2": Node()})
             row = evidence.Row("A8", "")
@@ -758,65 +766,24 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(driver.returned_all(backs), wanted)
             self.assertEqual([check.good for check in row.checks], [True, wanted, wanted])
 
-    async def test_a_stage_ends_without_a_verdict_if_nobody_could_see_the_isolation(self):
-        """The last answers of a validator, and when they came. Nobody says anything after them."""
-        public, isolated = "public", "isolated"
-        for whole, answers, wanted in (
-            (True, [(5, public), (50, isolated)], None),
-            (True, [(101, isolated)], Stopped),
-            (False, [(101, isolated)], NoEvidence),
-            (True, [(5, public), (99, public)], NoEvidence),
-            (False, [(5, public), (101, public)], Stopped),
-            (True, [], NoEvidence),
-        ):
-            clock = Clock()
-            begun = clock.now
-            # The log says so only for the one that is isolated in time.
-            entered = wanted is None
-
-            class Answers(Node):
-                limited: Any = lambda self, _, at=begun + 50: at if entered else None
-                times: Any = answers
-                clock: Any = None
-
-                state: Any = rehearsal.Machine.state
-
-                @property
-                def states(self) -> list[Any]:
-                    past = self.clock.now - begun
-                    return [
-                        (begun + at, state, "limited", frozenset[str]())
-                        for at, state in self.times
-                        if at <= past
-                    ]
-
-            node = Answers(begun + 49 if entered else None, log_complete=whole)
-            node.clock = clock
-            driver = self.driver("a", {"v1": node})
-            row = evidence.Row("A8", "")
-            raised: list[type[Exception]] = []
-            with (
-                self.subTest(whole=whole, answers=answers),
-                mock.patch.object(rehearsal, "time", clock),
-                mock.patch.object(asyncio, "sleep", clock.sleep),
-            ):
-                try:
-                    _ = await driver.isolated(row, ["v1"], begun, 100)
-                except Stopped as error:
-                    raised.append(type(error))
-                self.assertEqual(raised, [wanted] if wanted else [])
-                good = {None: True, Stopped: False, NoEvidence: None}[wanted]
-                self.assertEqual([check.good for check in row.checks], [good])
-
-    async def test_an_old_isolation_is_not_one_of_now(self):
-        """The log has the lines of all. v1 said last that it is isolated at a certain time, and v2
-        becomes isolated after 50 s and goes on saying so."""
-        for v1_says, wanted in (
-            ((0, 200), True),
-            # Silent for some seconds, and then back.
-            ((0, 30, 60, 200), True),
-            ((0, 30), False),
-            ((0, 0), False),
+    async def test_a_stage_goes_on_only_if_all_are_isolated_at_the_same_moment(self):
+        """What the validators say each second, for so many seconds: isolated, public, or nothing.
+        The limit is 100 s, and the logs have the lines."""
+        nothing = " "
+        for v1, v2, whole, wanted in (
+            ("i" * 200, "p" * 50 + "i" * 150, True, None),
+            ("i" * 200, "p" * 200, True, Stopped),
+            ("i" * 200, "p" * 99, True, NoEvidence),
+            ("i" * 200, nothing, True, NoEvidence),
+            # An old answer is none: the first one is silent when the other one is isolated.
+            ("i" * 30, "p" * 50 + "i" * 150, True, NoEvidence),
+            ("i", "p" * 50 + "i" * 150, True, NoEvidence),
+            ("i" * 30 + nothing * 30 + "i" * 140, "p" * 50 + "i" * 150, True, None),
+            # By turns, and then one or both say nothing any more.
+            ("ip" * 50, "pi" * 50, True, NoEvidence),
+            ("ip" * 60, "pi" * 60, True, Stopped),
+            # Both are, but too late.
+            ("i" * 200, "p" * 99 + nothing * 5 + "i" * 96, True, NoEvidence),
         ):
             clock = Clock()
             begun = clock.now
@@ -825,33 +792,65 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 limited: Any = lambda self, since: since + 2
                 state: Any = rehearsal.Machine.state
 
-                def __init__(self, times: tuple[int, ...], clock: Clock = clock):
-                    super().__init__(begun + 1)
-                    self.times: Any = times
+                def __init__(self, says: str, clock: Clock = clock):
+                    super().__init__(begun + 1, log_complete=whole)
+                    self.says: str = says
                     self.clock: Clock = clock
 
                 @property
                 def states(self) -> Any:
-                    past = self.clock.now - begun
-                    spans = zip(self.times[::2], self.times[1::2], strict=True)
-                    said = [min(past, last) for first, last in spans if first <= past]
-                    return [(begun + at, "isolated", "limited", frozenset[str]()) for at in said]
+                    names = {"i": ("isolated", "limited"), "p": ("public", "open")}
+                    past = int(self.clock.now - begun) + 1
+                    return [
+                        (begun + at, *names[said], frozenset[str]())
+                        for at, said in enumerate(self.says[:past])
+                        if said in names
+                    ]
 
-            nodes: Any = {"v1": Answers(v1_says), "v2": Answers((50, 200))}
+            nodes: Any = {"v1": Answers(v1), "v2": Answers(v2)}
             driver = self.driver("a", nodes)
             row = evidence.Row("A8", "")
+            raised: list[type[Exception]] = []
             with (
-                self.subTest(v1_says),
+                self.subTest(v1=v1, v2=v2),
                 mock.patch.object(rehearsal, "time", clock),
                 mock.patch.object(asyncio, "sleep", clock.sleep),
             ):
                 try:
-                    _ = await driver.isolated(row, ["v1", "v2"], begun, 100)
-                    went_on = True
-                except NoEvidence:
-                    went_on = False
-                self.assertIs(went_on, wanted)
-                self.assertNotIn(False, [check.good for check in row.checks])
+                    times = await driver.isolated(row, ["v1", "v2"], begun, 100)
+                    # When each got there is what its log says.
+                    self.assertEqual(times, dict.fromkeys(nodes, (begun + 1, begun + 2)))
+                except Stopped as error:
+                    raised.append(type(error))
+                self.assertEqual(raised, [wanted] if wanted else [])
+                good = {None: True, Stopped: False, NoEvidence: None}[wanted]
+                self.assertEqual([check.good for check in row.checks], [good])
+
+    async def test_an_isolation_without_its_lines_in_the_log(self):
+        """It says that it is isolated all the time."""
+        for whole, wanted in ((True, Stopped), (False, NoEvidence)):
+            clock = Clock()
+
+            class Silent(Node):
+                limited: Any = lambda self, _: None
+                state: Any = rehearsal.Machine.state
+                clock: Any = None
+
+                @property
+                def states(self) -> Any:
+                    return [(self.clock.now, "isolated", "limited", frozenset[str]())]
+
+            node = Silent(log_complete=whole)
+            node.clock = clock
+            driver = self.driver("a", {"v1": node})
+            with (
+                self.subTest(whole),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
+                self.assertRaises(Stopped) as caught,
+            ):
+                _ = await driver.isolated(evidence.Row("A8", ""), ["v1"], clock.now, 100)
+            self.assertIs(type(caught.exception), wanted)
 
     async def test_a_wait_that_is_broken_off_keeps_what_was_seen_of_each(self):
         """v1 has answered, and the disk is full while v2 is still asked."""
