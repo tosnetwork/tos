@@ -7617,6 +7617,129 @@ TEST(QuicDial, SearchSwitchedOffDuringTheForcedSearch) {
   });
 }
 
+// A node knows one address of a peer, where nobody answers, and its DHT answers only when the test says so.
+struct SilentSearch {
+  DhtNode a;
+  TestNode b;
+  std::unique_ptr<DeadEnd> dead;
+};
+
+td::actor::Task<SilentSearch> create_silent_search(TestRunner& t, std::string name, bool stated = false) {
+  SilentSearch result;
+  result.a = co_await create_dht_node(t, name + "-a");
+  result.b.port = next_free_port();
+  result.b.key = make_key(result.b.port);
+  result.b.id = tos::adnl::AdnlNodeIdShort{result.b.key.compute_public_key().compute_short_id()};
+  result.dead = std::make_unique<DeadEnd>(result.b.port + kQuicPortOffset);
+  if (stated) {
+    co_await set_endpoints(result.a.node, EndpointSource::registry, 1, {{result.b.id, result.dead->address()}});
+  } else {
+    t.add_peer(result.a.node, result.b);
+  }
+  result.a.dht->set_hold(true);
+  co_return std::move(result);
+}
+
+// A peer was away while it was dialled, and the DHT does not answer. Its own connection shows that it is
+// back, so what waits for it goes out at once and not with the end of the search. It makes no difference
+// whether the dead address is a stated one or one the node remembers.
+TEST(QuicDial, APeerThatReturnsDuringTheSearchIsDialledAtOnce) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    for (bool stated : {false, true}) {
+      std::string name = stated ? "return-stated" : "return";
+      auto net = co_await create_silent_search(t, name, stated);
+      auto& a = net.a;
+      auto query = t.send_query_ex(a.node, net.b, "waiting", 100.0, 1024).start_immediate();
+      co_await expect_dial_and_skip(*net.dead, {});
+      co_await poll_until([&] { return a.dht->lookups_of(net.b.id) == 1; }, 10.0, "the search");
+
+      net.dead = nullptr;
+      auto b = co_await t.create_node(name + "-b", net.b.port, net.b.key);
+      t.add_peer(b, a.node);
+      td::Timer timer;
+      ASSERT_EQ((co_await t.send_query_ex(b, a.node, "back", 4.0, 1024)).as_slice(), td::Slice("Qback"));
+      co_await poll_until([&] { return query.await_ready(); }, 3.0, "the waiting query");
+      ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qwaiting"));
+      LOG(INFO) << "answered " << timer.elapsed() << " s after the peer dialled";
+      a.dht->set_hold(false);
+    }
+    co_return td::Unit{};
+  });
+}
+
+// The peer connects from elsewhere while its known address is still being dialled. That address gets one
+// more dial, without a wait for the search, and what the search finds in the end is dialled as well.
+TEST(QuicDial, APeerThatConnectsDuringTheHandshakeIsDialledOnceMore) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto net = co_await create_silent_search(t, "during");
+    auto& a = net.a;
+    auto b = co_await t.create_node("during-b", next_free_port(), net.b.key);
+    t.add_peer(b, a.node);
+    auto query = t.send_query_ex(a.node, b, "waiting", 100.0, 1024).start_immediate();
+    co_await poll_until([&] { return net.dead->datagrams() > 0; }, 10.0, "the first dial");
+    ASSERT_EQ((co_await t.send_query_ex(b, a.node, "here", 4.0, 1024)).as_slice(), td::Slice("Qhere"));
+    net.dead->datagrams();
+    jump_time_by(5.1);
+    co_await expect_dial_and_skip(*net.dead, {});
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.5));
+    ASSERT_EQ(0u, net.dead->datagrams());
+    ASSERT_TRUE(!query.await_ready());
+    a.publish(b, b.port);
+    a.dht->set_hold(false);
+    ASSERT_EQ((co_await std::move(query)).as_slice(), td::Slice("Qwaiting"));
+    ASSERT_EQ(1u, a.dht->lookups_of(b.id));
+    co_return td::Unit{};
+  });
+}
+
+// Neither the peer nor the DHT answers. The round ends ten seconds after the search began, with the error
+// of the dial. What the search finds later is still dialled in the next round.
+TEST(QuicDial, ASilentSearchDoesNotHoldTheRound) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto net = co_await create_silent_search(t, "silent");
+    auto& a = net.a;
+    auto query = t.send_query_ex(a.node, net.b, "lost", 100.0, 1024).start_immediate();
+    co_await expect_dial_and_skip(*net.dead, {});
+    co_await poll_until([&] { return a.dht->lookups_of(net.b.id) == 1; }, 10.0, "the search");
+    jump_time_by(8.0);
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.3));
+    ASSERT_TRUE(!query.await_ready());
+    jump_time_by(2.0);
+    co_await poll_until([&] { return query.await_ready(); }, 5.0, "the end of the round");
+    auto lost = co_await std::move(query).wrap();
+    ASSERT_TRUE(lost.is_error());
+    ASSERT_TRUE(!backed_off(lost.error()));
+    ASSERT_EQ(1u, co_await dial_backoffs(a.node));
+
+    auto b = co_await t.create_node("silent-b", next_free_port(), net.b.key);
+    a.publish(b, b.port);
+    a.dht->set_hold(false);
+    jump_time_by(1.1);
+    net.dead->datagrams();
+    auto next = t.send_query_ex(a.node, b, "found", 100.0, 1024).start_immediate();
+    co_await expect_dial_and_skip(*net.dead, {});
+    ASSERT_EQ((co_await std::move(next)).as_slice(), td::Slice("Qfound"));
+    ASSERT_EQ(1u, a.dht->lookups_of(b.id));
+    co_return td::Unit{};
+  });
+}
+
+// The sender stops while a round waits for its search. The round ends with it, and so does the caller's wait.
+TEST(QuicDial, ASearchEndsWithTheSender) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto net = co_await create_silent_search(t, "stop");
+    auto& a = net.a;
+    auto query = t.send_query_ex(a.node, net.b, "stopped", 100.0, 1024).start_immediate();
+    co_await expect_dial_and_skip(*net.dead, {});
+    co_await poll_until([&] { return a.dht->lookups_of(net.b.id) == 1; }, 10.0, "the search");
+    a.node.quic_sender.reset();
+    co_await poll_until([&] { return query.await_ready(); }, 5.0, "the end of the wait");
+    ASSERT_TRUE((co_await std::move(query).wrap()).is_error());
+    a.dht->set_hold(false);
+    co_return td::Unit{};
+  });
+}
+
 // The DHT does not answer. The address stated now is dialled at once: nothing waits for a search first,
 // whichever address worked before.
 TEST(QuicDial, AStatedAddressDoesNotWaitForTheSearch) {
