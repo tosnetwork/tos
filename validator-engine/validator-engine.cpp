@@ -1767,6 +1767,7 @@ td::Status ValidatorEngine::load_global_config() {
   validator_options_.write().set_max_open_archive_files(max_open_archive_files_);
   validator_options_.write().set_archive_shard_retries(archive_shard_retries_);
   validator_options_.write().set_archive_prefetch(archive_prefetch_);
+  validator_options_.write().set_registry_allow_private(registry_allow_private_);
   validator_options_.write().set_archive_preload_period(archive_preload_period_);
   validator_options_.write().set_disable_rocksdb_stats(disable_rocksdb_stats_);
   validator_options_.write().set_nonfinal_ls_queries_enabled(nonfinal_ls_queries_enabled_);
@@ -6952,6 +6953,13 @@ int main(int argc, char *argv[]) {
         auto window = static_cast<td::uint32>(v);
         acts.push_back([&x, window]() { td::actor::send_closure(x, &ValidatorEngine::set_archive_prefetch, window); });
         return td::Status::OK();
+      });
+  p.add_option(
+      '\0', "registry-allow-private",
+      "count private and other reserved addresses in the validator registry as registered; "
+      "for local networks only",
+      [&]() {
+        acts.push_back([&x]() { td::actor::send_closure(x, &ValidatorEngine::set_registry_allow_private, true); });
       });
   p.add_checked_option(
       '\0', "archive-preload-period", "open archive slices for the past X second on startup (default: 0)",

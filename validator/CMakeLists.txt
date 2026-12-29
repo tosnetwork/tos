@@ -147,6 +147,8 @@ set(FULL_NODE_SOURCE
   full-node.h
   full-node.hpp
   full-node.cpp
+  download-route.h
+  download-route.cpp
   full-node-query-handler.h
   full-node-query-handler.cpp
   full-node-shard.h
@@ -241,6 +243,22 @@ add_library(validator-nodeinfo-lite STATIC
 )
 target_link_libraries(validator-nodeinfo-lite PUBLIC validator-nodeinfo tl_lite_api tl-lite-utils)
 
+# The validator registry as one masterchain state shows it, and the actor that reads
+# it from every applied state. It needs no manager, so its rules can be tested alone.
+add_library(validator-registry STATIC
+  latest-only.h
+  registry-snapshot.cpp
+  registry-snapshot.h
+  registry-watcher.cpp
+  registry-watcher.hpp
+)
+target_include_directories(validator-registry PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/..
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/../crypto
+)
+target_link_libraries(validator-registry PUBLIC tos_block keys tl_api tdactor tdutils)
+
 # Which seats this node reports its build for, and when: the eligibility of
 # the node's own seats and the schedule of its records. No actor, no clock.
 add_library(validator-nodeinfo-sender STATIC
@@ -328,6 +346,7 @@ target_link_libraries(validator PRIVATE validator-common validator-db tos_valida
 # verifies with them, so consumers linking `validator` need these transitively.
 target_link_libraries(validator PUBLIC tos_pq_consensus_signer tos_pq_consensus tos_mldsa44)
 target_link_libraries(validator PUBLIC validator-measurement)
+target_link_libraries(validator PUBLIC validator-registry)
 
 # The own-decision log, a library of its own so that the operator key tool can write the
 # genesis ceremony's ledger with the same code the node reads it with.

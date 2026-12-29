@@ -70,11 +70,10 @@ class FullNodeShard : public td::actor::Actor {
   // is answered: the overlay gives no receipt.
   virtual void send_build_record(td::uint64 overlay_generation, PublicKeyHash send_as, td::BufferSlice record) = 0;
 
-  virtual void sign_overlay_certificate(PublicKeyHash signed_key, td::uint32 expiry_at, td::uint32 max_size,
-                                        td::Promise<td::BufferSlice> promise) = 0;
   virtual void import_overlay_certificate(PublicKeyHash signed_key, std::shared_ptr<tos::overlay::Certificate> cert,
                                           td::Promise<td::Unit> promise) = 0;
 
+  virtual void download_next_blocks(BlockHandle handle, td::Promise<BlockHandle> promise) = 0;
   virtual void download_block(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
                               td::Promise<ReceivedBlock> promise) = 0;
   // Persistent state downloads return DownloadedPersistentState. Small
@@ -105,8 +104,6 @@ class FullNodeShard : public td::actor::Actor {
   virtual void download_out_msg_queue_proof(ShardIdFull dst_shard, std::vector<BlockIdExt> blocks,
                                             block::ImportedMsgQueueLimits limits, td::Timestamp timeout,
                                             td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise) = 0;
-
-  virtual void set_handle(BlockHandle handle, td::Promise<td::Unit> promise) = 0;
 
   virtual void update_validators(std::vector<PublicKeyHash> public_key_hashes, PublicKeyHash local_hash) = 0;
 

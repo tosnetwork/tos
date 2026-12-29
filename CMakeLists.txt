@@ -875,6 +875,13 @@ target_include_directories(test-rate-limiter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 add_executable(test-config-transition test/test-td-main.cpp test/test-config-transition.cpp)
 target_link_libraries(test-config-transition PRIVATE tos_block tos_crypto tdutils)
 
+# Runs the compiled registry contract, so it needs the generated code.
+add_executable(test-registry-snapshot test/test-td-main.cpp test/test-registry-snapshot.cpp)
+target_include_directories(test-registry-snapshot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto ${CMAKE_CURRENT_BINARY_DIR}/crypto)
+target_link_libraries(test-registry-snapshot PRIVATE validator-registry smc-envelope tos_block tos_crypto tdactor tdutils)
+add_dependencies(test-registry-snapshot gen_fif)
+
 add_executable(test-consensus-db-path test/test-td-main.cpp test/test-consensus-db-path.cpp)
 target_include_directories(test-consensus-db-path PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
@@ -2356,6 +2363,7 @@ tos_test(test-msg-envelope)
 tos_test(test-rate-limiter)
 tos_test(test-full-node-shard-admission)
 tos_test(test-config-transition)
+tos_test(test-registry-snapshot)
 tos_test(test-json-rpc-explorer)
 tos_test(test-json-rpc-parse)
 tos_test(test-json-rpc-contract)
