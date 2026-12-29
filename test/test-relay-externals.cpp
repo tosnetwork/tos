@@ -310,7 +310,7 @@ class Fixture {
         "internal", ids_[i], ShardIdFull{masterchainId}, kZeroStateFileHash, validator_keys(), validators(), listed_,
         validator ? OverlayMemberCertificate{} : certificate(i), !validator, true, false, 1.0, keyring_.get(),
         adnl_.get(), manager_.get(), checkers_[i].get(), nodes_[i].get(), validator ? receiver_limit_ : kMaxUserMessage,
-        ++last_overlay_,
+        overlay_numbers_[i] = ++last_overlay_,
         make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
                                                           k_default_ratelimit_medium)),
         std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},
@@ -542,8 +542,9 @@ class Fixture {
   }
 
   // The certificates on the wire, or nothing where none is attached: of one message of the relay's internal
-  // overlay before it gets this certificate, and of one directly after.
-  std::vector<std::optional<std::string>> certificates_around_update(const OverlayMemberCertificate &next) {
+  // overlay before the owner with this number gives it a certificate, and of one directly after.
+  std::vector<std::optional<std::string>> certificates_around_update(const OverlayMemberCertificate &next,
+                                                                     td::uint64 owner) {
     const auto id = overlay_name().compute_short_id();
     const td::Slice mark{"no broadcast"};
     std::vector<std::optional<std::string>> seen;
@@ -564,7 +565,7 @@ class Fixture {
     };
     scheduler_.run_in_context([&] {
       send();
-      td::actor::send_closure(manager_, &OverlayManager::update_member_certificate, ids_[kRelay], id, next);
+      td::actor::send_closure(manager_, &OverlayManager::update_member_certificate, ids_[kRelay], id, next, owner);
       send();
     });
     settle();
@@ -687,6 +688,9 @@ class Fixture {
     settle();
   }
 
+  td::uint64 overlay_number(std::size_t node) const {
+    return overlay_numbers_.at(node);
+  }
   adnl::AdnlNodeIdShort id(std::size_t node) const {
     return ids_.at(node);
   }
@@ -716,6 +720,7 @@ class Fixture {
   td::int32 certificate_lifetime_;
   td::uint32 receiver_limit_;
   td::uint64 last_overlay_ = 0;
+  std::map<std::size_t, td::uint64> overlay_numbers_;
   std::vector<PrivateKey> keys_;
   std::vector<adnl::AdnlNodeIdShort> ids_;
   std::set<adnl::AdnlNodeIdShort> listed_;
@@ -1505,9 +1510,14 @@ TEST(RelayExternals, TheAttachedCertificateIsTheCurrentOne) {
   const auto second = f.sign_certificate(kOtherValidator, f.id(kRelay), 1, 2000);
   const auto expired = f.sign_certificate(kValidator, f.id(kRelay), 0, -10);
   f.give_certificate(kRelay, first);
-  ASSERT_TRUE(f.certificates_around_update(second) == (Seen{Fixture::wire_form(first), Fixture::wire_form(second)}));
-  ASSERT_TRUE(f.certificates_around_update(expired) == (Seen{Fixture::wire_form(second), std::nullopt}));
-  ASSERT_TRUE(f.certificates_around_update(first) == (Seen{std::nullopt, Fixture::wire_form(first)}));
+  const auto owner = f.overlay_number(kRelay);
+  ASSERT_TRUE(f.certificates_around_update(second, owner) ==
+              (Seen{Fixture::wire_form(first), Fixture::wire_form(second)}));
+  // That of an owner who has been replaced is not taken.
+  ASSERT_TRUE(f.certificates_around_update(first, owner - 1) ==
+              (Seen{Fixture::wire_form(second), Fixture::wire_form(second)}));
+  ASSERT_TRUE(f.certificates_around_update(expired, owner) == (Seen{Fixture::wire_form(second), std::nullopt}));
+  ASSERT_TRUE(f.certificates_around_update(first, owner) == (Seen{std::nullopt, Fixture::wire_form(first)}));
 }
 
 // A validator raises the size it takes from other validators only. The largest

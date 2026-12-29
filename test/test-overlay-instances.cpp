@@ -28,6 +28,9 @@
 // Which overlay runs is read from the application callback a broadcast comes
 // to. Every create leaves its callback in a list, so a broadcast that arrives
 // at the wrong instance, or at none, is seen.
+//
+// Whom an overlay admits is read from its answer to a ping, and its rules from
+// whether it has a broadcast checked by the application.
 
 #include <algorithm>
 #include <array>
@@ -142,17 +145,19 @@ class EmptyDht final : public dht::Dht {
 };
 
 // One numbered create as it reached the manager, with the broadcasts its
-// callback was given.
+// callback was given, and those it was asked to check first.
 struct Created {
+  using Log = std::shared_ptr<std::vector<std::string>>;
   adnl::AdnlNodeIdShort local_id;
   td::uint64 owner;
-  std::shared_ptr<std::vector<std::string>> received = std::make_shared<std::vector<std::string>>();
+  Log received = std::make_shared<std::vector<std::string>>();
+  Log checked = std::make_shared<std::vector<std::string>>();
 };
 
 class Tap final : public Overlays::Callback {
  public:
-  Tap(std::shared_ptr<std::vector<std::string>> received, std::unique_ptr<Callback> inner)
-      : received_(std::move(received)), inner_(std::move(inner)) {
+  Tap(const Created &created, std::unique_ptr<Callback> inner)
+      : received_(created.received), checked_(created.checked), inner_(std::move(inner)) {
   }
   void receive_query(adnl::AdnlNodeIdShort src, OverlayIdShort id, td::BufferSlice data,
                      td::Promise<td::BufferSlice> promise) override {
@@ -162,9 +167,13 @@ class Tap final : public Overlays::Callback {
     received_->push_back(data.as_slice().str());
     inner_->receive_broadcast(src, id, std::move(data));
   }
+  void check_broadcast(PublicKeyHash, OverlayIdShort, td::BufferSlice data, td::Promise<td::Unit> promise) override {
+    checked_->push_back(data.as_slice().str());
+    promise.set_value(td::Unit());
+  }
 
  private:
-  std::shared_ptr<std::vector<std::string>> received_;
+  Created::Log received_, checked_;
   std::unique_ptr<Callback> inner_;
 };
 
@@ -210,7 +219,7 @@ class NotingManager final : public OverlayManager {
  private:
   std::unique_ptr<Callback> note(adnl::AdnlNodeIdShort local_id, td::uint64 owner, std::unique_ptr<Callback> callback) {
     creates.push_back(Created{local_id, owner});
-    return std::make_unique<Tap>(creates.back().received, std::move(callback));
+    return std::make_unique<Tap>(creates.back(), std::move(callback));
   }
 };
 
@@ -231,7 +240,7 @@ enum class Kind { Public, Internal };
 
 class Fixture {
  public:
-  Fixture()
+  explicit Fixture(OverlayManagerBufferLimits limits = {})
       : directory_(td::mkdtemp(td::get_temporary_dir(), "overlay-instances").move_as_ok())
       , network_(std::make_shared<SimNetwork>())
       , scheduler_({0}, true) {
@@ -262,7 +271,7 @@ class Fixture {
       }
       dht_ = td::actor::create_actor<EmptyDht>("dht");
       manager_ = td::actor::create_actor<NotingManager>("overlays", "", keyring_.get(), adnl_.get(), sender_.get(),
-                                                        dht_.get());
+                                                        dht_.get(), limits);
       const BlockIdExt zero{masterchainId, shardIdAll, 0, bits(1), kZeroStateFileHash};
       validator_manager_ = td::actor::create_actor<QuietManager>("validator manager", zero, directory_ + "/db");
     });
@@ -370,6 +379,43 @@ class Fixture {
     return true;
   }
 
+  // Whether the overlay takes a question from this sender. Empty while nobody has answered.
+  using Admitted = std::shared_ptr<std::optional<bool>>;
+  Admitted ask(OverlayIdShort overlay, adnl::AdnlNodeIdShort src, std::size_t node = kLocal) {
+    auto answer = std::make_shared<std::optional<bool>>();
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(
+          manager_, &NotingManager::receive_query, src, id(node),
+          create_serialize_tl_object_suffix<tos_api::overlay_query>(
+              create_serialize_tl_object<tos_api::overlay_ping>().as_slice(), overlay.tl()),
+          td::PromiseCreator::lambda([answer](td::Result<td::BufferSlice> R) { *answer = R.is_ok(); }));
+    });
+    settle();
+    return answer;
+  }
+  bool admits(OverlayIdShort overlay, adnl::AdnlNodeIdShort src, std::size_t node = kLocal) {
+    const auto answer = ask(overlay, src, node);
+    CHECK(answer->has_value());
+    return **answer;
+  }
+  // The sender signs this broadcast itself.
+  void broadcast_from(const PrivateKey &sender, OverlayIdShort overlay, td::Slice payload) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(manager_, &NotingManager::receive_message,
+                              adnl::AdnlNodeIdShort{sender.compute_short_id()}, id(kLocal),
+                              frame(overlay, sender, payload));
+    });
+    settle();
+  }
+  // True if the peer is a member that may send without a check, as the rules say of a validator.
+  bool trusts_peer(OverlayIdShort overlay, std::size_t create) {
+    const auto payload = PSTRING() << "of the peer " << ++payloads_;
+    broadcast_from(keys_[kPeer], overlay, payload);
+    const auto &created = creates().at(create);
+    return std::count(created.received->begin(), created.received->end(), payload) == 1 &&
+           std::count(created.checked->begin(), created.checked->end(), payload) == 0;
+  }
+
   // Something for the overlay to do, begun but for `steps` turns only: a
   // message, and the alarms that are due after two seconds.
   void leave_work(OverlayIdShort overlay, std::size_t steps) {
@@ -404,18 +450,25 @@ class Fixture {
     settle();
     CHECK(creates().size() == before + 1);
   }
+  void set_shard_validators(std::size_t shard, std::vector<PublicKeyHash> keys) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(shards_.at(shard), &FullNodeShard::update_validators, std::move(keys),
+                              PublicKeyHash::zero());
+    });
+    settle();
+  }
   void drop_shard(std::size_t shard) {
     scheduler_.run_in_context([&] { shards_.at(shard).reset(); });
     settle();
   }
 
   // The same for the actor of the masterchain's internal overlay.
-  std::size_t add_internal(td::uint64 owner, std::size_t node = kLocal) {
+  std::size_t add_internal(td::uint64 owner, std::size_t node = kLocal, std::set<adnl::AdnlNodeIdShort> relays = {}) {
     scheduler_.run_in_context([&] {
       internal_.push_back(td::actor::create_actor<FullNodeFastSyncOverlay>(
           "internal", id(node), ShardIdFull{masterchainId}, kZeroStateFileHash, transport_keys(), members(),
-          std::set<adnl::AdnlNodeIdShort>{}, OverlayMemberCertificate{}, false, false, true, 1.0, keyring_.get(),
-          adnl_.get(), manager_.get(), validator_manager_.get(), td::actor::ActorId<FullNode>{}, 65535, owner,
+          std::move(relays), OverlayMemberCertificate{}, false, false, true, 1.0, keyring_.get(), adnl_.get(),
+          manager_.get(), validator_manager_.get(), td::actor::ActorId<FullNode>{}, 65535, owner,
           make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
                                                             k_default_ratelimit_medium)),
           std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},
@@ -439,6 +492,14 @@ class Fixture {
     });
     settle();
   }
+  void update_relays(std::size_t index, std::vector<adnl::AdnlNodeIdShort> added,
+                     std::vector<adnl::AdnlNodeIdShort> removed) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(internal_.at(index), &FullNodeFastSyncOverlay::update_relays, std::move(added),
+                              std::move(removed));
+    });
+    settle();
+  }
   // The node is no validator for a moment, and each change makes the actor create its overlay again.
   void recreate_internal_overlay(std::size_t index) {
     set_internal_members(index, {id(kPeer)});
@@ -453,6 +514,13 @@ class Fixture {
   void add_late_identity() {
     scheduler_.run_in_context([&] { add_identity(late_key_); });
     settle();
+    let_waiting_look();
+  }
+  void add_late_identity_unseen() {
+    scheduler_.run_in_context([&] { add_identity(late_key_); });
+    settle();
+  }
+  void let_waiting_look() {
     td::Time::jump_in_future(td::Time::now() + 31.0);
     settle();
   }
@@ -823,6 +891,81 @@ TEST(InternalOverlaySwitch, LateTearDownKeepsTheNewOverlay) {
   ASSERT_TRUE(f.only_works(overlay, second));
   f.drop_internal(1);
   ASSERT_TRUE(!f.runs(overlay));
+}
+
+// A replaced actor still has changes to tell, here the list, the validators and the rules. None of them reaches
+// the overlay of its successor.
+TEST(InternalOverlaySwitch, LateChangesDoNotReachTheNewOverlay) {
+  const adnl::AdnlNodeIdShort removed{bits(11)}, listed{bits(12)}, unknown{bits(13)}, former{bits(14)};
+  Fixture f;
+  const auto overlay = Fixture::internal_overlay_id();
+  f.add_internal(1, kLocal, {removed});
+  ASSERT_TRUE(f.admits(overlay, removed) && !f.admits(overlay, listed));
+  const auto second = f.add_internal(2, kLocal, {listed});
+  const auto unchanged = [&] {
+    return !f.admits(overlay, removed) && f.admits(overlay, listed) && !f.admits(overlay, unknown) &&
+           !f.admits(overlay, former) && f.admits(overlay, f.id(kPeer)) && f.trusts_peer(overlay, second);
+  };
+  ASSERT_TRUE(unchanged());
+  f.update_relays(0, {removed, unknown}, {});
+  ASSERT_TRUE(unchanged());
+  f.update_relays(0, {}, {listed});
+  ASSERT_TRUE(unchanged());
+  f.set_internal_members(0, {f.id(kLocal), former});
+  ASSERT_TRUE(unchanged());
+  // The owner's own changes do.
+  f.update_relays(1, {unknown}, {listed});
+  ASSERT_TRUE(f.admits(overlay, unknown) && !f.admits(overlay, listed));
+  f.set_internal_members(1, {f.id(kLocal), former});
+  ASSERT_TRUE(f.admits(overlay, former) && !f.admits(overlay, f.id(kPeer)));
+}
+
+// An actor that has waited for its identity starts with the list it was given, when a later one runs.
+TEST(InternalOverlaySwitch, ActorThatWaitedBringsNoOldList) {
+  const adnl::AdnlNodeIdShort removed{bits(11)}, listed{bits(12)};
+  Fixture f;
+  const auto overlay = Fixture::internal_overlay_id();
+  f.add_internal(1, kLate, {removed});
+  f.add_late_identity_unseen();
+  f.add_internal(2, kLate, {listed});
+  ASSERT_EQ(1u, f.creates().size());
+  f.let_waiting_look();
+  ASSERT_EQ(2u, f.creates().size());
+  ASSERT_EQ(1u, f.creates()[1].owner);
+  ASSERT_TRUE(!f.admits(overlay, removed, kLate) && f.admits(overlay, listed, kLate));
+}
+
+// The rules of the public overlay, which come with every new set.
+TEST(PublicOverlaySwitch, LateRulesDoNotReachTheNewOverlay) {
+  Fixture f;
+  const auto overlay = Fixture::public_overlay_id();
+  f.add_shard(1);
+  const auto second = f.add_shard(2);
+  ASSERT_TRUE(f.trusts_peer(overlay, second));
+  f.set_shard_validators(0, {f.id(kLocal).pubkey_hash()});
+  ASSERT_TRUE(f.trusts_peer(overlay, second));
+  f.set_shard_validators(1, {f.id(kLocal).pubkey_hash()});
+  ASSERT_TRUE(!f.trusts_peer(overlay, second));
+}
+
+// What came before the overlay was created is handed to it at the creation. The list counts by then.
+TEST(InternalOverlayStart, AListedRelayIsAdmittedFromTheBuffer) {
+  Fixture f{{.max_packets = 16, .max_data_size = 1 << 16}};
+  const auto overlay = Fixture::internal_overlay_id();
+  const auto relay = make_key("overlay-instances-relay"), stranger = make_key("overlay-instances-stranger");
+  const adnl::AdnlNodeIdShort relay_id{relay.compute_short_id()}, stranger_id{stranger.compute_short_id()};
+  // Only a node that is in some overlay keeps messages for another one.
+  f.create(Kind::Internal, "other", 1);
+  f.broadcast_from(relay, overlay, "of the relay");
+  f.broadcast_from(stranger, overlay, "of a stranger");
+  const auto relay_asks = f.ask(overlay, relay_id), stranger_asks = f.ask(overlay, stranger_id);
+  ASSERT_TRUE(!relay_asks->has_value() && !stranger_asks->has_value());
+  const auto place = f.add_internal(2, kLocal, {relay_id});
+  ASSERT_TRUE(*relay_asks == true);
+  ASSERT_TRUE(*stranger_asks == false);
+  const std::vector<std::string> of_the_relay{"of the relay"};
+  ASSERT_TRUE(*f.creates()[place].checked == of_the_relay);
+  ASSERT_TRUE(*f.creates()[place].received == of_the_relay);
 }
 
 // An actor deletes and creates its overlay again under the one number it has.

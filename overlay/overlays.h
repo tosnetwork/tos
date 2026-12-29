@@ -297,8 +297,8 @@ class OverlayMemberCertificate {
 
 struct OverlayOptions {
   // The number of the actor this overlay is created for. An overlay with a
-  // lower number does not take the place of this one, and
-  // `delete_numbered_overlay` deletes only the number it names.
+  // lower number does not take the place of this one, and a deletion or a
+  // change of members or rules reaches only the overlay of the number it names.
   td::uint64 owner_number_ = 0;
   // Framing added to the authorized broadcast size by the transport.
   static constexpr td::uint64 peer_mtu_envelope() {
@@ -324,6 +324,10 @@ struct OverlayOptions {
   bool frequent_dht_lookup_ = false;
   td::uint32 local_overlay_member_flags_ = 0;
   td::int32 max_slaves_in_semiprivate_overlay_ = 5;
+  // Members of a semiprivate overlay without a certificate, besides the permanent ones. They are known before
+  // the first message, also one that has waited for the overlay. Later changes come with
+  // `update_semiprivate_authorized_nodes`.
+  std::set<adnl::AdnlNodeIdShort> authorized_semiprivate_nodes_ = {};
   td::uint32 max_peers_ = 300;
   td::uint32 max_neighbours_ = 10;
   td::uint32 nodes_to_send_ = 4;
@@ -525,21 +529,24 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
       adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
       td::Promise<std::vector<tl_object_ptr<tos_api::overlay_plumtreeStatsRecord>>> promise) = 0;
 
-  virtual void set_privacy_rules(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                 OverlayPrivacyRules rules) = 0;
   virtual void update_certificate(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, PublicKeyHash key,
                                   std::shared_ptr<Certificate> cert) = 0;
 
+  // The last argument of these is `OverlayOptions::owner_number_` of the overlay that is meant.
+  virtual void set_privacy_rules(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, OverlayPrivacyRules rules,
+                                 td::uint64 owner_number) = 0;
   virtual void update_member_certificate(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                         OverlayMemberCertificate certificate) = 0;
+                                         OverlayMemberCertificate certificate, td::uint64 owner_number) = 0;
   virtual void update_root_member_list(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                        std::vector<adnl::AdnlNodeIdShort> nodes,
                                        std::vector<PublicKeyHash> root_public_keys,
-                                       OverlayMemberCertificate certificate, OverlayPrivacyRules rules) = 0;
+                                       OverlayMemberCertificate certificate, OverlayPrivacyRules rules,
+                                       td::uint64 owner_number) = 0;
   // Members of a semiprivate overlay besides the permanent ones. They need no certificate.
   virtual void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                                    std::vector<adnl::AdnlNodeIdShort> add,
-                                                   std::vector<adnl::AdnlNodeIdShort> remove) = 0;
+                                                   std::vector<adnl::AdnlNodeIdShort> remove,
+                                                   td::uint64 owner_number) = 0;
 
   virtual void get_overlay_random_peers(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, td::uint32 max_peers,
                                         td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) = 0;

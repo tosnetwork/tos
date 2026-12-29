@@ -552,6 +552,7 @@ void FullNodeFastSyncOverlay::init() {
   options.probe_node_capabilities_ = false;
   options.name_ = "fast-sync" + shard_.to_str();
   options.owner_number_ = overlay_owner_number_;
+  options.authorized_semiprivate_nodes_ = relays_;
   options.max_slaves_in_semiprivate_overlay_ = FullNode::MAX_FAST_SYNC_OVERLAY_CLIENTS;
   options.broadcast_speed_multiplier_ = broadcast_speed_multiplier_;
   options.send_twostep_broadcast_ = send_twostep_broadcasts_;
@@ -564,8 +565,6 @@ void FullNodeFastSyncOverlay::init() {
   td::actor::send_closure(overlays_, &overlay::Overlays::create_semiprivate_overlay, local_id_,
                           overlay_id_full_.clone(), current_validators_adnl_, root_public_keys_, member_certificate_,
                           std::make_unique<Callback>(actor_id(this)), rules, std::move(scope), options);
-  td::actor::send_closure(overlays_, &overlay::Overlays::update_semiprivate_authorized_nodes, local_id_, overlay_id_,
-                          std::vector(relays_.begin(), relays_.end()), std::vector<adnl::AdnlNodeIdShort>{});
   query_handler_.start();
   route_.start_with_neighbours_of_owner(overlay_id_, [this](adnl::AdnlNodeIdShort id) { ping(id); });
   ping_at_ = td::Timestamp::now();
@@ -626,7 +625,8 @@ void FullNodeFastSyncOverlay::set_validators(std::vector<PublicKeyHash> root_pub
   // The overlay stays, with all it knows of the members who stay.
   td::actor::send_closure(overlays_, &overlay::Overlays::update_root_member_list, local_id_, overlay_id_,
                           current_validators_adnl_, root_public_keys_, member_certificate_,
-                          fast_sync_privacy_rules(current_validators_adnl_, max_user_message_size_));
+                          fast_sync_privacy_rules(current_validators_adnl_, max_user_message_size_),
+                          overlay_owner_number_);
 }
 
 void FullNodeFastSyncOverlay::update_relays(std::vector<adnl::AdnlNodeIdShort> added,
@@ -637,7 +637,7 @@ void FullNodeFastSyncOverlay::update_relays(std::vector<adnl::AdnlNodeIdShort> a
   }
   if (inited_) {
     td::actor::send_closure(overlays_, &overlay::Overlays::update_semiprivate_authorized_nodes, local_id_, overlay_id_,
-                            std::move(added), std::move(removed));
+                            std::move(added), std::move(removed), overlay_owner_number_);
   }
 }
 
@@ -645,7 +645,7 @@ void FullNodeFastSyncOverlay::set_member_certificate(overlay::OverlayMemberCerti
   member_certificate_ = std::move(member_certificate);
   if (inited_) {
     td::actor::send_closure(overlays_, &overlay::Overlays::update_member_certificate, local_id_, overlay_id_,
-                            member_certificate_);
+                            member_certificate_, overlay_owner_number_);
   }
 }
 

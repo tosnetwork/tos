@@ -92,17 +92,19 @@ class OverlayManager : public Overlays {
       adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
       td::Promise<std::vector<tl_object_ptr<tos_api::overlay_plumtreeStatsRecord>>> promise) override;
 
-  void set_privacy_rules(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, OverlayPrivacyRules rules) override;
+  void set_privacy_rules(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, OverlayPrivacyRules rules,
+                         td::uint64 owner_number) override;
   void update_certificate(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, PublicKeyHash key,
                           std::shared_ptr<Certificate> cert) override;
   void update_member_certificate(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                 OverlayMemberCertificate certificate) override;
+                                 OverlayMemberCertificate certificate, td::uint64 owner_number) override;
   void update_root_member_list(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                std::vector<adnl::AdnlNodeIdShort> nodes, std::vector<PublicKeyHash> root_public_keys,
-                               OverlayMemberCertificate certificate, OverlayPrivacyRules rules) override;
+                               OverlayMemberCertificate certificate, OverlayPrivacyRules rules,
+                               td::uint64 owner_number) override;
   void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                            std::vector<adnl::AdnlNodeIdShort> add,
-                                           std::vector<adnl::AdnlNodeIdShort> remove) override;
+                                           std::vector<adnl::AdnlNodeIdShort> remove, td::uint64 owner_number) override;
   void set_test_plumtree_neighbours(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                     std::vector<adnl::AdnlNodeIdShort> neighbours);
 
@@ -145,7 +147,10 @@ class OverlayManager : public Overlays {
     td::uint64 owner_number = 0;
     bool attach_member_certificate = false;
   };
-  const OverlayDescription *find_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id) const;
+  OverlayDescription *find_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id);
+  // Nothing if another owner has the overlay by now.
+  OverlayDescription *find_overlay_of(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
+                                      td::uint64 owner_number);
   std::map<adnl::AdnlNodeIdShort, std::map<OverlayIdShort, OverlayDescription>> overlays_;
 
   metrics::TlTrafficBucket broadcasts_in_;

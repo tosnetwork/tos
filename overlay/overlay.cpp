@@ -122,6 +122,7 @@ OverlayImpl::OverlayImpl(td::actor::ActorId<keyring::Keyring> keyring, td::actor
 
   VLOG(OVERLAY_INFO) << this << ": creating";
 
+  authorized_semiprivate_nodes_ = std::move(opts_.authorized_semiprivate_nodes_);
   auto nodes_size = static_cast<td::uint32>(nodes.size());
   OverlayImpl::update_root_member_list(std::move(nodes), std::move(root_public_keys), std::move(cert),
                                        std::move(rules));
