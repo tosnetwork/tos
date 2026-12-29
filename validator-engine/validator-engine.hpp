@@ -570,6 +570,9 @@ class ValidatorEngine : public td::actor::Actor {
   void enable_public_rebroadcast() {
     full_node_options_.public_rebroadcast_enabled_ = true;
   }
+  void set_approved_relays(std::set<tos::PublicKeyHash> relays) {
+    full_node_options_.approved_relays_ = std::move(relays);
+  }
   void set_public_rebroadcast_fanout(td::uint32 fanout) {
     full_node_options_.public_rebroadcast_fanout_ = fanout;
   }

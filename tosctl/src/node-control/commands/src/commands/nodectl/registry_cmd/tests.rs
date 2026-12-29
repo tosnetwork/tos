@@ -1,0 +1,756 @@
+// Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+use chain_block::{BuilderData, HashmapE, HashmapType, IBitstring, write_boc};
+use contracts::validator_registry::registry_address;
+use std::sync::Mutex;
+
+const WALLET: u8 = 0x66;
+const POOL: u8 = 0x55;
+const OTHER: u8 = 0x77;
+const NOW: u64 = 1_800_000_000;
+const MIN: u64 = 30_500_000;
+const MIN_SWEEP: u64 = 250_500_000;
+
+fn id(byte: u8) -> [u8; 32] {
+    [byte; 32]
+}
+
+fn masterchain(byte: u8) -> MsgAddressInt {
+    MsgAddressInt::with_params(-1, id(byte)).unwrap()
+}
+
+fn address(text: &str) -> SocketAddrV4 {
+    text.parse().unwrap()
+}
+
+/// What happens to the next message the wallet signs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Next {
+    Executes,
+    /// Executes, and another message changes the row before it is read.
+    IsUndone,
+    /// The wallet has sent it, and the registry has not received it.
+    IsOnTheWay,
+    IsRefused(i32),
+    IsNotPaid,
+    LosesItsSeqno,
+    Expires,
+    IsNeverSeen,
+}
+
+struct State {
+    named: Option<[u8; 32]>,
+    row: Option<RegistryRow>,
+    seqno: u32,
+    balance: u64,
+    time: u64,
+    wallet_steps: Vec<Step>,
+    registry_steps: Vec<Step>,
+    election: Option<Vec<Vec<u8>>>,
+    advertised: Option<SocketAddrV4>,
+    next: Next,
+    unreadable: bool,
+    /// The node has thrown the old transactions away.
+    history_gone: bool,
+    signed: Vec<Payment>,
+    sent: usize,
+    pauses: usize,
+}
+
+/// A network with one registry, one wallet and nobody else.
+struct FakeChain(Mutex<State>);
+
+fn append(
+    steps: &mut Vec<Step>,
+    lt: u64,
+    inbound: [u8; 32],
+    outbound: Vec<[u8; 32]>,
+    failure: Option<i32>,
+) {
+    let previous = steps.last().map(|step| step.position.clone()).unwrap_or_default();
+    let mut hash = inbound;
+    hash[0] ^= 0xff;
+    steps.push(Step {
+        position: Position { lt, hash },
+        previous,
+        inbound: Some(inbound),
+        outbound,
+        failure,
+    });
+}
+
+impl FakeChain {
+    fn new(row: Option<RegistryRow>) -> Self {
+        let mut wallet_steps = Vec::new();
+        append(&mut wallet_steps, 100, id(1), vec![], None);
+        let mut registry_steps = Vec::new();
+        append(&mut registry_steps, 90, id(2), vec![], None);
+        Self(Mutex::new(State {
+            named: Some(
+                registry_address(0).unwrap().address().get_bytestring(0).try_into().unwrap(),
+            ),
+            row,
+            seqno: 7,
+            balance: 10_000_000_000,
+            time: NOW,
+            wallet_steps,
+            registry_steps,
+            election: None,
+            advertised: None,
+            next: Next::Executes,
+            unreadable: false,
+            history_gone: false,
+            signed: Vec::new(),
+            sent: 0,
+            pauses: 0,
+        }))
+    }
+
+    fn with(self, change: impl FnOnce(&mut State)) -> Self {
+        change(&mut self.0.lock().unwrap());
+        self
+    }
+
+    fn change(&self, change: impl FnOnce(&mut State)) {
+        change(&mut self.0.lock().unwrap());
+    }
+
+    fn signed(&self) -> Vec<Payment> {
+        self.0.lock().unwrap().signed.clone()
+    }
+
+    fn sent(&self) -> usize {
+        self.0.lock().unwrap().sent
+    }
+
+    fn table(row: Option<RegistryRow>) -> Vec<u8> {
+        let mut rows = HashmapE::with_bit_len(256);
+        if let Some(row) = row {
+            let mut value = BuilderData::new();
+            let (ip, port) = row.address.map_or((0, 0), |a| (u32::from(*a.ip()), a.port()));
+            value.append_u32(ip).unwrap();
+            value.append_u16(port).unwrap();
+            value.append_raw(&row.operator, 256).unwrap();
+            for key in [POOL, WALLET] {
+                rows.set_builder(masterchain(key).address().clone(), &value).unwrap();
+            }
+        }
+        let mut data = BuilderData::new();
+        data.append_u8(1).unwrap();
+        data.append_u32(0).unwrap();
+        data.append_u16(u16::from(row.is_some())).unwrap();
+        data.append_bit_bool(row.is_some()).unwrap();
+        if let Some(root) = rows.data() {
+            data.checked_append_reference(root.clone()).unwrap();
+        }
+        write_boc(&data.into_cell().unwrap()).unwrap()
+    }
+}
+
+impl State {
+    /// Runs the last signed message as a validator would.
+    fn run(&mut self) {
+        let payment = self.signed.last().unwrap().clone();
+        let external = external_hash(&payment);
+        let order = id(0xa0);
+        if self.next != Next::Expires && self.next != Next::IsNeverSeen {
+            self.seqno += 1;
+        }
+        let lt = 1000 + u64::from(self.seqno);
+        match self.next {
+            Next::Expires => self.time = u64::from(payment.valid_until) + 1,
+            Next::IsNeverSeen => {}
+            Next::LosesItsSeqno => append(&mut self.wallet_steps, lt, id(9), vec![id(8)], None),
+            Next::IsNotPaid => append(&mut self.wallet_steps, lt, external, vec![], None),
+            Next::IsOnTheWay => {
+                append(&mut self.wallet_steps, lt, external, vec![order], None);
+            }
+            Next::Executes | Next::IsUndone | Next::IsRefused(_) => {
+                append(&mut self.wallet_steps, lt, external, vec![order], None);
+                let failure = match self.next {
+                    Next::IsRefused(code) => Some(code),
+                    _ => None,
+                };
+                append(&mut self.registry_steps, lt + 1, order, vec![], failure);
+                if self.next == Next::Executes {
+                    let mut body = chain_block::SliceData::load_cell(payment.body).unwrap();
+                    body.move_by(32 + 64 + 256).unwrap();
+                    let operator = body.get_next_u256().unwrap();
+                    let ip = std::net::Ipv4Addr::from(body.get_next_u32().unwrap());
+                    let port = body.get_next_u16().unwrap();
+                    let address = (port != 0).then(|| SocketAddrV4::new(ip, port));
+                    self.row = Some(RegistryRow { address, operator });
+                }
+            }
+        }
+    }
+}
+
+fn external_hash(payment: &Payment) -> [u8; 32] {
+    let mut hash = id(0xe0);
+    hash[..4].copy_from_slice(&payment.seqno.to_be_bytes());
+    hash
+}
+
+#[async_trait::async_trait]
+impl RegistryChain for FakeChain {
+    async fn network_id(&self) -> anyhow::Result<i32> {
+        Ok(-7)
+    }
+    async fn named_registry(&self) -> anyhow::Result<Option<[u8; 32]>> {
+        Ok(self.0.lock().unwrap().named)
+    }
+    async fn account(&self, address: &MsgAddressInt) -> anyhow::Result<AccountView> {
+        let state = self.0.lock().unwrap();
+        ensure!(!state.unreadable, "no answer");
+        let registry = *address == registry_address(0).unwrap();
+        let steps = if registry { &state.registry_steps } else { &state.wallet_steps };
+        Ok(AccountView {
+            active: true,
+            // The compiled contract; its hash is compared with the one of the build.
+            code: chain_block::base64_decode(include_str!(
+                "../fixtures/validator_registry_code.b64"
+            ))
+            .unwrap(),
+            data: Self::table(state.row),
+            last: steps.last().unwrap().position.clone(),
+        })
+    }
+    async fn wallet(&self, address: &MsgAddressInt) -> anyhow::Result<WalletView> {
+        assert_eq!(*address, masterchain(WALLET));
+        let state = self.0.lock().unwrap();
+        ensure!(!state.unreadable, "no answer");
+        Ok(WalletView {
+            seqno: state.seqno,
+            balance: state.balance,
+            time: state.time,
+            last_lt: state.wallet_steps.last().unwrap().position.lt,
+        })
+    }
+    async fn min_value(&self, registry: &MsgAddressInt, sweep: bool) -> anyhow::Result<u64> {
+        assert_eq!(*registry, registry_address(0).unwrap());
+        Ok(if sweep { MIN_SWEEP } else { MIN })
+    }
+    async fn history(&self, address: &MsgAddressInt, from: &Position) -> anyhow::Result<Vec<Step>> {
+        let state = self.0.lock().unwrap();
+        ensure!(!state.history_gone, "cannot find the block");
+        let registry = *address == registry_address(0).unwrap();
+        let steps = if registry { &state.registry_steps } else { &state.wallet_steps };
+        // Two at a time, so that a search has to go on.
+        Ok(steps.iter().rev().skip_while(|step| step.position != *from).take(2).cloned().collect())
+    }
+    async fn open_election(&self) -> anyhow::Result<Option<Vec<Vec<u8>>>> {
+        Ok(self.0.lock().unwrap().election.clone())
+    }
+    async fn advertised(&self) -> anyhow::Result<Option<SocketAddrV4>> {
+        Ok(self.0.lock().unwrap().advertised)
+    }
+    async fn wallet_fees(&self, _body: &Cell) -> anyhow::Result<u128> {
+        Ok(20_000_000)
+    }
+    async fn sign(&self, payment: &Payment) -> anyhow::Result<Signed> {
+        self.0.lock().unwrap().signed.push(payment.clone());
+        // Lets another run take its turn between reading and sending.
+        tokio::task::yield_now().await;
+        Ok(Signed { boc: vec![1], hash: external_hash(payment) })
+    }
+    async fn send(&self, _signed: &Signed) -> anyhow::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        state.sent += 1;
+        state.run();
+        // The answer is lost although the message went out.
+        anyhow::bail!("connection reset")
+    }
+    async fn pause(&self) {
+        self.0.lock().unwrap().pauses += 1;
+    }
+}
+
+#[derive(Default)]
+struct Script {
+    lines: Vec<String>,
+    refuse: bool,
+    asked: Vec<String>,
+}
+
+impl Ui for Script {
+    fn show(&mut self, line: &str) {
+        self.lines.push(line.to_owned());
+    }
+    fn confirm(&mut self, question: &str) -> anyhow::Result<bool> {
+        self.asked.push(question.to_owned());
+        Ok(!self.refuse)
+    }
+}
+
+struct Desk {
+    _dir: tempfile::TempDir,
+    config: PathBuf,
+    ui: Script,
+}
+
+impl Desk {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let config = dir.path().join("tosctl-config.json");
+        Self { _dir: dir, config, ui: Script::default() }
+    }
+
+    fn attempt(&self) -> Option<Attempt> {
+        Journal::open(&self.config, &masterchain(POOL)).unwrap().load().unwrap()
+    }
+
+    async fn run(
+        &mut self,
+        chain: &FakeChain,
+        account: &Account,
+        to: Option<&str>,
+    ) -> anyhow::Result<Outcome> {
+        let order = Order { address: to.map(address), yes: false, forget_earlier: false };
+        set_address(chain, account, &order, &self.config, &mut self.ui).await
+    }
+
+    async fn forget(&mut self, chain: &FakeChain, to: Option<&str>) -> anyhow::Result<Outcome> {
+        let order = Order { address: to.map(address), yes: false, forget_earlier: true };
+        set_address(chain, &pooled(), &order, &self.config, &mut self.ui).await
+    }
+}
+
+fn pooled() -> Account {
+    Account { validator_id: masterchain(POOL), wallet: masterchain(WALLET) }
+}
+
+fn direct() -> Account {
+    Account { validator_id: masterchain(WALLET), wallet: masterchain(WALLET) }
+}
+
+fn row(operator: u8, to: Option<&str>) -> Option<RegistryRow> {
+    Some(RegistryRow { address: to.map(address), operator: id(operator) })
+}
+
+const OLD: &str = "8.8.8.8:30303";
+const NEW: &str = "9.9.9.9:30304";
+
+#[tokio::test]
+async fn the_address_is_changed_with_one_message() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let mut desk = Desk::new();
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+    let signed = chain.signed();
+    assert_eq!((signed.len(), chain.sent()), (1, 1));
+    assert_eq!(signed[0].destination, registry_address(0).unwrap());
+    // A fifth above the price without a sweep.
+    assert_eq!(signed[0].value, 36_600_000);
+    assert_eq!(u64::from(signed[0].valid_until), NOW + 120);
+    let expected = registration_body(
+        query_id(7, signed[0].valid_until),
+        &masterchain(POOL),
+        &masterchain(WALLET),
+        Some(address(NEW)),
+    )
+    .unwrap();
+    assert_eq!(signed[0].body.repr_hash(), expected.repr_hash());
+    assert!(desk.attempt().unwrap().settled);
+    assert!(desk.ui.lines.iter().any(|line| line.contains(OLD) && line.contains(NEW)));
+    // The same again: there is nothing left to do.
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::NothingToDo);
+    assert_eq!(chain.sent(), 1);
+    // And back to no address at all.
+    assert_eq!(desk.run(&chain, &pooled(), None).await.unwrap(), Outcome::Done);
+    assert_eq!(chain.sent(), 2);
+}
+
+#[tokio::test]
+async fn nothing_is_paid_to_an_address_the_chain_only_names() {
+    let chain = FakeChain::new(row(WALLET, None)).with(|state| state.named = Some(id(OTHER)));
+    let error = Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap_err().to_string();
+    assert!(error.contains("not a validator registry"), "{error}");
+    chain.change(|state| state.named = None);
+    let error = Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap_err().to_string();
+    assert!(error.contains("no validator registry"), "{error}");
+    assert!(chain.signed().is_empty());
+}
+
+#[tokio::test]
+async fn only_the_named_operator_writes_the_row_of_a_pool() {
+    let chain = FakeChain::new(row(OTHER, Some(OLD)));
+    let error = Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap_err().to_string();
+    assert!(error.contains("may not write"), "{error}");
+    let chain = FakeChain::new(None);
+    let error = Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap_err().to_string();
+    assert!(error.contains("as the operator first"), "{error}");
+    assert!(chain.signed().is_empty());
+}
+
+#[tokio::test]
+async fn a_wallet_that_stakes_itself_opens_its_own_row() {
+    let chain = FakeChain::new(None);
+    assert_eq!(Desk::new().run(&chain, &direct(), Some(NEW)).await.unwrap(), Outcome::Done);
+    // A new row can need a sweep of the table.
+    assert_eq!(chain.signed()[0].value, 300_600_000);
+    // It also takes its row back from an operator it had named, even for the same address.
+    let chain = FakeChain::new(row(OTHER, Some(OLD)));
+    assert_eq!(Desk::new().run(&chain, &direct(), Some(OLD)).await.unwrap(), Outcome::Done);
+}
+
+#[tokio::test]
+async fn a_refusal_is_told_apart_from_a_message_that_was_not_sent() {
+    for (next, expected) in [
+        (Next::IsRefused(110), Outcome::Refused(110)),
+        (
+            Next::IsNotPaid,
+            Outcome::NotSent("the wallet accepted the message but did not pay for it"),
+        ),
+        (
+            Next::LosesItsSeqno,
+            Outcome::NotSent(
+                "the wallet used its sequence number for another message, for example a stake",
+            ),
+        ),
+        (Next::Expires, Outcome::NotSent("the message expired before a validator took it")),
+    ] {
+        let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = next);
+        let mut desk = Desk::new();
+        assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), expected, "{next:?}");
+        assert!(expected.report().is_err());
+        assert_eq!(chain.sent(), 1, "{next:?}");
+        assert!(desk.attempt().unwrap().settled);
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_message_stops_the_next_one_until_it_cannot_arrive() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = Next::IsNeverSeen);
+    let mut desk = Desk::new();
+    let outcome = desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    assert!(matches!(&outcome, Outcome::Unknown(why) if why.contains("connection reset")));
+    assert!(outcome.report().is_err());
+    assert!(!desk.attempt().unwrap().settled);
+    let sent = chain.sent();
+    assert_eq!(sent, 1);
+
+    // It could still execute, and change the row back after a second message. Not even an address
+    // the registry shows now is safe.
+    for to in [Some(OLD), Some("1.1.1.1:5"), None] {
+        let error = desk.run(&chain, &pooled(), to).await.unwrap_err().to_string();
+        assert!(error.contains("still take effect"), "{error}");
+    }
+    chain.change(|state| state.unreadable = true);
+    let error = desk.run(&chain, &pooled(), Some("1.1.1.1:5")).await.unwrap_err();
+    assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
+    assert_eq!(chain.sent(), sent);
+
+    // Its time is over on the chain, so the next one is safe.
+    chain.change(|state| {
+        state.unreadable = false;
+        state.time = NOW + 121;
+        state.next = Next::Executes;
+    });
+    let outcome = desk.run(&chain, &pooled(), Some("1.1.1.1:5")).await.unwrap();
+    assert_eq!((outcome, chain.sent()), (Outcome::Done, sent + 1));
+}
+
+#[tokio::test]
+async fn an_earlier_message_that_has_executed_does_not_stop_the_next_one() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = Next::IsNeverSeen);
+    let mut desk = Desk::new();
+    desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    // It arrives late, after the command has given up.
+    chain.change(|state| {
+        state.next = Next::Executes;
+        state.run();
+    });
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::NothingToDo);
+    assert_eq!(desk.run(&chain, &pooled(), Some(OLD)).await.unwrap(), Outcome::Done);
+    assert_eq!(chain.sent(), 2);
+}
+
+#[tokio::test]
+async fn a_message_between_the_wallet_and_the_registry_is_waited_for() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = Next::IsOnTheWay);
+    let mut desk = Desk::new();
+    let outcome = desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+    // The wallet can no longer take the message, but what it has sent has no expiry.
+    for later in [121, 181, 1_000_000] {
+        chain.change(|state| {
+            state.time = NOW + later;
+            state.next = Next::Executes;
+        });
+        let error = desk.run(&chain, &pooled(), None).await.unwrap_err().to_string();
+        assert!(error.contains("has sent it") && error.contains("--forget-earlier"), "{error}");
+    }
+    assert_eq!(chain.sent(), 1);
+    // It arrives at last, and is seen.
+    chain.change(|state| append(&mut state.registry_steps, 5000, id(0xa0), vec![], None));
+    assert_eq!(desk.run(&chain, &pooled(), None).await.unwrap(), Outcome::Done);
+    assert_eq!(chain.sent(), 2);
+}
+
+#[tokio::test]
+async fn a_history_that_is_gone_needs_a_person() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = Next::IsOnTheWay);
+    let mut desk = Desk::new();
+    desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    chain.change(|state| {
+        state.next = Next::Executes;
+        state.history_gone = true;
+    });
+    // Too early to give up on it, whoever asks.
+    desk.ui.asked.clear();
+    let error = desk.forget(&chain, None).await.unwrap_err().to_string();
+    assert!(error.contains("in 121 seconds") && desk.ui.asked.is_empty(), "{error}");
+
+    chain.change(|state| state.time = NOW + 1_000_000);
+    let error = desk.run(&chain, &pooled(), None).await.unwrap_err().to_string();
+    for part in ["cannot find the block", NEW, "--forget-earlier"] {
+        assert!(error.contains(part), "{error}");
+    }
+    desk.ui.refuse = true;
+    assert_eq!(desk.forget(&chain, None).await.unwrap(), Outcome::Cancelled);
+    assert_eq!((desk.ui.asked.len(), chain.sent()), (1, 1));
+    assert!(desk.ui.asked[0].contains("explorer"), "{:?}", desk.ui.asked);
+    assert!(!desk.attempt().unwrap().settled);
+
+    // One answer is enough, also when that run then has nothing to send.
+    let mut other = Desk::new();
+    other.config = desk.config.clone();
+    assert_eq!(other.forget(&chain, Some(OLD)).await.unwrap(), Outcome::NothingToDo);
+    assert!(desk.attempt().unwrap().settled);
+    let mut attempt = desk.attempt().unwrap();
+    attempt.settled = false;
+    Journal::open(&desk.config, &masterchain(POOL)).unwrap().save(&attempt).unwrap();
+
+    // The new message is followed on its own, so the old history is not needed any more.
+    desk.ui.refuse = false;
+    let outcome = desk.forget(&chain, None).await.unwrap();
+    assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+    assert_eq!((desk.ui.asked.len(), chain.sent()), (3, 2));
+    chain.change(|state| state.history_gone = false);
+    assert_eq!(desk.run(&chain, &pooled(), None).await.unwrap(), Outcome::NothingToDo);
+}
+
+#[test]
+fn giving_up_on_a_message_cannot_be_scripted() {
+    use clap::Parser;
+    #[derive(clap::Parser)]
+    struct Line {
+        #[command(flatten)]
+        cmd: SetAddressCmd,
+    }
+    let parse = |extra: &[&str]| {
+        Line::try_parse_from([&["x", "-n", "a", "--clear"], extra].concat()).map(|line| line.cmd)
+    };
+    assert!(parse(&["--forget-earlier"]).unwrap().forget_earlier);
+    assert!(parse(&["--yes"]).unwrap().yes);
+    assert!(parse(&["--yes", "--forget-earlier"]).is_err());
+}
+
+#[tokio::test]
+async fn of_two_runs_at_once_one_pays() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let mut desk = Desk::new();
+    let mut other = Script::default();
+    let order = Order { address: Some(address("1.1.1.1:5")), yes: true, forget_earlier: false };
+    let config = desk.config.clone();
+    let account = pooled();
+    let (first, second) = tokio::join!(
+        desk.run(&chain, &account, Some(NEW)),
+        set_address(&chain, &account, &order, &config, &mut other),
+    );
+    assert_eq!(first.unwrap(), Outcome::Done);
+    let error = second.unwrap_err().to_string();
+    assert!(error.contains("another run"), "{error}");
+    assert_eq!((chain.signed().len(), chain.sent()), (1, 1));
+    // The end of the first run lets the next one in.
+    let outcome = set_address(&chain, &account, &order, &config, &mut other).await;
+    assert_eq!((outcome.unwrap(), chain.sent()), (Outcome::Done, 2));
+}
+
+#[test]
+fn the_lock_file_is_not_a_link() {
+    let desk = Desk::new();
+    let lock = desk
+        .config
+        .with_file_name(format!("tosctl-config.json.registry-{}.lock", hex::encode(id(POOL))));
+    std::os::unix::fs::symlink(desk.config.with_file_name("elsewhere"), &lock).unwrap();
+    assert!(Journal::open(&desk.config, &masterchain(POOL)).is_err());
+    assert!(!desk.config.with_file_name("elsewhere").exists());
+}
+
+#[tokio::test]
+async fn a_search_from_an_older_state_decides_nothing() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let step = find(&chain, &masterchain(WALLET), 0, 101, |_| false).await;
+    assert!(step.unwrap_err().to_string().contains("older state"));
+    assert!(find(&chain, &masterchain(WALLET), 0, 100, |_| false).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn it_is_done_only_when_the_row_shows_it() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = Next::IsUndone);
+    let mut desk = Desk::new();
+    let outcome = desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    assert!(matches!(&outcome, Outcome::Unknown(why) if why.contains(OLD)), "{outcome:?}");
+    assert!(!desk.attempt().unwrap().settled);
+}
+
+#[tokio::test]
+async fn an_older_state_decides_nothing() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = Next::IsNeverSeen);
+    let mut desk = Desk::new();
+    desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    chain.change(|state| state.seqno -= 1);
+    let attempt = desk.attempt().unwrap();
+    let error = fate(&chain, &attempt).await.unwrap_err().to_string();
+    assert!(error.contains("old state"), "{error}");
+}
+
+#[tokio::test]
+async fn an_incomplete_history_decides_nothing() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let mut desk = Desk::new();
+    desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    let mut attempt = desk.attempt().unwrap();
+    assert_eq!(fate(&chain, &attempt).await.unwrap(), Fate::Executed);
+    chain.change(|state| {
+        // Two later transactions, and the one between them and ours is left out.
+        append(&mut state.wallet_steps, 2000, id(3), vec![], None);
+        append(&mut state.wallet_steps, 3000, id(4), vec![], None);
+        state.wallet_steps.remove(2);
+    });
+    attempt.message_hash = hex::encode(id(5));
+    let error = fate(&chain, &attempt).await.unwrap_err().to_string();
+    assert!(error.contains("history"), "{error}");
+}
+
+#[tokio::test]
+async fn a_stake_comes_first() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD)))
+        .with(|state| state.election = Some(vec![id(OTHER).to_vec()]));
+    let error = Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap_err().to_string();
+    assert!(error.contains("has not staked"), "{error}");
+    assert!(chain.signed().is_empty());
+    chain.change(|state| state.election = Some(vec![id(OTHER).to_vec(), id(POOL).to_vec()]));
+    assert_eq!(Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+}
+
+#[tokio::test]
+async fn nothing_is_signed_before_the_operator_agrees() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let mut desk = Desk::new();
+    desk.ui.refuse = true;
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Cancelled);
+    assert_eq!((desk.ui.asked.len(), chain.signed().len()), (1, 0));
+    assert!(desk.attempt().is_none());
+    let order = Order { address: Some(address(NEW)), yes: true, forget_earlier: false };
+    let outcome = set_address(&chain, &pooled(), &order, &desk.config, &mut desk.ui).await;
+    assert_eq!((outcome.unwrap(), desk.ui.asked.len()), (Outcome::Done, 1));
+}
+
+#[tokio::test]
+async fn an_address_the_node_does_not_advertise_is_pointed_out() {
+    let chain =
+        FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.advertised = Some(address(NEW)));
+    let warnings = |desk: &Desk| {
+        desk.ui.lines.iter().filter(|line| line.starts_with("warning")).cloned().collect::<Vec<_>>()
+    };
+    let mut desk = Desk::new();
+    desk.ui.refuse = true;
+    desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    assert!(warnings(&desk).is_empty(), "{:?}", warnings(&desk));
+    desk.run(&chain, &pooled(), Some("10.1.2.3:4")).await.unwrap();
+    let shown = warnings(&desk);
+    assert!(shown.len() == 1 && shown[0].contains(NEW), "{shown:?}");
+    // What the contract refuses is not sent.
+    assert!(desk.run(&chain, &pooled(), Some("0.0.0.0:4")).await.is_err());
+    assert!(desk.run(&chain, &pooled(), Some("9.9.9.9:0")).await.is_err());
+}
+
+#[tokio::test]
+async fn a_wallet_that_cannot_pay_sends_nothing() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.balance = 56_599_999);
+    let error = Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap_err().to_string();
+    assert!(error.contains("56600000 nanoTOS are needed"), "{error}");
+    assert!(chain.signed().is_empty());
+    chain.change(|state| state.balance = 56_600_000);
+    assert_eq!(Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+}
+
+#[test]
+fn the_attached_value_has_a_limit() {
+    assert_eq!(attached_value(1).unwrap(), 2);
+    assert_eq!(attached_value(833_333_333).unwrap(), 1_000_000_000);
+    for refused in [0, 833_333_334, u64::MAX] {
+        assert!(attached_value(refused).is_err(), "{refused}");
+    }
+}
+
+#[test]
+fn a_transaction_is_read_for_its_messages_and_its_exit_code() {
+    use chain_block::{
+        AccountId, Message, Serializable, TrComputePhaseVm, TransactionDescrOrdinary,
+    };
+    let mut transaction = Transaction::with_address_and_status(
+        AccountId::from(id(POOL)),
+        chain_block::AccountStatus::AccStateActive,
+    );
+    transaction.set_logical_time(5);
+    transaction.set_prev_trans_lt(3);
+    transaction.set_prev_trans_hash(id(4).into());
+    let message = Message::with_int_header(chain_block::InternalMessageHeader::default());
+    let inbound = message.serialize().unwrap();
+    transaction.set_in_msg_cell(inbound.clone());
+    transaction.add_out_message(&message).unwrap();
+    let mut describe = |success: bool, exit_code: i32, aborted: bool| {
+        let compute_ph =
+            TrComputePhase::Vm(TrComputePhaseVm { success, exit_code, ..Default::default() });
+        let description = TransactionDescrOrdinary { compute_ph, aborted, ..Default::default() };
+        transaction.write_description(&TransactionDescr::Ordinary(description)).unwrap();
+        step(&transaction.serialize().unwrap()).unwrap()
+    };
+    let good = describe(true, 0, false);
+    assert_eq!((good.position.lt, good.previous.lt, good.previous.hash), (5, 3, id(4)));
+    assert_eq!(good.inbound, Some(*inbound.repr_hash().as_array()));
+    assert_eq!(good.outbound, vec![*inbound.repr_hash().as_array()]);
+    assert_eq!(good.failure, None);
+    assert_eq!(describe(false, 110, true).failure, Some(110));
+    assert_eq!(describe(true, 0, true).failure, Some(-1));
+}
+
+#[test]
+fn the_account_comes_from_the_configuration() {
+    let mut config: AppConfig = serde_json::from_value(serde_json::json!({
+        "nodes": {}, "http": {}, "chain_rpc": {"urls": ["http://127.0.0.1:0/"]}
+    }))
+    .unwrap();
+    let bind = |pool: Option<&str>| common::app_config::NodeBinding {
+        wallet: "w".to_owned(),
+        pool: pool.map(str::to_owned),
+        enable: true,
+        status: Default::default(),
+    };
+    let wallet = masterchain(WALLET);
+    assert!(Account::from_config(&config, "n", wallet.clone()).is_err());
+    config.bindings.insert("n".to_owned(), bind(None));
+    assert_eq!(Account::from_config(&config, "n", wallet.clone()).unwrap(), direct());
+    let elsewhere = MsgAddressInt::with_params(0, id(WALLET)).unwrap();
+    assert!(Account::from_config(&config, "n", elsewhere).is_err());
+    config.bindings.insert("n".to_owned(), bind(Some("p")));
+    assert!(Account::from_config(&config, "n", wallet.clone()).is_err());
+    let pool = PoolConfig::SNP { address: Some(masterchain(POOL).to_string()), owner: None };
+    config.pools.insert("p".to_owned(), pool);
+    assert_eq!(Account::from_config(&config, "n", wallet.clone()).unwrap(), pooled());
+    let pool = PoolConfig::CorePool {
+        addresses: [masterchain(1).to_string(), masterchain(2).to_string()],
+        validator_share: 1,
+    };
+    config.pools.insert("p".to_owned(), pool);
+    let error = Account::from_config(&config, "n", wallet).unwrap_err().to_string();
+    assert!(error.contains("not a single-nominator pool"), "{error}");
+}

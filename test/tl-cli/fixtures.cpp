@@ -141,6 +141,8 @@ auto make_tos_api_engine_validator_getelectorstate(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_getElectorState>;
 auto make_tos_api_engine_validator_getstats(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_getStats>;
+auto make_tos_api_engine_validator_getaddressstatus(std::size_t length)
+    -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_getAddressStatus>;
 auto make_tos_api_engine_validator_gettime(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_getTime>;
 auto make_tos_api_engine_validator_jsonconfig(std::size_t length)
@@ -713,6 +715,10 @@ auto make_tos_api_engine_validator_getstats(std::size_t length)
 
   return out;
 }
+auto make_tos_api_engine_validator_getaddressstatus(std::size_t length)
+    -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_getAddressStatus> {
+  return tos::tos_api::make_object<tos::tos_api::engine_validator_getAddressStatus>();
+}
 auto make_tos_api_engine_validator_gettime(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_getTime> {
   auto out = tos::tos_api::make_object<tos::tos_api::engine_validator_getTime>();
@@ -1048,6 +1054,7 @@ std::vector<Case> cases() {
   add("engine.validator.collatorNodeSetWhitelistEnabled",
       make_tos_api_engine_validator_collatornodesetwhitelistenabled(16));
   add("engine.validator.getStats", make_tos_api_engine_validator_getstats(16));
+  add("engine.validator.getAddressStatus", make_tos_api_engine_validator_getaddressstatus(16));
   add("engine.validator.addQuicAddr", make_tos_api_engine_validator_addquicaddr(16));
   add("engine.validator.addLiteserver", make_tos_api_engine_validator_addliteserver(16));
   add("engine.validator.addCustomOverlay", make_tos_api_engine_validator_addcustomoverlay(16));
@@ -1163,6 +1170,9 @@ std::vector<Case> cases() {
           encode(*make_tos_api_engine_validator_collatornodesetwhitelistenabled(16))));
   add("control/engine.validator.getStats", tos::tos_api::make_object<tos::tos_api::engine_validator_controlQuery>(
                                                encode(*make_tos_api_engine_validator_getstats(16))));
+  add("control/engine.validator.getAddressStatus",
+      tos::tos_api::make_object<tos::tos_api::engine_validator_controlQuery>(
+          encode(*make_tos_api_engine_validator_getaddressstatus(16))));
   add("control/engine.validator.addQuicAddr", tos::tos_api::make_object<tos::tos_api::engine_validator_controlQuery>(
                                                   encode(*make_tos_api_engine_validator_addquicaddr(16))));
   add("control/engine.validator.addLiteserver", tos::tos_api::make_object<tos::tos_api::engine_validator_controlQuery>(

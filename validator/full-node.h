@@ -65,6 +65,13 @@ struct FullNodeOptions {
   FullNodeConfig config_;
   bool public_rebroadcast_enabled_ = false;
   td::uint32 public_rebroadcast_fanout_ = 50;
+  // The relays the operator approves of, by the transport key they sign with:
+  // user messages from each have places of their own among the checks in
+  // progress. At most ExternalMessageDedup::max_approved_relays().
+  std::set<PublicKeyHash> approved_relays_;
+  // Adds one relay, named by its full-node ADNL id in hexadecimal. The same
+  // relay twice counts once.
+  static td::Status add_approved_relay(std::set<PublicKeyHash>& relays, td::Slice id);
   double public_broadcast_speed_multiplier_ = 1.0;
   double private_broadcast_speed_multiplier_ = 1.0;
   double fast_sync_broadcast_speed_multiplier_ = 1.0;
@@ -125,6 +132,16 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
 
   virtual void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) = 0;
   virtual void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) = 0;
+  // `member` has shown a valid certificate, or is a validator, and has asked
+  // this node something in the internal masterchain overlay.
+  virtual void internal_member_seen(PublicKeyHash member) = 0;
+  // The shard actor of this number has stopped, and its public overlay is deleted.
+  virtual void shard_actor_gone(td::uint64 number) = 0;
+  // A whole broadcast in an internal overlay whose sender is no validator. The
+  // answer says whether it may be delivered and passed on.
+  virtual void check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "broadcasts of the internal overlays are not checked"));
+  }
   virtual void set_validator_telemetry_filename(std::string value) = 0;
 
   // A simple broadcast of the masterchain's public overlay that has the shape

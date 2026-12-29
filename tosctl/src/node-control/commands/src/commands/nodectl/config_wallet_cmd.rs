@@ -884,7 +884,7 @@ fn build_manual_stake_payload(
     if route.pooled { nominator::new_stake(&params) } else { nominator::elector_new_stake(&params) }
 }
 
-fn resolve_pool_address(
+pub(crate) fn resolve_pool_address(
     pool_cfg: &PoolConfig,
     validator_addr: &MsgAddressInt,
 ) -> anyhow::Result<MsgAddressInt> {

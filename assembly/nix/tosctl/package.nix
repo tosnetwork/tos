@@ -66,8 +66,8 @@ in rustPlatform.buildRustPackage ({
   # tosctl refuses to persist configuration or open a vault under a directory any ancestor of
   # which another user can modify, so these tests cannot pass in any sandbox directory; that is
   # the check working, not a defect. The VM acceptance test exercises the same configuration
-  # persistence (private mode, symlink and unsafe-directory refusals) on a real system, and all
-  # ten run in the repository's Rust CI. The receipt counts them as "filtered out".
+  # persistence (private mode, symlink and unsafe-directory refusals) on a real system, and they
+  # all run in the repository's Rust CI. The receipt counts them as "filtered out".
   checkFlags = [ "--exact" ] ++ lib.concatMap (name: [ "--skip" name ]) ([
     "commands::nodectl::utils::tests::save_config_is_private_and_refuses_a_linked_target"
     "commands::nodectl::utils::tests::node_control_config_opens_the_vault_for_a_vault_key"
@@ -79,6 +79,23 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::native_registry_cmd::tests::agent_guarantor_sign_and_verify_run_through_the_commands"
     "commands::nodectl::native_registry_cmd::tests::action_authority_sign_and_verify_run_through_the_commands"
     "commands::nodectl::native_registry_cmd::tests::custody_authorization_sign_and_verify_run_through_the_commands"
+    # The lock that lets one message to the validator registry go out at a time is a file.
+    "commands::nodectl::registry_cmd::tests::a_history_that_is_gone_needs_a_person"
+    "commands::nodectl::registry_cmd::tests::a_message_between_the_wallet_and_the_registry_is_waited_for"
+    "commands::nodectl::registry_cmd::tests::a_refusal_is_told_apart_from_a_message_that_was_not_sent"
+    "commands::nodectl::registry_cmd::tests::a_stake_comes_first"
+    "commands::nodectl::registry_cmd::tests::a_wallet_that_cannot_pay_sends_nothing"
+    "commands::nodectl::registry_cmd::tests::a_wallet_that_stakes_itself_opens_its_own_row"
+    "commands::nodectl::registry_cmd::tests::an_address_the_node_does_not_advertise_is_pointed_out"
+    "commands::nodectl::registry_cmd::tests::an_earlier_message_that_has_executed_does_not_stop_the_next_one"
+    "commands::nodectl::registry_cmd::tests::an_incomplete_history_decides_nothing"
+    "commands::nodectl::registry_cmd::tests::an_older_state_decides_nothing"
+    "commands::nodectl::registry_cmd::tests::an_unknown_message_stops_the_next_one_until_it_cannot_arrive"
+    "commands::nodectl::registry_cmd::tests::it_is_done_only_when_the_row_shows_it"
+    "commands::nodectl::registry_cmd::tests::nothing_is_signed_before_the_operator_agrees"
+    "commands::nodectl::registry_cmd::tests::of_two_runs_at_once_one_pays"
+    "commands::nodectl::registry_cmd::tests::only_the_named_operator_writes_the_row_of_a_pool"
+    "commands::nodectl::registry_cmd::tests::the_address_is_changed_with_one_message"
   ] ++ lib.optionals shielded [
     # The shield store persists state, pointers, locks and the journal under the same
     # private-directory rule, so every test that opens an instance on disk is refused in the

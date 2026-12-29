@@ -554,6 +554,11 @@ pub(crate) fn make_tos_api_engine_validator_getstats(
 ) -> tl_api::tos::rpc::engine::validator::GetStats {
     tl_api::tos::rpc::engine::validator::GetStats
 }
+pub(crate) fn make_tos_api_engine_validator_getaddressstatus(
+    length: usize,
+) -> tl_api::tos::rpc::engine::validator::GetAddressStatus {
+    tl_api::tos::rpc::engine::validator::GetAddressStatus
+}
 pub(crate) fn make_tos_api_engine_validator_gettime(
     length: usize,
 ) -> tl_api::tos::rpc::engine::validator::GetTime {
