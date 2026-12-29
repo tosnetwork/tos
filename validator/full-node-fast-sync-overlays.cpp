@@ -218,6 +218,9 @@ void FullNodeFastSyncOverlay::receive_broadcast(PublicKeyHash src, td::BufferSli
 void FullNodeFastSyncOverlay::receive_query(adnl::AdnlNodeIdShort src, td::BufferSlice query,
                                             td::Promise<adnl::AdnlQueryAnswer> promise) {
   // The overlay has checked that the source is a member.
+  if (shard_.is_masterchain()) {
+    td::actor::send_closure(full_node_, &FullNode::internal_member_seen, src.pubkey_hash());
+  }
   query_handler_.receive_query(src, std::move(query), std::move(promise));
 }
 

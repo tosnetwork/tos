@@ -68,6 +68,9 @@ struct FullNodeOptions {
   // user messages from each have places of their own among the checks in
   // progress. At most ExternalMessageDedup::max_approved_relays().
   std::set<PublicKeyHash> approved_relays_;
+  // Adds one relay, named by its full-node ADNL id in hexadecimal. The same
+  // relay twice counts once.
+  static td::Status add_approved_relay(std::set<PublicKeyHash>& relays, td::Slice id);
   double public_broadcast_speed_multiplier_ = 1.0;
   double private_broadcast_speed_multiplier_ = 1.0;
   double fast_sync_broadcast_speed_multiplier_ = 1.0;
@@ -126,6 +129,9 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
 
   virtual void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) = 0;
   virtual void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) = 0;
+  // `member` has shown a valid certificate, or is a validator, and has asked
+  // this node something in the internal masterchain overlay.
+  virtual void internal_member_seen(PublicKeyHash member) = 0;
   // A whole broadcast in an internal overlay whose sender is no validator. The
   // answer says whether it may be delivered and passed on.
   virtual void check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) {

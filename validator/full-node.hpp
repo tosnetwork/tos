@@ -138,6 +138,12 @@ class FullNodeImpl : public FullNode {
 
   void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) override;
   void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) override;
+  void internal_member_seen(PublicKeyHash member) override;
+  // Every approved relay with the seconds since it was last seen in the
+  // internal masterchain overlay, or nothing if it never was. That it was seen
+  // means that it runs, that its member certificate is valid and that it
+  // reaches this node. It does not mean that it forwards anything.
+  std::map<PublicKeyHash, std::optional<double>> relay_status() const;
   void check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) override;
   const ExternalMessageStats& external_message_stats() const {
     return external_message_stats_;
@@ -267,6 +273,8 @@ class FullNodeImpl : public FullNode {
   FullNodeFastSyncOverlays fast_sync_overlays_;
 
   static constexpr std::size_t kExternalMessageMetricFamilies = 2;
+  // Approved relays only.
+  std::map<PublicKeyHash, double> relays_seen_at_;
   ExternalMessageDedup external_messages_;
   ExternalMessageStats external_message_stats_;
   ExternalMessageDedup::Sender external_message_sender(PublicKeyHash src) const;
