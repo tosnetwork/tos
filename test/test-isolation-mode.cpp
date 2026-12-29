@@ -1262,12 +1262,13 @@ TEST(InternalOverlays, MembersChangeInPlace) {
   // Listed itself, the node stays when it is no validator any more, but has to send in another way.
   net.listed->insert(net.own_id());
   expect({"relays +1 -0"});
+  // It is created for the new set, and again at once for what the node now asks the others to send.
   net.members = others;
   net.key_block++;
-  expect({"created with 4 and 3"});
+  expect({"created with 4 and 3", "created with 4 and 3"});
   net.members = with_own;
   net.key_block++;
-  expect({"created with 5 and 3"});
+  expect({"created with 5 and 3", "created with 5 and 3"});
 }
 
 // The registry cannot be read: there are no relays until it can, and the new validators do not wait for that.
