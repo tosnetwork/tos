@@ -7,6 +7,7 @@ Needs no node, no right and no package.
 import asyncio
 import hashlib
 import json
+import math
 import os
 import random
 import signal
@@ -1158,6 +1159,92 @@ class AnswersOfMembers(unittest.TestCase):
         self.assertEqual(evidence.read_downloads(""), [])
         self.assertIsNone(evidence.read_downloads(line))
         self.assertIsNone(evidence.read_downloads(line + "\n{}\n"))
+
+
+class TheWayInWithoutARelay(unittest.TestCase):
+    """The last validator is back at 100."""
+
+    def judge(self, node: evidence.PublicNode, now: float = 200) -> list[bool | None]:
+        row = evidence.Row("A8", "")
+        evidence.judge_way_in(row, node, 100, now)
+        return [check.good for check in row.checks if "without a limit" not in check.limit]
+
+    def node(self, sent: list[evidence.Sent], **more: Any) -> evidence.PublicNode:
+        good: dict[str, Any] = {
+            **{"ready": 100, "blocks": list(range(100, 200)), "seen": list(range(100, 200))},
+            "in_step": True,
+        }
+        return evidence.PublicNode("p", sent=sent, **{**good, **more})
+
+    def messages(self, first: float, took: float | None = 1) -> list[evidence.Sent]:
+        return [evidence.Sent(first + 5 * i, took) for i in range(evidence.ENOUGH)]
+
+    def test_only_messages_after_the_limit_have_to_arrive(self):
+        early = [evidence.Sent(at, math.inf) for at in (60, 99, 101, 109)]
+        self.assertEqual(self.judge(self.node(early + self.messages(110))), [True] * 3)
+        lost = evidence.Sent(110, math.inf)
+        self.assertEqual(self.judge(self.node([lost, *self.messages(115)])), [False, True, True])
+
+    def test_the_lost_ones_before_the_return_are_counted(self):
+        row = evidence.Row("A8", "")
+        early = [evidence.Sent(60, math.inf), evidence.Sent(80), evidence.Sent(99, 12)]
+        evidence.judge_way_in(row, self.node(early), 100, 200)
+        self.assertIn("lost by design", row.checks[0].what)
+        self.assertEqual(row.checks[0].measured, "1 of 3, 1 not known, slowest 12 s")
+
+    def test_too_few_messages_or_an_unknown_one_decide_nothing(self):
+        self.assertIsNone(self.judge(self.node(self.messages(110)[1:]))[0])
+        unknown = [*self.messages(110), evidence.Sent(165)]
+        self.assertIsNone(self.judge(self.node(unknown))[0])
+        # A lost one is one, whatever is not known of another.
+        self.assertFalse(self.judge(self.node([*unknown, evidence.Sent(160, math.inf)]))[0])
+
+    def test_messages_that_must_not_arrive(self):
+        lost = math.inf
+        for took, wanted in (
+            ([lost, lost], True),
+            ([lost, None], None),
+            ([lost, 3.0], False),
+            ([None, 3.0], False),
+        ):
+            self.assertEqual(evidence.none_arrived(took), wanted, took)
+
+    def test_a_node_that_stands_still(self):
+        sent = self.messages(110)
+        for first, wanted in ((130, True), (132, False)):
+            node = self.node(sent, blocks=[50, *range(first, 200)])
+            self.assertEqual(self.judge(node), [True, wanted, True])
+        # It stands still again later, and never comes back.
+        node = self.node(sent, blocks=list(range(100, 160)), in_step=False)
+        self.assertEqual(self.judge(node), [True, False, False])
+
+    def test_where_nobody_could_look_nothing_is_decided(self):
+        sent = self.messages(110)
+        # No answer from 120 to 155, and then blocks again.
+        times = [*range(100, 121), *range(155, 200)]
+        node = self.node(sent, blocks=times, seen=times)
+        self.assertEqual(self.judge(node), [True, None, True])
+        # It was seen to stand still for 31 s, and then was not seen any more for a while.
+        times = [*range(100, 121), *range(165, 200)]
+        node = self.node(sent, blocks=times, seen=[*range(100, 152), *range(165, 200)])
+        self.assertEqual(self.judge(node), [True, False, True])
+        # The last answer said that it was in step, and that was long ago.
+        times = list(range(100, 189))
+        node = self.node(sent, blocks=times, seen=times)
+        self.assertEqual(self.judge(node), [True, True, None])
+        node = self.node(sent, blocks=times, seen=times, in_step=False)
+        self.assertEqual(self.judge(node), [True, True, None])
+        # Unless nobody looked any more, because all was decided.
+        node = self.node(sent, blocks=times, seen=times, watched=190)
+        self.assertEqual(self.judge(node, now=260), [True] * 3)
+
+    def test_a_node_that_is_started_later_has_its_limits_from_then_on(self):
+        before = [evidence.Sent(at, math.inf) for at in (110, 140, 159)]
+        times = list(range(150, 230))
+        node = self.node([*before, *self.messages(160)], ready=150, blocks=times, seen=times)
+        self.assertEqual(self.judge(node, now=230), [True] * 3)
+        never = self.node(before, ready=None, in_step=None)
+        self.assertEqual(self.judge(never), [None] * 3)
 
 
 if __name__ == "__main__":

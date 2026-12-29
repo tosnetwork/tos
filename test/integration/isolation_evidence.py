@@ -28,6 +28,13 @@ from typing import Any, BinaryIO
 # which a counter or a state may go unread.
 INTERVAL = 5
 LONGEST_GAP = 10
+# After the validators have returned because no relay is left, in seconds: from when on every message
+# sent through a public node has to arrive, and the longest time that such a node has no new block.
+# Laid down before the first run of a node that keeps them.
+WAY_IN = 10
+NEXT_BLOCK = 30
+# So many messages have to be sent through each public node after that.
+ENOUGH = 10
 # Of a log, what is compared at each look to see that it is still the same.
 KNOWN_BYTES = 4096
 # Heights of two nodes are compared only if they were read within this time.
@@ -146,14 +153,108 @@ def keep_failures(row: Row, judge: Callable[[Row], object]):
     ]
 
 
+@dataclass
+class Sent:
+    """A user message through one public node: when it went out, and how long until it was on chain:
+    infinite if it was refused or lost, None as long as that is not known."""
+
+    at: float
+    took: float | None = None
+
+
+@dataclass
+class PublicNode:
+    """What was seen of one public node after all relays were gone."""
+
+    name: str
+    # From when on it has to work: the last return, or for a node that was started after that, the
+    # moment when it is in step with the chain.
+    ready: float | None = None
+    sent: list[Sent] = field(default_factory=list)
+    # No message goes out from then on.
+    until: float = math.inf
+    # Each time when it said how high it is, and those of them at which it had a new block of the
+    # masterchain. Between two answers nobody knows.
+    seen: list[float] = field(default_factory=list)
+    blocks: list[float] = field(default_factory=list)
+    # As of the last answer.
+    in_step: bool | None = None
+    # When nobody looked any more.
+    watched: float = math.inf
+
+    def longest_without_a_block(self, until: float) -> tuple[float, float] | None:
+        """The longest time in which it was seen to stand still, and the longest between two new
+        blocks. The second one is the longer one where answers are missing."""
+        if self.ready is None:
+            return None
+        since = self.ready
+        times = [since, *(at for at in self.blocks if since < at < until), until]
+        still = [
+            max((at for at in self.seen if before <= at < after), default=before) - before
+            for before, after in pairwise(times)
+        ]
+        return max(still), max(after - before for before, after in pairwise(times))
+
+
+def all_arrived(took: Sequence[float | None]) -> bool | None:
+    """Of messages: a time, infinite if one was refused or lost, or None if that is not known."""
+    return False if math.inf in took else None if None in took else True
+
+
+def none_arrived(took: Sequence[float | None]) -> bool | None:
+    """The same for messages that must not arrive: one that did is enough, whatever is not known."""
+    if any(t is not None and t < math.inf for t in took):
+        return False
+    return None if None in took else True
+
+
+def arrivals(took: Sequence[float | None]) -> str:
+    arrived = [t for t in took if t is not None and t < math.inf]
+    unknown = f", {took.count(None)} not known" if None in took else ""
+    return f"{len(arrived)} of {len(took)}{unknown}, slowest {max(arrived, default=0):.0f} s"
+
+
+def judge_way_in(row: Row, node: PublicNode, back: float, now: float):
+    """Whether users get in and see the chain through this node, though there is no relay. A message
+    goes out once, so those before the return are lost. That is so by design: they are counted."""
+    now = min(now, node.watched)
+    early = [m for m in node.sent if m.at < back]
+    soon = [m for m in node.sent if back <= m.at and (not node.ready or m.at < node.ready + WAY_IN)]
+    counted = [m for m in node.sent if node.ready and m.at >= max(node.ready + WAY_IN, back)]
+    for what, some in (
+        ("before the last return, lost by design", early),
+        ("after it and before the limit", soon),
+    ):
+        row.tell(f"{node.name}: messages sent {what}, on chain", arrivals([m.took for m in some]))
+    took = [m.took for m in counted]
+    good = all_arrived(took)
+    row.check(
+        f"{node.name}: messages sent from {WAY_IN} s after it has to work on, on chain",
+        arrivals(took),
+        f"all, and at least {ENOUGH}",
+        None if good and len(took) < ENOUGH else good,
+    )
+    still, longest = node.longest_without_a_block(now) or (0, math.inf)
+    row.check(
+        f"{node.name}: longest time without a new block",
+        "not known" if longest == math.inf else f"{longest:.1f} s, seen for {still:.1f} s of them",
+        f"at most {NEXT_BLOCK} s",
+        False if still > NEXT_BLOCK else True if longest <= NEXT_BLOCK else None,
+    )
+    fresh = bool(node.seen) and now - node.seen[-1] <= LONGEST_GAP
+    in_step = node.in_step if fresh else None
+    shown = "not known" if in_step is None else in_step
+    row.check(f"{node.name}: in step with the chain at the end", shown, "yes", in_step)
+
+
 def judge_single(row: Row, took: Sequence[float | None], limit: float):
     """Messages that went out once each. `took` has those that are known by now."""
-    arrived = [t for t in took if t is not None and t <= limit]
+    took = [math.inf if t is not None and t > limit else t for t in took]
     row.check(
         f"messages sent once right after the new set, on chain within {limit} s",
-        f"{len(arrived)} of {len(took)}, slowest {max(arrived, default=0):.0f} s",
+        arrivals(took),
         "all",
-        len(arrived) == len(took),
+        all_arrived(took),
     )
 
 
