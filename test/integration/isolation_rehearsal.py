@@ -28,6 +28,7 @@ import base64
 import fcntl
 import functools
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -42,7 +43,7 @@ import time
 import traceback
 import urllib.request
 from collections import Counter
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -71,6 +72,7 @@ from isolation_evidence import (
     Item,
     Lacking,
     Look,
+    Looks,
     NoArchives,
     NoEvidence,
     NoRoom,
@@ -586,6 +588,8 @@ class IsolationRehearsal(Rehearsal):
         # talk to it as soon as it is in the next set.
         self.members: list[str] = [self.space.ip(name) for name in (*self.seats, *self.outsiders)]
         self.moved: set[str] = set()
+        # Below those of the nodes. More than there are ever lookups at the same time.
+        self.lookup_ports: Iterator[int] = itertools.cycle(range(23_001, 23_401))
         # The relays that the registry is to have now, with their addresses.
         self.listed: dict[str, str] = {}
         self.refused: int = 0
@@ -903,47 +907,63 @@ class IsolationRehearsal(Rehearsal):
         while (left := moment - time.time()) > 0:
             await asyncio.sleep(min(left, 5))
 
-    async def looked_for(
-        self, look: Callable[[], Awaitable[bool | None]], since: float, limit: float
+    async def wait_for(
+        self,
+        row: Row,
+        what: str,
+        names: Iterable[str],
+        look: Callable[[str], Awaitable[tuple[float, bool] | bool | None]],
+        since: float,
+        limit: float,
+        judge: Callable[[Row, float | None], None] | None = None,
     ) -> float | None:
-        """How long it took until `look` said yes, as `how_long` judges it. It says None, or fails,
-        when it could not look. After the limit one more no is enough, and if there is no answer at
-        all somebody goes on asking for a while."""
-        missing = None
-        while True:
+        """Asks all of them at once, again and again, until all are as they should be. `look` says
+        None, or fails, when it could not look, and gives a time when it saw something earlier. How
+        long it took is judged once, also if the run is stopped before, by what was seen until then.
+        After the limit one more no is enough; without any answer it goes on asking for a while."""
+        looks = Looks(names, since, limit)
+
+        def judge_it(row: Row):
+            if judge is None:
+                row.at_most(what, looks.took(), limit)
+            else:
+                judge(row, looks.took())
+
+        async def one(name: str):
             asked = time.time()
-            try:
-                good = await look()
-            except Exception:
-                good = None
-            if good:
-                return how_long(since, limit, time.time(), missing)
-            if good is False:
-                missing = asked
-            took = how_long(since, limit, None, missing)
-            if took is not None or asked >= since + limit + min(limit, SINGLE):
-                return took
-            await asyncio.sleep(0.5)
+            with suppress(Exception):
+                seen = await look(name)
+                if isinstance(seen, tuple):
+                    looks.add(name, *seen)
+                elif seen is not None:
+                    looks.add(name, time.time() if seen else asked, seen)
 
-    async def needed(self, what: str, look: Callable[[], Awaitable[bool | None]], limit: float):
+        with self.if_stopped(row, judge_it):
+            while True:
+                asked = time.time()
+                _ = await asyncio.gather(*map(one, looks.seen))
+                late = in_time(looks.took(), limit) is False
+                if looks.complete or late or asked >= since + limit + min(limit, SINGLE):
+                    break
+                await asyncio.sleep(0.5)
+        judge_it(row)
+        return looks.took()
+
+    async def needed(
+        self,
+        row: Row,
+        what: str,
+        names: Iterable[str],
+        look: Callable[[str], Awaitable[tuple[float, bool] | bool | None]],
+        since: float,
+        limit: float,
+    ):
         """The same for what the stage cannot go on without."""
-        took = await self.looked_for(look, time.time(), limit)
+        took = await self.wait_for(row, what, names, look, since, limit)
         if took is None:
-            raise NoEvidence(f"nobody could see in time whether {what}")
+            raise NoEvidence(f"nobody could see in time: {what}")
         if took > limit:
-            raise AssertionError(f"timed out waiting until {what}")
-
-    async def of_all(
-        self, names: Iterable[str], good: Callable[[str], Awaitable[bool | None]]
-    ) -> bool | None:
-        """Whether it holds for all, also if one of them does not answer."""
-        answers: list[bool | None] = []
-        for name in names:
-            try:
-                answers.append(await good(name))
-            except Exception:
-                answers.append(None)
-        return all_there(answers)
+            raise Stopped(f"not in time: {what}")
 
     def by_the_log(self, name: str, line: float | None, since: float, limit: float) -> float | None:
         """How long it took until the log of a validator had a line. That one is missing, or that
@@ -980,27 +1000,27 @@ class IsolationRehearsal(Rehearsal):
 
     # Questions the rows ask.
 
-    async def isolated(self, names: Iterable[str], since: float, timeout: float = 900):
+    async def isolated(self, row: Row, names: Iterable[str], since: float, timeout: float = 900):
         """Waits until all are, and says when each one took the first step and the last."""
         names = list(names)
         times: dict[str, tuple[float, float]] = {}
 
-        async def entered(name: str) -> bool | None:
+        async def entered(name: str) -> tuple[float, bool] | None:
             machine = self.machines[name]
             first, last = machine.left_for_isolation(since), machine.limited(since)
-            state = machine.state()
-            if state is None:
+            if not machine.states:
                 return None
-            if state != "isolated" or machine.states[-1][2] != "limited":
-                return False
+            # Somebody else asks for them. This one may be old.
+            at, state, transport, _ = machine.states[-1]
+            if state != "isolated" or transport != "limited":
+                return at, False
             if first is None or last is None:
-                return False if machine.log_complete else None
+                return (at, False) if machine.log_complete else None
             times[name] = (first, last)
-            return True
+            return at, True
 
-        await self.needed(
-            f"{', '.join(names)} are isolated", lambda: self.of_all(names, entered), timeout
-        )
+        what = f"until the isolation of {', '.join(names)}"
+        await self.needed(row, what, names, entered, time.time(), timeout)
         self.note(f"isolated: {', '.join(names)}")
         return times
 
@@ -1091,7 +1111,7 @@ class IsolationRehearsal(Rehearsal):
             self.judge_entries(trial, since, allowed, what, low, high)
 
         with self.if_stopped(row, judge):
-            times = await self.isolated(allowed, since, timeout)
+            times = await self.isolated(row, allowed, since, timeout)
         for name, (left, _) in times.items():
             row.within(
                 what.format(name), self.by_the_log(name, left, allowed[name], high), low, high
@@ -1115,10 +1135,11 @@ class IsolationRehearsal(Rehearsal):
 
         def judge(trial: Row, whole: bool = False):
             backs = {name: self.machines[name].returned(since) for name in names}
-            backs = {name: back for name, back in backs.items() if back or whole}
             for name, back in backs.items():
                 took = self.by_the_log(name, back and back[0], origin(), high)
-                trial.within(what.format(name), took, low, high)
+                if back or whole or took is not None:
+                    trial.within(what.format(name), took, low, high)
+            backs = {name: back for name, back in backs.items() if back or whole}
             self.check_reasons(trial, "reasons", backs, reason, right)
 
         with self.if_stopped(row, judge):
@@ -1149,6 +1170,7 @@ class IsolationRehearsal(Rehearsal):
         """When this validator first made a block that is in the chain."""
         machine = self.machines[name]
         rejected: set[bytes] = set()
+        machine.none_until = None
         deadline = time.time() + timeout
         while True:
             now = time.time()
@@ -1178,6 +1200,19 @@ class IsolationRehearsal(Rehearsal):
                 return None
             await asyncio.sleep(0.5)
 
+    async def first_block(
+        self, row: Row, what: str, name: str, since: float, limit: float, timeout: float
+    ):
+        """Whether it makes one in time, also if the run is stopped while it is waited for."""
+        made: float | None = None
+
+        def judge(row: Row):
+            row.at_most(what, self.block_after(name, made, since, limit), limit)
+
+        with self.if_stopped(row, judge):
+            made = await self.own_block(name, since, timeout)
+        judge(row)
+
     def no_block(self, name: str, made: float | None) -> bool | None:
         """Whether it is certain that a validator made no block."""
         if made is not None:
@@ -1202,11 +1237,9 @@ class IsolationRehearsal(Rehearsal):
         """Whether the address of a node can be looked up. None if even the address of the
         public node cannot be, so that nothing follows from an empty answer."""
         config = self.machines["p"].node.directory / "config.global.json"
-        port = 23_000
 
         async def lookup(identity: bytes, server: int) -> bool:
-            nonlocal port
-            port += 1
+            port = next(self.lookup_ports)
             process = await asyncio.create_subprocess_exec(
                 *inside("p", self.install.build_dir / "dht/dht-resolve", "-C", config),
                 *("-s", str(server), "-p", str(port), "-k", identity.hex()),
@@ -1235,14 +1268,16 @@ class IsolationRehearsal(Rehearsal):
         self, row: Row, what: str, names: Sequence[str], since: float, limit: float
     ):
         """Whether all of them can be looked up again in time."""
-        found: dict[str, bool | None] = {}
+        found: dict[str, bool | None] = dict.fromkeys(names)
 
-        async def look() -> bool | None:
-            found.update(await self.in_dht(names))
-            return all_there(found.values())
+        async def look(name: str) -> bool | None:
+            found[name] = (await self.in_dht([name]))[name]
+            return found[name]
 
-        took = await self.looked_for(look, since, limit)
-        row.check(what, found, "all", in_time(took, limit))
+        def judge(row: Row, took: float | None):
+            row.check(what, found, "all", in_time(took, limit))
+
+        _ = await self.wait_for(row, what, names, look, since, limit, judge)
 
     async def relayed(self, name: str) -> float:
         """User messages this validator got from relays since its start, not before now."""
@@ -1392,15 +1427,15 @@ class IsolationRehearsal(Rehearsal):
     async def check_public_reader(self, row: Row):
         """The public node has the results, though no validator talks to it."""
 
-        async def same():
+        async def same(_: str) -> bool:
             async with asyncio.timeout(SINGLE):
                 for wallet in self.users:
                     if (await wallet.current).seqno != await self.on_chain(wallet):
                         return False
             return True
 
-        took = await self.looked_for(same, time.time(), 60)
-        row.at_most("until the public node reads all results from its own database", took, 60)
+        what = "until the public node reads all results from its own database"
+        _ = await self.wait_for(row, what, ["p"], same, time.time(), 60)
 
     # Setting up.
 
@@ -1631,19 +1666,13 @@ class IsolationRehearsal(Rehearsal):
         """How long it takes until every validator has read the present list in the registry."""
         wanted = {self.relay_id(name): (at, True) for name, at in self.listed.items()}
         names = [name for name in self.seats if self.machines[name].running]
-        done: set[str] = set()
 
         async def has_it(name: str) -> bool:
-            if name not in done:
-                async with self.machines[name].console_lock, asyncio.timeout(4):
-                    answer = await self.status(self.machines[name].node)
-                if relays_of(answer) != wanted:
-                    return False
-                done.add(name)
-            return True
+            async with self.machines[name].console_lock, asyncio.timeout(4):
+                answer = await self.status(self.machines[name].node)
+            return relays_of(answer) == wanted
 
-        took = await self.looked_for(lambda: self.of_all(names, has_it), since, TAKEN_OVER)
-        row.at_most(what, took, TAKEN_OVER)
+        _ = await self.wait_for(row, what, names, has_it, since, TAKEN_OVER)
 
     async def list_the_relays(self, row: Row):
         """The validators give every relay, and every client that makes load, its place in the
@@ -1659,10 +1688,10 @@ class IsolationRehearsal(Rehearsal):
                 details[name] = unmet.get("relay", "met").lower()
                 return all(text in details[name] for text in unlisted)
 
-            took = await self.looked_for(
-                lambda: self.of_all(self.genesis_seats, says_so), time.time(), 60
-            )
-            row.red("a relay while the registry has none", details, in_time(took, 60))
+            def judge(row: Row, took: float | None):
+                row.red("a relay while the registry has none", details, in_time(took, 60))
+
+            _ = await self.wait_for(row, "", self.genesis_seats, says_so, time.time(), 60, judge)
         for name in self.outsiders:
             await self.sign_and_submit(name, self.relay_address(name))
         await self.check_the_list(row, "until all have the relays in their list", time.time())
@@ -1702,11 +1731,11 @@ class IsolationRehearsal(Rehearsal):
                 unmet = {u.condition: u.detail for u in (await self.isolation(name)).unmet}
                 return wanted in unmet.get("registered", "").lower()
 
-            took = await self.looked_for(
-                lambda: self.of_all(self.genesis_seats, names_it), time.time(), 60
-            )
-            caught = in_time(took, 60)
-            row.red("all name v6 while it has no address", caught, caught)
+            def judge(row: Row, took: float | None):
+                caught = in_time(took, 60)
+                row.red("all name v6 while it has no address", caught, caught)
+
+            _ = await self.wait_for(row, "", self.genesis_seats, names_it, time.time(), 60, judge)
         await self.set_address(last, self.address(last))
 
         async def only_off(name: str) -> bool:
@@ -1714,11 +1743,13 @@ class IsolationRehearsal(Rehearsal):
             self.last_unmet[name] = unmet
             return unmet == ["not-off", "waiting"]
 
-        took = await self.looked_for(
-            lambda: self.of_all(self.genesis_seats, only_off), time.time(), 300
+        def judge_unmet(row: Row, took: float | None):
+            limit = "not-off and waiting on all six"
+            row.check("unmet conditions", self.last_unmet, limit, in_time(took, 300))
+
+        _ = await self.wait_for(
+            row, "", self.genesis_seats, only_off, time.time(), 300, judge_unmet
         )
-        good = in_time(took, 300)
-        row.check("unmet conditions", self.last_unmet, "not-off and waiting on all six", good)
 
     async def a2_public(self):
         row, a5 = self.row("A2"), self.row("A5")
@@ -1776,13 +1807,17 @@ class IsolationRehearsal(Rehearsal):
         await self.until(start + 600)
 
         async def makers(begun: float, when: str):
-            blocks = [
-                self.block_after(name, await self.own_block(name, begun, 60), begun, 300)
-                for name in self.genesis_seats
-            ]
-            made = [in_time(took, 300) for took in blocks]
-            what = f"validators with blocks in the {when} 5 min"
-            a4.check(what, made.count(True), "6", all_there(made))
+            made: list[bool | None] = []
+
+            def judge(row: Row):
+                what = f"validators with blocks in the {when} 5 min"
+                row.check(what, made.count(True), "6", all_there(made))
+
+            with self.if_stopped(a4, judge):
+                for name in self.genesis_seats:
+                    block = await self.own_block(name, begun, 60)
+                    made.append(in_time(self.block_after(name, block, begun, 300), 300))
+            judge(a4)
 
         await makers(start, "first")
         stopped = await self.halt("r1")
@@ -1844,10 +1879,11 @@ class IsolationRehearsal(Rehearsal):
         self.move(MOVER)
         await self.start(MOVER)
 
-        async def mismatch() -> bool:
+        async def mismatch(_: str) -> bool:
             return (await self.status(self.machines[MOVER].node)).reason == "mismatch"
 
-        await self.needed("v3 sees that its row is old", mismatch, 180)
+        what = "until v3 sees that its row is old"
+        await self.needed(row, what, [MOVER], mismatch, time.time(), 180)
         if self.with_red:
             waited = await self.counted(*others)
             await self.until(waited + 120)
@@ -1863,13 +1899,11 @@ class IsolationRehearsal(Rehearsal):
         await self.set_address(seat, self.address(seat))
         what = "from the command until all five have a new list of addresses"
         _ = await self.check_new_lists(row, what, others, written, written)
-        made = await self.own_block(MOVER, written, 180)
-        took = self.block_after(MOVER, made, written, 180)
-        row.at_most("until v3 makes blocks again", took, 180)
+        await self.first_block(row, "until v3 makes blocks again", MOVER, written, 180, 180)
         dialled = await self.sent("moved", dict.fromkeys(others, written))
         good = all_sent(dialled.values())
         row.check("packets to its new address", dialled, "above 0 for each", good)
-        times = await self.isolated([MOVER], written, SETTLE + 300)
+        times = await self.isolated(row, [MOVER], written, SETTLE + 300)
         self.entered[MOVER] = times[MOVER][1]
         self.nothing_outside(row, {MOVER: times[MOVER][1] + 1})
         await self.until(times[MOVER][1] + 120)
@@ -1953,14 +1987,13 @@ class IsolationRehearsal(Rehearsal):
             row.red("with one source left v4 stays", gone, gone.none)
         emptied = time.time()
         self.write_sources()
-        back = await self.return_of("v4", emptied, 120)
-        self.write_sources(*self.seats)
-        took = self.by_the_log("v4", back and back[0], emptied, FRESH + 8)
-        row.within("from the last source to the return", took, FRESH - 3, FRESH + 8)
-        self.check_reasons(
-            *(row, "reason", {"v4": back}, "internal-sources"),
-            lambda reason: reason.startswith("internal-sources"),
+        backs = await self.returns_in_time(
+            *(row, ["v4"], emptied, lambda: 120),
+            *("from the last source to the return", lambda: emptied, FRESH - 3, FRESH + 8),
+            *(lambda reason: reason.startswith("internal-sources"), "internal-sources"),
         )
+        back = backs["v4"]
+        self.write_sources(*self.seats)
         since = emptied + 10
         made = await self.own_block("v4", since, 5)
         # Without a return there is no such time, and the row has failed or says nothing already.
@@ -1972,7 +2005,7 @@ class IsolationRehearsal(Rehearsal):
         row.check("returns of the others", gone, "none", gone.none)
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
-        await self.isolated(["v4"], emptied + 1, SETTLE + 300)
+        await self.isolated(row, ["v4"], emptied + 1, SETTLE + 300)
 
     async def through(self, node: PublicNode, name: str, wallets: Sequence[WalletV1]):
         """Sends a message through a public node every few seconds until `node.until`, and looks when
@@ -2045,18 +2078,13 @@ class IsolationRehearsal(Rehearsal):
             wallets = [WalletV1(client, w.address, w.key) for w in self.users[12:]]
             also = asyncio.create_task(self.through(new, "p2", wallets))
 
-            async def in_step() -> bool | None:
-                asked = time.time()
-                while not new.seen or new.seen[-1] < asked:
-                    if time.time() > asked + LONGEST_GAP:
-                        return None
-                    await asyncio.sleep(0.2)
-                return new.in_step
+            async def in_step(_: str) -> tuple[float, bool] | None:
+                return (new.seen[-1], bool(new.in_step)) if new.seen else None
 
             try:
-                took = await self.looked_for(in_step, started, CATCH_UP)
+                what = "p2, from its start until it is in step"
+                took = await self.wait_for(row, what, ["p2"], in_step, started, CATCH_UP)
                 new.ready = time.time() if in_time(took, CATCH_UP) else None
-                row.at_most("p2, from its start until it is in step", took, CATCH_UP)
                 old.until = new.until = max(back, new.ready or 0) + WAY_IN + LASTS
                 _ = await asyncio.gather(watching, also)
             finally:
@@ -2107,7 +2135,7 @@ class IsolationRehearsal(Rehearsal):
         interval = self.chain.interval(begun, time.time())
         a8.at_most("longest time without a new block", interval, INTERVAL)
         started = await self.start(*self.relays)
-        await self.isolated(self.genesis_seats, started, SETTLE + 300)
+        await self.isolated(a8, self.genesis_seats, started, SETTLE + 300)
 
     async def a9_halt(self):
         a4, row = self.row("A4"), self.row("A9")
@@ -2142,20 +2170,11 @@ class IsolationRehearsal(Rehearsal):
         height = self.chain.best[-1]
         started = await self.start("v4")
 
-        async def grows_again() -> bool | None:
-            asked = time.time()
-            while self.chain.asked[-1] < asked:
-                if time.time() > asked + LONGEST_GAP:
-                    return None
-                await asyncio.sleep(0.2)
-            return self.chain.best[-1] > height + 5
+        async def grows_again(_: str) -> tuple[float, bool]:
+            return self.chain.asked[-1], self.chain.best[-1] > height + 5
 
-        took = await self.looked_for(grows_again, started, HALT)
-        row.at_most("until blocks come again, four of six up", took, HALT)
-        if took is None:
-            raise NoEvidence("nobody could see in time whether the chain goes on")
-        if took > HALT:
-            raise Stopped("the chain did not start again")
+        what = "until blocks come again, four of six up"
+        await self.needed(row, what, ["the chain"], grows_again, started, HALT)
         self.halt_limit = HALT
         await self.start("v5", "v6")
         states = [
@@ -2171,18 +2190,18 @@ class IsolationRehearsal(Rehearsal):
             len(states) == len(rest) and all(int(text.split()[0]) > 5 * 3600 for text in states),
         )
         allowed = await self.set_isolation(True, *self.genesis_seats)
-        await self.isolated(self.genesis_seats, allowed, SETTLE + 400)
+        await self.isolated(row, self.genesis_seats, allowed, SETTLE + 400)
 
     async def turn_off(self, row: Row, name: str):
         """`off`, which needs nothing and nobody."""
         asked = time.time()
         await self.set_isolation(False, name)
 
-        async def public() -> bool:
+        async def public(name: str) -> bool:
             return (await self.isolation(name)).state == "public"
 
-        took = await self.looked_for(public, asked, 1)
-        row.at_most(f"{name}, from the command to public", took, 1)
+        what = f"{name}, from the command to public"
+        _ = await self.wait_for(row, what, [name], public, asked, 1)
 
     async def all_off(self, row: Row, names: Sequence[str], keep: str):
         begun = time.time()
@@ -2223,13 +2242,14 @@ class IsolationRehearsal(Rehearsal):
 
         said = ("", list[str]())
 
-        async def says_why() -> bool:
+        async def says_why(name: str) -> bool:
             nonlocal said
-            status = await self.isolation("v1")
+            status = await self.isolation(name)
             said = status.state, sorted(u.condition for u in status.unmet)
             return bool(status.unmet)
 
-        await self.needed("v1 says why it is public", says_why, 120)
+        what = "until v1 says why it is public"
+        await self.needed(row, what, ["v1"], says_why, time.time(), 120)
         good = said[0] == "public" and "not-off" in said[1]
         row.check("v1 after a restart", f"{said[0]}, {said[1]}", "public, not-off", good)
         interval = self.chain.interval(begun, time.time())
@@ -2261,14 +2281,11 @@ class IsolationRehearsal(Rehearsal):
             unblock("v2")
             row.red("blocks of v2 without the members", made or "none", self.no_block("v2", made))
             since = time.time()
-            made = await self.own_block("v2", since, 180)
-            took = self.block_after("v2", made, since, 180)
-            row.at_most("until v2 makes blocks once it may", took, 180)
+            what = "until v2 makes blocks once it may"
+            await self.first_block(row, what, "v2", since, 180, 180)
         await self.halt("v2")
         started = await self.start("v2")
-        made = await self.own_block("v2", started, 180)
-        took = self.block_after("v2", made, started, 60)
-        row.at_most("from its start to its first block", took, 60)
+        await self.first_block(row, "from its start to its first block", "v2", started, 60, 180)
         _ = await self.entered_in_time(
             *(row, started, {"v2": started}, "{}, from its start to leaving"),
             *(SETTLE, SETTLE + 60, SETTLE + 300),
@@ -2299,29 +2316,29 @@ class IsolationRehearsal(Rehearsal):
     ) -> float | None:
         """Whether it is level with the others in time, in each of the two. If it is not, although
         that can be read of all, it is a failure and not a hole. The time when it was, in both."""
-        parts = ("masterchain", "shards")
-        reached: dict[str, float] = {}
-        behind: dict[str, float] = {}
+        parts = [Looks([part], since, limit) for part in ("masterchain", "shards")]
 
         def judge(row: Row):
-            for part in parts:
-                took = how_long(since, limit, reached.get(part), behind.get(part))
-                row.at_most(f"{what}, {part}", took, limit)
+            for looks in parts:
+                row.at_most(f"{what}, {', '.join(looks.seen)}", looks.took(), limit)
 
         # A little longer, for one more look at the end.
         latest = since + max(limit, 60) + LONGEST_GAP
         with self.if_stopped(row, judge):
-            while time.time() < latest and len(reached) < 2:
+            while time.time() < latest and not all(looks.complete for looks in parts):
                 own = self.machines[name].fresh_progress()
                 others = [machine.fresh_progress() for machine in self.running_others(name)]
-                for part, good in level_with(own, others, since).items():
-                    if good and own is not None:
-                        _ = reached.setdefault(part, own.at)
-                    elif good is False and own is not None and part not in reached:
-                        behind[part] = own.at
+                level = level_with(own, others, since)
+                for looks in parts:
+                    for part in looks.seen:
+                        good = level[part]
+                        # It is enough that it was level once.
+                        if own is not None and good is not None and not looks.complete:
+                            looks.add(part, own.at, good)
                 await asyncio.sleep(0.3)
         judge(row)
-        return max(reached.values()) if len(reached) == 2 else None
+        reached = [looks.came(part) for looks in parts for part in looks.seen]
+        return max(at for at in reached if at) if all(reached) else None
 
     async def b2_b3_pause(self):
         b2, b3, rest = self.row("B2"), self.row("B3"), self.others("v4")
@@ -2340,14 +2357,14 @@ class IsolationRehearsal(Rehearsal):
 
         _ = self.meanwhile(b3, rest, time.time(), interval=False)
         begun, resumed = await self.paused("v4", 90)
-        back = await self.return_of("v4", begun, 120)
-        took = self.by_the_log("v4", back and back[0], resumed, 10)
-        b3.at_most("from the end of the pause to the return", took, 10)
-        self.check_reasons(
-            *(b3, "reason", {"v4": back}, "in-step"), lambda reason: reason.startswith("in-step")
+        backs = await self.returns_in_time(
+            *(b3, ["v4"], begun, lambda: 120),
+            *("from the end of the pause to the return", lambda: resumed, -math.inf, 10),
+            *(lambda reason: reason.startswith("in-step"), "in-step"),
         )
+        back = backs["v4"]
         reason = back[1] if back else "none"
-        b2.red("a pause of 90 s", reason, self.returned_all({"v4": back}))
+        b2.red("a pause of 90 s", reason, self.returned_all(backs))
         b3.red("a pause of 30 s", gone, gone.none)
         waiting = [u.detail for u in (await self.isolation("v4")).unmet if u.condition == "waiting"]
         good = bool(waiting) and int(waiting[0].split()[0]) > 5 * 3600
@@ -2522,7 +2539,7 @@ class IsolationRehearsal(Rehearsal):
 
     async def b6_new_member(self):
         row, stay = self.row("B6"), self.others("v1")
-        await self.isolated(self.genesis_seats, 0, 900)
+        await self.isolated(row, self.genesis_seats, 0, 900)
         begun = time.time()
         _ = self.meanwhile(row, stay, begun)
         ends = (await self.active_set())["until"]
@@ -2537,7 +2554,8 @@ class IsolationRehearsal(Rehearsal):
             )
 
         def known(row: Row):
-            if back := self.machines["v1"].returned(begun):
+            back = self.machines["v1"].returned(begun)
+            if back or self.by_the_log("v1", None, ends, 10 - SETTLE) is not None:
                 judge(row, back)
 
         with self.if_stopped(row, known):
@@ -2553,9 +2571,8 @@ class IsolationRehearsal(Rehearsal):
             "the new set is active", active, max(1, math.ceil(ends + 180 - time.time()))
         )
         switched = time.time()
-        made = await self.own_block("v7", ends, 300)
-        took = self.block_after("v7", made, ends, 300)
-        row.at_most("from the new set to the first block of v7", took, 300)
+        what = "from the new set to the first block of v7"
+        await self.first_block(row, what, "v7", ends, 300, 300)
         _ = await self.entered_in_time(
             *(row, begun, {"v7": ends}, "from the new set to {} leaving"),
             *(SETTLE - 10, SETTLE + 90, SETTLE + 400),
@@ -2594,7 +2611,7 @@ class IsolationRehearsal(Rehearsal):
     async def b8_off(self):
         written = time.time()
         await self.set_address(0, self.address(0))
-        await self.isolated(self.seats, written, SETTLE + 400)
+        await self.isolated(self.row("B8"), self.seats, written, SETTLE + 400)
         await self.all_off(self.row("B8"), [n for n in self.seats if n != "v2"], "v2")
 
     # Runs C and D.
@@ -3042,7 +3059,7 @@ class IsolationRehearsal(Rehearsal):
         # The stop may have cut the last line of its session log.
         self.machines["v1"].read_logs()
         self.consensus.unread = 0
-        await self.isolated(["v1"], started, SETTLE + 300)
+        await self.isolated(self.row("C1"), ["v1"], started, SETTLE + 300)
         self.begin_load(factor)
         try:
             await self.until(time.time() + 60)
@@ -3321,7 +3338,7 @@ class IsolationRehearsal(Rehearsal):
         for i, fault in enumerate(FAULTS, turn):
             one = self.seats[i % len(self.seats)]
             rest = self.others(one)
-            _ = await self.isolated([one], self.let_in.get(one, 0), SETTLE + 300)
+            _ = await self.isolated(row, [one], self.let_in.get(one, 0), SETTLE + 300)
             others_stay = self.meanwhile(row, rest, time.time(), interval=False)
             what = f"{one}, {fault}"
             await self.order_answers(one, {member: {chain: fault} for member in rest})
@@ -3394,7 +3411,7 @@ class IsolationRehearsal(Rehearsal):
 
     async def e5_off(self):
         row, one = self.row("E5"), "v1"
-        _ = await self.isolated([one], self.let_in.get(one, 0), SETTLE + 300)
+        _ = await self.isolated(row, [one], self.let_in.get(one, 0), SETTLE + 300)
         nothing = {"masterchain": "refused", "shard": "refused"}
         await self.order_answers(one, {member: nothing for member in self.others(one)})
         begun, resumed = await self.paused(one, MISSED)
@@ -3403,13 +3420,11 @@ class IsolationRehearsal(Rehearsal):
         if self.with_red:
             row.red("before the command", state, state == "isolated")
         told = await self.set_isolation(False, one)
-        back = await self.return_of(one, begun, 30)
         # The line may be written before the answer to the command is here.
-        took = self.by_the_log(one, back and back[0], told, 1)
-        row.within("from the command to the return", took, -1, 1)
-        self.check_reasons(
-            *(row, "reason", {one: back}, "by command"),
-            lambda reason: reason.startswith("turned off by command"),
+        _ = await self.returns_in_time(
+            *(row, [one], begun, lambda: 30),
+            *("from the command to the return", lambda: told, -1, 1),
+            *(lambda reason: reason.startswith("turned off by command"), "by command"),
         )
         _ = await self.after_the_return(row, one, one, told)
         answers = await self.new_answers(one)

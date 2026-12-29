@@ -1273,6 +1273,28 @@ class HowLong(unittest.TestCase):
             with self.subTest(took):
                 self.assertEqual(evidence.slowest(took, 60), wanted)
 
+    def test_what_was_seen_of_two(self):
+        yes, no = True, False
+        for first, second, wanted, complete in (
+            ([(110, yes)], [(120, yes)], 20, True),
+            ([(110, yes)], [], None, False),
+            ([(110, yes)], [(159, no)], None, False),
+            ([(110, yes)], [(160, no)], math.inf, False),
+            ([], [(160, no)], math.inf, False),
+            # What was right and then wrong again counts from the last time on.
+            ([(110, yes), (115, no), (118, yes), (119, yes)], [(112, yes)], 18, True),
+            ([(110, yes), (161, no)], [(112, yes)], math.inf, False),
+            # Seen before the wait began.
+            ([(90, yes)], [(95, yes)], 0, True),
+        ):
+            looks = evidence.Looks(("v1", "v2"), 100, 60)
+            for name, seen in (("v1", first), ("v2", second)):
+                for at, good in seen:
+                    looks.add(name, at, good)
+            with self.subTest(first=first, second=second):
+                self.assertEqual(looks.took(), wanted)
+                self.assertIs(looks.complete, complete)
+
     def test_one_that_is_not_there_decides(self):
         for found, wanted in (
             ([True, True], True),

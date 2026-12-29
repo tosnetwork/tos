@@ -115,6 +115,41 @@ def slowest(took: Iterable[float | None], limit: float) -> float | None:
     return None if None in times else worst
 
 
+class Looks:
+    """What was seen of each of several while they were waited for, and when it was seen. It is all
+    there at any moment, also if the wait is broken off."""
+
+    def __init__(self, names: Iterable[str], since: float, limit: float):
+        self.since: float = since
+        self.limit: float = limit
+        self.seen: dict[str, list[tuple[float, bool]]] = {name: [] for name in names}
+
+    def add(self, name: str, at: float, good: bool):
+        self.seen[name].append((at, good))
+
+    def came(self, name: str) -> float | None:
+        """Since when it is as it should be, according to the last looks."""
+        last = None
+        for at, good in reversed(self.seen[name]):
+            if not good:
+                break
+            last = at
+        return last
+
+    @property
+    def complete(self) -> bool:
+        return all(self.came(name) is not None for name in self.seen)
+
+    def took(self) -> float | None:
+        """How long the slowest of them took, by the rule above."""
+        times: list[float | None] = []
+        for name, seen in self.seen.items():
+            missing = max((at for at, good in seen if not good), default=None)
+            took = how_long(self.since, self.limit, self.came(name), missing)
+            times.append(took and max(0, took))
+        return slowest(times, self.limit)
+
+
 def in_time(took: float | None, limit: float) -> bool | None:
     return None if took is None else took <= limit
 
