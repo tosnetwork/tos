@@ -759,3 +759,42 @@ fn a_ledger_written_before_expiries_were_kept_is_read() {
     assert!(ledger.proven_expiry(&hash('5'), "two").unwrap().is_some());
     assert!(ledger.stored(&hash('4'), "one", &pay(1)).unwrap().is_some());
 }
+
+#[test]
+fn a_state_behind_the_ledger_is_recognized_without_writing() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    // A ledger that has seen nothing has nothing to compare with.
+    ledger.require_not_behind(&state(1, 1, (0, 0))).unwrap();
+    let newest = state(100, 1_000, (3, 1));
+    ledger.observe(&newest).unwrap();
+    let before = std::fs::read(&at.path).unwrap();
+
+    ledger.require_not_behind(&newest).unwrap();
+    ledger.require_not_behind(&state(101, 1_000, (3, 1))).unwrap();
+    ledger.require_not_behind(&state(101, 1_100, (4, 2))).unwrap();
+    // A new epoch starts its nonces again.
+    let next = WalletObservation {
+        epoch: 1,
+        authority_hash: "bb".repeat(32),
+        ..state(101, 1_100, (0, 0))
+    };
+    ledger.require_not_behind(&next).unwrap();
+
+    assert_refused(ledger.require_not_behind(&state(99, 900, (2, 1))), "older than one");
+    // A later block cannot show an earlier wallet.
+    assert_refused(ledger.require_not_behind(&state(101, 1_100, (2, 1))), "went back");
+    assert_refused(ledger.require_not_behind(&state(101, 1_100, (3, 0))), "went back");
+    assert_refused(ledger.require_not_behind(&state(101, 999, (3, 1))), "went back");
+    let renamed =
+        WalletObservation { authority_hash: "bb".repeat(32), ..state(101, 1_100, (3, 1)) };
+    assert_refused(ledger.require_not_behind(&renamed), "went back");
+    let other = WalletObservation { root_hash: "ee".repeat(32), ..newest.clone() };
+    assert_refused(ledger.require_not_behind(&other), "another block");
+    let gone = WalletObservation { active: false, ..state(101, 1_100, (3, 1)) };
+    assert_refused(ledger.require_not_behind(&gone), "not initialized now");
+
+    // Neither an accepted nor a refused state was taken over.
+    assert_eq!(std::fs::read(&at.path).unwrap(), before);
+    assert_eq!(ledger.latest().unwrap().seqno, 100);
+}

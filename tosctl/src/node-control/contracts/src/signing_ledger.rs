@@ -568,6 +568,40 @@ pub struct ProvenExpiry {
 }
 
 impl SigningLedger {
+    /// Refuse a proven state that lies before the newest one this ledger has seen, or that
+    /// contradicts it, without taking the state over. Nothing is written. The conditions
+    /// are those under which `observe` refuses a state: what such a state shows about a
+    /// request may be out of date, and this ledger already knows more.
+    pub fn require_not_behind(&self, state: &WalletObservation) -> anyhow::Result<()> {
+        let Some(latest) = &self.contents.latest else { return Ok(()) };
+        const BEHIND: &str = "nothing is concluded from it. Look again when the source of the \
+                              proofs has caught up";
+        ensure!(
+            state.seqno >= latest.seqno,
+            "the proven state is older than one this ledger has seen; {BEHIND}"
+        );
+        ensure!(
+            state.seqno != latest.seqno || state.checkpoint() == latest.checkpoint(),
+            "the proof names another block at a height this ledger has seen; {BEHIND}"
+        );
+        ensure!(
+            state.active || !latest.active,
+            "this wallet was active and is not initialized now. Its first keys could take it \
+             over again: check the account"
+        );
+        let same_epoch = state.epoch == latest.epoch;
+        ensure!(
+            state.account_utime >= latest.account_utime
+                && state.epoch >= latest.epoch
+                && (!same_epoch
+                    || (state.authority_hash == latest.authority_hash
+                        && state.primary_nonce >= latest.primary_nonce
+                        && state.rescue_nonce >= latest.rescue_nonce)),
+            "the proven wallet state went back behind one this ledger has seen; {BEHIND}"
+        );
+        Ok(())
+    }
+
     /// The proof kept for a request that expired unused and was looked at without its
     /// signature. Refused when the proof was stored under another operation id: one
     /// request belongs to one operation.

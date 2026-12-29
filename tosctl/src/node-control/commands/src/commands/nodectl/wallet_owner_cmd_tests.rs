@@ -3771,3 +3771,39 @@ fn the_submit_options_parse_as_documented() {
         assert!(parse(&tail).is_err(), "{tail}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observation_does_not_judge_by_a_state_behind_the_ledger() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    setup.world().advance(60);
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    setup.sign("pay-1").await.unwrap();
+    // The newest block before the payment executes, as the verifier proves it.
+    let earlier = std::fs::read(setup.path("world.json")).unwrap();
+    assert_result(&setup.submit("pay-1").await, OrderResult::Confirmed, "received 5.0");
+    // The ledger sees the wallet with the nonce used, when the next business is prepared.
+    setup.world().advance(60);
+    setup.prepare("pay-2", transfer(&friend, 6)).await.unwrap();
+    for look in [Look::Request, Look::Signed] {
+        assert_eq!(setup.observe("pay-1", look).await.result, OrderResult::Confirmed);
+    }
+
+    // The source of the proofs falls back to the earlier block: a verified state in which
+    // the request is unused and its deadline ahead. Neither look calls the request open.
+    std::fs::write(setup.path("world.json"), &earlier).unwrap();
+    let (kept, sent) = (setup.kept(), setup.sent());
+    for look in [Look::Request, Look::Signed] {
+        let cmd = setup.given("pay-1", look, true);
+        let error = format!("{:#}", setup.submit_as(&cmd).await.expect_err("it gave a result"));
+        assert!(error.contains("older than one this ledger has seen"), "{look:?}: {error}");
+        assert_eq!((setup.kept(), setup.sent()), (kept.clone(), sent), "{look:?}");
+        keep_sample("refused-state-behind-the-ledger.stderr", &error);
+    }
+    // With the newest block again, both read the result.
+    setup.world().publish();
+    for look in [Look::Request, Look::Signed] {
+        assert_eq!(setup.observe("pay-1", look).await.result, OrderResult::Confirmed);
+    }
+}

@@ -1778,6 +1778,13 @@ async fn step(
     let wallet = provider.read_funded_account_with_config(&address, &[], &ReadPolicy::Live).await?;
     let installed = trusted.installed(&wallet)?;
     let state = trusted.observation(&wallet, &installed)?;
+    if run.reach != Reach::Send {
+        // An observation judges by this state without taking it into the ledger. A state
+        // from before the newest one the ledger has seen would show a request as unused
+        // that the ledger knows the wallet has moved past. Sending refuses such a state
+        // where it records it; an observation refuses it here, and gives no result.
+        trusted.ledger(false)?.require_not_behind(&state)?;
+    }
     run.authority_changed = Some(
         state.epoch != record.slot.epoch || state.authority_hash != record.slot.authority_hash,
     );

@@ -419,6 +419,10 @@ became of a request before you decide anything else: after an interrupted run, b
 check that would refuse the business now although the order has already executed, and when
 the signed file may no longer be wanted. A request that could still be sent answers `open`.
 
+A look judges by a newly proven wallet state. When that state is older than the newest one
+the ledger has seen, the command stops with an error and gives no result: the source of
+the proofs is behind. Run it again later.
+
 ```sh
 "$wallet_tosctl" wallet owner submit --quantum-identity wallet-identity.json \
   --owner-config owner-online.json --signed signed-1.json --no-broadcast
