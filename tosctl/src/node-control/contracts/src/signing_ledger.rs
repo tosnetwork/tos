@@ -15,13 +15,16 @@
 //!   kept as history only. It is never taken under an operation id that names another
 //!   request which may have executed, and it gives no leave to send anything;
 //! - an order that may still execute is not signed a second time under another name;
+//! - a pause, a lock and a migration are requests like any other. Each of them moves the
+//!   wallet to a new epoch, after which every earlier request that was not executed is
+//!   void and counts as superseded here;
 //! - a proven state older than one seen before is not signed for.
 //!
 //! The file holds no secrets. All of its users must share one file per wallet; an
 //! exclusive lock keeps two of them from signing at the same time.
 
 use crate::MasterchainCheckpoint;
-use crate::owner_orders::{OwnerOrder, check_name};
+use crate::owner_orders::{OwnerOrder, ProvenBefore, check_name};
 use crate::wallet_self_pay::PaymentRole;
 use anyhow::{Context, ensure};
 use fs2::FileExt;
@@ -81,6 +84,10 @@ pub struct SignedRecord {
     /// record was never admitted, so it must not be sent on its strength.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
+    /// For a pause, a lock or a migration that this machine sent: the wallet as it was
+    /// proven right before. The result of such a request is judged against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<ProvenBefore>,
 }
 
 /// The wallet as one proof showed it.
@@ -383,6 +390,25 @@ impl SigningLedger {
         record.proven_expired = fate == Fate::Expired;
         record.adopted = true;
         self.append(record)
+    }
+
+    /// Keep the wallet as it was proven before a recorded control operation is sent. The
+    /// first such state stays: a later one of the same epoch says the same about the
+    /// disabled algorithms, and less about the message counter.
+    pub fn keep_before(&mut self, request_hash: &str, before: ProvenBefore) -> anyhow::Result<()> {
+        let mut next = self.contents.clone();
+        let record = next
+            .records
+            .iter_mut()
+            .find(|record| record.request_hash == request_hash)
+            .context("this request is not in the signing ledger")?;
+        if record.before.is_some() {
+            return Ok(());
+        }
+        record.before = Some(before);
+        self.store(&next)?;
+        self.contents = next;
+        Ok(())
     }
 
     /// Whether a new request may be signed in `slot`, judged by the latest proven state.

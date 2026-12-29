@@ -157,7 +157,9 @@ signing machine that has no network and an encrypted disk. Keep the 24 words on 
 | `submit` | online | Sends exactly the signed bytes and reads the result at the target account |
 
 The orders are `deploy-pool` (with the first deposit), `deposit`, `withdraw`,
-`change-operator` and `transfer` (to an active account in workchain 0).
+`change-operator` and `transfer` (to an active account in workchain 0). Three more
+operations change the wallet itself: `pause`, `lock` and `migrate`. They go the same way;
+see [Pause, lock and new keys](#pause-lock-and-new-keys).
 
 ### Files to provision
 
@@ -275,6 +277,7 @@ attached code, another currency or a trailing byte is refused.
 | --- | --- | --- |
 | `confirmed` | The target account shows the effect | Nothing |
 | `failed` | The wallet used the request, and the target shows that the order did not happen | Read `detail`; give a new order under a new name |
+| `already` | The wallet was in the state the operation leads to before the request ran (`pause`, `lock`, `migrate` only) | Nothing; the request changed only the epoch |
 | `expired` | The deadline passed and the wallet never used the request | Prepare it again under the same name |
 | `unknown` | The evidence does not decide it | Run `submit` again with the same signed file |
 
@@ -324,12 +327,111 @@ here; v1 wallets are refused. The wallet contract does not read the network's AU
 (ConfigParam 48) for this key, so a missing or different policy is shown and does not stop
 the order. The daily key requires a matching policy.
 
+### Pause, lock and new keys
+
+Three operations change who may sign for the wallet. The address and the pools stay the
+same in all of them. The wallet takes each of them from the rescue key only, so `prepare`
+asks for the rescue key's signature with or without `--rescue`, and `sign` must run on the
+machine whose vault holds the rescue key.
+
+| Operation | What it does | Can it be undone | Choose it when |
+| --- | --- | --- | --- |
+| `pause` | Switches the daily key off. Both keys stay as they are; only the rescue key signs | Yes, by `migrate --policy 1` | The daily key may be exposed and you need time, or the signing machine is out of your hands for a while |
+| `migrate` | Replaces the daily key and the rescue key by two new ones | Only by another `migrate`, signed by the new rescue key | A key is lost, exposed or old, or you want to switch a paused daily key on again |
+| `lock` | Disables the daily algorithm of this wallet for good. No daily key will work again, also not after a migration | No | The algorithm of the daily key itself is broken. Not when one key is exposed: use `pause` or `migrate` for that |
+
+Every one of them moves the wallet to a new epoch. All requests signed before it that the
+wallet has not executed are void from then on; sign them again if you still want them.
+
+```sh
+# Offline, once per migration: 24 new words, both new keys in this machine's vault, and
+# a public file that names them.
+"$wallet_tosctl" wallet owner new-keys --quantum-identity wallet-identity.json \
+  --mnemonic-backup-file new-words.txt --output new-keys.json
+```
+
+Copy `new-keys.json` to the online machine. Write the 24 words of `new-words.txt` on paper
+and check the copy before you go on: after the migration they are the only backup of the
+wallet's keys, and the old words derive keys that the wallet no longer obeys. Keep the old
+words as well until the migration is confirmed.
+
+The last line of `prepare` is one of:
+
+```sh
+pause
+lock
+migrate --successor new-keys.json --policy 1
+migrate --successor new-keys.json --policy 2
+```
+
+A migration always names its policy. With policy 1 the new daily key signs payments; the
+wallet installs it only while the network's AUTH policy (ConfigParam 48) matches, and never
+in a locked wallet. With policy 2 the new daily key is stored and switched off, as after a
+pause, and only the new rescue key signs.
+
+Before `sign` asks anything about a migration it makes a signature with each of the two new
+private keys from its own vault, over a statement that names the wallet and the complete
+new authority, and verifies both. So `sign` for a migration runs on the machine where
+`new-keys` ran. A key that this machine cannot sign with is not installed:
+
+- a new rescue key of all zeros is refused by `prepare` and by `sign`;
+- a new key of either role that was changed on the way, by one digit or entirely, has no
+  private key in the vault, and `sign` refuses it.
+
+**A wrong rescue key is the loss of rescue for good.** The wallet does not check it; these
+commands do. Do not build a migration by any other tool.
+
+**A lock is permanent.** `sign` shows what it disables and asks for the words
+`lock for good` before it asks for the operation name. After a lock only
+`migrate --policy 2` is possible, and the wallet is run by its rescue key alone from then
+on.
+
+`sign` shows the keys and the policy the wallet has now and those it will have afterwards.
+Compare the new rescue key and the fingerprint of the new daily key with what `new-keys`
+printed.
+
+#### The identity file after a change
+
+The identity file has two parts. The fields that `self-pay-enroll` wrote are the wallet's
+first keys. They fix the address and never change; do not edit them. After a confirmed
+pause or migration the commands add a `current` section with the keys and the policy the
+wallet obeys now, and they sign and check by that section. Each machine rewrites its own
+copy of the file; do not copy the file over a newer one.
+
+A pause or a migration that is signed or sent is kept in the file as a `candidate` first.
+It becomes `current` only when a proof shows it installed:
+
+- `submit` reads the wallet's transaction and the proven state after it. It answers
+  `confirmed` only when the keys, the policy, the disabled algorithms, the epoch, the
+  nonces and the message counter are all what the operation leaves behind.
+- A machine that did not read that result, such as the signing machine, takes the
+  candidate over at the next request for this wallet whose proof shows the wallet with
+  exactly the candidate's keys and policy in a later epoch.
+
+A new epoch alone proves nothing. A migration that the wallet refuses, for example to
+policy 1 without a matching AUTH policy, also uses up the request and moves the epoch,
+and the wallet keeps its old keys. `submit` answers `failed` then, the candidate is
+dropped, and the old keys remain the current ones. Until a candidate is decided, the old
+keys stay in the vault and in the file; the commands never delete a key.
+
+When the wallet was already in the state the operation leads to, `prepare` refuses with
+`already in that state`, and `submit` answers `already` for a request that executed all
+the same. Neither is a confirmation of a change.
+
 ### Limits
 
 - `sign` cannot prove that a pool does not exist yet. A `deploy-pool` order for an existing
   pool of yours adds a deposit to it.
-- The orders work only while the wallet has the keys of its identity file. A wallet whose
-  keys were replaced is refused.
+- The commands work for a wallet whose keys are the `current` ones of the identity file,
+  or its `candidate`. A wallet whose keys were replaced without this file is refused.
+- After a migration the new daily key exists only in the vault of the machine where
+  `new-keys` ran, and in the new words. Bringing the wallet to another machine after a key
+  change, importing one key alone into a vault, and restoring a frozen account are not
+  supported by these commands yet.
+- `pause`, `lock` and `migrate` need a v2 or v3 wallet; v1 wallets are refused.
+- `submit` can confirm a pause, a lock or a migration only on the machine that sent it,
+  because it compares with the state it read before sending. Elsewhere the answer is
+  `unknown`, and the identity file follows at the next request, as described above.
 
 ## Identity and wire format
 
