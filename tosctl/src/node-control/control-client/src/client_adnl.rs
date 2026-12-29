@@ -185,6 +185,23 @@ impl ToFromTL for CreatePqStakeAuthorizationRqRs {
     }
 }
 
+struct CreateProposalVoteRqRs {}
+
+impl ToFromTL for CreateProposalVoteRqRs {
+    type Rq = [u8; 32];
+    type Rs = ([u8; 32], Vec<u8>);
+
+    fn serialize(hash: &Self::Rq) -> anyhow::Result<TLObject> {
+        let vote = format!("0x{}", hex::encode(hash)).into_bytes();
+        Ok(tos::rpc::engine::validator::CreateProposalVote { vote }.into_tl_object())
+    }
+
+    fn deserialize(rs: TLObject) -> anyhow::Result<Self::Rs> {
+        let vote = downcast::<tl_api::tos::engine::validator::ProposalVote>(rs)?.only();
+        Ok((*vote.perm_key.as_array(), vote.to_send))
+    }
+}
+
 struct GenerateKeyPairRqRs {}
 
 impl ToFromTL for GenerateKeyPairRqRs {
@@ -954,6 +971,13 @@ impl ClientAPI for ControlClientAdnl {
             src_addr: src_addr.to_vec(),
         })
         .await
+    }
+
+    async fn create_proposal_vote(
+        &mut self,
+        hash: &[u8; 32],
+    ) -> anyhow::Result<([u8; 32], Vec<u8>)> {
+        self.do_rq::<CreateProposalVoteRqRs>(hash).await
     }
 
     async fn generate_key_pair(&mut self) -> anyhow::Result<Vec<u8>> {

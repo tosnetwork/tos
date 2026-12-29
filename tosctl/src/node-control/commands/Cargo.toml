@@ -69,5 +69,7 @@ tokio = { version = "1.48.0", features = ["full"] }
 
 [dev-dependencies]
 tokio = { version = "1.48.0", features = ["test-util"] }
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "default-rng"] }
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "default-rng"] }
+tos_sandbox = { path = "../../sandbox" }
+tos_vm = { path = "../../vm" }
 adnl = { path = "../../adnl", features = ["server"] }

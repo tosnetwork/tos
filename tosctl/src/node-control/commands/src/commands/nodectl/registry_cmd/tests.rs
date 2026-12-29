@@ -1,4 +1,6 @@
 // Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
+mod relays;
+
 use super::*;
 use chain_block::{BuilderData, HashmapE, HashmapType, IBitstring, write_boc};
 use contracts::validator_registry::registry_address;
@@ -55,6 +57,15 @@ struct State {
     signed: Vec<Payment>,
     sent: usize,
     pauses: usize,
+    /// The real contract, for the tests that need its rules.
+    contract: Option<tos_sandbox::Blockchain>,
+    /// The validators, and those that follow them once the node has signed.
+    validators: (UInt256, ValidatorSet),
+    next_validators: Option<(UInt256, ValidatorSet)>,
+    /// The validator of the node, and how often it has signed.
+    voter: Option<relays::Voter>,
+    votes: usize,
+    message_limit: usize,
 }
 
 /// A network with one registry, one wallet and nobody else.
@@ -103,6 +114,12 @@ impl FakeChain {
             signed: Vec::new(),
             sent: 0,
             pauses: 0,
+            contract: None,
+            validators: Default::default(),
+            next_validators: None,
+            voter: None,
+            votes: 0,
+            message_limit: 65_535,
         }))
     }
 
@@ -168,6 +185,11 @@ impl State {
             }
             Next::Executes | Next::IsUndone | Next::IsRefused(_) => {
                 append(&mut self.wallet_steps, lt, external, vec![order], None);
+                if let Some(contract) = &mut self.contract {
+                    let failure = relays::execute(contract, &payment, self.time);
+                    append(&mut self.registry_steps, lt + 1, order, vec![], failure);
+                    return;
+                }
                 let failure = match self.next {
                     Next::IsRefused(code) => Some(code),
                     _ => None,
@@ -213,7 +235,11 @@ impl RegistryChain for FakeChain {
                 "../fixtures/validator_registry_code.b64"
             ))
             .unwrap(),
-            data: Self::table(state.row),
+            data: match &state.contract {
+                Some(contract) => relays::data(contract),
+                None => Self::table(state.row),
+            },
+            time: state.time,
             last: steps.last().unwrap().position.clone(),
         })
     }
@@ -228,9 +254,33 @@ impl RegistryChain for FakeChain {
             last_lt: state.wallet_steps.last().unwrap().position.lt,
         })
     }
-    async fn min_value(&self, registry: &MsgAddressInt, sweep: bool) -> anyhow::Result<u64> {
+    async fn price(
+        &self,
+        registry: &MsgAddressInt,
+        getter: &str,
+        arguments: &[i64],
+    ) -> anyhow::Result<u64> {
         assert_eq!(*registry, registry_address(0).unwrap());
-        Ok(if sweep { MIN_SWEEP } else { MIN })
+        if let Some(contract) = &self.0.lock().unwrap().contract {
+            return Ok(relays::price(contract, getter, arguments));
+        }
+        assert_eq!(getter, "get_min_value");
+        Ok(if arguments == [-1] { MIN_SWEEP } else { MIN })
+    }
+    async fn validators(&self) -> anyhow::Result<(UInt256, ValidatorSet)> {
+        Ok(self.0.lock().unwrap().validators.clone())
+    }
+    async fn message_limit(&self) -> anyhow::Result<usize> {
+        Ok(self.0.lock().unwrap().message_limit)
+    }
+    async fn vote(&self, hash: &UInt256) -> anyhow::Result<(UInt256, Vec<u8>)> {
+        let mut state = self.0.lock().unwrap();
+        state.votes += 1;
+        let (set, validators) = state.validators.clone();
+        if let Some(next) = state.next_validators.take() {
+            state.validators = next;
+        }
+        state.voter.as_ref().context("the node is not a validator")?.vote(&set, &validators, hash)
     }
     async fn history(&self, address: &MsgAddressInt, from: &Position) -> anyhow::Result<Vec<Step>> {
         let state = self.0.lock().unwrap();
@@ -253,7 +303,8 @@ impl RegistryChain for FakeChain {
         self.0.lock().unwrap().signed.push(payment.clone());
         // Lets another run take its turn between reading and sending.
         tokio::task::yield_now().await;
-        Ok(Signed { boc: vec![1], hash: external_hash(payment) })
+        // A real one has the envelope of the wallet around it.
+        Ok(Signed { boc: write_boc(&payment.body)?, hash: external_hash(payment) })
     }
     async fn send(&self, _signed: &Signed) -> anyhow::Result<()> {
         let mut state = self.0.lock().unwrap();
@@ -303,7 +354,7 @@ impl Desk {
     }
 
     fn attempt(&self) -> Option<Attempt> {
-        Journal::open(&self.config, &masterchain(POOL)).unwrap().load().unwrap()
+        Journal::open(&self.config, &id(POOL)).unwrap().load().unwrap()
     }
 
     async fn run(
@@ -312,12 +363,14 @@ impl Desk {
         account: &Account,
         to: Option<&str>,
     ) -> anyhow::Result<Outcome> {
-        let order = Order { address: to.map(address), yes: false, forget_earlier: false };
+        let order =
+            Order { relay: None, address: to.map(address), yes: false, forget_earlier: false };
         set_address(chain, account, &order, &self.config, &mut self.ui).await
     }
 
     async fn forget(&mut self, chain: &FakeChain, to: Option<&str>) -> anyhow::Result<Outcome> {
-        let order = Order { address: to.map(address), yes: false, forget_earlier: true };
+        let order =
+            Order { relay: None, address: to.map(address), yes: false, forget_earlier: true };
         set_address(chain, &pooled(), &order, &self.config, &mut self.ui).await
     }
 }
@@ -528,7 +581,7 @@ async fn a_history_that_is_gone_needs_a_person() {
     assert!(desk.attempt().unwrap().settled);
     let mut attempt = desk.attempt().unwrap();
     attempt.settled = false;
-    Journal::open(&desk.config, &masterchain(POOL)).unwrap().save(&attempt).unwrap();
+    Journal::open(&desk.config, &id(POOL)).unwrap().save(&attempt).unwrap();
 
     // The new message is followed on its own, so the old history is not needed any more.
     desk.ui.refuse = false;
@@ -560,7 +613,12 @@ async fn of_two_runs_at_once_one_pays() {
     let chain = FakeChain::new(row(WALLET, Some(OLD)));
     let mut desk = Desk::new();
     let mut other = Script::default();
-    let order = Order { address: Some(address("1.1.1.1:5")), yes: true, forget_earlier: false };
+    let order = Order {
+        relay: None,
+        address: Some(address("1.1.1.1:5")),
+        yes: true,
+        forget_earlier: false,
+    };
     let config = desk.config.clone();
     let account = pooled();
     let (first, second) = tokio::join!(
@@ -583,7 +641,7 @@ fn the_lock_file_is_not_a_link() {
         .config
         .with_file_name(format!("tosctl-config.json.registry-{}.lock", hex::encode(id(POOL))));
     std::os::unix::fs::symlink(desk.config.with_file_name("elsewhere"), &lock).unwrap();
-    assert!(Journal::open(&desk.config, &masterchain(POOL)).is_err());
+    assert!(Journal::open(&desk.config, &id(POOL)).is_err());
     assert!(!desk.config.with_file_name("elsewhere").exists());
 }
 
@@ -652,7 +710,8 @@ async fn nothing_is_signed_before_the_operator_agrees() {
     assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Cancelled);
     assert_eq!((desk.ui.asked.len(), chain.signed().len()), (1, 0));
     assert!(desk.attempt().is_none());
-    let order = Order { address: Some(address(NEW)), yes: true, forget_earlier: false };
+    let order =
+        Order { relay: None, address: Some(address(NEW)), yes: true, forget_earlier: false };
     let outcome = set_address(&chain, &pooled(), &order, &desk.config, &mut desk.ui).await;
     assert_eq!((outcome.unwrap(), desk.ui.asked.len()), (Outcome::Done, 1));
 }
@@ -757,4 +816,16 @@ fn the_account_comes_from_the_configuration() {
     config.pools.insert("p".to_owned(), pool);
     let error = Account::from_config(&config, "n", wallet).unwrap_err().to_string();
     assert!(error.contains("not a single-nominator pool"), "{error}");
+}
+
+#[test]
+fn a_copy_of_the_lock_in_a_child_process_holds_nobody_out() {
+    let desk = Desk::new();
+    let journal = Journal::open(&desk.config, &id(POOL)).unwrap();
+    // A child has the same open file until it starts its own program.
+    let copy = journal.lock.try_clone().unwrap();
+    assert!(Journal::open(&desk.config, &id(POOL)).is_err());
+    drop(journal);
+    assert!(Journal::open(&desk.config, &id(POOL)).is_ok());
+    drop(copy);
 }
