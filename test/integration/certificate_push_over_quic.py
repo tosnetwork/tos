@@ -28,14 +28,28 @@ from tostester.install import Install
 from tostester.network import FullNode, Network, StartOptions
 from tostester.process_backend import LocalProcessBackend
 
-# Certificates are issued every 60 seconds and are valid for an hour.
-FIRST_DEADLINE_SECONDS = 140.0
+# Certificates are issued every 60 seconds and are valid for an hour. An engine writes imported
+# membership certificates to its configuration up to 60 seconds later.
+CERTIFICATE_SECONDS = 3600
+FIRST_DEADLINE_SECONDS = 200.0
 MOVED_DEADLINE_SECONDS = 600.0
 
 
 def lines(node: FullNode, *parts: str) -> list[str]:
     text = node.log_path.read_text(errors="replace")
     return [line for line in text.splitlines() if all(part in line for part in parts)]
+
+
+def imported_since(node: FullNode, target: bytes, issuer: FullNode, start: int) -> bool:
+    """Whether the node holds a membership certificate for this identity issued since the start."""
+    config = tos_api.Engine_validator_config.from_json((node.directory / "config.json").read_text())
+    return config.extraconfig is not None and any(
+        entry.adnl_id == target
+        and isinstance(entry.certificate, tos_api.Overlay_memberCertificate)
+        and entry.certificate.issued_by == issuer.validator_key.public_key
+        and entry.certificate.expire_at >= start + CERTIFICATE_SECONDS
+        for entry in config.extraconfig.fast_sync_member_certificates
+    )
 
 
 async def adnl_packets(node: FullNode, local_id: bytes, peer_id: bytes) -> int:
@@ -119,25 +133,25 @@ async def main(build: Path, root: Path) -> None:
                 StartOptions(threads=2, verbosity=4 if index >= 4 else 3, args=args.get(index, []))
             )
 
-        collator_name = base64.b64encode(collator_key.id).decode()
+        shard_receiver_name = base64.b64encode(shard_receiver_id).decode()
         issuer_name = base64.b64encode(issuer.adnl_identity).decode()
+        shard_import = f"shard overlay cert imported from={issuer_name} dst={shard_receiver_name}"
 
         async def check(stage: str, deadline: float) -> bool:
-            """Wait until all certificates have arrived since the receivers started."""
+            """Wait until each receiving identity has a certificate issued since this call."""
             start = time.monotonic()
+            issued_since = int(time.time())
             arrived: dict[str, float | None] = {
-                "shard certificate imported by the full node": None,
-                "fast-sync certificates received by the client": None,
-                "the collator identity accepts the issuer's connection": None,
+                "membership certificate of the full node imported": None,
+                "membership certificate of the collator imported": None,
+                "shard certificate imported": None,
             }
             while time.monotonic() - start < deadline and None in arrived.values():
                 await asyncio.sleep(1)
                 found = (
-                    lines(shard_receiver, "shard overlay cert imported"),
-                    # One for each of its two identities.
-                    lines(fast_sync_client, "Received tosNode.newFastSyncMemberCertificate")[1:],
-                    # Logged by the receiver of a QUIC connection.
-                    lines(fast_sync_client, f"Create inbound [{collator_name};{issuer_name}]"),
+                    imported_since(fast_sync_client, fast_sync_client_id, issuer, issued_since),
+                    imported_since(fast_sync_client, collator_key.id, issuer, issued_since),
+                    bool(lines(shard_receiver, shard_import)),
                 )
                 for name, seen in zip(arrived, found, strict=True):
                     if seen and arrived[name] is None:
