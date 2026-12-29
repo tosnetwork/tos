@@ -153,7 +153,11 @@ the RESCUE figure as well, which is the higher one for v3.
 Add `--rescue` to pay with the enrolled SLH-DSA key. A rescue payment
 uses the current proven authority, epoch
 and rescue nonce, including in rescue-only mode while the enrolled rescue
-key remains installed.
+key remains installed. The wallet contract reads the network's AUTH policy
+(ConfigParam 48) for the daily key only, so `--rescue` neither asks for a
+proof of that parameter nor needs it to exist. `self-pay-send --rescue`
+takes v2 and v3 wallets; for a v1 wallet use `wallet owner prepare --rescue`,
+described below.
 
 To submit immediately, add `--broadcast --network-pin network-pin.json` when
 building the payment. Use a new output filename and a network pin that matches
@@ -625,14 +629,77 @@ executed. So use one signing machine for both keys of a wallet. When you must ch
 `prepare --new-ledger` only prints this warning, because it signs nothing.
 `sign --new-ledger` shows the warning and asks you to type `new ledger`. If the first order
 is refused before it is signed, repeat the same command. Once a ledger holds a signed order,
-`--new-ledger` is refused.
+`--new-ledger` is refused. When the wallet has been used already, the new ledger starts from
+the state the chain shows, and its first entry records that you said so.
+
+#### When the wallet was used without this ledger
+
+The wallet moves a nonce only when it executes a signed request, and starts a new epoch
+only when it executes a pause, a lock or a migration. `sign` therefore compares the proven
+state with its ledger: every nonce the wallet used since the last state the ledger saw
+needs a request in the ledger, and every new epoch needs a pause, a lock or a migration in
+it. A request that you signed here counts whether or not you ever sent it or read its
+result. When something is missing, `sign` stops before it signs:
+
+```text
+the wallet's proven state shows requests that were not signed with this ledger: the daily
+key's nonce went from 4 to 6 in epoch 0; 1 of these requests were not signed with this ledger
+```
+
+This has one of two causes, and you must find out which before you go on:
+
+- You signed for this wallet on another machine, with `self-pay-send`, or with a ledger that
+  is not this one, for example an older copy. Then nothing is wrong with the keys. Look at
+  the wallet's transactions in a block explorer until you can name every one of them.
+- You did not. Then somebody else holds a key of this wallet. Do not adopt anything. From a
+  machine you trust, use the rescue key to `pause` the wallet or to `migrate` it to new
+  keys, as described under [Pause, lock and new keys](#pause-lock-and-new-keys). If the
+  rescue nonce or the epoch moved, the rescue key itself is exposed: move the funds out
+  with whichever key still works.
+
+Only in the first case, run the same `sign` command again with `--adopt-chain-state`. It
+lists what the ledger cannot account for and asks you to type `adopt chain state`, then the
+operation name as usual. The ledger then starts again from the state the chain shows, and
+keeps a record of the decision: the time, the state before and after, and the list. The
+option is refused when there is nothing to adopt, so it cannot become a habit. No option
+skips the question.
+
+What this check cannot see:
+
+- A request that was signed elsewhere and has not executed yet. It can still execute until
+  its deadline, at most 3,600 seconds after it was signed. Wait that long after the last
+  signature made elsewhere before you adopt.
+- What happened in an epoch that ended before the proof. It sees that the epoch ended.
+- A request made elsewhere for a nonce for which this ledger holds a request that it has
+  not seen expire. Each of them explains the nonce.
+- `submit` and `prepare` do not sign, so they do not stop. Only `sign` does.
+- A request of a key that this machine's vault does not hold. A machine that keeps only the
+  daily key is not asked about the rescue key's requests or about a pause, a lock or a
+  migration, and a machine that keeps only the rescue key is not asked about daily
+  requests: they were made elsewhere by arrangement. Each machine answers for its own keys,
+  so keep one ledger per key that is used.
+
+When a pause, a lock or a migration was made elsewhere, the identity file of the signing
+machine does not name the wallet's present authority, and `sign` refuses for that reason
+first. Bring the identity file of the machine that made the change, as described under
+[The identity file after a change](#the-identity-file-after-a-change); `sign` then stops
+for the ledger as described here.
 
 ### The rescue key
 
-`--rescue` on `prepare` asks for the rescue key's signature. v2 and v3 wallets support it
-here; v1 wallets are refused. The wallet contract does not read the network's AUTH policy
-(ConfigParam 48) for this key, so a missing or different policy is shown and does not stop
-the order. The daily key requires a matching policy.
+`--rescue` on `prepare` asks for the rescue key's signature. Every wallet version supports
+it: v1, v2 and v3 run the same rescue check. The wallet contract does not read the network's
+AUTH policy (ConfigParam 48) for this key, so a missing or different policy is shown and
+does not stop the order. The daily key requires a matching policy. The one rescue operation
+that needs the parameter is `migrate --policy 1`, because the contract installs a working
+daily key only under the network's policy; without the parameter `prepare` refuses it, and
+`migrate --policy 2`, `pause`, `lock` and payments work.
+
+A v1 wallet on a chain of version 17 or later needs the same CP21 budget for its rescue key
+as v2 and v3 wallets: a credit of at least 25,500 and a paid limit of at least 30,500.
+`prepare` and `sign` refuse the order when the proven parameter is lower, because the
+request would run out of gas before the wallet accepts it. Before version 17 the default
+credit of 20,000 is enough.
 
 ### Pause, lock and new keys
 
@@ -649,6 +716,10 @@ machine whose vault holds the rescue key.
 
 Every one of them moves the wallet to a new epoch. All requests signed before it that the
 wallet has not executed are void from then on; sign them again if you still want them.
+When the signing machine's ledger holds a request of the daily key whose result it does not
+know, `sign` prints a `WARNING` line with its name before it asks for the confirmation. It
+does not refuse, so that a pause is always possible; read the result of that request with
+`submit` first when there is time.
 
 ```sh
 # Offline, once per migration: 24 new words, both new keys in this machine's vault, and
@@ -789,6 +860,82 @@ When the wallet was already in the state the operation leads to, `prepare` refus
 `already in that state`, and `submit` answers `already` for a request that executed all
 the same. Neither is a confirmation of a change.
 
+### When the account is frozen or gone
+
+An account pays for its storage. When it owes more than it holds, the chain freezes it: the
+code and the data are dropped, and only their hash stays. A frozen account that goes on
+owing is deleted. Keep a balance in the wallet, and look at it from time to time.
+
+**Keep the wallet's state.** A frozen account comes back only when a message carries the
+exact state it was frozen with: the wallet's code and its data after the last request it
+executed, with the keys, the epoch and the nonces of that moment. The chain keeps the hash
+and not the state, so you must have it:
+
+- The ledger of the online machine keeps the wallet's data each time `prepare` or `submit`
+  reads the wallet. If you always use that machine, it has the right state.
+- After every order, or at least after every `pause`, `lock` or `migrate`, also write the
+  state to a file and keep it with the identity file. It holds nothing secret:
+
+```sh
+"$wallet_tosctl" wallet owner keep-state --quantum-identity wallet-identity.json \
+  --owner-config owner-online.json --output wallet-state-2027-01-15.json
+```
+
+The state changes with every request the wallet executes, also with one that
+`self-pay-send` or another machine sent. A file from before the wallet's last request does
+not restore it.
+
+**Restore a frozen wallet.** No order restores a frozen wallet, and the commands refuse
+every order for it. The chain takes a state from an owner-signed message only when that
+state gives the address, and only the wallet's first state does. A frozen account is
+restored by an ordinary transfer that carries the kept state, from any funded wallet. It
+needs no key of the frozen wallet. First let the tool check the state:
+
+```sh
+"$wallet_tosctl" wallet owner restore-state --quantum-identity wallet-identity.json \
+  --owner-config owner-online.json --wallet-state wallet-state-2027-01-15.json \
+  --output wallet-state-init.txt
+```
+
+It proves that the account is frozen, takes the state from the file, or from this machine's
+ledger when `--wallet-state` is left out, and writes the output only when the wallet's code
+with that data gives exactly the frozen hash that the proof shows. It prints the address,
+the hash, and the epoch and nonces the restored wallet will have. When no state with the
+frozen hash is at hand, it refuses and names the hash it needs. The wallet's first state
+never restores an account that has executed a request.
+
+Then send funds to the wallet's address with that file as the state of the message, enough
+for the storage fees the account owes and for its next order. With a wallet that `tosctl`
+manages:
+
+```sh
+"$wallet_tosctl" wallet send --from "$FUNDED_WALLET" --to "$WALLET_RAW_ADDRESS" \
+  --amount-nanotos 2000000000 --state-init-boc "$(cat wallet-state-init.txt)"
+```
+
+A transfer without the state, or with another state, credits the funds and restores
+nothing. After the transfer the wallet is active with the keys, the epoch and the nonces it
+had, and the three steps work again; an order that was signed before the account was frozen
+can still be sent while its deadline holds. Restoring moves nothing out of the wallet,
+whoever does it.
+
+**A deleted account.** When the account does not exist, the commands refuse and send
+nothing. Storage fees had taken all it held before it was deleted; what its pools hold is
+still there, and the pools still obey this address. An address that is funded again can be
+deployed only with the wallet's **first** state, which installs the first keys and starts
+the nonces at zero. These commands do not do that: a wallet whose account was deleted is
+not deployed again with its first keys, and the commands keep refusing. Make a new wallet,
+and move the pool to it by the existing means.
+
+If you ever replaced the first keys because they may be exposed, whoever holds them can
+deploy the account without you once it is funded. Do not fund the address, and withdraw
+nothing to it.
+
+**Warning.** The refusal rests on what a machine knows. A machine with a new ledger and an
+identity file that names only the first keys cannot tell an account that was deleted and
+funded again from a wallet that was never used, and would prepare and sign a first order
+for it. Do not start a new ledger for a wallet whose account was deleted.
+
 ### Limits
 
 - `sign` cannot prove that a pool does not exist yet. A `deploy-pool` order for an existing
@@ -796,9 +943,14 @@ the same. Neither is a confirmation of a change.
 - The commands work for a wallet whose keys are the `current` ones of the identity file,
   or its `candidate`. A wallet whose keys were replaced without this file is refused.
 - A restore needs an identity file that names the keys of the given words. Reading the
-  wallet's present keys from the chain when every such file is lost, and restoring a frozen
-  account, are not supported by these commands yet.
-- `pause`, `lock` and `migrate` need a v2 or v3 wallet; v1 wallets are refused.
+  wallet's present keys from the chain when every such file is lost is not supported by
+  these commands yet.
+- A frozen account is restored only with the state it was frozen with, by a transfer from
+  another funded wallet. Nobody can compute that state from the chain, and the owner
+  commands do not send that transfer themselves; see
+  [When the account is frozen or gone](#when-the-account-is-frozen-or-gone).
+- A machine with a new ledger and an identity file that names only the first keys cannot
+  tell an account that was deleted and funded again from a wallet that was never used.
 - A transfer pays workchain 0 and the masterchain only. A typed address must be an active
   account; an account that is not active is paid only as a self-pay wallet, by its
   identity file.

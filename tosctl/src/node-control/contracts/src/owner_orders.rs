@@ -326,10 +326,6 @@ impl OwnerWallet {
             terms.role == PaymentRole::Rescue,
             "the wallet takes a pause, a lock or a migration from the rescue key only"
         );
-        ensure!(
-            self.birth.profile.supports_rescue_payment(),
-            "this wallet version cannot sign an order with the rescue key"
-        );
         let (control, successor) = match order {
             OwnerOrder::Pause => (Control::Pause, None),
             OwnerOrder::Lock => (Control::Lock, None),
@@ -554,10 +550,6 @@ impl OwnerWallet {
         order: &OwnerOrder,
         terms: &RequestTerms,
     ) -> anyhow::Result<(BuiltOrder, Cell)> {
-        ensure!(
-            terms.role == PaymentRole::Primary || self.birth.profile.supports_rescue_payment(),
-            "this wallet version cannot sign an order with the rescue key"
-        );
         let built = self.build(operation, order)?;
         let mut actions = OutActions::new();
         actions.push_back(OutAction::new_send(WALLET_SEND_MODE, built.payment.clone()));
@@ -1141,29 +1133,42 @@ mod tests {
     }
 
     #[test]
-    fn the_first_wallet_version_has_no_rescue_orders() {
-        let birth = Birth {
-            profile: Profile::MlDsa44,
-            global_id: 42,
-            namespace: [0x42; 32],
-            wallet_id: 7,
-            primary_key: vec![1; 1312],
-            rescue_key: [3; 32],
-        };
-        let first = OwnerWallet::new(birth, vec![pool()]).unwrap();
-        let order = OwnerOrder::Deposit { pool: "main".to_owned(), amount_nanotos: 1 };
-        let terms = |role| RequestTerms {
-            role,
-            authority_hash: [1; 32],
-            epoch: 0,
-            nonce: 0,
-            deadline: 1_000,
-        };
-        assert!(first.request("one", &order, &terms(PaymentRole::Primary)).is_ok());
-        let refused = first.request("one", &order, &terms(PaymentRole::Rescue)).err().unwrap();
-        assert!(refused.to_string().contains("cannot sign an order with the rescue key"));
-        let second = wallet(vec![pool()]).unwrap();
-        assert!(second.request("one", &order, &terms(PaymentRole::Rescue)).is_ok());
+    fn every_wallet_version_takes_orders_of_both_keys() {
+        for (profile, key_bytes, magic) in [
+            (Profile::MlDsa44, 1312, *b"QSP1"),
+            (Profile::MlDsa87, 2592, *b"QSP2"),
+            (Profile::MlDsa65, 1952, *b"QSP3"),
+        ] {
+            let birth = Birth {
+                profile,
+                global_id: 42,
+                namespace: [0x42; 32],
+                wallet_id: 7,
+                primary_key: vec![1; key_bytes],
+                rescue_key: [3; 32],
+            };
+            let ours = OwnerWallet::new(birth, vec![pool()]).unwrap();
+            let order = OwnerOrder::Deposit { pool: "main".to_owned(), amount_nanotos: 1 };
+            let before = WalletStanding {
+                authority: ours.birth().authority(),
+                retired: 0,
+                epoch: 0,
+                primary_nonce: 0,
+                rescue_nonce: 0,
+                seqno: 0,
+            };
+            for role in [PaymentRole::Primary, PaymentRole::Rescue] {
+                let terms = terms(&ours, &before, role);
+                let (_, request) = ours.request("one", &order, &terms).unwrap();
+                let mut fields = SliceData::load_cell(request).unwrap();
+                assert_eq!(fields.get_next_u32().unwrap(), u32::from_be_bytes(magic));
+            }
+            // The wallet itself is changed by the rescue key of every version.
+            let rescue = terms(&ours, &before, PaymentRole::Rescue);
+            let (_, _, after) = ours.control("one", &OwnerOrder::Lock, &rescue, &before).unwrap();
+            assert_eq!(after.retired, profile.retired_bit());
+            ours.control("one", &OwnerOrder::Pause, &rescue, &before).unwrap();
+        }
     }
 
     #[test]

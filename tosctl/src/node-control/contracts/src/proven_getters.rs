@@ -195,6 +195,30 @@ impl ProvenAccountState {
     }
 }
 
+/// The answer of a proven read when the account does not exist at the target block: it
+/// was never funded, or it was deleted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccountAbsent;
+
+impl std::fmt::Display for AccountAbsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the proven account does not exist")
+    }
+}
+
+impl std::error::Error for AccountAbsent {}
+
+/// Which accounts a proven read accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Admit {
+    /// An active account.
+    Active,
+    /// Also an account that holds funds and was never initialized.
+    Funded,
+    /// Also an account that was frozen: only the hash of its last state is left of it.
+    Existing,
+}
+
 /// The local clock, in Unix seconds.
 pub type LocalClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -319,7 +343,18 @@ impl ProvenGetterProvider {
         params: &[u32],
         policy: &ReadPolicy,
     ) -> anyhow::Result<ProvenAccountState> {
-        Ok(self.read_account_request(address, params, &[], policy, false).await?.0)
+        Ok(self.read_account_request(address, params, &[], policy, Admit::Active).await?.0)
+    }
+
+    /// Authenticate an account in any state it can exist in: active, uninitialized, or
+    /// frozen. An account that does not exist fails with [`AccountAbsent`].
+    pub async fn read_existing_account_with_config(
+        &self,
+        address: &MsgAddressInt,
+        params: &[u32],
+        policy: &ReadPolicy,
+    ) -> anyhow::Result<ProvenAccountState> {
+        Ok(self.read_account_request(address, params, &[], policy, Admit::Existing).await?.0)
     }
 
     /// Authenticate an active account or an existing uninitialized account proven
@@ -330,7 +365,7 @@ impl ProvenGetterProvider {
         params: &[u32],
         policy: &ReadPolicy,
     ) -> anyhow::Result<ProvenAccountState> {
-        Ok(self.read_account_request(address, params, &[], policy, true).await?.0)
+        Ok(self.read_account_request(address, params, &[], policy, Admit::Funded).await?.0)
     }
 
     /// Authenticate raw account state and the native verifier's execution
@@ -344,7 +379,7 @@ impl ProvenGetterProvider {
         policy: &ReadPolicy,
     ) -> anyhow::Result<(ProvenAccountState, serde_json::Value)> {
         let (account, context) =
-            self.read_account_request(address, &[], &[call], policy, false).await?;
+            self.read_account_request(address, &[], &[call], policy, Admit::Active).await?;
         anyhow::ensure!(context.is_object(), "verified execution context absent");
         let root =
             context["config_root_hash"].as_str().context("execution configuration root absent")?;
@@ -358,12 +393,12 @@ impl ProvenGetterProvider {
         params: &[u32],
         calls: &[GetMethodCall],
         policy: &ReadPolicy,
-        allow_uninitialized: bool,
+        admit: Admit,
     ) -> anyhow::Result<(ProvenAccountState, serde_json::Value)> {
         let address = canonical_address(address)?;
         let mut request =
             Request::build(&address, calls, policy, &self.config)?.with_config(params)?;
-        request.allow_uninitialized = allow_uninitialized;
+        request.admit = admit;
         let output = self.invoke(&request.bytes, policy).await?;
         let evidence = check_verified(&output, &request, &self.anchor, (self.clock)())?;
         let wire: VerifiedOutput = serde_json::from_slice(&output)?;
@@ -390,10 +425,13 @@ impl ProvenGetterProvider {
                 "raw account code/data mismatch"
             );
         } else {
-            anyhow::ensure!(
-                account.status() == chain_block::AccountStatus::AccStateUninit,
-                "raw funded account is not uninitialized"
-            );
+            use chain_block::AccountStatus;
+            let admitted = match account.status() {
+                AccountStatus::AccStateUninit => true,
+                AccountStatus::AccStateFrozen => admit == Admit::Existing,
+                AccountStatus::AccStateActive | AccountStatus::AccStateNonexist => false,
+            };
+            anyhow::ensure!(admitted, "raw funded account is not uninitialized");
         }
         anyhow::ensure!(
             account.get_balance().context("raw account has no balance")?.coins.to_string()
@@ -535,7 +573,7 @@ impl ProvenGetterProvider {
     ) -> anyhow::Result<ProvenPresence> {
         let address = canonical_address(address)?;
         let mut request = Request::build(&address, &[], policy, &self.config)?;
-        request.allow_uninitialized = true;
+        request.admit = Admit::Existing;
         request.allow_absent = true;
         let output = self.invoke(&request.bytes, policy).await?;
         let evidence = check_verified(&output, &request, &self.anchor, (self.clock)())?;
@@ -684,7 +722,7 @@ struct Request {
     max_age_seconds: Option<u32>,
     methods: Vec<(String, Vec<serde_json::Value>)>,
     config_params: Vec<u32>,
-    allow_uninitialized: bool,
+    admit: Admit,
     /// Only the reader of an account's presence sets this: a proof that no account
     /// exists is then an answer and not a refusal.
     allow_absent: bool,
@@ -782,7 +820,7 @@ impl Request {
             max_age_seconds,
             methods,
             config_params: Vec::new(),
-            allow_uninitialized: false,
+            admit: Admit::Active,
             allow_absent: false,
         })
     }
@@ -995,8 +1033,13 @@ fn check_verified(
     let account = &verified.account;
     anyhow::ensure!(account.address == request.account, "proof verifier read another account");
     if !account.exists {
-        // A proof of absence carries no state at all, and counts only where it was asked for.
-        anyhow::ensure!(request.allow_absent, "proven account is not active");
+        // A proof of absence counts only where it was asked for: by the reader of an
+        // account's presence as an answer, by the reader of an existing account as the
+        // named refusal. It carries no state at all.
+        anyhow::ensure!(
+            request.allow_absent || request.admit == Admit::Existing,
+            "proven account is not active"
+        );
         anyhow::ensure!(
             !account.active
                 && account.state_hash.is_empty()
@@ -1006,9 +1049,12 @@ fn check_verified(
                 && account.state_boc.is_none(),
             "proof of an absent account carries account state"
         );
+        if !request.allow_absent {
+            return Err(anyhow::Error::new(AccountAbsent));
+        }
     }
     anyhow::ensure!(
-        !account.exists || account.active || request.allow_uninitialized,
+        !account.exists || account.active || request.admit != Admit::Active,
         "proven account is not active"
     );
     let shard = &account.shard_block;
@@ -4341,7 +4387,7 @@ mod presence_tests {
         };
         let policy = ReadPolicy::Historical(checkpoint());
         let mut request = Request::build(ACCOUNT, &[], &policy, &config).unwrap();
-        request.allow_uninitialized = allow_uninitialized;
+        request.admit = if allow_uninitialized { Admit::Funded } else { Admit::Active };
         request.allow_absent = allow_absent;
         request
     }

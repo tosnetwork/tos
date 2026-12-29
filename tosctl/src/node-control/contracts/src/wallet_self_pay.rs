@@ -40,6 +40,8 @@ impl Profile {
         }
     }
 
+    /// Whether `self-pay-send --rescue` pays from this wallet version. The owner orders
+    /// sign with the rescue key of every version.
     pub fn supports_rescue_payment(self) -> bool {
         matches!(self, Self::MlDsa87 | Self::MlDsa65)
     }
@@ -220,6 +222,23 @@ impl Birth {
         data.checked_append_reference(authority)?;
         Ok(StateInit::with_code_and_data(code, data.into_cell()?))
     }
+}
+
+/// The complete state of a wallet of `profile` whose stored data is `data`: the fixed
+/// code of the profile and that data, and nothing else. This is the state an account is
+/// frozen with, and the only one that restores it. The chain takes it from an internal
+/// message; an external message may carry only the state that gives the address.
+pub fn state_init(profile: Profile, data: Cell) -> anyhow::Result<StateInit> {
+    ensure!(
+        data.cell_type() == CellType::Ordinary && data.level() == 0,
+        "the wallet's data is not an ordinary cell"
+    );
+    Ok(StateInit::with_code_and_data(profile.code()?, data))
+}
+
+/// The hash by which a frozen account names its last state.
+pub fn state_hash(init: &StateInit) -> anyhow::Result<[u8; 32]> {
+    Ok(*init.write_to_new_cell()?.into_cell()?.repr_hash().as_array())
 }
 
 pub fn address(init: &StateInit) -> anyhow::Result<MsgAddressInt> {
@@ -460,5 +479,49 @@ mod tests {
                 decode(&account["state_init_boc"])
             );
         }
+    }
+
+    #[test]
+    fn a_state_is_named_by_the_hash_a_frozen_account_keeps() {
+        let birth = Birth {
+            profile: Profile::MlDsa65,
+            global_id: 42,
+            namespace: [0x42; 32],
+            wallet_id: 7,
+            primary_key: vec![1; Profile::MlDsa65.key_and_signature_bytes().0],
+            rescue_key: [3; 32],
+        };
+        let first = birth.build().unwrap();
+        let destination = address(&first).unwrap();
+        // The first state is the code with the first data, and so is every later one.
+        assert_eq!(state_init(birth.profile, first.data().cloned().unwrap()).unwrap(), first);
+        let mut data = BuilderData::new();
+        data.append_u32(77).unwrap();
+        let later = state_init(birth.profile, data.into_cell().unwrap()).unwrap();
+        assert_ne!(state_hash(&later).unwrap(), state_hash(&first).unwrap());
+
+        // The hash is the one the chain keeps of an account it freezes.
+        let balance = chain_block::CurrencyCollection::with_coins(1);
+        let mut account =
+            chain_block::Account::active(destination.clone(), balance, 0, 0, later.clone(), 0)
+                .unwrap();
+        account.try_freeze_for_transaction().unwrap();
+        assert_eq!(account.frozen_hash().unwrap().as_array(), &state_hash(&later).unwrap());
+
+        // An owner-signed message carries only the state that gives the address: the chain
+        // takes no other from an external message.
+        let request = BuilderData::new().into_cell().unwrap();
+        let signature = vec![0; birth.profile.key_and_signature_bytes().1];
+        let role = PaymentRole::Primary;
+        let refused = external(
+            birth.profile,
+            role,
+            destination.clone(),
+            request.clone(),
+            &signature,
+            Some(later),
+        );
+        assert!(refused.unwrap_err().to_string().contains("does not match destination"));
+        external(birth.profile, role, destination, request, &signature, Some(first)).unwrap();
     }
 }

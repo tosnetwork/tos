@@ -5,13 +5,17 @@
 use contracts::{
     owner_orders::OwnerOrder,
     signing_ledger::{
-        Fate, LedgerWallet, SignedRecord, SigningLedger, Slot, SlotRole, WalletObservation, fate,
+        Fate, Gap, KeptState, LedgerWallet, SignedRecord, SigningLedger, Slot, SlotRole,
+        WalletObservation, fate,
     },
 };
 use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
+
+/// A machine that holds both keys of the wallet.
+const BOTH: [SlotRole; 2] = [SlotRole::Daily, SlotRole::Rescue];
 
 fn wallet() -> LedgerWallet {
     LedgerWallet {
@@ -797,4 +801,241 @@ fn a_state_behind_the_ledger_is_recognized_without_writing() {
     // Neither an accepted nor a refused state was taken over.
     assert_eq!(std::fs::read(&at.path).unwrap(), before);
     assert_eq!(ledger.latest().unwrap().seqno, 100);
+}
+
+/// A state of a later epoch, under the authority that a control operation installed.
+fn later(seqno: u32, utime: u32, epoch: u64, nonces: (u64, u64)) -> WalletObservation {
+    WalletObservation {
+        authority_hash: format!("{:02x}", 0xaa + epoch).repeat(32),
+        epoch,
+        ..state(seqno, utime, nonces)
+    }
+}
+
+#[test]
+fn every_nonce_the_wallet_used_needs_a_request_signed_here() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    // A wallet that was never used has no history to account for.
+    let unused = WalletObservation { active: false, ..state(9, 900, (0, 0)) };
+    assert!(ledger.unaccounted(&unused, &BOTH).is_empty());
+    // One that was used has, when the ledger is empty.
+    let start = state(10, 1_000, (3, 1));
+    let history = Gap::History { epoch: 0, primary_nonce: 3, rescue_nonce: 1 };
+    assert_eq!(ledger.unaccounted(&start, &BOTH), [history.clone()]);
+    assert_refused(ledger.observe_accounted(&start, &BOTH), "were not signed with this ledger");
+    assert_refused(ledger.observe_accounted(&start, &BOTH), "--adopt-chain-state");
+    // A machine that holds no key at all is asked about that all the same.
+    assert_eq!(ledger.unaccounted(&start, &[]), [history.clone()]);
+    assert_eq!(ledger.latest(), None);
+    ledger.adopt_state(&start, 5_000, true, &BOTH).unwrap();
+    assert_eq!(ledger.latest(), Some(&start));
+    let adoption = &ledger.adoptions()[0];
+    assert_eq!((adoption.at, adoption.new_ledger, &adoption.before), (5_000, true, &None));
+    assert_eq!((&adoption.after, &adoption.gaps[..]), (&start, &[history][..]));
+
+    // The same state again, and a later block without a request: nothing to decide, and
+    // the decision is not taken as a habit.
+    assert!(ledger.unaccounted(&start, &BOTH).is_empty());
+    let quiet = state(11, 1_100, (3, 1));
+    assert!(ledger.unaccounted(&quiet, &BOTH).is_empty());
+    assert_refused(ledger.adopt_state(&quiet, 5_100, false, &BOTH), "there is nothing to adopt");
+    ledger.observe_accounted(&quiet, &BOTH).unwrap();
+    assert_eq!(ledger.adoptions().len(), 1);
+
+    // A request signed here accounts for its nonce, whether or not its result was seen.
+    ledger.record(record("pay-1", pay(1), quiet.slot(SlotRole::Daily), 2_000)).unwrap();
+    let used = state(12, 1_200, (4, 1));
+    assert!(ledger.unaccounted(&used, &BOTH).is_empty());
+    // The other key's nonce is not explained by it, and neither is a second daily nonce.
+    let rescue = Gap::Nonces { epoch: 0, role: SlotRole::Rescue, from: 1, to: 2, unsigned: 1 };
+    assert_eq!(ledger.unaccounted(&state(12, 1_200, (4, 2)), &BOTH), [rescue.clone()]);
+    let daily = Gap::Nonces { epoch: 0, role: SlotRole::Daily, from: 3, to: 5, unsigned: 1 };
+    assert_eq!(ledger.unaccounted(&state(12, 1_200, (5, 1)), &BOTH), [daily.clone()]);
+    assert_eq!(ledger.unaccounted(&state(12, 1_200, (5, 2)), &BOTH), [daily, rescue.clone()]);
+    let foreign_use = state(12, 1_200, (4, 2));
+    assert_refused(
+        ledger.observe_accounted(&foreign_use, &BOTH),
+        "the rescue key's nonce went from 1 to 2",
+    );
+    assert_eq!(ledger.latest(), Some(&quiet));
+
+    // The decision and the new state are one write: the file has both or neither.
+    ledger.adopt_state(&foreign_use, 6_000, false, &BOTH).unwrap();
+    drop(ledger);
+    let mut ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    assert_eq!(ledger.latest(), Some(&foreign_use));
+    let adoption = &ledger.adoptions()[1];
+    assert_eq!((adoption.at, adoption.new_ledger), (6_000, false));
+    assert_eq!((&adoption.before, &adoption.gaps[..]), (&Some(quiet), &[rescue][..]));
+    // An older state is refused as before, with or without the decision.
+    assert_refused(ledger.adopt_state(&start, 7_000, false, &BOTH), "nothing to adopt");
+    assert_refused(ledger.observe_accounted(&start, &BOTH), "older than one this ledger has seen");
+}
+
+#[test]
+fn a_request_that_did_not_execute_accounts_for_nothing() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let start = state(10, 1_000, (0, 0));
+    ledger.observe(&start).unwrap();
+    let slot = start.slot(SlotRole::Daily);
+    ledger.record(record("pay-1", pay(1), slot.clone(), 2_000)).unwrap();
+    // Proven expired: the nonce was free after the deadline.
+    ledger.observe_accounted(&state(11, 2_000, (0, 0)), &BOTH).unwrap();
+    let expired = ledger.stored("pay-1-Daily-0-2000", "pay-1", &pay(1)).unwrap().unwrap();
+    assert!(expired.proven_expired);
+    let used = state(12, 2_100, (1, 0));
+    let gap = Gap::Nonces { epoch: 0, role: SlotRole::Daily, from: 0, to: 1, unsigned: 1 };
+    assert_eq!(ledger.unaccounted(&used, &BOTH), [gap]);
+    // A second request for the nonce, signed here, does account for it.
+    let again = SignedRecord {
+        request_hash: "second".to_owned(),
+        ..record("pay-1", pay(1), slot.clone(), 3_000)
+    };
+    ledger.record(again).unwrap();
+    assert!(ledger.unaccounted(&used, &BOTH).is_empty());
+}
+
+/// The same state two epochs on.
+fn far_epoch(state: &WalletObservation) -> WalletObservation {
+    later(state.seqno + 5, state.account_utime + 500, state.epoch + 2, (0, 0))
+}
+
+#[test]
+fn an_epoch_ends_only_with_a_control_operation_signed_here() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let start = state(10, 1_000, (2, 0));
+    ledger.observe(&start).unwrap();
+    let next = later(11, 1_100, 1, (0, 0));
+    let step = Gap::Epochs { from: 0, to: 1, unsigned: 1 };
+    assert_eq!(ledger.unaccounted(&next, &BOTH), [step.clone()]);
+    assert_refused(ledger.observe_accounted(&next, &BOTH), "went from epoch 0 to epoch 1");
+
+    // A payment of the rescue key ends no epoch, and neither does a control operation of
+    // an epoch that is not between the two states.
+    let rescue = start.slot(SlotRole::Rescue);
+    ledger.record(record("pay-1", pay(1), rescue.clone(), 2_000)).unwrap();
+    assert_eq!(ledger.unaccounted(&next, &BOTH), [step.clone()]);
+    drop(ledger);
+
+    let other = scratch();
+    let mut ledger = new_ledger(&other.path);
+    ledger.observe(&start).unwrap();
+    ledger.record(record("pause-1", OwnerOrder::Pause, rescue, 2_000)).unwrap();
+    assert!(ledger.unaccounted(&next, &BOTH).is_empty());
+    // What the new epoch shows is counted from zero.
+    let busy = later(12, 1_200, 1, (1, 0));
+    let gap = Gap::Nonces { epoch: 1, role: SlotRole::Daily, from: 0, to: 1, unsigned: 1 };
+    assert_eq!(ledger.unaccounted(&busy, &BOTH), [gap]);
+    // A machine without the rescue key did not make that change, and is not asked about it;
+    // nor about the rescue key's nonces. It answers for the daily key.
+    let moved = later(12, 1_200, 1, (1, 1));
+    assert!(ledger.unaccounted(&far_epoch(&next), &[SlotRole::Daily]).is_empty());
+    let daily = Gap::Nonces { epoch: 1, role: SlotRole::Daily, from: 0, to: 1, unsigned: 1 };
+    assert_eq!(ledger.unaccounted(&moved, &[SlotRole::Daily]), [daily]);
+    assert_eq!(ledger.unaccounted(&moved, &BOTH).len(), 2);
+    // Two steps with one control operation leave one unexplained.
+    let far = later(13, 1_300, 2, (0, 0));
+    assert_eq!(ledger.unaccounted(&far, &BOTH), [Gap::Epochs { from: 0, to: 2, unsigned: 1 }]);
+    ledger.observe_accounted(&next, &BOTH).unwrap();
+    ledger.record(record("pay-2", pay(1), next.slot(SlotRole::Daily), 3_000)).unwrap();
+    ledger.observe_accounted(&busy, &BOTH).unwrap();
+    assert!(ledger.adoptions().is_empty());
+}
+
+#[test]
+fn kept_states_are_found_by_hash_and_bounded() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let kept = |index: u8| KeptState {
+        state_hash: format!("{index:02x}").repeat(32),
+        data_boc: format!("data-{index}"),
+        seqno: u32::from(index),
+        account_utime: 1_000 + u32::from(index),
+    };
+    for bad in [
+        KeptState { state_hash: "AB".repeat(32), ..kept(1) },
+        KeptState { state_hash: "ab".repeat(31), ..kept(1) },
+        KeptState { data_boc: String::new(), ..kept(1) },
+        KeptState { data_boc: "A".repeat((16 << 10) + 1), ..kept(1) },
+    ] {
+        assert!(ledger.keep_state(bad).is_err());
+    }
+    assert!(ledger.kept_state(&"01".repeat(32)).is_none());
+    ledger.keep_state(kept(1)).unwrap();
+    let written = std::fs::read(&at.path).unwrap();
+    // The same state again is not written again.
+    ledger.keep_state(KeptState { seqno: 99, ..kept(1) }).unwrap();
+    assert_eq!(std::fs::read(&at.path).unwrap(), written);
+    for index in 2..=9 {
+        ledger.keep_state(kept(index)).unwrap();
+    }
+    drop(ledger);
+    let ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    // The oldest went; the newest eight are there.
+    assert!(ledger.kept_state(&"01".repeat(32)).is_none());
+    for index in 2..=9 {
+        assert_eq!(ledger.kept_state(&format!("{index:02x}").repeat(32)), Some(&kept(index)));
+    }
+}
+
+/// A ledger as the version before kept states and recorded decisions wrote it has neither
+/// list. It is read, and a ledger that has nothing to put in them is written the same way.
+#[test]
+fn a_ledger_without_the_newer_lists_is_read_and_written_unchanged() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let start = state(10, 1_000, (0, 0));
+    ledger.observe(&start).unwrap();
+    ledger.record(record("pay-1", pay(1), start.slot(SlotRole::Daily), 2_000)).unwrap();
+    drop(ledger);
+    let text = std::fs::read_to_string(&at.path).unwrap();
+    assert!(!text.contains("\"states\"") && !text.contains("\"adoptions\""), "{text}");
+    let mut ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    assert!(ledger.adoptions().is_empty());
+    ledger.observe_accounted(&state(11, 1_100, (1, 0)), &BOTH).unwrap();
+    let text = std::fs::read_to_string(&at.path).unwrap();
+    assert!(!text.contains("\"states\"") && !text.contains("\"adoptions\""), "{text}");
+}
+
+#[test]
+fn a_request_accounts_only_for_its_own_key_and_epoch() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let start = state(10, 1_000, (0, 0));
+    ledger.observe(&start).unwrap();
+    ledger.record(record("pay-1", pay(1), start.slot(SlotRole::Rescue), 2_000)).unwrap();
+    // The rescue key's request with the nonce 0 says nothing about the daily nonce 0.
+    let daily = Gap::Nonces { epoch: 0, role: SlotRole::Daily, from: 0, to: 1, unsigned: 1 };
+    assert_eq!(ledger.unaccounted(&state(11, 1_100, (1, 0)), &BOTH), [daily]);
+    assert!(ledger.unaccounted(&state(11, 1_100, (0, 1)), &BOTH).is_empty());
+    // Nor does a request say anything about its nonce in a later epoch, also under the
+    // same authority: a lock ends the epoch and leaves the keys as they are.
+    let other = scratch();
+    let mut ledger = new_ledger(&other.path);
+    ledger.observe(&start).unwrap();
+    let mut paid = record("pay-1", pay(1), start.slot(SlotRole::Daily), 2_000);
+    paid.request_hash = "paid".to_owned();
+    ledger.record(paid).unwrap();
+    ledger.record(record("lock-1", OwnerOrder::Lock, start.slot(SlotRole::Rescue), 2_000)).unwrap();
+    let locked = WalletObservation { epoch: 1, ..state(12, 1_200, (1, 0)) };
+    let gap = Gap::Nonces { epoch: 1, role: SlotRole::Daily, from: 0, to: 1, unsigned: 1 };
+    assert_eq!(ledger.unaccounted(&locked, &BOTH), [gap]);
+}
+
+#[test]
+fn the_daily_requests_that_can_still_execute_are_named() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    assert!(ledger.open_daily().is_empty());
+    let start = state(10, 1_000, (0, 0));
+    ledger.observe(&start).unwrap();
+    ledger.record(record("pay-1", pay(1), start.slot(SlotRole::Daily), 2_000)).unwrap();
+    ledger.record(record("pay-2", pay(2), start.slot(SlotRole::Rescue), 2_000)).unwrap();
+    // Only the daily key's request, and only while it can execute.
+    assert_eq!(ledger.open_daily(), ["pay-1"]);
+    ledger.observe(&state(11, 1_100, (1, 0))).unwrap();
+    assert!(ledger.open_daily().is_empty());
 }
