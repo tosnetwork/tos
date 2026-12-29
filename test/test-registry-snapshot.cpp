@@ -823,7 +823,18 @@ TEST(RegistryRelays, the_vectors_of_the_contract_are_read) {
         cb.store_long_bool(object.get_required_long_field("created_at").move_as_ok(), 32));
   vm::Dictionary dict{256};
   CHECK(dict.set_builder(hex("adnl_id"), cb));
-  ASSERT_EQ(hex("table_hash"), td::Bits256{dict.get_root_cell()->get_hash().bits()});
+  // The hash is that of the whole data of the contract, with the row of one account beside the relay.
+  vm::CellBuilder row;
+  CHECK(row.store_long_bool(0xcb007107, 32) && row.store_long_bool(30303, 16) &&
+        row.store_bits_bool(hex("operator").cbits(), 256));
+  td::Bits256 account = td::Bits256::zero();
+  account.as_slice()[0] = 0x55;
+  vm::Dictionary rows{256};
+  CHECK(rows.set_builder(account, row));
+  vm::CellBuilder data;
+  CHECK(data.store_long_bool(2, 8) && data.store_long_bool(0, 32) && data.store_long_bool(1, 16) &&
+        data.store_maybe_ref(rows.get_root_cell()) && data.store_maybe_ref(dict.get_root_cell()));
+  ASSERT_EQ(hex("table_hash"), td::Bits256{data.finalize()->get_hash().bits()});
   auto chain = Chain::with(kFour, kFourRows);
   chain.registry().data = registry_data(kFourRows, 0, dict.get_root_cell());
   auto snapshot = chain.read();
