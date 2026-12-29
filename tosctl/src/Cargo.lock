@@ -1075,6 +1075,7 @@ dependencies = [
  "ed25519-dalek",
  "elections",
  "fips204",
+ "fs2",
  "futures-util",
  "hex",
  "libc",

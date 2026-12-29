@@ -97,6 +97,92 @@ In the other order the old operator keeps the row until the second transaction.
 **Pools of several nominators** (`nominator-pool`) cannot send this message, so an account
 of that kind cannot register.
 
+### Changing one's own address
+
+The operator changes the address with one command, on the host of the node:
+
+```
+tosctl registry set-address --node <name> --address <a.b.c.d:port>
+```
+
+`--clear` in place of `--address` removes it. The port is the QUIC port: the node's port plus
+1000 unless another one is configured. The command shows the old and the new address, warns
+when the node itself advertises another one, asks, and sends one message with about 0.04 TOS,
+of which the unused part returns. `--yes` skips the question.
+
+It sends nothing when the row already holds the address, when the owner has not named this
+wallet, when parameter 46 is not a known deployment, and while an election is open in which
+the account has not staked: both messages would use the same sequence number of the wallet.
+
+| Result | What to do |
+| --- | --- |
+| `Done` | Nothing: the row was read back |
+| `refused` | The registry did not accept the message. The text names the reason |
+| `not sent` | Nothing was changed. Correct the cause and repeat |
+| `unknown` | The message may still take effect. Repeat the same command after two minutes: it looks for the earlier message first |
+
+The command never sends a message twice. It notes each one in a file beside the configuration
+and does not send another while the last one could still arrive, because an old message that
+arrives late would undo the new address. A second run for the same account that starts
+meanwhile stops at once. Both hold only for runs with the same configuration file, so use one
+file per staking account.
+
+**An earlier message whose result stays unknown.** That a message has expired does not settle
+it: the wallet may have taken it before, and what the wallet has sent on does not expire. The
+command goes on only when the chain shows one of these:
+
+- the wallet still has the old sequence number in a block after the expiry, so it never took
+  the message;
+- the wallet has used the number, and its history shows what became of the message.
+
+A node that has thrown that history away cannot show the second. Then no waiting helps, and a
+person has to decide:
+
+1. The error names the wallet, its sequence number, the message and the registry. Look the
+   message up in an explorer, or ask a node that keeps the whole history.
+2. When it has reached the registry, or the wallet has not sent it on, repeat the command with
+   `--forget-earlier`. It asks for a confirmation that `--yes` cannot give. If the message does
+   arrive later, it replaces the address set now: read the row again and correct it.
+
+### Moving nodes
+
+**Move one node at a time, and wait before the next one.** `Done` only means that the registry
+holds the new address. Nodes do not dial by the registry yet: the others may go on dialling
+the old address, and until they dial the new one they can only answer what the moved node asks
+them. On a test network they did not dial it for the fifteen minutes that were watched. Until
+then, count the moved node as missing, although it runs: when a second node of a set of four
+was stopped in that state, the chain stopped.
+
+**Restart the node after every change of its address**, also when the change itself needs no
+restart, and only once the old address no longer leads to it. A connection from before the
+change says nothing about the new address, and the log does not show which address the other
+side dialled. Only a start at the new address separates the two.
+
+Go on with the next node only when both hold:
+
+1. **The others have reached the moved node.** For each connection that is opened to it, its log
+   has a line
+
+   ```
+   Create inbound [<own identity>;<identity of the other node>]
+   ```
+
+   at the default level. Count only lines from after that start. There must be one from every
+   other validator that is running, with the identities of parameter 34 (there in hex, here in
+   base64). The one with its own identity twice does not count. The log does not say when a
+   connection ends either: if another node or the network may have been down since its line,
+   restart the moved node and count again before the next node is stopped.
+2. **The set can bear one more node away.** Take the running validators, leave out every moved
+   one that does not meet the first condition and the one to be stopped next. A moved node that
+   was not restarted since the change, or that the old address still leads to, does not meet
+   it, whatever its log shows. The rest must hold more than two thirds of the weight of
+   parameter 34. Of four equal validators the rest has to be all three, so nobody may be
+   missing.
+
+If the lines do not come, do not stop another node. Give the moved one its old address back, if
+it still can have it, and register that; or wait for a version that asks again for an address
+that does not answer.
+
 ## Amounts
 
 Measured at the genesis prices with 21 validators in each set, on the transaction executor
@@ -166,6 +252,15 @@ fift -s new-validator-registry.fif <salt> [<filename-base>]
 
 writes the StateInit and the address. Anyone can deploy it, with the same result.
 
+Parameter 46 holds one byte `01` and the 256 bits of the address. It is changed by an
+ordinary proposal: more than three quarters of the weight of the validator set, in as many
+rounds as parameter 11 asks for. A round is the time of one validator set. Two rounds, as in
+the genesis template, need votes under two consecutive sets, so the first set that can finish
+it is the next one.
+
+Check the value before anybody votes. The configuration contract does not know its form; with
+another one, for example without the first byte, the vote never takes effect.
+
 - The first deployment has salt 0.
 - A replacement uses the next salt. Release the readers that know it, deploy it, change
   the parameter, and let every owner register again.
@@ -202,7 +297,8 @@ when it holds a public IPv4 address and a port. The snapshot also says:
 - whether the node is still catching up, from its start until it is first in sync, and again
   when it has known of a key block for 60 seconds without applying it. The addresses may then
   be old. A key block that is applied in time changes nothing, and a chain that stands still
-  is not this case.
+  is not this case. For that reason a validator of the current set that starts with a state
+  less than 300 seconds old counts as in sync at once.
 
 While no block comes, the snapshot is given out again every 30 seconds with the same block and
 the same time of reading.
