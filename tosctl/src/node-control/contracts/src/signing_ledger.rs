@@ -91,6 +91,11 @@ pub struct SignedRecord {
     /// record was never admitted, so it must not be sent on its strength.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
+    /// Set for a request that `submit` recorded from a signed file before sending it. The
+    /// signature was made with whichever ledger the signing machine used; this record
+    /// alone does not say that it was this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relayed: bool,
     /// For a pause, a lock or a migration that this machine sent: the wallet as it was
     /// proven right before. The result of such a request is judged against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +117,16 @@ pub struct WalletObservation {
     pub epoch: u64,
     pub primary_nonce: u64,
     pub rescue_nonce: u64,
+}
+
+impl SignedRecord {
+    /// Whether this ledger was the one the request was signed with. A request that was
+    /// taken in as history, or recorded for sending, came from a signed file: somebody
+    /// signed it, and this ledger does not know that it was its owner on this machine.
+    /// Such a record keeps its name and its bytes, and explains no use of the wallet.
+    fn signed_here(&self) -> bool {
+        !self.adopted && !self.relayed
+    }
 }
 
 impl WalletObservation {
@@ -483,8 +498,8 @@ impl SigningLedger {
     }
 
     /// How far this ledger answers for the use of one key. A file that has no mark for
-    /// the key is read by what it holds: its newest request of that key was signed for
-    /// the wallet's nonce at that time. A ledger without such a request answers for
+    /// the key is read by what it holds: its newest request of that key that was signed
+    /// with it was signed for the wallet's nonce at that time. A ledger without such a request answers for
     /// nothing, however many states it has seen.
     fn mark(&self, role: SlotRole) -> Option<Mark> {
         let stored = match role {
@@ -495,7 +510,7 @@ impl SigningLedger {
             self.contents
                 .records
                 .iter()
-                .filter(|record| record.slot.role == role)
+                .filter(|record| record.slot.role == role && record.signed_here())
                 .map(|record| Mark { epoch: record.slot.epoch, nonce: record.slot.nonce })
                 .max()
         })
@@ -509,7 +524,7 @@ impl SigningLedger {
             .contents
             .records
             .iter()
-            .filter(|record| !record.proven_expired)
+            .filter(|record| record.signed_here() && !record.proven_expired)
             .filter(|record| record.slot.epoch == epoch && record.slot.role == role)
             .map(|record| record.slot.nonce)
             .filter(|nonce| (from..to).contains(nonce))
@@ -527,7 +542,8 @@ impl SigningLedger {
     /// nonce in between needs a request in this ledger, and every epoch step needs one of
     /// those three. A request that was signed here counts whether or not this machine
     /// ever saw its result. One that was proven expired did not execute and does not
-    /// count.
+    /// count. Neither does a request that came here in a signed file, through `submit`:
+    /// whoever holds a key can make such a file.
     ///
     /// That place is not the newest state the ledger has seen: `observe` takes over what
     /// a proof shows and answers for nothing.
@@ -565,7 +581,7 @@ impl SigningLedger {
                 .contents
                 .records
                 .iter()
-                .filter(|record| !record.proven_expired)
+                .filter(|record| record.signed_here() && !record.proven_expired)
                 .filter(|record| {
                     record.order.is_control()
                         && record.slot.role == SlotRole::Rescue
@@ -1010,6 +1026,7 @@ impl SigningLedger {
             message_boc: String::new(),
             proven_expired: false,
             adopted: false,
+            relayed: false,
             before: None,
         };
         ensure!(

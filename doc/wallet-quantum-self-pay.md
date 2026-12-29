@@ -672,13 +672,20 @@ two happens. In particular:
 
 - Running `prepare` or `submit` with the signing machine's ledger does not make `sign` forget
   what was missing.
-- The ledger of the online machine has seen every state and answers for none: it holds no
-  signature of its own. Copied to the signing machine it answers only as far as the signed
-  requests in it show, and `sign` asks about the rest. Do not use it in place of the signing
-  machine's ledger.
+- A request that reached a ledger in a signed file, through `submit`, explains nothing,
+  whether `submit` sent it or found it executed, with or without `--no-broadcast`. Anybody
+  who holds a key can make such a file. Only a request that `sign` recorded in this ledger,
+  or your typed decision, explains a use of the wallet.
+- So the ledger of the online machine has seen every state and answers for none: every
+  request in it came in a signed file. Put in the place of the signing machine's ledger, it
+  makes `sign` ask about the whole history. Do not use it there.
+- If the signing machine's ledger was put back from an older copy and `submit` was then run
+  with it for an order that this machine had signed after the copy was made, the order is
+  in the ledger as one that came in a file. `sign` asks once; this is the first case above,
+  and you adopt.
 - A ledger written before this check existed answers for each key from the newest request
-  of that key in it, not from the newest state it has seen. For a key without a request in
-  it, `sign` asks once.
+  of that key that was signed with it, not from the newest state it has seen. For a key
+  without such a request, `sign` asks once.
 - A key that comes into a machine's vault later is asked about the wallet's whole history
   at its first `sign`, because this ledger never answered for it.
 

@@ -54,6 +54,7 @@ fn record(operation: &str, order: OwnerOrder, slot: Slot, deadline: u32) -> Sign
         message_boc: "AAAA".to_owned(),
         proven_expired: false,
         adopted: false,
+        relayed: false,
         before: None,
     }
 }
@@ -1037,6 +1038,67 @@ fn a_ledger_holds_every_newer_field_at_once() {
     let daily = Gap::Nonces { epoch: 0, role: SlotRole::Daily, from: 3, to: 4, unsigned: 1 };
     assert_eq!(ledger.unaccounted(&used, &BOTH), [daily]);
     assert_eq!(std::fs::read_to_string(&at.path).unwrap(), text);
+}
+
+/// A request that came in a signed file explains no use of the wallet: neither one that
+/// was taken in after the wallet had moved past it, nor one that was recorded to be sent.
+/// Whoever holds a key can make such a file.
+#[test]
+fn a_request_from_a_signed_file_explains_nothing() {
+    let start = state(10, 1_000, (3, 0));
+    let used = state(11, 1_100, (4, 0));
+    let daily = Gap::Nonces { epoch: 0, role: SlotRole::Daily, from: 3, to: 4, unsigned: 1 };
+    let payment = || foreign("pay-9", pay(1), start.slot(SlotRole::Daily), 2_000);
+
+    // Taken in as history.
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    begin(&mut ledger, &start);
+    ledger.adopt(payment(), &used).unwrap();
+    assert!(ledger.stored(&payment().request_hash, "pay-9", &pay(1)).unwrap().unwrap().adopted);
+    assert_eq!(ledger.unaccounted(&used, &BOTH), [daily.clone()]);
+    assert_refused(ledger.observe_accounted(&used, &BOTH), "--adopt-chain-state");
+
+    // Recorded to be sent, before the wallet used it.
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    begin(&mut ledger, &start);
+    ledger.record(SignedRecord { relayed: true, ..payment() }).unwrap();
+    assert_eq!(ledger.unaccounted(&used, &BOTH), [daily.clone()]);
+    // The same request signed with this ledger does explain it.
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    begin(&mut ledger, &start);
+    ledger.record(payment()).unwrap();
+    assert!(ledger.unaccounted(&used, &BOTH).is_empty());
+
+    // A pause from a signed file ends no epoch for this ledger.
+    let next = later(11, 1_100, 1, (0, 0));
+    let step = Gap::Epochs { from: 0, to: 1, unsigned: 1 };
+    let pause = || foreign("pause-9", OwnerOrder::Pause, start.slot(SlotRole::Rescue), 2_000);
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    begin(&mut ledger, &start);
+    ledger.adopt(pause(), &next).unwrap();
+    assert_eq!(ledger.unaccounted(&next, &BOTH), [step.clone()]);
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    begin(&mut ledger, &start);
+    ledger.record(SignedRecord { relayed: true, ..pause() }).unwrap();
+    assert_eq!(ledger.unaccounted(&next, &BOTH), [step]);
+
+    // A file without marks does not start from such a request either: it holds nothing
+    // that was signed with it.
+    let history = Gap::History { epoch: 0, primary_nonce: 4, rescue_nonce: 0 };
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    ledger.adopt(payment(), &used).unwrap();
+    assert_eq!(ledger.unaccounted(&used, &[SlotRole::Daily]), [history.clone()]);
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    ledger.observe(&start).unwrap();
+    ledger.record(SignedRecord { relayed: true, ..payment() }).unwrap();
+    assert_eq!(ledger.unaccounted(&used, &[SlotRole::Daily]), [history]);
 }
 
 /// A ledger answers for a key only from the first signing run that held it.

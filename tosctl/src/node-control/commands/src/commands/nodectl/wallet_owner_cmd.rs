@@ -1784,6 +1784,7 @@ async fn sign(
         message_boc: message_boc.clone(),
         proven_expired: false,
         adopted: false,
+        relayed: false,
         before: None,
     })?;
     crash::at("sign-recorded")?;
@@ -2150,6 +2151,8 @@ async fn submit(
         message_boc: signed.message_boc.clone(),
         proven_expired: false,
         adopted: false,
+        // It comes from a file. Where this ledger signed it, the record is there already.
+        relayed: true,
         before: None,
     };
     let mut run = Run { reach, sent: false, authority_changed: None, amounts: None };
