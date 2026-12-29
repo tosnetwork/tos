@@ -69,6 +69,7 @@ REQUIRED_SOURCE_GUARDS = frozenset(
         "static-use-after-move-self-test",
         "sync-stall-wiring-source",
         "sync-stall-wiring-source-self-test",
+        "isolation-evidence",
         "test-quorum-static-grep",
         "test-switches",
         "test-switches-self-test",

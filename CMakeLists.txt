@@ -2174,6 +2174,10 @@ set_tests_properties(test-switches PROPERTIES LABELS "source-guard")
 add_test(NAME test-switches-self-test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-test-switches.py --self-test)
 set_tests_properties(test-switches-self-test PROPERTIES LABELS "source-guard")
+# What the rehearsal of the isolation concludes, also from a log or a counter with a hole in it.
+add_test(NAME isolation-evidence
+  COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test/integration/test_isolation_evidence.py)
+set_tests_properties(isolation-evidence PROPERTIES LABELS "source-guard")
 # A bin or example that runs contract code must run it on a thread with the
 # contract execution stack.
 add_test(NAME execution-stack-callers
