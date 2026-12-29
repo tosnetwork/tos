@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import random
+import signal
 import struct
 import subprocess
 import sys
@@ -80,6 +81,40 @@ class Namespaces(unittest.TestCase):
         )
         os.close(reader)
         self.assertEqual(done.stdout, "refused\n")
+
+
+class Ending(unittest.TestCase):
+    CHILD = (
+        "import signal, subprocess, sys\n"
+        "import isolation_evidence as e\n"
+        "if sys.argv[1] == 'repaired':\n    e.end_by_signals_again()\n"
+        "for number in (signal.SIGTERM, signal.SIGINT):\n"
+        "    child = subprocess.Popen(['sleep', '0.5'])\n"
+        "    child.send_signal(number)\n"
+        "    print(child.wait())\n"
+    )
+
+    def ended(self, inherited: str, how: str) -> list[str]:
+        """How two children end, started from a process that inherited this."""
+
+        def inherit():
+            for number in (signal.SIGTERM, signal.SIGINT):
+                if inherited == "ignored":
+                    signal.signal(number, signal.SIG_IGN)
+                else:
+                    signal.pthread_sigmask(signal.SIG_BLOCK, (number,))
+
+        command = [sys.executable, "-B", "-c", self.CHILD, how]
+        done = subprocess.run(
+            command, cwd=HERE, check=True, capture_output=True, text=True, preexec_fn=inherit
+        )
+        return done.stdout.split()
+
+    def test_nodes_end_when_they_are_told_to(self):
+        for inherited in ("ignored", "blocked"):
+            with self.subTest(inherited):
+                self.assertEqual(self.ended(inherited, "repaired"), ["-15", "-2"])
+                self.assertEqual(self.ended(inherited, "as it is"), ["0", "0"])
 
 
 class CountersOfPackets(unittest.TestCase):

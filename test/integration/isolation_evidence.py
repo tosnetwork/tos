@@ -10,6 +10,7 @@ import math
 import os
 import random
 import re
+import signal
 import stat
 import struct
 from bisect import bisect_right
@@ -127,6 +128,14 @@ NAMESPACES = ("user", "net", "mnt", "pid")
 
 def namespaces() -> dict[str, str]:
     return {kind: os.readlink(f"/proc/self/ns/{kind}") for kind in NAMESPACES}
+
+
+def end_by_signals_again():
+    """`unshare` ignores or blocks these two while it waits, and what it starts inherits that. A
+    node would then not end when it is told to, but be killed half a minute later."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGTERM, signal.SIGINT))
 
 
 def announce_parent() -> int:

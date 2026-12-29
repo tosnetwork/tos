@@ -17,6 +17,9 @@ Each row of the result compares what was measured with a limit and is PASS, FAIL
 A row that was not reached is a FAIL. If the run was stopped for lack of space, it is NOT DECIDED,
 and so is the run, unless something had failed before. The exit status is 0 only if every row is PASS and the red
 controls were run too.
+
+It needs the bindings that `test/tostester/generate_tl.py` makes, and PYTHONPATH has to name the
+root of the sources.
 """
 
 import argparse
@@ -81,6 +84,7 @@ from isolation_evidence import (
     behind,
     block_ids,
     compare,
+    end_by_signals_again,
     grown,
     items,
     judge_signatures,
@@ -2826,6 +2830,7 @@ def enter_namespaces():
         os.execvp(command[0], command)
     # Nothing is mounted and no link is made before this.
     prove_own_world(read_parent(said), namespaces(), os.getpid())
+    end_by_signals_again()
     # tosctl keeps its files only where root or the user owns every directory above. Seen from
     # here the real root directory belongs to nobody, so there has to be another one.
     cwd = os.getcwd()
