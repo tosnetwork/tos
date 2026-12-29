@@ -92,6 +92,8 @@ from isolation_evidence import (
     grown,
     items,
     judge_signatures,
+    judge_single,
+    judge_window,
     keep_failures,
     level_with,
     most_at_once,
@@ -119,7 +121,7 @@ from pq_mixed_election_rehearsal import (
     read_parameter,
     transfer,
 )
-from pytosiq_core import Cell, StateInit, begin_cell
+from pytosiq_core import Cell, StateInit, WalletMessage, begin_cell
 from registry_rehearsal import (
     GLOBAL_ID,
     POOL_FUNDS,
@@ -173,6 +175,11 @@ FIRST_SET = {"a": 5 * 3600, "b": 9000, "c": 5 * 3600, "d": 20 * 3600, "e": 5 * 3
 LATER_SETS = 2700
 ELECTION_OPENS = 1380
 ELECTION_CLOSES = 780
+# How long a message that is sent once may take.
+SINGLE = 60
+# After the key block with a new set, isolated validators were seen to refuse their relays from
+# 0.39 s to 0.68 s. A message that is sent later says nothing about that.
+GAP = 0.65
 
 # Of runs C and D. The way of a validator to the others, and what the default limits let it send of it.
 UPLINK = 1_000_000_000 / 8
@@ -1106,6 +1113,25 @@ class IsolationRehearsal(Rehearsal):
         client = await self.machines[self.reader()].node.toslib_client()
         return (await WalletV1(client, wallet.address, wallet.key).current).seqno
 
+    async def arrival(
+        self, wallet: WalletV1, number: int, sent: float, timeout: float
+    ) -> float | None:
+        """How long a message took to get on chain, if it is seen there in time. An answer that
+        comes later does not count, though it was asked for before."""
+        while time.time() < sent + timeout:
+            with suppress(Exception):
+                if await self.on_chain(wallet) > number:
+                    took = time.time() - sent
+                    return took if took <= timeout else None
+            await asyncio.sleep(1)
+        return None
+
+    async def small_message(self, wallet: WalletV1) -> tuple[int, Cell]:
+        """A signed message that is ready to go, and its number."""
+        number = await self.on_chain(wallet)
+        body = begin_cell().store_bytes(secrets.token_bytes(8)).end_cell()
+        return number, wallet.sign(transfer(wallet, wallet.address, body, TOS // 100), number)
+
     async def send_round(
         self, large: bool, timeout: float = 60, seen: list[float | None] | None = None
     ) -> list[float | None]:
@@ -1137,12 +1163,7 @@ class IsolationRehearsal(Rehearsal):
                 self.refused += 1
                 self.note(f"a message is refused: {error}")
                 return None
-            while time.time() < sent + timeout:
-                with suppress(Exception):
-                    if await self.on_chain(wallet) > seqno:
-                        return time.time() - sent
-                await asyncio.sleep(1)
-            return None
+            return await self.arrival(wallet, seqno, sent, timeout)
 
         async def told(wallet: WalletV1) -> float | None:
             seen.append(result := await one(wallet))
@@ -1228,21 +1249,40 @@ class IsolationRehearsal(Rehearsal):
     async def until_the_chain_hears(self):
         """A node that has just started may send its messages to nobody yet. So the first one goes
         out until it has arrived. All of them have one number, so the chain takes only one."""
-        first, tries = (await self.faucet.current).seqno, 0
 
-        async def heard():
-            nonlocal tries
-            if (await self.faucet.current).seqno > first:
+        def message() -> WalletMessage:
+            body = begin_cell().store_bytes(secrets.token_bytes(8)).end_cell()
+            return transfer(self.faucet, self.faucet.address, body, TOS // 100)
+
+        await self.until_taken("the chain hears the public node", self.faucet, message)
+
+    async def until_taken(
+        self, what: str, wallet: WalletV1, message: Callable[[], WalletMessage], timeout: int = 120
+    ) -> str:
+        """Sends until the chain has it, every 3 s. `message` has to give new bytes each time, as a
+        node hands on the same ones only once. The number is always the same, so only one counts."""
+        first, begun = (await wallet.current).seqno, time.time()
+        sent: list[float] = []
+
+        async def taken():
+            if (await wallet.current).seqno > first:
                 return True
-            if tries % 6 == 0:
-                body = begin_cell().store_bytes(secrets.token_bytes(8)).end_cell()
-                message = transfer(self.faucet, self.faucet.address, body, TOS // 100)
-                await self.faucet.send(message, first)
-            tries += 1
+            if not sent or time.time() >= sent[-1] + 3:
+                sent.append(time.time())
+                await wallet.send(message(), first)
             return None
 
-        await eventually("the chain hears the public node", heard, 120)
-        self.note(f"the chain hears the public node, after {(tries + 5) // 6} messages")
+        def told(end: str) -> str:
+            at = ", ".join(f"{t - begun:.1f}" for t in sent)
+            return f"{end} after {time.time() - begun:.1f} s, sent at {at} s"
+
+        try:
+            await eventually(what, taken, timeout)
+        except AssertionError:
+            self.note(f"{what}: {told('nothing')}")
+            raise
+        self.note(f"{what}: {told('taken')}")
+        return told("taken")
 
     async def stake_for(self, seats: Sequence[int], election: int):
         for seat in seats:
@@ -1382,7 +1422,7 @@ class IsolationRehearsal(Rehearsal):
         self.operators = list(self.wallets)
         for pool in pools:
             await self.deploy(pool.state_init, POOL_FUNDS)
-        for blueprint in [WalletV1Blueprint(0) for _ in range(0 if self.kind == "b" else 24)]:
+        for blueprint in [WalletV1Blueprint(0) for _ in range(6 if self.kind == "b" else 24)]:
             await self.fund(blueprint, (100 if self.under_load else 5) * TOS)
             self.users.append(blueprint.materialize(self.client))
 
@@ -2000,17 +2040,85 @@ class IsolationRehearsal(Rehearsal):
 
     async def register_elected(self, name: str):
         """The registry takes a new account only if it is in the current set or in the next one."""
-        seat = self.seat(name)
+        row, seat = self.row("B9"), self.seat(name)
         account = self.pools[seat].hash_part.hex()
 
         async def elected():
             value = await read_parameter(self.client, 36)
             members = decode_validator_set(value)["validators"] if value is not None else ()
-            return True if account in {m["controller_id_hex"] for m in members} else None
+            return account in {m["controller_id_hex"] for m in members}
 
-        await eventually(f"{name} is in the next set", elected, ELECTION_OPENS)
-        await self.owner_registers(seat, self.operators[seat])
-        await self.set_address(seat, self.address(seat))
+        # Made before, so that nothing but the sending comes between the new set and them.
+        ready = [(wallet, *await self.small_message(wallet)) for wallet in self.users]
+        deadline = time.time() + ELECTION_OPENS
+        while not await elected():
+            if time.time() > deadline:
+                raise Stopped(f"{name} did not get into the next set")
+            await asyncio.sleep(0.02)
+        seen = time.time()
+
+        # The validators have just made their internal overlays anew. Each of these messages goes
+        # out once, and none may get lost.
+        out: list[float] = []
+        refused = 0
+        took: list[float | None] = []
+
+        def judge(row: Row):
+            judge_single(row, took, SINGLE)
+
+        async def single(wallet: WalletV1, number: int, body: Cell):
+            nonlocal refused
+            sent = time.time()
+            try:
+                async with asyncio.timeout(SINGLE):
+                    await wallet.send_external(body=body)
+            except Exception as error:
+                self.note(f"a message is refused: {error!r}")
+                refused += 1
+                took.append(None)
+                return
+            out.append(time.time())
+            took.append(await self.arrival(wallet, number, sent, SINGLE))
+
+        operator = self.operators[seat]
+        with self.if_stopped(row, judge):
+            once = [asyncio.ensure_future(single(*message)) for message in ready]
+            try:
+                while len(out) + refused < len(ready):
+                    await asyncio.sleep(0.01)
+                # This one is repeated, as the rows after it need it.
+                tries = await self.until_taken(
+                    f"the order of {name}",
+                    self.owners[seat],
+                    lambda: self.owner_order(seat, operator),
+                )
+                row.tell(f"the order of {name}, repeated until the chain has it", tries)
+                await self.until_registered(seat, operator)
+                await self.set_address(seat, self.address(seat))
+                await asyncio.gather(*once)
+            finally:
+                for task in once:
+                    task.cancel()
+        judge(row)
+        made = await self.last_key_block()
+        judge_window(row, made, seen, out, GAP)
+
+    async def last_key_block(self) -> float | None:
+        """When the last key block was collated, by the validator that did it."""
+        with suppress(Exception):
+            head = (await self.client.get_masterchain_info()).last
+            assert head is not None
+            header = await self.client.get_block_header(head)
+            block = head
+            if not header.is_key_block:
+                number = header.prev_key_block_seqno
+                block = await self.client.lookup_block(-1, head.shard, number)
+            for name in self.seats:
+                self.machines[name].read_logs()
+                for at, workchain, _, _, root_hash in self.machines[name].collated:
+                    if workchain == -1 and root_hash == block.root_hash:
+                        return at
+        return None
 
     async def b6_new_member(self):
         row, stay = self.row("B6"), self.others("v1")
@@ -2978,7 +3086,10 @@ class IsolationRehearsal(Rehearsal):
                 self.b4_b5_catch_up,
                 {"B4": "catching up from inside", "B5": "catching up from everywhere"},
             ),
-            (self.b6_new_member, {"B6": "a new member"}),
+            (
+                self.b6_new_member,
+                {"B6": "a new member", "B9": "messages right after a new set"},
+            ),
             (self.b7_member_without_address, {"B7": "a new member without an address"}),
             (self.b8_off, {"B8": "off after two elections"}),
         ]
