@@ -1038,7 +1038,7 @@ class Vectors(RegistryTest):
         self.assertEqual((v["change_hash"], v["change_bits"]), (change.hash.hex(), 880))
         removal = relay_change(at + 1, adnl_id, 0, 0, 0, registry)
         self.assertEqual(v["removal_hash"], removal.hash.hex())
-        signature = Cell().uint(0x99, 8)
+        signature = Cell().uint(1, 32).ref(Cell().uint(0x99, 8))
         self.assertEqual(v["signature_cell"], signature.hash.hex())
         entry = relay_signature(int(v["signed_set"], 16), v["signed_idx"], signature)
         body = relay_submission(change, {v["position"]: entry})

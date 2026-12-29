@@ -356,6 +356,13 @@ pub(crate) fn make_tos_api_engine_validator_createpqstakeauthorization(
         src_addr: chain_block::UInt256::with_array([7; 32]),
     }
 }
+pub(crate) fn make_tos_api_engine_validator_createproposalvote(
+    length: usize,
+) -> tl_api::tos::rpc::engine::validator::CreateProposalVote {
+    tl_api::tos::rpc::engine::validator::CreateProposalVote {
+        vote: format!("0x{}", "07".repeat(32)).into_bytes(),
+    }
+}
 pub(crate) fn make_tos_api_engine_validator_customoverlay(
     length: usize,
 ) -> tl_api::tos::engine::validator::customoverlay::CustomOverlay {

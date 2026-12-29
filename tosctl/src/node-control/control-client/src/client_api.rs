@@ -273,6 +273,13 @@ pub trait ClientAPI: Send + Sync {
         adnl_addr: &[u8],
         src_addr: &[u8],
     ) -> anyhow::Result<PqStakeAuthorization>;
+    /// Lets the node sign a cell hash as its vote in the current validator set. The node cannot
+    /// tell what the hash stands for, so the caller has to have shown that. Returns the
+    /// validator's identity and the message with the vote.
+    async fn create_proposal_vote(
+        &mut self,
+        hash: &[u8; 32],
+    ) -> anyhow::Result<([u8; 32], Vec<u8>)>;
     async fn generate_key_pair(&mut self) -> anyhow::Result<Vec<u8>>;
     async fn export_key_pub(&mut self, key_hash: &[u8]) -> anyhow::Result<Vec<u8>>;
     async fn add_validator_perm_key(&mut self, rq: &AddValidatorPermKeyRq) -> anyhow::Result<()>;

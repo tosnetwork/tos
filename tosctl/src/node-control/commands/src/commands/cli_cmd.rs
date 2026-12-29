@@ -87,7 +87,7 @@ pub enum Commands {
     /// Validator governance: voting, elections, complaints
     #[command(name = "vote", visible_alias = "v")]
     Vote(VoteCmd),
-    /// This validator's address in the on-chain registry
+    /// The on-chain registry: this validator's address, and the relays
     #[command(name = "registry")]
     Registry(RegistryCmd),
     /// Live node control, collators, overlays
