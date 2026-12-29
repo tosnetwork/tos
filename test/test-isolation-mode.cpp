@@ -1234,6 +1234,27 @@ TEST(IsolationMode, TheSnapshotIsOfAnotherBlock) {
   ASSERT_TRUE(net.changes(kMasterchain).empty());
 }
 
+// What a relay showed before its removal is forgotten, also if it is added again a moment later.
+TEST(IsolationMode, ARelayThatIsAddedAgainHasToShowItself) {
+  Net net;
+  net.enable();
+  net.start();
+  net.run(3);
+  ASSERT_EQ("waiting", net.unmet());
+  net.relay = false;
+  net.run(2);
+  ASSERT_EQ("waiting", net.unmet());
+  const auto relays = std::exchange(net.table.relays, {});
+  net.run(2);
+  ASSERT_EQ("relay waiting", net.unmet());
+  net.table.relays = relays;
+  net.run(2);
+  ASSERT_EQ("relay waiting", net.unmet());
+  net.relay = true;
+  net.run(2);
+  ASSERT_EQ("waiting", net.unmet());
+}
+
 // The internal overlays are created once, with the list, and other
 // members come and go in place. Only when the node itself stops being a validator, or becomes one, are they
 // created again.
