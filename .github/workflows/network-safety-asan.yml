@@ -63,6 +63,7 @@ on:
       - 'test/test-full-node-build-record-send.cpp'
       - 'validator/validator-transport-authority.h'
       - 'validator-engine/json-rpc-contract.*'
+      - 'validator-engine/transport-isolation.*'
       - 'common/global-version.h'
       - 'test/test-node-build-record-receive.cpp'
       - 'test/test-full-node-build-record.cpp'
