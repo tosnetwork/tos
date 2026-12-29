@@ -187,7 +187,8 @@ class Counters:
     def grew(self, counter: str, start: float, end: float) -> int | None:
         """How much it grew from the first reading after `start` to the first one after `end`.
         If there is no reading at one of the two, or a hole or a new beginning between, only what
-        was seen for certain counts, and it is None if that is nothing."""
+        was seen for certain counts, and it is None if that is nothing. That is a lower bound, so
+        compare the result with zero only: against a higher limit it could pass by mistake."""
         certain = self.at_least(counter, start, end) or None
         used = [r for r in self.readings if r[0] >= start]
         last = next((i for i, r in enumerate(used) if r[0] >= end), None)
