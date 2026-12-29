@@ -917,6 +917,7 @@ class AnswersOfMembers(unittest.TestCase):
         for fault in ("wrong", "late"):
             (item,) = evidence.items(self.read(self.line(1, 2, "served", fault=fault)))
             self.assertIsNone(item.took)
+            self.assertEqual((item.refused, item.not_at_once), (0, True))
 
     def test_only_the_limits_count_as_refusal(self):
         (item,) = evidence.items(self.read(self.line(1, 2, "refused", fault="refused")))
