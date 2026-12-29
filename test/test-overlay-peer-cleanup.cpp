@@ -1,10 +1,16 @@
 #include <limits>
 #include <optional>
+#include <set>
+#include <vector>
 
 #include "adnl/adnl-node-id.hpp"
+#include "adnl/adnl.h"
+#include "keyring/keyring.h"
 #include "overlay/broadcast-plumtree.hpp"
 #include "overlay/overlay-node-version.h"
 #include "overlay/overlay.hpp"
+#include "td/actor/actor.h"
+#include "td/utils/port/path.h"
 #include "td/utils/tests.h"
 #include "validator/fast-sync-broadcast-policy.h"
 
@@ -44,6 +50,26 @@ class OverlayImplPeerCleanupTest {
 
   static bool has_plumtree_peer_state(const OverlayImpl &overlay, adnl::AdnlNodeIdShort peer_id) {
     return overlay.broadcasts_plumtree_.has_peer_state_for_test(peer_id);
+  }
+
+  // Everything an overlay keeps about members and senders.
+  struct Kept {
+    size_t peers, root_keys, limiters, listed, pending, bad;
+    td::uint32 max_peers;
+    bool operator==(const Kept &) const = default;
+  };
+  static Kept kept(const OverlayImpl &overlay) {
+    const auto &list = overlay.peer_list_;
+    return {list.peers_.size(),
+            list.root_public_keys_.size(),
+            overlay.authorized_key_limiters_.size(),
+            overlay.authorized_semiprivate_nodes_.size(),
+            list.pending_peers_.size(),
+            list.bad_peers_.size(),
+            overlay.opts_.max_peers_};
+  }
+  static std::vector<adnl::AdnlNodeIdShort> neighbours(const OverlayImpl &overlay) {
+    return overlay.peer_list_.neighbours_;
   }
 
   static void add_eager_peer(OverlayImpl &overlay, adnl::AdnlNodeIdShort peer_id, td::uint32 flags) {
@@ -273,6 +299,104 @@ TEST(Overlay, FastSyncExternalMessageNeighbours) {
   ASSERT_EQ(observer.local_overlay_member_flags_, 0u);
   set_fast_sync_broadcast_policy(observer, false);
   ASSERT_TRUE(!OverlayMemberFlags::receives_regular(observer.local_overlay_member_flags_));
+}
+
+// An overlay that stays while its members change keeps nothing of those who are gone: half of the validators and
+// one of two relays are others each time.
+TEST(Overlay, ChangesOfMembersLeaveNothingBehind) {
+  using namespace tos;
+  using namespace tos::overlay;
+  using Access = OverlayImplPeerCleanupTest;
+  constexpr int kMembers = 20;
+  const auto directory = td::mkdtemp(td::get_temporary_dir(), "overlay-members").move_as_ok();
+  td::actor::Scheduler scheduler({0}, true);
+  td::actor::ActorOwn<keyring::Keyring> keyring;
+  td::actor::ActorOwn<adnl::Adnl> adnl;
+  std::unique_ptr<OverlayImpl> overlay;
+
+  OverlayIdFull full{td::BufferSlice{"changing-members-test"}};
+  const auto short_id = full.compute_short_id();
+  const auto members_from = [](int first) {
+    std::vector<adnl::AdnlNodeIdShort> result;
+    for (int i = first; i < first + kMembers; i++) {
+      auto id = td::Bits256::zero();
+      id.as_slice()[0] = static_cast<char>(i >> 8);
+      id.as_slice()[1] = static_cast<char>(i);
+      id.as_slice()[2] = 1;
+      result.emplace_back(id);
+    }
+    return result;
+  };
+  const auto keys_of = [](const std::vector<adnl::AdnlNodeIdShort> &members) {
+    std::vector<PublicKeyHash> result;
+    for (const auto &id : members) {
+      result.push_back(id.pubkey_hash());
+    }
+    return result;
+  };
+  const auto rules_of = [](const std::vector<adnl::AdnlNodeIdShort> &members) {
+    return validator::fullnode::fast_sync_privacy_rules(members, 65535);
+  };
+  // Everybody there sends something, and the relays describe themselves.
+  const auto use = [&](const std::vector<adnl::AdnlNodeIdShort> &members, const std::vector<PrivateKey> &relays) {
+    for (const auto &id : members) {
+      overlay->get_broadcasts_limiter(id.pubkey_hash(), nullptr);
+    }
+    for (const auto &relay : relays) {
+      Access::admit(*overlay, signed_overlay_node(relay, short_id, 0, static_cast<td::int32>(td::Clocks::system())));
+    }
+  };
+  const auto id_of = [](const PrivateKey &key) { return adnl::AdnlNodeIdShort{key.compute_short_id()}; };
+
+  scheduler.run_in_context([&] {
+    keyring = keyring::Keyring::create(directory);
+    adnl = adnl::Adnl::create(directory, keyring.get());
+    OverlayOptions options;
+    options.enable_plumtree_broadcast_ = false;
+    options.max_slaves_in_semiprivate_overlay_ = 5;
+    auto members = members_from(0);
+    std::vector<PrivateKey> relays{PrivateKey{privkeys::Ed25519::random()}, PrivateKey{privkeys::Ed25519::random()}};
+    overlay = std::make_unique<OverlayImpl>(
+        td::actor::ActorId<keyring::Keyring>{}, adnl.get(), td::actor::ActorId<adnl::AdnlSenderEx>{},
+        td::actor::ActorId<OverlayManager>{}, td::actor::ActorId<dht::Dht>{},
+        adnl::AdnlNodeIdShort{td::Bits256::ones()}, std::move(full), OverlayType::CertificatedMembers, members,
+        keys_of(members), OverlayMemberCertificate{}, std::make_unique<Overlays::Callback>(), rules_of(members),
+        "changing-members-test", std::move(options));
+    overlay->update_semiprivate_authorized_nodes({id_of(relays[0]), id_of(relays[1])}, {});
+    use(members, relays);
+    const auto at_first = Access::kept(*overlay);
+    ASSERT_EQ(static_cast<size_t>(kMembers + 2), at_first.peers);
+    ASSERT_EQ(static_cast<size_t>(kMembers), at_first.limiters);
+
+    for (int change = 1; change <= 200; change++) {
+      members = members_from(change * kMembers / 2);
+      overlay->update_root_member_list(members, keys_of(members), OverlayMemberCertificate{}, rules_of(members));
+      const auto removed = id_of(relays[0]);
+      relays.erase(relays.begin());
+      relays.emplace_back(privkeys::Ed25519::random());
+      overlay->update_semiprivate_authorized_nodes({id_of(relays[1])}, {removed});
+      ASSERT_TRUE(!Access::has_peer(*overlay, removed));
+      ASSERT_TRUE(Access::has_peer(*overlay, id_of(relays[0])));
+      use(members, relays);
+      ASSERT_TRUE(Access::kept(*overlay) == at_first);
+      for (const auto &id : Access::neighbours(*overlay)) {
+        ASSERT_TRUE(Access::has_peer(*overlay, id));
+      }
+    }
+    // One that is a member as a validator is not removed with the list.
+    overlay->update_semiprivate_authorized_nodes({members[0]}, {});
+    overlay->update_semiprivate_authorized_nodes({}, {members[0]});
+    ASSERT_TRUE(Access::has_peer(*overlay, members[0]));
+    ASSERT_TRUE(Access::kept(*overlay) == at_first);
+    overlay.reset();
+    adnl.reset();
+    keyring.reset();
+  });
+  for (int i = 0; i < 64; i++) {
+    scheduler.run(0);
+  }
+  scheduler.stop();
+  td::rmrf(directory).ensure();
 }
 
 TEST(Overlay, PlumtreePolicyPreservesOrdinaryBroadcasts) {

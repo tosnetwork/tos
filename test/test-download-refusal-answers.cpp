@@ -401,8 +401,13 @@ class FakeOverlays : public overlay::Overlays {
   void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
                                  overlay::OverlayMemberCertificate) override {
   }
+  void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                           std::vector<adnl::AdnlNodeIdShort>,
+                                           std::vector<adnl::AdnlNodeIdShort>) override {
+  }
   void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate) override {
+                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
+                               overlay::OverlayPrivacyRules) override {
   }
   void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override {
     promise.set_error(td::Status::Error("no stats"));

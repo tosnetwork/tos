@@ -394,8 +394,13 @@ class Overlays final : public overlay::Overlays {
   void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
                                  overlay::OverlayMemberCertificate) override {
   }
+  void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                           std::vector<adnl::AdnlNodeIdShort>,
+                                           std::vector<adnl::AdnlNodeIdShort>) override {
+  }
   void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate) override {
+                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
+                               overlay::OverlayPrivacyRules) override {
   }
   void forget_peer(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, adnl::AdnlNodeIdShort) override {
   }

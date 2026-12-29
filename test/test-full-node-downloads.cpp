@@ -238,8 +238,13 @@ class Overlays final : public overlay::Overlays {
   void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
                                  overlay::OverlayMemberCertificate) override {
   }
+  void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                           std::vector<adnl::AdnlNodeIdShort>,
+                                           std::vector<adnl::AdnlNodeIdShort>) override {
+  }
   void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate) override {
+                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
+                               overlay::OverlayPrivacyRules) override {
   }
   void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override {
     promise.set_error(td::Status::Error("no stats"));
@@ -604,11 +609,11 @@ class Harness {
         adnl_ = td::actor::create_actor<Adnl>("adnl");
         own_ = td::actor::create_actor<FullNodeFastSyncOverlay>(
             "own overlay", kLocal, ShardIdFull{basechainId}, bits(0x5a), std::vector<PublicKeyHash>{},
-            std::vector<adnl::AdnlNodeIdShort>{kLocal, kPeer, kOtherPeer}, overlay::OverlayMemberCertificate{}, false,
-            false, true, 1.0, td::actor::ActorId<keyring::Keyring>{}, adnl_.get(), overlays_.get(), manager_.get(),
-            td::actor::ActorId<FullNode>{}, 65535, 1, limiter, std::make_shared<RefusalAnswerBudget>(),
-            std::set<adnl::AdnlNodeIdShort>{kLocal}, ArchiveBudget<adnl::AdnlNodeIdShort>{},
-            std::make_shared<std::atomic<size_t>>(0));
+            std::vector<adnl::AdnlNodeIdShort>{kLocal, kPeer, kOtherPeer}, std::set<adnl::AdnlNodeIdShort>{},
+            overlay::OverlayMemberCertificate{}, false, false, true, 1.0, td::actor::ActorId<keyring::Keyring>{},
+            adnl_.get(), overlays_.get(), manager_.get(), td::actor::ActorId<FullNode>{}, 65535, 1, limiter,
+            std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{kLocal},
+            ArchiveBudget<adnl::AdnlNodeIdShort>{}, std::make_shared<std::atomic<size_t>>(0));
         return;
       }
       shard_ = td::actor::create_actor<FullNodeShardImpl>(
