@@ -1260,13 +1260,16 @@ class RepositoryConfigTest(unittest.TestCase):
             git(origin, "commit", "-qm", "old")
             git(origin, "tag", "v1.1")
             released = git(origin, "rev-parse", "HEAD")
-            expected = f"## 1.1\n\nTagged `v1.1` on commit `{released}`. New.\n"
+            expected = f"## 1.1 Update\n\nTagged `v1.1` on commit `{released}`. New.\n"
             notes.write_text(expected + "\n## 1.0\n\nTagged `v1.0`. Old.\n")
             git(origin, "commit", "-qam", "two sections")
             two_sections = git(origin, "rev-parse", "HEAD")
-            notes.write_text("## 1.1\n\nIntroduction.\n" + expected[8:])
+            notes.write_text(expected.replace("Tagged", "Introduction.\nTagged"))
             git(origin, "commit", "-qam", "release not named first")
             named_late = git(origin, "rev-parse", "HEAD")
+            notes.write_text(expected.replace("## 1.1 ", "## 1.0 "))
+            git(origin, "commit", "-qam", "old heading")
+            old_heading = git(origin, "rev-parse", "HEAD")
             notes.write_text(expected)
             git(origin, "commit", "-qam", "new")
             dispatched = git(origin, "rev-parse", "HEAD")
@@ -1284,6 +1287,7 @@ class RepositoryConfigTest(unittest.TestCase):
                 ("v1.1-1", released, dispatched, 1),
                 ("v1.1", released, two_sections, 1),
                 ("v1.1", released, named_late, 1),
+                ("v1.1", released, old_heading, 1),
             ):
                 with self.subTest(tag=tag, commit=commit, run_at=run_at):
                     run = subprocess.run(

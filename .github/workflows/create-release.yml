@@ -90,8 +90,9 @@ jobs:
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
           git show "$GITHUB_SHA:recent_changelog.md" > stage-notes.md
-          # One section, whose first line after the heading names this release.
+          # One section, whose heading and first line both name this release.
           [ "$(grep -c '^## ' stage-notes.md)" -eq 1 ] || { echo "recent_changelog.md on main must have one section" >&2; exit 1; }
+          [ "$(awk 'NR == 1' stage-notes.md)" = "## ${TAG#v} Update" ] || { echo "recent_changelog.md on main is not headed ${TAG#v}" >&2; exit 1; }
           first="$(awk 'NR == 3' stage-notes.md)"
           [[ "$first" == "Tagged \`$TAG\` on commit \`$TAG_SHA\`."* ]] || { echo "recent_changelog.md on main is not for $TAG at $TAG_SHA" >&2; exit 1; }
 
