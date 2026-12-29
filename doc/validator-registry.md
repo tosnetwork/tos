@@ -478,6 +478,17 @@ public network by itself, and its log says `Isolation: back to the public networ
 goes on validating there. Once a relay is seen again, the ten minutes of `waiting` start anew. The
 six hours do not apply.
 
+**When every relay is gone**, the validators return to the public network after a minute. Until then
+user messages are lost, though the node that took them has answered well: a node hands on a message
+once. A few seconds after the return they pass again.
+
+A public node of an older version may stand still for longer, if it knew the validators before they
+were isolated and has run ever since. It has counted each unanswered ping against them without a
+limit, and asks for no blocks until as many have been answered. In a test it stood still for another
+80 seconds after an isolation of eleven minutes, and it can take as long as the isolation lasted.
+More than two minutes behind, it refuses its users. A relay that works again ends that, and so does a
+restart of the node. With this version the count has a limit, so it takes less than a minute.
+
 **Is one particular relay ready?** Nothing shows that while another one works: no line of
 `isolation-status`, no metric and no other command names a relay that is well.
 `get-overlays-stats` is no proof either: a relay can be missing there, and `last_in_query` counts
