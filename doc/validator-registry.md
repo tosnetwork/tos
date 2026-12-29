@@ -383,6 +383,11 @@ An answer that is missing counts as a condition that is not met:
 | `reachable` | This node and every other member of the current set have reached each other at the registered addresses within 60 seconds. Asked for only before the node leaves |
 | `waiting` | All of this has held for ten minutes, and for six hours after a node returned because it was not `in-step` |
 
+Do not start an isolated validator with `-M` (`--not-all-shards`). It then follows only some of
+the shards, and to make a block it also needs the outgoing messages of the neighbouring ones. It
+can only ask others for those, and no node answers that request, in the public overlays or in the
+internal ones. Without the option a validator follows every shard and has them itself.
+
 Look at `isolation-status` on a node without the option first: it shows the same conditions, and
 the node changes nothing. Once all of them hold, the node leaves the public overlays, and then
 limits QUIC to the addresses of the members and relays, closes its native ADNL ports and turns
