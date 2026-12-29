@@ -64,7 +64,8 @@ enum RelayAction {
     List,
     /// Write a change into a file for the validators to sign. Sends nothing
     Propose(ProposeCmd),
-    /// Show a change, and sign it with the consensus key of this validator. Uses no wallet
+    /// Show a change, ask, and sign it with the consensus key of this validator. Uses no wallet.
+    /// There is no --yes: the node sees only a hash, so a person has to read what it stands for
     Sign(SignCmd),
     /// Send a change that enough validators have signed
     Submit(SubmitCmd),

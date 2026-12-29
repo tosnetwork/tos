@@ -659,6 +659,34 @@ async fn only_its_operator_moves_a_relay() {
 }
 
 #[test]
+fn a_command_line_names_a_node_or_the_wallet_of_a_relay() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        order: SetAddressCmd,
+    }
+    let hex = hex::encode(id(7));
+    let hex = hex.as_str();
+    let parsed = |who: &[&str]| {
+        let line = ["tosctl", "--address", OLD].into_iter().chain(who.iter().copied());
+        Line::try_parse_from(line).map(|line| (line.order.node, line.order.wallet))
+    };
+    let refused = |who: &[&str]| parsed(who).unwrap_err().to_string();
+    let name = |name: &str| Some(name.to_owned());
+    assert_eq!(parsed(&["--node", "n"]).unwrap(), (name("n"), None));
+    assert_eq!(parsed(&["--node", "n", "--relay", hex]).unwrap(), (name("n"), None));
+    assert_eq!(parsed(&["--wallet", "w", "--relay", hex]).unwrap(), (None, name("w")));
+    // The row of a validator belongs to the account that its node is bound to.
+    let error = refused(&["--wallet", "w"]);
+    assert!(error.contains("--relay"), "{error}");
+    let error = refused(&["--node", "n", "--wallet", "w", "--relay", hex]);
+    assert!(error.contains("cannot be used with"), "{error}");
+    let error = refused(&["--relay", hex]);
+    assert!(error.contains("--node") && error.contains("--wallet"), "{error}");
+}
+
+#[test]
 fn a_command_line_says_all_of_an_entry_or_nothing() {
     use clap::Parser;
     #[derive(Parser)]
