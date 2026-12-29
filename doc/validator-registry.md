@@ -5,6 +5,10 @@ transport address (IPv4 address and QUIC port) for each account that stakes. A v
 registers once and again only when it changes hosts: the key of a row is `validator_id`,
 the staking account, which stays the same while the ADNL id changes with every election.
 
+The contract also holds the list of the [relays](#the-list-of-relays), which the validators
+sign. Nodes do not read that list yet: until they do, a relay is set up as described under
+[Setting up a relay](#setting-up-a-relay).
+
 The contract is not deployed on any network yet. Every node reads the one that configuration
 parameter 46 names ([Reading](#reading)); while the parameter is absent, it reads
 no contract. It then still decodes the validator sets when they change, and a member of the
@@ -13,21 +17,33 @@ current set still asks itself every second for what the [conditions of isolation
 ## Messages and state
 
 ```
-registry_data#01 salt:uint32 count:uint16 rows:(HashmapE 256 RegistryRow) = RegistryData;
+registry_data#02 salt:uint32 count:uint16 rows:(HashmapE 256 RegistryRow)
+  relays:(HashmapE 256 RelayRow) = RegistryData;
 registry_row$_ ipv4:uint32 port:uint16 operator:bits256 = RegistryRow;    // key: validator_id
 register#52454731 query_id:uint64 validator_id:bits256 operator:bits256
   ipv4:uint32 port:uint16 = InternalMsgBody;
-register_ok#52454732 query_id:uint64 = InternalMsgBody;
+register_ok#52454732 query_id:uint64 = InternalMsgBody;    // the answer to every operation
+
+relay_row$_ ipv4:uint32 port:uint16 operator:bits256 changed_at:uint32 = RelayRow;  // key: ADNL id
+submit_relay_change#52454733 query_id:uint64 change:^RelayChange
+  signatures:(HashmapE 16 RelaySignature) = InternalMsgBody;   // key: position in parameter 34
+set_relay_address#52454734 query_id:uint64 adnl_id:bits256 ipv4:uint32 port:uint16
+  = InternalMsgBody;
+relay_change#52454c31 registry:bits256 created_at:uint32 adnl_id:bits256 operator:bits256
+  ipv4:uint32 port:uint16 = RelayChange;
+relay_signature$_ signed_set:bits256 signed_idx:uint16 signature:^Cell = RelaySignature;
 ```
 
 All accounts are on the masterchain, so only their 256-bit ids are stored. `ipv4` and
-`port` are both zero when a row names an operator but no address. The body must end after
-`port`. There are only internal messages, and the sender pays.
+`port` are both zero when a row names an operator but no address. Every body and every cell
+must end after its last field. There are only internal messages, and the sender pays.
 
 | Get-method | Returns |
 | --- | --- |
 | `get_row(validator_id)` | `-1, ipv4, port, operator`; four zeros without a row |
 | `get_min_value(sweep)` | The least value of a registration at the current prices. Ask with `sweep = 0` to change a row, and with `sweep = -1` for a new row: the table can fill up before the message arrives. Holds for validator sets of up to 21 members |
+| `get_relay(adnl_id)` | `-1, ipv4, port, operator, changed_at`; five zeros without a row. With operator zero the relay has been removed |
+| `get_min_relay_change_value(n, wide)` | The least value of a relay change with `n` signatures of ML-DSA-44 validators and `wide` of ML-DSA-65 or ML-DSA-87 ones |
 
 ## Who can write a row
 
@@ -54,21 +70,76 @@ only, so an operator that has been replaced does not come back.
 
 | Exit code | Meaning |
 | --- | --- |
-| 9 | The body is too short or too long |
+| 9 | The body is too short or too long, or the bytes of a signature have the wrong number or encoding |
+| 63 | The cell of a relay change, or that of a signature, is exotic |
 | 100 | Unknown operation |
 | 102 | Only one of the IPv4 address and the port is zero |
 | 103 | The contract data has another tag |
-| 105 | A validator set has another tag |
+| 104 | The file of a relay change has another tag, no ADNL id, or removes a relay and gives an address |
+| 105 | A validator set or one of its members has another tag |
+| 106 | The file is for another registry |
+| 107 | The file is from the future, or 7 days old or older |
+| 108 | A file for this relay that is as new or newer has already been carried out |
+| 109 | There is no validator at the position of a signature |
 | 110 | The sender may not write this row |
+| 111 | A signature is wrong |
+| 112 | The validators that signed have too little weight |
 | 113 | The staking account is not elected |
 | 114 | The table is full after the sweep |
 | 115 | The sender is not on the masterchain |
 | 116 | An operator named somebody else |
-| 120 | The value is below `get_min_value(0)` |
+| 117 | There are 16 relays, or 32 with the removed ones |
+| 120 | The value is below `get_min_value(0)`, or too little for the signatures of a relay change |
 | 121 | The table is full, and the value is below `get_min_value(-1)` |
 
 A refused message changes nothing. Its value comes back, less the fees, if the message has
 the bounce flag and enough is left to send it.
+
+## The list of relays
+
+A relay is known by its ADNL id. The validators decide who is one, and none of them pays or
+sends a message for it:
+
+1. Somebody writes a file, the `relay_change`, and gives it to the validators.
+2. Each validator that agrees signs the hash of the file with its consensus key, with the
+   request that also signs a vote for a configuration proposal.
+3. Anybody collects the signatures and submits them in one message. He pays for it, and the
+   rest of the value comes back to him. The contract does not look at who he is.
+
+| Change | Weight that must have signed | Of 4 equal validators | Of 6 |
+| --- | --- | --- | --- |
+| Add a relay, or replace its row | more than 2/3 | 3 | 5 |
+| Remove a relay (`operator` zero) | more than 1/2 | 3 | 4 |
+
+**Who counts.** The key of a signature is the position of its validator in parameter 34 when
+the message arrives, so its present weight and key count. `signed_set` and `signed_idx` are
+the hash of the set and the position it had when it signed. They only complete the signed
+bytes, so a signature stays good through elections while the validator is in the set with the
+same key. One wrong signature refuses the whole message.
+
+The `signature` cell is `length:uint32 bytes:^Cell`. The contract does not read the length: the
+bytes have to be exactly those of the suite, in the one permitted encoding, whatever it says.
+
+**How long a file is good.** From `created_at` until 7 days later.
+
+**Which file wins.** For one relay the newest file that was carried out, whatever the order
+of signing and submitting. Of two files of the same second the first one carried out wins. A
+signature cannot be taken back, but a newer file can be carried out: also the removal of a
+relay that is not in the list, which makes all older files for it worthless. For this purpose
+a removed relay keeps its row, with operator zero, until every older file has expired. The
+next change after that forgets it. It never goes earlier to make room.
+
+**The operator** of a relay changes its address with `set_relay_address`, without the
+validators. That does not change `changed_at`, so he cannot get in the way of a removal.
+
+**Limits.** 16 relays, and 32 rows with the removed ones. A relay that is in the list can
+always be removed, because that takes no other row.
+
+**What is signed** has the same domain as a vote for a configuration proposal. The two are
+kept apart by the first byte of the cell: a proposal starts with `f3`, a relay change with
+`52`, and each contract refuses the other. The node sees a hash only and cannot tell them
+apart. **So never sign a hash that somebody gives you**: look at the file, and compute the
+hash from it.
 
 ## Registering
 
@@ -188,32 +259,74 @@ that does not answer.
 ## Amounts
 
 Measured at the genesis prices with 21 validators in each set, on the transaction executor
-(`test/pq-contracts/test_validator_registry.py`, which asserts upper limits a little above
-these numbers):
+(`test/pq-contracts/test_validator_registry.py` and `test_registry_relays.py` beside it, which
+assert upper limits a little above these numbers):
 
 | Message | Gas | Cost, TOS |
 | --- | --- | --- |
-| The operator changes a row, 1 row | 6,214 | 0.0036 |
-| The operator changes a row, 64 rows | 10,589 | 0.0058 |
-| New row beside 63 others, last member of parameter 36 | 45,385 | 0.0232 |
-| New row with a sweep, last member of parameter 36 | 365,210 | 0.1831 |
+| The operator changes a row, 1 row | 7,226 | 0.0041 |
+| The operator changes a row, 64 rows | 11,601 | 0.0063 |
+| New row beside 63 others, last member of parameter 36 | 46,574 | 0.0238 |
+| New row with a sweep, last member of parameter 36 | 366,484 | 0.1837 |
 
 The least value is 0.0305 TOS, and 0.2505 TOS for a new row in a full table. What is not
-used is returned. The contract never pays for gas from its own balance; it only pays its
+used is returned.
+
+| Relay change | Gas | Cost, TOS |
+| --- | --- | --- |
+| Add the second relay, 5 signatures of ML-DSA-44 | 47,922 | 0.0245 |
+| Remove a relay, 4 signatures of ML-DSA-44 | 41,036 | 0.0210 |
+| The operator moves a relay | 7,660 | 0.0043 |
+
+With 21 validators, 63 rows, and a full list whose removed relays are all forgotten in the same
+message:
+
+| Signatures | Gas, ML-DSA-44 | ML-DSA-65 | ML-DSA-87 |
+| --- | --- | --- | --- |
+| 1 | 100,141 | 109,597 | 115,097 |
+| 5 | 128,043 | 175,323 | 202,823 |
+| 11 | 177,061 | 277,077 | 337,577 |
+| 15 | 221,113 | 342,953 | 425,453 |
+| 21 | 287,241 | 441,817 | 557,317 |
+
+The value is checked in advance for 420,000 gas and for each signature for 13,000, or 25,000
+with one of the wider suites: 0.243 TOS with 5 signatures of ML-DSA-44, 0.473 TOS with 21 of
+ML-DSA-87. `get_min_relay_change_value` gives the least value. It is enough for every list and up
+to 21 signatures, and most of it comes back: the first number covers ADNL ids that are chosen to
+make the list as expensive as possible. Such a change took 856,551 gas with 21 signatures of
+ML-DSA-87; a transaction has 1,000,000.
+
+**The size of the message is the limit, not the gas.** The external message to the wallet of
+the sender may have 65,535 bytes (`max_ext_msg_size` in parameter 43), with the signature of
+that wallet. It holds this many signatures of validators:
+
+| Wallet of the sender | ML-DSA-44 | ML-DSA-65 | ML-DSA-87 |
+| --- | --- | --- | --- |
+| Ed25519 | 25 | 18 | 13 |
+| ML-DSA-87 | 23 | 17 | 12 |
+
+With 21 equal validators an addition needs 15. So check this table before the validators change
+to ML-DSA-87 or become more. The limit is not one of this contract: another contract could
+collect the signatures from several messages and send them on in one internal message.
+
+The contract never pays for gas from its own balance; it only pays its
 storage rent:
 
 | Rows | Rent of a year, TOS |
 | --- | --- |
-| 6 | 9.6 |
-| 21 | 21.0 |
-| 63 | 52.6 |
+| 6 | 21.4 |
+| 21 | 32.7 |
+| 21, and 2 relays | 34.1 |
+| 21, and 16 relays with 16 removed ones | 57.3 |
+| 63 | 64.3 |
+| 63, and 16 relays with 16 removed ones | 89.1 |
 
 ### Paying the rent
 
 **Top up with a plain deposit before the balance runs out**: value with an empty body and
 without the bounce flag. Anyone can send it, and it also settles a debt. A registration
-does not top up the contract, and a message with the bounce flag does not pay overdue rent,
-whatever its value.
+or a relay change does not top up the contract, and a message with the bounce flag does not pay
+overdue rent, whatever its value.
 
 The debt is checked when a message arrives, not when the balance runs out:
 
@@ -228,8 +341,8 @@ it is. A frozen one also needs its last code and data, as the StateInit of the p
 then all rows are back. That deposit must also leave something for gas: exactly the debt
 clears it but leaves the contract frozen. With the bounce flag the same message would delete it once the debt
 is above 1 TOS. Since any message from anyone can do that, count on restoring only up to
-1 TOS of debt. With 21 rows that is about 16 days after the freeze becomes possible: with
-10 TOS, the contract can be frozen from about day 176 and deleted from about day 192.
+1 TOS of debt. With 21 rows that is about 10 days after the freeze becomes possible: with
+10 TOS, the contract can be frozen from about day 113 and deleted from about day 123.
 
 After a deletion the last state is refused, because it does not fit the address. Only the
 empty table can be deployed there again, and every owner has to authorize an operator again.
@@ -238,13 +351,13 @@ empty table can be deployed there again, and every owner has to authorize an ope
 
 A reader does not trust the contract at an address because of its code alone: the same code
 can be deployed with rows already in it. It computes the address from the code hash, the
-code depth and the canonical initial data (tag 1, a salt, count 0, no rows), and takes no
+code depth and the canonical initial data (tag 2, a salt, count 0, no rows, no relays), and takes no
 other contract. As the contract cannot replace its code, every row at that address was
 written by the rules above.
 
 `crypto/smartcont/validator-registry-vectors.json` holds the code hash and depth, the
 initial data and addresses of salt 0 and salt 1, the address of a state with a row in it
-that must be refused, and one encoded message. The build generates the same file in
+that must be refused, and encoded messages. The build generates the same file in
 `crypto/smartcont/auto/`, and the contract tests compare the two. After a change to the
 contract, copy the generated file over the checked-in one; every address in it changes.
 

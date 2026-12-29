@@ -8,8 +8,9 @@ checks, for every message, the exit code, the action result, the one message sen
 balance and the table, so a test only states what is particular to it. The pool is the code
 operators deploy, and its messages are the ones it really emits.
 
---signer is accepted for symmetry with the other suites of this directory. The registry
-never reads a consensus key, so the validator sets here hold made-up ones.
+A registration never reads a consensus key, so the validator sets here hold made-up ones.
+The list of relays, which the validators sign, has its own suite: test_registry_relays.py,
+which also runs the tests of this one beside a full list.
 """
 
 import argparse
@@ -51,6 +52,9 @@ PORT = 30303
 
 OP_REGISTER = 0x52454731
 OP_REGISTER_OK = 0x52454732
+OP_SUBMIT_RELAY_CHANGE = 0x52454733
+OP_SET_RELAY_ADDRESS = 0x52454734
+TAG_RELAY_CHANGE = 0x52454C31
 OP_POOL_CHANGE_OPERATOR = 0x1001
 OP_POOL_SEND_RAW = 0x7702
 QUERY_ID = 7
@@ -88,8 +92,8 @@ MIN_VALUE = GAS_WITHOUT_SWEEP * GAS_PRICE + FORWARD_PRICE
 MIN_VALUE_WITH_SWEEP = GAS_WITH_SWEEP * GAS_PRICE + FORWARD_PRICE
 # Upper limits for what the worst messages may use, with 21 validators in each set.
 GAS_LIMITS = {
-    "operator changes a row, 1 row": 7_000,
-    "operator changes a row, 64 rows": 11_000,
+    "operator changes a row, 1 row": 7_500,
+    "operator changes a row, 64 rows": 12_000,
     "new row, last member of the next set, 63 rows": 50_000,
     "new row with a sweep, last member of the next set": 400_000,
 }
@@ -115,15 +119,26 @@ def of(validator_id):
     return MASTERCHAIN, validator_id
 
 
-def table(rows=None, salt=0, tag=1, count=None):
-    """registry_data#01 with {validator_id: (ipv4, port, operator)}."""
+def relay_rows(relays):
+    """{adnl_id: (ipv4, port, operator, changed_at)} as a dictionary."""
+    if not relays:
+        return None
+    cells = {
+        k: Cell().uint(ip, 32).uint(port, 16).uint(op, 256).uint(changed_at, 32)
+        for k, (ip, port, op, changed_at) in relays.items()
+    }
+    return make_dict(cells, 256)
+
+
+def table(rows=None, salt=0, tag=2, count=None, relays=None):
+    """registry_data#02 with {validator_id: (ipv4, port, operator)} and the relays."""
     cells = {
         k: Cell().uint(ip, 32).uint(port, 16).uint(op, 256)
         for k, (ip, port, op) in (rows or {}).items()
     }
     count = len(cells) if count is None else count
     head = Cell().uint(tag, 8).uint(salt, 32).uint(count, 16)
-    return head.maybe(make_dict(cells, 256) if cells else None)
+    return head.maybe(make_dict(cells, 256) if cells else None).maybe(relay_rows(relays))
 
 
 def address_of(code, data):
@@ -136,6 +151,25 @@ REGISTRY = address_of(CODE, table())
 def registration(validator_id, operator, ipv4=IP, port=PORT, op=OP_REGISTER, query_id=QUERY_ID):
     body = Cell().uint(op, 32).uint(query_id, 64).uint(validator_id, 256)
     return body.uint(operator, 256).uint(ipv4, 32).uint(port, 16)
+
+
+def relay_change(created_at, adnl_id, operator, ipv4=IP, port=PORT, registry=REGISTRY[1]):
+    c = Cell().uint(TAG_RELAY_CHANGE, 32).uint(registry, 256).uint(created_at, 32)
+    return c.uint(adnl_id, 256).uint(operator, 256).uint(ipv4, 32).uint(port, 16)
+
+
+def relay_signature(signed_set, signed_idx, signature):
+    return Cell().uint(signed_set, 256).uint(signed_idx, 16).ref(signature)
+
+
+def relay_submission(change, signatures):
+    body = Cell().uint(OP_SUBMIT_RELAY_CHANGE, 32).uint(QUERY_ID, 64).ref(change)
+    return body.maybe(make_dict(signatures, 16) if signatures else None)
+
+
+def relay_address(adnl_id, ipv4, port):
+    body = Cell().uint(OP_SET_RELAY_ADDRESS, 32).uint(QUERY_ID, 64)
+    return body.uint(adnl_id, 256).uint(ipv4, 32).uint(port, 16)
 
 
 def message(sender, to, body, value, bounce=True, bounced=False, init=None):
@@ -265,6 +299,16 @@ class Chain:
         tx = self.send(message(account("anyone"), address, None, value, False, init=init))
         self.test.assertEqual((tx["exit"], tx["aborted"]), (0, False))
 
+    def set_registry(self, data, balance):
+        """A registry with these data from the start. It is deployed at the address that they
+        have and then moved, so that it has the size and the rent the executor gives it."""
+        elsewhere = address_of(CODE, data)
+        self.deploy(elsewhere, CODE, data, balance)
+        shard = self.accounts.pop(elsewhere)
+        state, prefix = shard.refs[0], len(Cell().uint(1, 1).addr(elsewhere).bits)
+        moved = Cell(Cell().uint(1, 1).addr(REGISTRY).bits + state.bits[prefix:], state.refs)
+        self.accounts[REGISTRY] = Cell(shard.bits, [moved])
+
     def data(self, address):
         return native.account_data(self.accounts[address])[0]
 
@@ -274,8 +318,9 @@ class Chain:
     def rows(self):
         """The table, after checking that its header and its count are right."""
         s = self.data(REGISTRY).slice()
-        self.test.assertEqual((s.uint(8), s.uint(32)), (1, 0))
+        self.test.assertEqual((s.uint(8), s.uint(32)), (2, 0))
         count, cells = s.uint(16), s.maybe()
+        s.maybe()
         s.end()
         rows = {}
         for key, cell in (read_dict(cells, 256) if cells else {}).items():
@@ -285,6 +330,18 @@ class Chain:
         self.test.assertEqual(count, len(rows), "the count is not the number of rows")
         self.test.assertLessEqual(count, MAX_ROWS)
         return rows
+
+    def relays(self):
+        s = self.data(REGISTRY).slice()
+        s.uint(8 + 32 + 16)
+        s.maybe()
+        relays = {}
+        cells = s.maybe()
+        for key, cell in (read_dict(cells, 256) if cells else {}).items():
+            r = cell.slice()
+            relays[key] = (r.uint(32), r.uint(16), r.uint(256), r.uint(32))
+            r.end()
+        return relays
 
     def send(self, cell):
         """Runs one message on its destination and stores the state it leaves."""
@@ -300,14 +357,19 @@ class Chain:
         tx["cells"] = native.outgoing(transaction)
         tx["messages"] = [parse_message(c) for c in tx["cells"]]
         tx["rent"], tx["due"] = storage_phase(transaction)
+        tx["verifications"] = result.get("vm_log", "").count("execute PQCHECKSIG")
         return tx
 
     def registry_receives(self, cell, exit_code=0, sent_back=None):
         """One message with a body, and everything that holds for each of them."""
         test, m = self.test, parse_message(cell)
         balance, data = self.balance(REGISTRY), self.data(REGISTRY)
+        rows, relays = self.rows(), self.relays()
         tx = self.send(cell)
         test.assertEqual(tx["exit"], exit_code)
+        # A registration leaves the relays alone, and a change of a relay leaves the rows.
+        registration = int(m["body"].bits[:32] or "0", 2) == OP_REGISTER
+        test.assertEqual(*((self.relays(), relays) if registration else (self.rows(), rows)))
         self.rows()
         if exit_code == 0:
             test.assertEqual(tx["action"], {"success": True, "code": 0})
@@ -375,10 +437,14 @@ POOL = address_of(POOL_CODE, POOL_DATA)
 
 class RegistryTest(unittest.TestCase):
     maxDiff = None
+    relays = None  # what a suite wants in the list from the start
 
     def chain(self, *sets, balance=100 * TOS, pool=False, prices=None):
         chain = Chain(self, *sets, prices=prices)
         chain.deploy(REGISTRY, CODE, table(), balance)
+        if self.relays:
+            data, left = table(relays=self.relays), chain.balance(REGISTRY)
+            chain.set_registry(data, left)
         if pool:
             chain.deploy(POOL, POOL_CODE, POOL_DATA, 5 * TOS)
         return chain
@@ -668,7 +734,7 @@ class Messages(RegistryTest):
 
     def test_unexpected_data_and_validator_sets(self):
         chain = self.open
-        for data, code in ((table(tag=2), BAD_DATA), (table().uint(0, 1), CELL_UNDERFLOW)):
+        for data, code in ((table(tag=1), BAD_DATA), (table().uint(0, 1), CELL_UNDERFLOW)):
             chain.accounts[REGISTRY] = native.active_account(REGISTRY, CODE, data)
             tx = chain.send(message(OPERATOR, REGISTRY, registration(1, OPERATOR[1]), TOS))
             self.assertEqual(tx["exit"], code)
@@ -741,7 +807,7 @@ class Amounts(RegistryTest):
         # where it is and gets its refund; without the flag the debt is taken from its value
         # first, and the least value applies to what is left.
         chain = self.opened(balance=60_000_000)
-        chain.advance(5 * DAY)
+        chain.advance(2 * DAY)
         owed = chain.accounts[REGISTRY]
         body = registration(self.me, OPERATOR[1], IP + 1)
         due = chain.send(message(OPERATOR, REGISTRY, body, MIN_VALUE))["due"]
@@ -761,7 +827,7 @@ class Amounts(RegistryTest):
 
     def test_a_deposit_settles_the_debt(self):
         chain = self.opened(balance=60_000_000)
-        chain.advance(5 * DAY)
+        chain.advance(2 * DAY)
         chain.register(OPERATOR, self.me, OPERATOR[1], exit_code=VALUE_TOO_LOW, value=MIN_VALUE - 1)
         tx = chain.send(message(account("anyone"), REGISTRY, None, TOS, bounce=False))
         self.assertEqual((tx["exit"], tx["due"], tx["cells"]), (0, 0, []))
@@ -789,11 +855,11 @@ class Storage(RegistryTest):
             v = ids[count - 1]
             rent = chain.register(of(v), v, v)["rent"]
             REPORT[f"rent of a year, {count} rows"] = rent
-            self.assertLess(rent, {6: 11, 21: 23, 63: 56}[count] * TOS)
-            self.assertGreater(rent, {6: 8, 21: 18, 63: 46}[count] * TOS)
+            self.assertLess(rent, {6: 23, 21: 34, 63: 68}[count] * TOS)
+            self.assertGreater(rent, {6: 19, 21: 29, 63: 58}[count] * TOS)
 
     def unpaid(self):
-        """21 rows and 10 TOS, which pay the rent for about 174 days."""
+        """21 rows and 10 TOS, which pay the rent for about 111 days."""
         ids = members("unpaid")
         chain = self.chain((), ids, balance=10 * TOS)
         self.fill(chain, ids, OPERATOR[1])
@@ -820,7 +886,7 @@ class Storage(RegistryTest):
             return chain.send(message(anyone, REGISTRY, None, 20 * TOS, bounce, init=init))
 
         # Up to the delete limit another message does no harm, and the last state restores.
-        self.assertLess(frozen_after(190), DELETE_DUE_LIMIT)
+        self.assertLess(frozen_after(118), DELETE_DUE_LIMIT)
         chain.send(message(anyone, REGISTRY, None, 0))
         self.assertEqual(self.state(chain), "frozen")
         restore(bounce=False)
@@ -828,15 +894,15 @@ class Storage(RegistryTest):
 
         # Above it, the last state still restores if it comes first and its value counts
         # before the debt is taken, which the bounce flag prevents.
-        self.assertGreater(frozen_after(200), DELETE_DUE_LIMIT)
+        self.assertGreater(frozen_after(130), DELETE_DUE_LIMIT)
         restore(bounce=False)
         self.assertEqual((self.state(chain), chain.rows()), ("active", rows))
-        frozen_after(200)
+        frozen_after(130)
         restore(bounce=True)
         self.assertEqual(self.state(chain), "none")
 
         # Any other message deletes the account, and then the last state is refused.
-        frozen_after(200)
+        frozen_after(130)
         chain.send(message(anyone, REGISTRY, None, 0))
         self.assertEqual(self.state(chain), "none")
         self.assertIsNone(restore(bounce=False)["exit"])
@@ -853,7 +919,7 @@ class Storage(RegistryTest):
         chain, ids = self.unpaid()
         rows, before = chain.rows(), chain.accounts[REGISTRY]
         # Long past both limits, but no message has frozen the account yet.
-        chain.advance(260 * DAY)
+        chain.advance(170 * DAY)
         tx = chain.send(message(account("anyone"), REGISTRY, None, 20 * TOS, bounce=False))
         self.assertEqual((tx["exit"], tx["due"]), (0, 0))
         self.assertEqual((self.state(chain), chain.rows()), ("active", rows))
@@ -874,7 +940,7 @@ class Storage(RegistryTest):
         self.assertEqual(account_state(chain.accounts[REGISTRY])[0], "active")
 
         # In debt but below the limit: the rows are readable and can be changed.
-        chain.advance(5 * DAY)
+        chain.advance(2 * DAY)
         tx = chain.register(OPERATOR, me, OPERATOR[1], sent_back=True)
         self.assertGreater(tx["rent"], 0)
         self.assertEqual(account_state(chain.accounts[REGISTRY])[0], "active")
@@ -882,7 +948,7 @@ class Storage(RegistryTest):
         last_state = native.state_init(CODE, chain.data(REGISTRY))
 
         # The first message after the debt passed the limit freezes it and is sent back.
-        chain.advance(30 * DAY)
+        chain.advance(10 * DAY)
         tx = chain.send(message(OPERATOR, REGISTRY, registration(me, OPERATOR[1]), TOS // 2))
         self.assertIsNone(tx["exit"])
         self.assertEqual([m["bounced"] for m in tx["messages"]], [True])
@@ -953,6 +1019,31 @@ class Vectors(RegistryTest):
         self.assertEqual(register["validator_id"], f"{0x55 << 248:064x}")
         self.assertEqual(register["operator"], f"{0x66 << 248:064x}")
         self.assertEqual(register["body_hash"], body.hash.hex())
+
+    def test_pinned_relay_vectors_by_a_second_encoder(self):
+        vectors = json.loads(self.PINNED.read_text())
+        v = vectors["relay"]
+        registry = int(vectors["initial_states"][0]["address"], 16)
+        adnl_id, operator = 0x77 << 248, 0x66 << 248
+        self.assertEqual(
+            [v["adnl_id"], v["operator"], v["address"]],
+            [f"{x:064x}" for x in (adnl_id, operator)] + ["203.0.113.7:30303"],
+        )
+        at = v["created_at"]
+        data = table(
+            {0x55 << 248: (IP, PORT, operator)}, relays={adnl_id: (IP, PORT, operator, at)}
+        )
+        self.assertEqual(v["table_hash"], data.hash.hex())
+        change = relay_change(at, adnl_id, operator, IP, PORT, registry)
+        self.assertEqual((v["change_hash"], v["change_bits"]), (change.hash.hex(), 880))
+        removal = relay_change(at + 1, adnl_id, 0, 0, 0, registry)
+        self.assertEqual(v["removal_hash"], removal.hash.hex())
+        signature = Cell().uint(0x99, 8)
+        self.assertEqual(v["signature_cell"], signature.hash.hex())
+        entry = relay_signature(int(v["signed_set"], 16), v["signed_idx"], signature)
+        body = relay_submission(change, {v["position"]: entry})
+        self.assertEqual(v["submission_hash"], body.hash.hex())
+        self.assertEqual(v["set_address_hash"], relay_address(adnl_id, IP, PORT).hash.hex())
 
 
 class Scripts(RegistryTest):

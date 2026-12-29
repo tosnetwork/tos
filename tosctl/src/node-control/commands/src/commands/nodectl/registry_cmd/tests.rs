@@ -136,10 +136,11 @@ impl FakeChain {
             }
         }
         let mut data = BuilderData::new();
-        data.append_u8(1).unwrap();
+        data.append_u8(2).unwrap();
         data.append_u32(0).unwrap();
         data.append_u16(u16::from(row.is_some())).unwrap();
         data.append_bit_bool(row.is_some()).unwrap();
+        data.append_bit_zero().unwrap(); // no relays
         if let Some(root) = rows.data() {
             data.checked_append_reference(root.clone()).unwrap();
         }

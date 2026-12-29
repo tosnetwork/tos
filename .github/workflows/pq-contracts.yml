@@ -78,6 +78,10 @@ jobs:
         run: |
           python3 test/pq-contracts/test_validator_registry.py --build build \
             --signer build-pq-signer/test-pq-contracts-sign
+      - name: The list of relays in the validator registry, signed by its validators
+        run: |
+          python3 test/pq-contracts/test_registry_relays.py --build build \
+            --signer build-pq-signer/test-pq-contracts-sign
       - name: Wallet message policy and guard mutations at v16 and v18
         id: policy
         run: |

@@ -1,5 +1,5 @@
 /* Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: LGPL-2.0-or-later */
-/* TEST ONLY deterministic ML-DSA-44 keys 0..255. The seeds are public: never use them for
+/* TEST ONLY deterministic ML-DSA keys 0..255 of the parameter set of the build. The seeds are public: never use them for
    real funds. Reads lines "<key> <message-hex> <context-hex>" on stdin (an empty hex field
    is "-") and writes "<public-key-hex> <signature-hex>" for each, after checking that the
    signature verifies. <key> is an index 0..255, or "seed:<64 hex>" for the key a local test
@@ -79,9 +79,9 @@ int main() {
         seed.fill(static_cast<uint8_t>(key));
         seed[0] = 0x5a;  // keeps these keys apart from the auth-module test keys
       }
-      std::array<uint8_t, MLDSA44_PUBLICKEYBYTES> pk{};
-      std::array<uint8_t, MLDSA44_SECRETKEYBYTES> sk{};
-      std::array<uint8_t, MLDSA44_BYTES> sig{};
+      std::array<uint8_t, MLDSA_PUBLICKEYBYTES(PQ_SIGNER_PARAMETER_SET)> pk{};
+      std::array<uint8_t, MLDSA_SECRETKEYBYTES(PQ_SIGNER_PARAMETER_SET)> sk{};
+      std::array<uint8_t, MLDSA_BYTES(PQ_SIGNER_PARAMETER_SET)> sig{};
       std::array<uint8_t, MLDSA_RNDBYTES> rnd{};
       if (PQ_SIGNER_SYM(keypair_internal)(pk.data(), sk.data(), seed.data()) != 0) {
         throw std::runtime_error("key generation failed");

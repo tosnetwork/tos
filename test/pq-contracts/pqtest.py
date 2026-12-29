@@ -2,7 +2,8 @@
 
 Contracts run on the real C++ executor through test/auth-extensions/native.py, at global
 version 16 unless a test says otherwise. Signatures come from the TEST ONLY signer in this
-directory, whose keys 0..255 are public.
+directory, whose keys 0..255 are public. It has a second and a third executable for the
+validator suites ML-DSA-65 and ML-DSA-87, next to the first one.
 """
 
 import functools
@@ -24,6 +25,13 @@ from cells import (  # noqa: E402,F401 (re-exported for the suites)
 MLDSA44 = 1
 KEY_BYTES = 1312
 SIGNATURE_BYTES = 2420
+MLDSA65, MLDSA87 = 5, 6
+# suite: (what follows the name of the signer, bytes of a key, bytes of a signature)
+SUITES = {
+    MLDSA44: ("", KEY_BYTES, SIGNATURE_BYTES),
+    MLDSA65: ("-65", 1952, 3309),
+    MLDSA87: ("-87", 2592, 4627),
+}
 
 
 def configure(build, signer):
@@ -102,31 +110,36 @@ def stored(data):
     return Cell().uint(len(data), 32).ref(chain(data))
 
 
-def key_id(public_key):
-    """pq::key_id: SHA-256("TOS-PQ-CONSENSUS-KEY-v1" || u16_le(1) || key bytes)."""
+def key_id(public_key, suite=MLDSA44):
+    """pq::key_id: SHA-256("TOS-PQ-CONSENSUS-KEY-v1" || u16_le(suite) || key bytes)."""
     return int.from_bytes(
-        hashlib.sha256(b"TOS-PQ-CONSENSUS-KEY-v1" + bytes([MLDSA44, 0]) + public_key).digest(),
+        hashlib.sha256(b"TOS-PQ-CONSENSUS-KEY-v1" + bytes([suite, 0]) + public_key).digest(),
         "big",
     )
 
 
 @functools.lru_cache(maxsize=None)
-def _sign(key, message, context):
+def _sign(key, message, context, suite=MLDSA44):
+    suffix, key_bytes, signature_bytes = SUITES[suite]
     line = f"{key} {message.hex() or '-'} {context.hex() or '-'}\n"
     result = subprocess.run(
-        [os.environ["PQ_TEST_SIGNER"]], input=line, text=True, capture_output=True, check=True
+        [os.environ["PQ_TEST_SIGNER"] + suffix],
+        input=line,
+        text=True,
+        capture_output=True,
+        check=True,
     )
     public_key, signature = (bytes.fromhex(x) for x in result.stdout.split())
-    assert len(public_key) == KEY_BYTES and len(signature) == SIGNATURE_BYTES
+    assert len(public_key) == key_bytes and len(signature) == signature_bytes
     return public_key, signature
 
 
-def public_key(key):
-    return _sign(key, b"", b"")[0]
+def public_key(key, suite=MLDSA44):
+    return _sign(key, b"", b"", suite)[0]
 
 
-def sign(key, message, context):
-    return _sign(key, bytes(message), bytes(context))[1]
+def sign(key, message, context, suite=MLDSA44):
+    return _sign(key, bytes(message), bytes(context), suite)[1]
 
 
 def details_of(result):
