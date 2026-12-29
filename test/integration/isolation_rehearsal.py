@@ -1392,7 +1392,7 @@ class IsolationRehearsal(Rehearsal):
             self.bind(seat, f"operator-{seat + 1}")
 
         code = self.code("validator-registry")
-        empty = begin_cell().store_uint(1, 8).store_uint(0, 32).store_uint(0, 16).store_bit(0)
+        empty = begin_cell().store_uint(2, 8).store_uint(0, 32).store_uint(0, 16).store_uint(0, 2)
         assert code.hash.hex() == VECTORS["code_hash"]
         address = await self.deploy(StateInit(code=code, data=empty.end_cell()), 20 * TOS)
         assert address == self.registry

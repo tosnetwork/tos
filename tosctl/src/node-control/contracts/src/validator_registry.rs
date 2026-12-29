@@ -13,23 +13,24 @@ pub const REGISTER_OPCODE: u32 = 0x5245_4731;
 /// Representation hash and depth of the compiled contract. They are in
 /// `crypto/smartcont/validator-registry-vectors.json`, and a test compares them.
 pub const CODE_HASH: [u8; 32] = [
-    0x50, 0xc0, 0x53, 0xa7, 0x18, 0x3c, 0x66, 0x01, 0x4b, 0x10, 0x00, 0x56, 0x95, 0xf7, 0xcb, 0xf3,
-    0x6c, 0x1f, 0x5f, 0x9d, 0xa8, 0x06, 0x25, 0xdd, 0x23, 0x71, 0x1b, 0xf1, 0x78, 0xe9, 0x40, 0xd9,
+    0x48, 0x24, 0x29, 0x2a, 0xd8, 0x6e, 0xe7, 0x85, 0x60, 0x9e, 0x64, 0xd8, 0xdf, 0x0a, 0x2a, 0x81,
+    0xd3, 0x58, 0xc3, 0x25, 0x31, 0xa1, 0x22, 0x1b, 0xc4, 0xa2, 0x83, 0xe0, 0x77, 0x1a, 0x04, 0x00,
 ];
-pub const CODE_DEPTH: u16 = 6;
+pub const CODE_DEPTH: u16 = 11;
 /// The deployments this release knows. A replacement gets the next salt.
 pub const KNOWN_SALTS: [u32; 1] = [0];
-const DATA_TAG: u8 = 1;
+const DATA_TAG: u8 = 2;
 const MASTERCHAIN: i32 = -1;
 
-/// The address of the deployment with `salt`: code and empty table are fixed, so nothing on
+/// The address of the deployment with `salt`: code and empty tables are fixed, so nothing on
 /// the chain has to be trusted for it.
 pub fn registry_address(salt: u32) -> anyhow::Result<MsgAddressInt> {
     let mut data = BuilderData::new();
     data.append_u8(DATA_TAG)?;
     data.append_u32(salt)?;
     data.append_u16(0)?;
-    data.append_bit_zero()?;
+    data.append_bit_zero()?; // no rows
+    data.append_bit_zero()?; // no relays
     let data = data.into_cell()?;
     // The representation of a StateInit with code and data only: two references, 5 bits 00110.
     let mut state = vec![2u8, 1, 0x34];
@@ -82,6 +83,7 @@ pub fn registry_row(
     let _salt = data.get_next_u32()?;
     let _count = data.get_next_u16()?;
     let rows = HashmapE::with_hashmap(256, data.get_next_dictionary()?);
+    let _relays = data.get_next_dictionary()?;
     ensure!(data.is_empty_cell(), "unexpected data after the validator registry");
     let Some(mut row) = rows.get(validator_id.address().clone())? else {
         return Ok(None);
@@ -175,13 +177,16 @@ mod tests {
             map.set_builder(account(*validator).address().clone(), &row).expect("row");
         }
         let mut data = BuilderData::new();
-        data.append_u8(1).expect("tag");
+        data.append_u8(DATA_TAG).expect("tag");
         data.append_u32(0).expect("salt");
         data.append_u16(u16::try_from(rows.len()).expect("count")).expect("count");
         data.append_bit_bool(!rows.is_empty()).expect("root");
         if let Some(root) = map.data() {
             data.checked_append_reference(root.clone()).expect("rows");
         }
+        // Relays are there and are not looked at. A made-up cell shows both.
+        data.append_bit_one().expect("relays");
+        data.checked_append_reference(Cell::default()).expect("relays");
         data.into_cell().expect("table")
     }
 
@@ -269,7 +274,7 @@ mod tests {
     #[test]
     fn malformed_data_is_an_error() {
         let mut data = BuilderData::new();
-        data.append_u8(2).expect("tag");
+        data.append_u8(DATA_TAG - 1).expect("tag");
         assert!(registry_row(data.into_cell().expect("cell"), &account(1)).is_err());
         assert!(registry_row(Cell::default(), &account(1)).is_err());
         let mut long = BuilderData::from_cell(&table(&[])).expect("table");

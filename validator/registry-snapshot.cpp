@@ -21,14 +21,15 @@ namespace tos::validator {
 namespace {
 
 constexpr int kSetParams[kRegistrySets] = {32, 34, 36};
-constexpr int kDataTag = 1;
+constexpr int kDataTag = 2;
 constexpr int kValidatorsTag = 0x11;
 constexpr int kValidatorsExtTag = 0x12;
 
-// registry_data#01 salt:uint32 count:uint16 rows:(HashmapE 256 RegistryRow), before any registration.
+// registry_data#02 salt:uint32 count:uint16 rows:(HashmapE 256 RegistryRow)
+//   relays:(HashmapE 256 RelayRow), before any registration.
 td::Ref<vm::Cell> empty_registry_data(td::uint32 salt) {
   vm::CellBuilder cb;
-  cb.store_long(kDataTag, 8).store_long(salt, 32).store_long(0, 16).store_long(0, 1);
+  cb.store_long(kDataTag, 8).store_long(salt, 32).store_long(0, 16).store_long(0, 2);
   return cb.finalize();
 }
 
@@ -93,9 +94,9 @@ td::Result<Contract> read_contract(const td::Ref<vm::Cell> &account, const Regis
   }
   auto cs = vm::load_cell_slice(std::move(data));
   unsigned long long tag = 0, salt = 0, count = 0;
-  td::Ref<vm::Cell> rows;
+  td::Ref<vm::Cell> rows, relays;
   if (!(cs.fetch_ulong_bool(8, tag) && tag == kDataTag && cs.fetch_ulong_bool(32, salt) && salt == deployment.salt &&
-        cs.fetch_ulong_bool(16, count) && cs.fetch_maybe_ref(rows) && cs.empty_ext())) {
+        cs.fetch_ulong_bool(16, count) && cs.fetch_maybe_ref(rows) && cs.fetch_maybe_ref(relays) && cs.empty_ext())) {
     return td::Status::Error("the data of the registry is invalid");
   }
   result.rows = std::make_unique<vm::Dictionary>(std::move(rows), 256);
@@ -160,8 +161,8 @@ const std::vector<RegistryDeployment> &known_registries() {
   // compiled contract.
   static const std::vector<RegistryDeployment> result = [] {
     RegistryDeployment first;
-    CHECK(first.code_hash.from_hex("50c053a7183c66014b10005695f7cbf36c1f5f9da80625dd23711bf178e940d9") == 256);
-    first.code_depth = 6;
+    CHECK(first.code_hash.from_hex("4824292ad86ee785609e64d8df0a2a81d358c32531a1221bc4a283e0771a0400") == 256);
+    first.code_depth = 11;
     first.salt = 0;
     return std::vector<RegistryDeployment>{first};
   }();

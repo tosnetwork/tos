@@ -1,18 +1,21 @@
 library ValidatorRegistry  // The validator registry contract, its initial state and its messages
 "TosUtil.fif" include
-"Asm.fif" include
+"PQ.fif" include  // includes Asm.fif and adds the post-quantum instructions
 
 "auto/validator-registry-code.fif" include =: registry-code
 
 0x52454731 constant registry-op::register
-1 constant registry-data-tag
+0x52454733 constant registry-op::submit-relay-change
+0x52454734 constant registry-op::set-relay-address
+0x52454c31 constant registry-tag::relay-change
+2 constant registry-data-tag
 
 // ( S -- salt )
 { parse-int dup 32 ufits not abort"the salt must be a 32-bit unsigned value" } : parse-registry-salt
 
-// The only initial data readers accept: an empty table, count 0 and no rows.
+// The only initial data readers accept: an empty table, count 0, no rows and no relays.
 // ( salt -- c )
-{ <b registry-data-tag 8 u, swap 32 u, 0 16 u, null dict, b> } : registry-initial-data
+{ <b registry-data-tag 8 u, swap 32 u, 0 16 u, null dict, null dict, b> } : registry-initial-data
 // ( data -- c )  The StateInit has a code and a data cell and none of the optional parts.
 { <b b{0011} s, registry-code ref, swap ref, null dict, b> } : registry-state-init
 // ( data -- wc addr )
@@ -55,3 +58,18 @@ library ValidatorRegistry  // The validator registry contract, its initial state
 // account. It carries no value itself: the sender adds it with mode 64.
 { <b b{011000} s, -rot Addr, 0 Tomi, 0 1 4 + 4 + 64 + 32 + 1 + u, 1 1 u, swap ref, b>
 } : registry-register-message
+
+// ( registry created-at adnl-id operator ipv4 port -- c )  What validators sign the hash of.
+// A zero operator removes the relay.
+{ <b registry-tag::relay-change 32 u,
+  6 roll 256 u, 5 roll 32 u, 4 roll 256 u, 3 roll 256 u, rot 32 u, swap 16 u, b>
+} : registry-relay-change
+// ( signed-set signed-idx signature -- b )  One entry of the dictionary of signatures, whose
+// key is the position of the validator in the current set.
+{ <b 3 roll 256 u, rot 16 u, swap ref, } : registry-relay-signature
+// ( query-id change signatures -- c )
+{ <b registry-op::submit-relay-change 32 u, 3 roll 64 u, rot ref, swap dict, b>
+} : registry-relay-submission
+// ( query-id adnl-id ipv4 port -- c )
+{ <b registry-op::set-relay-address 32 u, 4 roll 64 u, 3 roll 256 u, rot 32 u, swap 16 u, b>
+} : registry-relay-address-body

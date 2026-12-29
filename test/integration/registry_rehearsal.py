@@ -333,7 +333,7 @@ class Rehearsal:
         client = await node.toslib_client()
         data = Cell.one_from_boc((await client.raw_get_account_state(self.registry)).data)
         table = data.begin_parse()
-        assert (table.load_uint(8), table.load_uint(32)) == (1, 0)
+        assert (table.load_uint(8), table.load_uint(32)) == (2, 0)
         count, rows = table.load_uint(16), table.load_dict(256) or {}
         assert count == len(rows) and set(rows) <= {int.from_bytes(p.hash_part) for p in self.pools}
         result = []
@@ -542,7 +542,7 @@ class Rehearsal:
         await self.set_address(0, self.address(0), fails="configuration parameter 46 is absent")
         code = self.code("validator-registry")
         assert code.hash.hex() == VECTORS["code_hash"]
-        empty = begin_cell().store_uint(1, 8).store_uint(0, 32).store_uint(0, 16).store_bit(0)
+        empty = begin_cell().store_uint(2, 8).store_uint(0, 32).store_uint(0, 16).store_uint(0, 2)
         assert await self.deploy(StateInit(code=code, data=empty.end_cell()), 20 * TOS) == (
             self.registry
         )
@@ -753,10 +753,11 @@ class Rehearsal:
         rows.set_int_key(int(message["validator_id"], 16), row.end_cell())
         prefilled = (
             begin_cell()
-            .store_uint(1, 8)
+            .store_uint(2, 8)
             .store_uint(0, 32)
             .store_uint(1, 16)
             .store_dict(rows.serialize())
+            .store_bit(0)
             .end_cell()
         )
         assert prefilled.hash.hex() == VECTORS["prefilled_state"]["data_hash"]
@@ -782,7 +783,7 @@ class Rehearsal:
             directory.mkdir()
             run_fift(
                 self.install,
-                f'"auto/{name}-code.fif" include\n2 boc+>B "code.boc" B>file\n',
+                f'"PQ.fif" include\n"auto/{name}-code.fif" include\n2 boc+>B "code.boc" B>file\n',
                 directory,
             )
         return Cell.one_from_boc((directory / "code.boc").read_bytes())

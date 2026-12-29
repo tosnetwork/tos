@@ -101,7 +101,8 @@ struct TableRow {
   unsigned operator_id = 0;
 };
 
-td::Ref<vm::Cell> registry_data(const std::map<unsigned, TableRow> &rows, td::uint32 salt = 0) {
+td::Ref<vm::Cell> registry_data(const std::map<unsigned, TableRow> &rows, td::uint32 salt = 0,
+                                td::Ref<vm::Cell> relays = {}) {
   vm::Dictionary dict{256};
   for (const auto &[validator, row] : rows) {
     vm::CellBuilder cb;
@@ -110,8 +111,8 @@ td::Ref<vm::Cell> registry_data(const std::map<unsigned, TableRow> &rows, td::ui
     CHECK(dict.set_builder(id(validator), cb));
   }
   vm::CellBuilder cb;
-  CHECK(cb.store_long_bool(1, 8) && cb.store_long_bool(salt, 32) && cb.store_long_bool(rows.size(), 16) &&
-        cb.store_maybe_ref(dict.get_root_cell()));
+  CHECK(cb.store_long_bool(2, 8) && cb.store_long_bool(salt, 32) && cb.store_long_bool(rows.size(), 16) &&
+        cb.store_maybe_ref(dict.get_root_cell()) && cb.store_maybe_ref(relays));
   return cb.finalize();
 }
 
@@ -373,6 +374,19 @@ TEST(RegistrySnapshot, nothing_is_read_while_the_parameter_is_absent) {
   }
 }
 
+// This version reads the rows of the validators only.
+TEST(RegistrySnapshot, a_list_of_relays_changes_nothing) {
+  auto chain = Chain::with(kFour, kFourRows);
+  auto without = chain.read();
+  vm::Dictionary relays{256};
+  CHECK(relays.set_builder(id(77), vm::CellBuilder{}.store_long(kPublicIp, 32).store_long(5, 16).store_zeroes(288)));
+  chain.registry().data = registry_data(kFourRows, 0, relays.get_root_cell());
+  auto with = chain.read();
+  ASSERT_TRUE(with.status == Status::ok);
+  ASSERT_EQ(4u, with.totals_of(RegistrySet::current).registered_members);
+  ASSERT_TRUE(with.addresses() == without.addresses());
+}
+
 // The code is right in every one of these, so checking the code hash alone would accept them.
 TEST(RegistrySnapshot, a_contract_at_another_address_is_refused) {
   auto expect_refused = [](Chain chain, const StdSmcAddress &address, td::Ref<vm::Cell> data) {
@@ -386,7 +400,7 @@ TEST(RegistrySnapshot, a_contract_at_another_address_is_refused) {
   };
   auto chain = Chain::with(kFour, {});
   td::Bits256 prefilled;
-  CHECK(prefilled.from_hex("a18eb229ab9fb6d712080370dbb1c514e4d8b9b72f9b7b9734d29a5a5c404a1e") == 256);
+  CHECK(prefilled.from_hex("8d0df63df07cd7d6c2d80c3fea32e010bd2b3aebeb4e49f7b6fe931382416383") == 256);
   expect_refused(chain, prefilled, registry_data(kFourRows));
   // A salt that this version does not know yet.
   expect_refused(chain, registry_address(1), registry_data(kFourRows, 1));
@@ -447,28 +461,30 @@ TEST(RegistrySnapshot, an_unreadable_state_never_stops_the_node) {
   expect_unreadable(with_data(vm::CellBuilder::do_create_pruned_branch(registry_data(kFourRows), 1)), "pruned data");
   expect_unreadable(with_data({}), "no data");
   expect_unreadable(with_data(cell([&](auto &cb) {
-                      header(cb, 2, 0);
-                      cb.store_long(0, 1);
+                      header(cb, 1, 0);
+                      cb.store_long(0, 2);
                     })),
                     "tag");
   expect_unreadable(with_data(registry_data(kFourRows, 1)), "salt");
   expect_unreadable(with_data(cell([&](auto &cb) {
-                      header(cb, 1, 0);
-                      cb.store_long(0, 2);
+                      header(cb, 2, 0);
+                      cb.store_long(0, 3);
                     })),
                     "trailing bit");
   for (const auto &rows : {empty, library, cell([](auto &cb) { cb.store_ones(700); })}) {
     expect_unreadable(with_data(cell([&](auto &cb) {
-                        header(cb, 1, 0);
+                        header(cb, 2, 0);
                         cb.store_maybe_ref(rows);
+                        cb.store_long(0, 1);
                       })),
                       "dictionary");
   }
   vm::Dictionary long_row{256};
   CHECK(long_row.set_builder(id(2), vm::CellBuilder{}.store_zeroes(305)));
   expect_unreadable(with_data(cell([&](auto &cb) {
-                      header(cb, 1, 0);
+                      header(cb, 2, 0);
                       cb.store_maybe_ref(long_row.get_root_cell());
+                      cb.store_long(0, 1);
                     })),
                     "row size");
   auto code = good;
