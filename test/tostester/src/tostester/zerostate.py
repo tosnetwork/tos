@@ -167,6 +167,9 @@ class NetworkConfig:
     # pool orders and a restarted fourth validator fit before Elector close.
     # None preserves the ordinary Stage A 300/180/60/180 ConfigParam 15.
     validator_election_stage_a_start_before: int | None = None
+    # TEST-ONLY: closes the accelerated election earlier, so that the next set is
+    # known long before it takes office. None preserves the ordinary 60 seconds.
+    validator_election_stage_a_end_before: int | None = None
     # TEST-ONLY: an accelerated validator-election application experiment may
     # need a larger local faucet than the canonical 100,000-TOS validator
     # bootstrap.  None preserves the canonical/default zerostate exactly.
@@ -842,6 +845,16 @@ def create_zerostate(
             raise ValueError(
                 "Stage A election start must be between close and elected-set duration"
             )
+    stage_a_end_before = config.validator_election_stage_a_end_before
+    if stage_a_end_before is not None:
+        if not config.validator_election_stage_a_profile:
+            raise ValueError("election end override requires the Stage A profile")
+        if (
+            isinstance(stage_a_end_before, bool)
+            or not isinstance(stage_a_end_before, int)
+            or not 0 < stage_a_end_before < (stage_a_start_before or 180)
+        ):
+            raise ValueError("Stage A election must end after its start and before the next set")
     bootstrap_valid_for = config.bootstrap_validator_set_valid_for
     if bootstrap_valid_for is not None:
         if config.validator_economics_profile and not config.validator_election_stage_a_profile:
@@ -970,7 +983,8 @@ def create_zerostate(
             # election timing and original validator-set lifetime. Never use
             # this profile to generate a production zerostate.
             profile["election_params"] = (
-                f"{stage_a_elected_for or 300} {stage_a_start_before or 180} 60 180"
+                f"{stage_a_elected_for or 300} {stage_a_start_before or 180} "
+                f"{stage_a_end_before or 60} 180"
             )
             profile["original_vset_valid_for"] = 600
             if bootstrap_valid_for is not None:

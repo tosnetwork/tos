@@ -15,6 +15,7 @@
     along with TOS Blockchain Library.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <cstdlib>
 #include <fstream>
 #include <type_traits>
 
@@ -24,6 +25,7 @@
 #include "td/actor/coro_utils.h"
 #include "td/utils/JsonBuilder.h"
 #include "td/utils/Random.h"
+#include "td/utils/filesystem.h"
 #include "td/utils/port/Stat.h"
 #include "td/utils/port/path.h"
 #include "tl/tl_json.h"
@@ -35,6 +37,12 @@
 #include "full-node-serializer.hpp"
 #include "full-node-shard.hpp"
 #include "validator-transport-authority.h"
+#ifdef TOS_ARCHIVE_LOAD_CLIENT
+#include "test-archive-load.h"
+#endif
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+#include "test-internal-answers.h"
+#endif
 
 namespace tos::validator::fullnode {
 
@@ -223,6 +231,11 @@ void FullNodeFastSyncOverlay::receive_query(adnl::AdnlNodeIdShort src, td::Buffe
   if (shard_.is_masterchain()) {
     td::actor::send_closure(full_node_, &FullNode::internal_member_seen, src.pubkey_hash());
   }
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+  if (!touch_answer_for_test(src, query, promise)) {
+    return;
+  }
+#endif
   query_handler_.receive_query(src, std::move(query), std::move(promise));
 }
 
@@ -375,6 +388,17 @@ void FullNodeFastSyncOverlay::set_local_ids(std::set<adnl::AdnlNodeIdShort> loca
 }
 
 bool FullNodeFastSyncOverlay::may_be_source(adnl::AdnlNodeIdShort id) const {
+#ifdef TOS_INTERNAL_SOURCE_FAULT_INJECTION
+  // Test builds only: while the named file exists, only the members whose identities it lists, in
+  // hexadecimal, are pinged and asked. Consensus goes on, which a cut in the network would not allow:
+  // it uses the same connections.
+  if (const char *file = std::getenv("TOS_TEST_INTERNAL_SOURCES"); file != nullptr) {
+    auto listed = td::read_file_str(td::CSlice(file));
+    if (listed.is_ok() && listed.ok().find(id.bits256_value().to_hex()) == std::string::npos) {
+      return false;
+    }
+  }
+#endif
   return std::binary_search(current_validators_adnl_.begin(), current_validators_adnl_.end(), id) &&
          !local_ids_.contains(id);
 }
@@ -388,6 +412,9 @@ void FullNodeFastSyncOverlay::alarm() {
 }
 
 void FullNodeFastSyncOverlay::ping_members() {
+#ifdef TOS_INTERNAL_SOURCE_FAULT_INJECTION
+  remove_former_sources();
+#endif
   // The members are in order. Not at random: how long ago each one answered is
   // to say something about it, not about its luck.
   const auto &members = current_validators_adnl_;
@@ -529,6 +556,9 @@ void FullNodeFastSyncOverlay::init() {
   route_.start_with_neighbours_of_owner(overlay_id_, [this](adnl::AdnlNodeIdShort id) { ping(id); });
   ping_at_ = td::Timestamp::now();
   alarm_timestamp().relax(ping_at_);
+#ifdef TOS_ARCHIVE_LOAD_CLIENT
+  ArchiveLoad::run(actor_id(this), local_id_, shard_, overlay_id_, overlays_, adnl_, validator_manager_);
+#endif
 
   inited_ = true;
   if (shard_.is_masterchain()) {

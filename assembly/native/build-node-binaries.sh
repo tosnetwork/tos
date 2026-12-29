@@ -140,6 +140,9 @@ for t in "${JEMALLOC_TARGETS[@]}"; do
   bin="$BUILD/${PATHS[$t]}"
   readelf -d "$bin" | grep -q 'NEEDED.*\[libjemalloc\.so' || die "$t does not link jemalloc"
 done
+# No node binary may contain what only tests need.
+python3 scripts/check-test-switches.py --build "$BUILD" "${PATHS[@]/#/$BUILD/}" \
+  || die "the build has a switch that only tests may have"
 # No node binary may require the release-specific GSL soname.
 for t in "${TARGETS[@]}"; do
   bin="$BUILD/${PATHS[$t]}"

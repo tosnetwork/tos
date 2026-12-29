@@ -1,0 +1,1082 @@
+#!/usr/bin/env python3
+"""The rehearsal of the isolation must not take a hole in its evidence for a good result.
+
+Needs no node, no right and no package.
+"""
+
+import hashlib
+import json
+import os
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, override
+
+import isolation_evidence as evidence
+
+HERE = Path(__file__).resolve().parent
+OTHERS = ["v2", "v3", "v4"]
+# Heights that every log of the sessions below has.
+RECORD = {-1: range(25, 100)}
+
+
+class Namespaces(unittest.TestCase):
+    PARENT = {"user": "user:[1]", "net": "net:[2]", "mnt": "mnt:[3]", "pid": "pid:[4]"}
+    OWN = {"user": "user:[5]", "net": "net:[6]", "mnt": "mnt:[7]", "pid": "pid:[8]"}
+
+    def test_own_world(self):
+        evidence.prove_own_world(self.PARENT, self.OWN, 1)
+
+    def test_each_shared_namespace_is_refused(self):
+        for kind in evidence.NAMESPACES:
+            with self.subTest(kind), self.assertRaises(evidence.Stopped):
+                evidence.prove_own_world(self.PARENT, self.OWN | {kind: self.PARENT[kind]}, 1)
+            with self.subTest(f"unknown {kind}"), self.assertRaises(evidence.Stopped):
+                said = {k: v for k, v in self.PARENT.items() if k != kind}
+                evidence.prove_own_world(said, self.OWN, 1)
+
+    def test_not_the_first_process(self):
+        with self.assertRaises(evidence.Stopped):
+            evidence.prove_own_world(self.PARENT, self.OWN, 2)
+
+    def test_a_value_left_over_in_the_environment(self):
+        with tempfile.TemporaryFile() as file:
+            _ = file.write(json.dumps(self.PARENT).encode())
+            _ = file.seek(0)
+            for value in ("inside", "namespaces", "", "1", "987654", str(file.fileno())):
+                with self.subTest(value), self.assertRaises(evidence.Stopped):
+                    evidence.read_parent(value)
+
+    def test_a_pipe_that_says_nothing(self):
+        for said in (b"", b"[]", b"no"):
+            reader, writer = os.pipe()
+            os.write(writer, said)
+            with self.subTest(said), self.assertRaises(evidence.Stopped):
+                evidence.read_parent(str(reader))
+            os.close(writer)
+
+    def test_a_child_in_the_same_namespaces(self):
+        """The whole way, without the namespaces: it has to be refused."""
+        reader = evidence.announce_parent()
+        code = (
+            "import os, sys, isolation_evidence as e\n"
+            "said = e.read_parent(sys.argv[1])\n"
+            "assert said == e.namespaces()\n"
+            "try:\n    e.prove_own_world(said, e.namespaces(), 1)\n"
+            "except e.Stopped:\n    print('refused')\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-B", "-c", code, str(reader)],
+            cwd=HERE,
+            env=os.environ | {"PYTHONPATH": str(HERE)},
+            pass_fds=[reader],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        os.close(reader)
+        self.assertEqual(done.stdout, "refused\n")
+
+
+class CountersOfPackets(unittest.TestCase):
+    @staticmethod
+    def readings(*without: int, values=lambda at: 7) -> evidence.Counters:
+        """One each second from 0 to 60, but not those in which nft failed."""
+        counters = evidence.Counters()
+        for at in range(61):
+            if at not in without:
+                counters.add(at, at + 0.1, {"outside": values(at)})
+        return counters
+
+    def test_nothing_sent(self):
+        self.assertEqual(self.readings().grew("outside", 5, 50), 0)
+        self.assertIs(evidence.none_sent([0, 0]), True)
+
+    def test_something_sent(self):
+        self.assertEqual(self.readings(values=lambda at: 7 + (at > 30)).grew("outside", 5, 50), 1)
+
+    def test_what_was_sent_in_the_last_second_counts(self):
+        counters = self.readings(values=lambda at: 7 + (at >= 50))
+        self.assertEqual(counters.grew("outside", 5, 49.5), 1)
+
+    def test_nft_fails_after_two_equal_readings(self):
+        counters = self.readings(*range(7, 61))
+        self.assertIsNone(counters.grew("outside", 5, 50))
+        self.assertIsNone(evidence.none_sent([counters.grew("outside", 5, 50)]))
+
+    def test_nft_fails_at_the_start_or_for_a_while(self):
+        self.assertIsNone(self.readings(*range(0, 20)).grew("outside", 5, 50))
+        self.assertIsNone(self.readings(*range(20, 35)).grew("outside", 5, 50))
+        self.assertEqual(self.readings(20, 21, 22).grew("outside", 5, 50), 0)
+
+    def test_a_packet_that_was_seen_is_not_forgotten(self):
+        for counters, end in (
+            (self.readings(*range(20, 35), values=lambda at: 7 + (at >= 15)), 50),
+            (self.readings(*range(20, 61), values=lambda at: 7 + (at >= 15)), 50),
+            (self.readings(values=lambda at: (at >= 15) if at < 30 else 0), 50),
+        ):
+            self.assertEqual(counters.grew("outside", 5, end), 1)
+        # Not one that may have been sent after the end.
+        after = self.readings(*range(40, 55), values=lambda at: 7 + (at >= 55))
+        self.assertIsNone(after.grew("outside", 5, 42))
+
+    def test_a_counter_that_begins_anew(self):
+        counters = self.readings(values=lambda at: 7 if at < 30 else 0)
+        self.assertIsNone(counters.grew("outside", 5, 50))
+        self.assertIsNone(self.readings().grew("another", 5, 50))
+
+    def test_what_follows(self):
+        self.assertIs(evidence.none_sent([0, None, 1]), False)
+        self.assertIsNone(evidence.none_sent([0, None]))
+        self.assertIs(evidence.all_sent([3, 1]), True)
+        self.assertIs(evidence.all_sent([0, None]), False)
+        self.assertIsNone(evidence.all_sent([3, None]))
+
+
+class Watching(unittest.TestCase):
+    def test_not_knowing_neither_clears_nor_begins(self):
+        wrong = evidence.Lacking()
+        self.assertEqual(wrong.look(0, None), 0)
+        self.assertEqual(wrong.look(10, True), 0)
+        self.assertEqual(wrong.look(13, None), 0)
+        self.assertEqual(wrong.look(16, True), 6)
+        self.assertEqual(wrong.look(17, False), 0)
+        self.assertEqual(wrong.look(18, True), 0)
+
+    def test_gap(self):
+        watch = evidence.Watch()
+        watch.is_back(100)
+        watch.seen += [101, 102, 103, 120, 121]
+        self.assertEqual(watch.longest_gap(100, 122), 17)
+        self.assertEqual(watch.longest_gap(100, 150), 29)
+        # It was stopped for most of that time, so nobody could see it.
+        watch.leaves(104)
+        watch.is_back(119)
+        self.assertEqual(watch.longest_gap(100, 122), 2)
+        watch.leaves(122)
+        self.assertEqual(watch.longest_gap(100, 150), 2)
+
+    def test_never_seen(self):
+        watch = evidence.Watch()
+        watch.is_back(0)
+        self.assertEqual(watch.longest_gap(100, 200), 100)
+
+    def test_heights_nobody_asked_for(self):
+        chain = evidence.Chain()
+        for at in range(20):
+            chain.seen(at, at, str(at).encode(), at)
+        self.assertEqual(chain.interval(0, 19), 1)
+        self.assertIsNone(chain.interval(0, 40))
+
+    def test_a_halt_that_was_seen_is_not_forgotten(self):
+        """The chain stands for 8 s while somebody looks each second; then, or before, nobody looks
+        for 6 s."""
+
+        def interval(halt: range, hole: range, end: float) -> float | None:
+            chain, height = evidence.Chain(), 0
+            for at in range(60):
+                height += at not in halt
+                if at not in hole:
+                    chain.seen(at, height, bytes([height]), height)
+            return chain.interval(0, end)
+
+        nothing, late, early = range(0), range(30, 36), range(5, 11)
+        for end in (32.0, 50.0):  # The stop comes in the hole, and the stage ends long after it.
+            self.assertEqual(interval(range(15, 22), late, end), 8)
+            self.assertIsNone(interval(nothing, late, end))
+        self.assertEqual(interval(range(15, 22), early, 50), 8)
+        # The hole itself proves no halt, nor do shorter times on both sides of it.
+        self.assertIsNone(interval(range(27, 39), late, 50))
+        self.assertEqual(interval(range(15, 22), nothing, 50), 8)
+
+
+class Logs(unittest.TestCase):
+    path: Path = Path()
+    old: Path = Path()
+    tail: evidence.Tail = evidence.Tail(Path("log"))
+
+    @override
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "log"
+        self.old = Path(directory.name) / "log.old"
+        self.tail = evidence.Tail(self.path)
+        self.addCleanup(self.tail.close)
+
+    def write(self, text: str):
+        with self.path.open("a") as file:
+            file.write(text)
+
+    def judged(self) -> bool | None:
+        return evidence.Returns([], self.tail.complete).none
+
+    def test_whole_lines(self):
+        self.assertEqual(self.tail.lines(), [])
+        self.assertIsNone(self.judged())
+        self.write("one\ntw")
+        self.assertEqual(self.tail.lines(), [b"one"])
+        self.write("o\n")
+        self.assertEqual(self.tail.lines(), [b"two"])
+        self.assertIs(self.judged(), True)
+
+    def test_a_new_file_that_is_already_longer(self):
+        self.write("one\n")
+        self.tail.lines()
+        self.write("back to the public network\n")
+        self.path.rename(self.old)
+        self.write("isolated again\n" * 10)
+        self.assertEqual(
+            self.tail.lines(), [b"back to the public network", *[b"isolated again"] * 10]
+        )
+        self.assertIs(self.judged(), True)
+
+    def test_two_rotations_between_two_looks(self):
+        self.write("one\n")
+        self.tail.lines()
+        self.path.rename(self.old)
+        self.write("nobody read this\n")
+        self.path.rename(self.old)
+        self.write("three\n")
+        self.assertEqual(self.tail.lines(), [b"three"])
+        self.assertIsNone(self.judged())
+
+    def test_cut_short_or_removed(self):
+        self.write("one\ntwo\n")
+        self.tail.lines()
+        self.path.write_text("x\n")
+        self.assertEqual(self.tail.lines(), [b"x"])
+        self.assertIsNone(self.judged())
+
+    def test_cut_and_then_longer_than_before(self):
+        """With and without the same first lines, and for more than what is remembered."""
+        for keep, before in ((0, 1), (3, 1), (3, 4000), (3500, 4000)):
+            with self.subTest(keep=keep, before=before):
+                self.setUp()
+                self.write("".join(f"line {n}\n" for n in range(before + 3)))
+                self.tail.lines()
+                self.assertTrue(self.tail.complete)
+                start = "".join(f"line {n}\n" for n in range(keep))
+                self.path.write_text(start + "back to the public network\n" + "isolated\n" * 9000)
+                self.assertIn(b"back to the public network", self.tail.lines())
+                self.assertFalse(self.tail.complete)
+                self.assertIsNone(self.judged())
+
+    def test_a_long_log_that_only_grows(self):
+        for part in range(50):
+            self.write(f"line {part} " + "x" * 500 + "\n")
+            self.assertEqual(len(self.tail.lines()), 1)
+        self.assertTrue(self.tail.complete)
+
+    def test_a_return_that_was_seen_counts_in_any_case(self):
+        self.assertIs(evidence.Returns(["v1: relay"], False).none, False)
+
+
+class Verdicts(unittest.TestCase):
+    @staticmethod
+    def verdict(good: bool | None, caught: bool | None = True) -> str:
+        row = evidence.Row("A5", "")
+        row.finished = True
+        row.check("what", 0, "0", good)
+        row.red("its red control", 1, caught)
+        return row.verdict(with_red=True)
+
+    def test_verdicts(self):
+        self.assertEqual(self.verdict(True), "PASS")
+        self.assertEqual(self.verdict(None), "NOT DECIDED")
+        self.assertEqual(self.verdict(False), "FAIL")
+        self.assertEqual(self.verdict(True, None), "NOT DECIDED")
+        self.assertEqual(self.verdict(True, False), "FAIL")
+
+
+class NoRoomOnTheDisk(unittest.TestCase):
+    """The end of the room says nothing about the nodes, and takes nothing back."""
+
+    FULL = evidence.NoRoom("less than 50 GiB free")
+
+    @staticmethod
+    def row(good: bool | None, finished: bool) -> evidence.Row:
+        row = evidence.Row("A5", "")
+        row.finished, row.no_room = finished, True
+        row.check("what", 0, "0", good)
+        return row
+
+    def test_a_row_that_was_cut_short(self):
+        for good in (True, None):
+            self.assertEqual(self.row(good, False).verdict(with_red=False), "NOT DECIDED")
+        self.assertEqual(self.row(False, False).verdict(with_red=False), "FAIL")
+        # One that had ended before keeps its verdict, and one that never began has none.
+        self.assertEqual(self.row(True, True).verdict(with_red=False), "PASS")
+        never = evidence.Row("A6", "")
+        never.no_room = True
+        self.assertEqual(never.verdict(with_red=True), "NOT DECIDED")
+
+    def test_a_row_that_did_not_end_for_another_reason(self):
+        row = self.row(True, False)
+        row.no_room = False
+        self.assertEqual(row.verdict(with_red=False), "FAIL")
+
+    def test_the_run(self):
+        good, open_, bad = ["PASS"] * 3, ["PASS", "NOT DECIDED"], ["PASS", "NOT DECIDED", "FAIL"]
+        other = evidence.Stopped("a node ended by itself")
+        for verdicts, stopped, wanted in (
+            (good, None, "PASS"),
+            (open_, None, "NOT DECIDED"),
+            (bad, None, "FAIL"),
+            (good, self.FULL, "NOT DECIDED"),
+            (open_, self.FULL, "NOT DECIDED"),
+            (bad, self.FULL, "FAIL"),
+            (good, other, "FAIL"),
+            (open_, other, "FAIL"),
+            (good, ValueError("in the driver"), "FAIL"),
+            ([], None, "NOT DECIDED"),
+        ):
+            with self.subTest((verdicts, stopped)):
+                self.assertEqual(evidence.outcome(verdicts, stopped), wanted)
+
+    def test_packets_that_were_seen_for_certain(self):
+        counters = evidence.Counters()
+        for at, count in ((0, 3), (1, 3), (60, 5), (61, 0), (62, 1)):
+            counters.add(at, at, {"outside": count})
+        counters.add(63, 63, {})
+        self.assertEqual(counters.grew("outside", 0, 62), 3)
+        self.assertEqual(counters.at_least("outside", 0), 3)
+        self.assertEqual(counters.at_least("outside", 62), 0)
+
+
+class ConsensusOfFour(unittest.TestCase):
+    """A session of four leaders with windows of two slots and a block each half second."""
+
+    def session(self, silent: range = range(0), slow: float = 0.0) -> evidence.Consensus:
+        consensus = evidence.Consensus()
+        for place, name in enumerate(("v1", "v2", "v3", "v4")):
+            events: list[tuple[float, dict[str, Any]]] = [
+                (
+                    0,
+                    {
+                        "@type": "consensus.stats.id",
+                        "workchain": -1,
+                        "idx": place,
+                        "total_validators": 4,
+                        "slots_per_leader_window": 2,
+                    },
+                )
+            ]
+            for slot in range(400):
+                if slot in silent:
+                    continue
+                at, candidate = slot / 2, {"slot": slot}
+                block = {"id": {"workchain": -1, "seqno": slot + 1}}
+                simplex = "consensus.simplex"
+                events += [
+                    (
+                        at,
+                        {
+                            "@type": "consensus.stats.candidateReceived",
+                            "id": candidate,
+                            "block": block,
+                        },
+                    ),
+                    (
+                        at + 0.1 + (slow if name == "v1" else 0),
+                        {
+                            "@type": f"{simplex}.stats.voted",
+                            "vote": {"@type": f"{simplex}.notarizeVote", "id": candidate},
+                        },
+                    ),
+                    (at + 0.2, {"@type": "consensus.stats.blockAccepted", "id": candidate}),
+                    (
+                        at + 0.3,
+                        {
+                            "@type": f"{simplex}.stats.certObserved",
+                            "vote": {"@type": f"{simplex}.finalizeVote", "id": candidate},
+                        },
+                    ),
+                ]
+            entries = [{"ts": at, "event": event} for at, event in events]
+            line = {"@type": "consensus.stats.events", "id": "s", "events": entries}
+            consensus.read(name, json.dumps(line, separators=(",", ":")).encode())
+        return consensus
+
+    @staticmethod
+    def look(period: evidence.Period) -> evidence.Look:
+        return evidence.Look(period, [0, 0, 1], 0.9)
+
+    def test_a_quiet_time(self):
+        period = self.session().period("v1", OTHERS, 10, 190, RECORD)
+        self.assertAlmostEqual(period.receive_to_vote or 0, 0.1)
+        self.assertAlmostEqual(period.received_to_final or 0, 0.3)
+        self.assertAlmostEqual(period.interval[-1] or 0, 0.5)
+        self.assertIsNone(period.interval[0])
+        self.assertEqual(period.windows_skipped, 0)
+        self.assertGreater(period.windows_led, 40)
+
+    def test_its_window_is_skipped(self):
+        # Window 80 belongs to the first of the four.
+        consensus = self.session(silent=range(160, 162))
+        self.assertEqual(consensus.period("v1", OTHERS, 10, 190, RECORD).windows_skipped, 1)
+        self.assertEqual(
+            consensus.period("v2", ["v1", "v3", "v4"], 10, 190, RECORD).windows_skipped, 0
+        )
+
+    def test_what_the_load_may_cost(self):
+        quiet = self.session().period("v1", OTHERS, 10, 190, RECORD)
+
+        def broken(look: evidence.Look) -> set[str]:
+            lines = evidence.compare(self.look(quiet), look)
+            return {what for what, _, _, good in lines if good is False}
+
+        self.assertEqual(broken(self.look(quiet)), set())
+        slow = self.session(slow=0.05).period("v1", OTHERS, 10, 190, RECORD)
+        self.assertEqual(broken(self.look(slow)), {"from a candidate to the vote, p95"})
+        halted = self.session(silent=range(160, 164)).period("v1", OTHERS, 10, 190, RECORD)
+        self.assertIn("longest interval of chain -1", broken(self.look(halted)))
+        self.assertIn("its windows without a block", broken(self.look(halted)))
+
+    def test_the_others_are_silent(self):
+        """The network must not be judged by the loaded validator alone."""
+        whole = self.session()
+        for silent in OTHERS:
+            whole.accepted_by[silent].clear()
+            period = whole.period("v1", OTHERS, 10, 190, RECORD)
+            self.assertIsNone(period.receive_to_vote)
+            self.assertIsNone(period.received_to_final)
+            self.assertEqual((period.interval[-1], period.longest[-1]), (None, None))
+            self.assertIsNone(period.skipped)
+            whole = self.session()
+
+    def test_it_did_not_vote(self):
+        """A vote that never came must not make the others look quick."""
+        consensus = self.session()
+        for slot in range(100, 140):
+            del consensus.voted["v1"]["s", slot]
+        quiet = self.session().period("v1", OTHERS, 10, 190, RECORD)
+        lines = evidence.compare(
+            self.look(quiet), self.look(consensus.period("v1", OTHERS, 10, 190, RECORD))
+        )
+        broken = {what for what, _, _, good in lines if good is False}
+        self.assertEqual(broken, {"from a candidate to the vote, p95"})
+
+    def test_it_never_spoke_in_a_session(self):
+        consensus = self.session(silent=range(160, 162))
+        del consensus.sessions["s"].places["v1"]
+        self.assertEqual(consensus.period("v1", OTHERS, 10, 190, RECORD).windows_skipped, 1)
+        del consensus.sessions["s"].places["v2"]
+        self.assertIsNone(consensus.period("v1", OTHERS, 10, 190, RECORD).skipped)
+
+    def test_not_measured(self):
+        quiet = self.session().period("v1", OTHERS, 10, 190, RECORD)
+        nothing = evidence.Consensus().period("v1", OTHERS, 10, 190, RECORD)
+        lines = evidence.compare(self.look(quiet), evidence.Look(nothing, None, 0.0))
+        self.assertEqual({good for *_, good in lines}, {None})
+
+    def test_a_broken_line(self):
+        consensus = evidence.Consensus()
+        consensus.read("v1", b'{"@type":"consensus.stats.events","id"')
+        self.assertEqual(consensus.unread, 1)
+
+
+class BehindTheOthers(unittest.TestCase):
+    @staticmethod
+    def looks(*unread: str, since: int = 0, until: int = 100, late: int = 0):
+        """All at the height of the time in seconds, v1 `late` blocks behind."""
+        return [
+            (at + place / 10, name, at - (late if name == "v1" else 0))
+            for at in range(100)
+            for place, name in enumerate((*OTHERS, "v1"))
+            if name not in unread or not since <= at < until
+        ]
+
+    def behind(self, looks: list[tuple[float, str, int]]) -> list[int] | None:
+        return evidence.behind(looks, "v1", OTHERS, 10, 90)
+
+    def test_behind(self):
+        self.assertEqual(set(self.behind(self.looks()) or ()), {0})
+        self.assertEqual(set(self.behind(self.looks(late=7)) or ()), {7})
+
+    def test_only_the_loaded_one_can_be_read(self):
+        self.assertIsNone(self.behind(self.looks(*OTHERS, late=7)))
+        # Also from some moment on, when old heights of the others are still known.
+        self.assertIsNone(self.behind(self.looks(*OTHERS, since=30, late=7)))
+
+    def test_one_of_them_cannot_be_read(self):
+        for name in (*OTHERS, "v1"):
+            with self.subTest(name):
+                self.assertIsNone(self.behind(self.looks(name)))
+                self.assertIsNone(self.behind(self.looks(name, since=30, until=50)))
+                self.assertIsNotNone(self.behind(self.looks(name, since=30, until=35)))
+
+
+Pair = evidence.Pair
+Tally = evidence.Tally
+
+
+class Signatures(unittest.TestCase):
+    """A period of 250 s has about 625 final blocks, so 1875 certificates in three stores."""
+
+    TOTAL = 1875
+
+    def pair(self, loss: float, unknown: int = 0, quiet: float = 1 / 3) -> tuple[Tally, Tally]:
+        """The loaded period has that much more without its signature, in points of a share."""
+
+        def period(share: float) -> Tally:
+            without = round(share * self.TOTAL)
+            return Tally(self.TOTAL - without - unknown, without, unknown=unknown)
+
+        return period(quiet), period(quiet + loss)
+
+    def look(self, middle: float, spread: float) -> list[Pair]:
+        """As many pairs as a look needs, half of them above the middle and half below."""
+        half = evidence.PAIRS_PER_LOOK // 2
+        return [self.pair(middle + sign * spread) for sign in (-1, 1) for _ in range(half)]
+
+    def test_the_t_distribution(self):
+        for freedom, share, known in (
+            (1, 0.95, 12.706),
+            (2, 0.95, 4.303),
+            (3, 0.95, 3.182),
+            (4, 0.95, 2.776),
+            (5, 0.99, 4.032),
+            (27, 0.95, 2.052),
+            (83, 0.95, 1.989),
+        ):
+            with self.subTest(freedom):
+                self.assertAlmostEqual(evidence.student(freedom, share), known, places=3)
+
+    def test_by_hand(self):
+        interval = evidence.Interval.of([0.01, 0.03])
+        assert interval is not None
+        self.assertAlmostEqual(interval.mean, 0.02)
+        self.assertAlmostEqual(
+            interval.high - 0.02, evidence.student(1, 1 - 0.05 / 3) * 0.02 / 2**0.5 / 2**0.5
+        )
+
+    def test_the_difference_from_pair_to_pair_counts(self):
+        # Inside each period nothing varies; from pair to pair the loss does.
+        some = [self.pair(loss) for loss in (0, 0, 0.029)]
+        loss = evidence.signature_loss(some)
+        assert loss is not None
+        self.assertLess(loss[0].mean, evidence.SIGNATURE_LIMIT)
+        self.assertGreater(loss[0].high, evidence.SIGNATURE_LIMIT)
+        self.assertIsNone(loss[0].good())
+        self.assertIsNone(evidence.judge_signatures(some))
+
+    def test_within_beyond_and_neither(self):
+        for middle, spread, verdict in (
+            (0.0, 0.01, True),
+            (-0.05, 0.03, True),
+            (0.03, 0.01, False),
+            (0.01, 0.01, None),
+            (0.0, 0.05, None),
+        ):
+            with self.subTest((middle, spread)):
+                self.assertIs(evidence.judge_signatures(self.look(middle, spread)), verdict)
+
+    def test_only_those_without_its_signature_are_missing(self):
+        """With the load 2.5 points more are without it, and one certificate in 26 is not found,
+        each of them one of those. What is left looks as if nothing had been lost."""
+        heights = range(625)
+        chance = random.Random(3)
+        pairs: list[Pair] = []
+        for _ in range(evidence.PAIRS_PER_LOOK):
+            both: list[Tally] = []
+            for loaded in (False, True):
+                stores: list[dict[int, bool]] = []
+                for _ in OTHERS:
+                    count = 208 + chance.randint(-4, 4) + (16 if loaded else 0)
+                    without = chance.sample(heights, count)
+                    store = {height: height not in without for height in heights}
+                    for height in without[: 24 if loaded else 0]:
+                        _ = store.pop(height)
+                    stores.append(store)
+                both.append(evidence.tally(heights, set(heights), (), stores))
+            pairs.append((both[0], both[1]))
+        found = [
+            (loaded.late / (loaded.total - loaded.unknown) - quiet.late / quiet.total)
+            for quiet, loaded in filter(None, pairs)
+        ]
+        left = evidence.Interval.of(found)
+        assert left is not None
+        self.assertIs(left.good(), True)
+        self.assertIsNone(evidence.judge_signatures(pairs))
+
+    def test_a_few_missing_ones_do_not_matter(self):
+        pairs = self.look(0.0, 0.01)
+        pairs[0] = self.pair(-0.01, unknown=2)
+        self.assertIs(evidence.judge_signatures(pairs), True)
+
+    def test_missing_ones_in_the_quiet_period_count_too(self):
+        # A loss of 3 points is certain, unless what is missing had no signature before either.
+        pairs = self.look(0.03, 0.01)
+        self.assertIs(evidence.judge_signatures(pairs), False)
+        for number, pair in enumerate(pairs):
+            assert pair is not None
+            quiet, loaded = pair
+            pairs[number] = (Tally(quiet.counted - 75, quiet.late, unknown=75), loaded)
+        self.assertIsNone(evidence.judge_signatures(pairs))
+
+    def test_what_became_of_each_vote(self):
+        stores = [{1: True, 2: False, 3: False}, {1: True, 2: True}]
+        found = evidence.tally([1, 2, 3], {1, 2}, (), stores)
+        self.assertEqual(found, Tally(counted=3, late=1, silent=1, unknown=1))
+        self.assertAlmostEqual(found.least, 2 / 6)
+        self.assertAlmostEqual(found.most, 3 / 6)
+        # A log that does not come to a block says nothing about the vote, and hides no loss.
+        found = evidence.tally([1, 2, 3], {2}, {3}, stores)
+        self.assertEqual(found, Tally(counted=3, late=1, unlogged=1, unknown=1))
+        self.assertAlmostEqual(found.least, 2 / 6)
+        self.assertEqual(evidence.tally([1], set(), {1}, [{}, {}, {}]), Tally(unknown=3))
+
+    def test_a_pair_that_was_not_measured(self):
+        good = self.look(0.0, 0.01)
+        empty: Pair = (Tally(), Tally(counted=1))
+        for pairs in ([None, *good[1:]], [*good[1:], empty], [good[0]] * len(good)):
+            self.assertIsNone(evidence.signature_loss(pairs))
+            self.assertIsNone(evidence.judge_signatures(pairs))
+            self.assertEqual(evidence.pairs_to_add(pairs), 0)
+
+    def test_the_looks(self):
+        step = evidence.PAIRS_PER_LOOK
+        self.assertEqual(evidence.pairs_to_add([]), step)
+        # Neither decided; one leans to each side. Both get the same.
+        for middle in (0.008, 0.012):
+            undecided = self.look(middle, 0.03)
+            added = [evidence.pairs_to_add(undecided * looks) for looks in (1, 2, 3)]
+            self.assertEqual(added, [step, step, 0])
+        for middle in (0.0, 0.05):
+            self.assertEqual(evidence.pairs_to_add(self.look(middle, 0.01)), 0)
+
+    def test_no_look_in_between(self):
+        pairs = self.look(0.0, 0.01)
+        self.assertIsNone(evidence.judge_signatures(pairs[:-1]))
+        self.assertIsNone(evidence.judge_signatures([*pairs, pairs[0]]))
+        self.assertIsNone(evidence.judge_signatures(pairs * 4))
+
+    def test_the_order_is_laid_down(self):
+        order = evidence.quiet_first()
+        self.assertEqual(len(order), evidence.MOST_PAIRS)
+        self.assertEqual(order, evidence.quiet_first())
+        self.assertEqual("".join("LQ"[quiet] for quiet in order[:12]), "LLLQLQLLQLLQ")
+        for start in range(0, len(order), evidence.PAIRS_PER_LOOK):
+            self.assertIn(sum(order[start : start + evidence.PAIRS_PER_LOOK]), range(9, 20))
+
+    def test_coverage(self):
+        """The share changes from session to session, and by chance. In 95 of 100 runs all three
+        intervals have to hold the truth. A loss at the limit may pass in at most 5 of 100."""
+        chance = random.Random(1)
+        runs = 1500
+        by_chance = (2 / 9 / 625) ** 0.5
+        held = passed = 0
+        for _ in range(runs):
+            losses: list[float] = []
+            truth, good, decided = evidence.SIGNATURE_LIMIT + 1e-9, True, False
+            for _ in range(evidence.LOOKS):
+                for _ in range(evidence.PAIRS_PER_LOOK):
+                    quiet, loaded = (
+                        chance.gauss(0, 0.013) + chance.gauss(0, by_chance) for _ in range(2)
+                    )
+                    losses.append(truth + loaded - quiet)
+                interval = evidence.Interval.of(losses)
+                assert interval is not None
+                good = good and interval.low <= truth <= interval.high
+                decided = decided or interval.good() is True
+            held += good
+            passed += decided
+        self.assertGreater(held / runs, 0.945)
+        self.assertLess(held / runs, 0.985)
+        self.assertLess(passed / runs, 0.05)
+
+    def test_room_on_the_disk(self):
+        self.assertAlmostEqual(evidence.space_needed(50, 100, 2), 290)
+        self.assertEqual(evidence.space_needed(50, 100, -1), 50)
+
+
+class HeightsAndVotes(unittest.TestCase):
+    def consensus(self) -> evidence.Consensus:
+        found = evidence.Consensus()
+        self.log(found, range(1, 11))
+        return found
+
+    @staticmethod
+    def log(found: evidence.Consensus, slots: range):
+        def event(name: str, at: float, kind: str, **more: Any):
+            line = {"id": "s", "events": [{"ts": at, "event": {"@type": kind, **more}}]}
+            found.read(name, json.dumps({"@type": "consensus.stats.events", **line}).encode())
+
+        for slot in slots:
+            block = {"id": {"workchain": -1, "seqno": 100 + slot}}
+            for name in ("v1", *OTHERS):
+                at = {"id": {"slot": slot}}
+                event(name, slot, "consensus.stats.candidateReceived", block=block, **at)
+                event(name, slot + 0.2, "consensus.stats.blockAccepted", **at)
+                if name != "v1" or slot % 2:
+                    vote = {"@type": "consensus.simplex.finalizeVote", **at}
+                else:
+                    vote = {"@type": "consensus.simplex.skipVote", "slot": slot}
+                event(name, slot + 0.1, "consensus.simplex.stats.voted", vote=vote)
+
+    @staticmethod
+    def chain() -> evidence.Chain:
+        """A look at the heights each second, and with each a new block until the tenth."""
+        chain = evidence.Chain()
+        for at in range(30):
+            height = min(100 + at, 110)
+            chain.seen(at + 0.5, height, bytes([height]), height)
+        return chain
+
+    def test_heights_come_from_the_chain(self):
+        chain = self.chain()
+        self.assertEqual(chain.heights(-1, 2.5, 8.6), range(103, 109))
+        self.assertEqual(chain.heights(-1, 15, 20), range(111, 111))
+
+    def test_an_edge_that_nobody_saw(self):
+        chain = self.chain()
+        self.assertIsNone(chain.heights(-1, 0.2, 8))
+        for late in (32.5, 40):
+            self.assertIsNone(chain.heights(-1, 5, late))
+        self.assertIsNone(evidence.Chain().heights(-1, 5, 8))
+        holed = evidence.Chain()
+        for at in range(30):
+            if at not in (3, 4, 5):
+                holed.seen(at, 100 + at, bytes([at]), at)
+        # The hole is within, just before the start, and just before the end.
+        for start, end in ((0, 20), (5.8, 20), (0, 5.8)):
+            with self.subTest((start, end)):
+                self.assertIsNone(holed.heights(-1, start, end))
+        self.assertEqual(holed.heights(-1, 7, 20), range(108, 121))
+
+    def test_late_lines_at_the_edges(self):
+        """The logs have only the middle at first. The blocks at both edges count all the same,
+        and the lines that come later change nothing about how many there are."""
+        heights = self.chain().heights(-1, 0.5, 20)
+        assert heights is not None
+        self.assertEqual(heights, range(101, 111))
+        store = {height: 103 <= height <= 108 for height in heights}
+        found = evidence.Consensus()
+        for part, unlogged in ((range(3, 9), {101, 102, 109, 110}), (range(1, 11), set[int]())):
+            self.log(found, part)
+            self.assertEqual(set(heights) - found.slots(-1).keys(), unlogged)
+            self.assertIs(found.holds({-1: heights}), not unlogged)
+            tally = evidence.tally(heights, (), unlogged, [store] * 3)
+            self.assertEqual((tally.total, tally.counted), (30, 18))
+            self.assertAlmostEqual(tally.least, 0.4)
+            period = found.period("v1", OTHERS, 0, 20, {-1: heights})
+            self.assertEqual(period.receive_to_vote is None, bool(unlogged))
+        self.assertFalse(found.holds({-1: None}))
+        # Certificates that nobody has at the edges are missing, not gone.
+        middle = {height: True for height in range(103, 109)}
+        self.assertEqual(evidence.tally(heights, (), (), [middle]).unknown, 4)
+
+    def test_final_votes(self):
+        found = self.consensus()
+        self.assertEqual(sorted(slot for _, slot in found.decided["v1"]), [1, 3, 5, 7, 9])
+        self.assertEqual(len(found.decided["v2"]), 10)
+        self.assertFalse(found.voted["v1"])
+        self.assertEqual(found.unread, 0)
+
+    def test_forget(self):
+        found = self.consensus()
+        found.forget(8)
+        self.assertEqual(list(found.slots(-1)), [108, 109, 110])
+        for left in (found.accepted, found.blocks, found.received["v1"], found.decided["v2"]):
+            self.assertEqual(sorted(slot for _, slot in left), [8, 9, 10])
+
+
+class PackagesThatGrow(unittest.TestCase):
+    def test_each_entry_once(self):
+        data, _ = Archives.packed(b"one", b"two", b"three")
+        every = [name for name, _ in evidence.package(data)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "archive" / "a.pack"
+            path.parent.mkdir()
+            growing = evidence.Growing(Path(directory))
+            found: list[str] = []
+            for end in (0, 3, 4, 10, 200, len(data) - 1, len(data), len(data)):
+                _ = path.write_bytes(data[:end])
+                new = [name for name, _ in growing.entries()]
+                self.assertEqual(new, every[len(found) : len(found) + len(new)])
+                found += new
+            self.assertEqual(found, every)
+            # It is removed by the node, and another one comes.
+            path.unlink()
+            _ = path.with_name("b.pack").write_bytes(data)
+            self.assertEqual([name for name, _ in growing.entries()], every)
+
+    def test_what_is_no_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _ = (Path(directory) / "a.pack").write_bytes(b"something else")
+            self.assertEqual(list(evidence.Growing(Path(directory)).entries()), [])
+
+
+class Archives(unittest.TestCase):
+    @staticmethod
+    def packed(*contents: bytes) -> tuple[bytes, list[str]]:
+        data, names = struct.pack("<I", evidence.PACKAGE), []
+        for seqno, content in enumerate(contents, 1):
+            digest = hashlib.sha256(content).hexdigest().upper()
+            names.append(f"(-1,8000000000000000,{seqno}):{'A' * 64}:{digest}")
+            for name in (f"block_{names[-1]}", f"proof_{names[-1]}"):
+                first = evidence.ENTRY | len(name) << 16
+                data += struct.pack("<II", first, len(content)) + name.encode() + content
+        return data, names
+
+    def test_right(self):
+        data, names = self.packed(b"one", b"two")
+        self.assertEqual(evidence.block_ids(data), names)
+        self.assertEqual(evidence.archive_problems(data, names), [])
+
+    def test_wrong(self):
+        data, names = self.packed(b"one", b"two")
+        spoilt = data.replace(b"two", b"twO")
+        for what, found, wanted in (
+            ("content", spoilt, names),
+            ("a block too few", self.packed(b"one")[0], names),
+            ("a block too many", data, names[:1]),
+            ("cut", data[:-1], names),
+            ("empty", b"", names),
+        ):
+            with self.subTest(what):
+                self.assertTrue(evidence.archive_problems(found, wanted))
+
+
+class CountsOfTheLoad(unittest.TestCase):
+    @staticmethod
+    def line(at: float, count: int) -> str:
+        counts = {"asked": count, "failed": 0}
+        return json.dumps({"at": at, "slices": counts, "blocks": counts})
+
+    def test_counts(self):
+        lines = [self.line(at, 10 * at) for at in range(61)]
+        self.assertEqual((evidence.grown(lines, 10, 50) or {})["slices asked"], 410)
+
+    def test_a_new_overlay_begins_at_zero(self):
+        lines = [self.line(at, 10 * (at if at < 30 else at - 30)) for at in range(61)]
+        self.assertEqual((evidence.grown(lines, 10, 50) or {})["slices asked"], 200 + 200)
+
+    def test_a_silent_client(self):
+        self.assertIsNone(evidence.grown([], 10, 50))
+        self.assertIsNone(evidence.grown([self.line(at, at) for at in range(30)], 10, 50))
+
+
+class HowFar(unittest.TestCase):
+    STATS: dict[str, str] = {
+        "masterchainblock": "(-1,8000000000000000,120):AB:CD",
+        "shardclientmasterchainseqno": "90",
+    }
+
+    def test_both_are_read(self):
+        read = evidence.Progress.read
+        self.assertEqual(read(7, self.STATS), evidence.Progress(7, 120, 90))
+        for missing in self.STATS:
+            self.assertIsNone(read(7, {k: v for k, v in self.STATS.items() if k != missing}))
+        self.assertIsNone(read(7, self.STATS | {"masterchainblock": "(0,8000000000000000,9):A:B"}))
+
+    def test_a_shard_client_that_stands(self):
+        """The masterchain is level and the shards are not. One must not stand for the other."""
+        others = [evidence.Progress(10, 120, 119)] * 3
+        level = evidence.level_with(evidence.Progress(10, 120, 90), others, 5)
+        self.assertEqual(level, {"masterchain": True, "shards": False})
+        level = evidence.level_with(evidence.Progress(10, 90, 90), others, 5)
+        self.assertEqual(level, {"masterchain": False, "shards": False})
+        level = evidence.level_with(evidence.Progress(10, 115, 115), others, 5)
+        self.assertEqual(level, {"masterchain": True, "shards": True})
+
+    def test_what_was_not_read_at_that_time(self):
+        good = evidence.Progress(10, 120, 120)
+        unknown = {"masterchain": None, "shards": None}
+        for own, others, since in (
+            (None, [good], 5),
+            (good, [], 5),
+            (good, [good, None], 5),
+            (good, [good], 10),
+            (good, [good, evidence.Progress(6, 80, 80)], 5),
+        ):
+            self.assertEqual(evidence.level_with(own, others, since), unknown)
+
+
+MC = "(-1,8000000000000000,5):A:B"
+SHARD = "(0,8000000000000000,5):A:B"
+
+
+class AnswersOfMembers(unittest.TestCase):
+    @staticmethod
+    def begin(number: int, at: float, **more: object) -> str:
+        record: dict[str, object] = {
+            "query": number,
+            "at": at,
+            "function": 7,
+            "block": MC,
+            "next": False,
+            "ordered": "",
+        }
+        return json.dumps(record | more)
+
+    @staticmethod
+    def end(number: int, at: float, outcome: str = "served", applied: str = "") -> str:
+        record = {"end": number, "at": at, "applied": applied, "outcome": outcome, "bytes": 1}
+        return json.dumps(record)
+
+    @staticmethod
+    def mark(name: str, queries: int) -> str:
+        return json.dumps({"mark": name, "at": 0, "queries": queries})
+
+    def whole(self) -> list[str]:
+        return [
+            self.begin(1, 1),
+            self.mark("a", 1),
+            self.end(1, 2),
+            self.begin(2, 3),
+            self.begin(3, 4),
+            self.end(3, 5),
+            self.end(2, 6, "refused"),
+            self.mark("b", 3),
+            self.begin(4, 7),
+        ]
+
+    @staticmethod
+    def read(lines: list[str], end: str = "\n") -> list[evidence.Answer] | None:
+        return evidence.read_answers("v1", "\n".join(lines) + end, "a", "b")
+
+    def test_between_two_marks(self):
+        found = self.read(self.whole())
+        assert found is not None
+        self.assertEqual([(a.asked, a.done) for a in found], [(3, 6), (4, 5)])
+        self.assertEqual(self.read([self.mark("a", 0), self.mark("b", 0)]), [])
+
+    def test_every_line_between_them_counts(self):
+        """Without any one of them nobody knows how many requests there were."""
+        whole = self.whole()
+        for i in (1, 3, 4, 5, 6, 7):
+            self.assertIsNone(self.read(whole[:i] + whole[i + 1 :]), whole[i])
+            self.assertIsNone(self.read(whole[:i] + [whole[i]] + whole[i:]), whole[i])
+        # The beginning of the last one is missing, and none came after it.
+        self.assertIsNone(self.read([*whole[:4], *whole[5:8]]))
+        self.assertIsNone(self.read([]))
+        self.assertIsNone(evidence.read_answers("v1", "", "a", "b"))
+
+    def test_a_line_that_cannot_be_read(self):
+        whole = self.whole()
+        self.assertIsNone(self.read(whole, end=""))
+        self.assertIsNone(self.read([*whole, whole[-1][:-5]]))
+        self.assertIsNone(self.read([*whole, "7"]))
+        without = json.loads(whole[5])
+        del without["applied"]
+        self.assertIsNone(self.read([*whole[:5], json.dumps(without), *whole[6:]]))
+
+    def test_a_member_that_began_anew(self):
+        self.assertIsNone(self.read([*self.whole()[:4], *self.whole()[:1], *self.whole()[4:]]))
+        # Started again before it was asked anything more: that is not "no requests".
+        self.assertIsNone(self.read([*self.whole()[:3], self.mark("b", 0)]))
+
+    @staticmethod
+    def answer(asked: float, done: float, outcome: str, **more: Any) -> evidence.Answer:
+        values: dict[str, Any] = {
+            "function": 7,
+            "block": MC,
+            "next": False,
+            "ordered": "",
+            "applied": "",
+        }
+        return evidence.Answer("v1", asked, done, outcome=outcome, **(values | more))
+
+    def test_one_item(self):
+        (item,) = evidence.items(
+            [
+                self.answer(10, 11, "refused"),
+                self.answer(12, 13, "empty"),
+                self.answer(14, 15.5, "served"),
+                self.answer(16, 17, "refused"),
+                self.answer(18, 19, "served"),
+            ]
+        )
+        self.assertEqual(item, evidence.Item("masterchain", 5, 1, 1, 5.5, None))
+        self.assertTrue(item.not_at_once)
+
+    def test_items_are_told_apart(self):
+        found = evidence.items(
+            [
+                self.answer(1, 2, "served"),
+                self.answer(1, 2, "announced", function=8),
+                self.answer(1, 2, "refused", block=SHARD),
+            ]
+        )
+        self.assertEqual([i.chain for i in found], ["masterchain", "masterchain", "shard"])
+        self.assertEqual([i.took for i in found], [1, 1, None])
+        self.assertEqual([i.not_at_once for i in found], [False, False, True])
+
+    def test_what_the_rehearsal_spoilt_was_not_served(self):
+        for fault in ("wrong", "late"):
+            (item,) = evidence.items([self.answer(1, 2, "served", ordered=fault, applied=fault)])
+            self.assertIsNone(item.took)
+            self.assertEqual((item.refused, item.not_at_once), (0, True))
+
+    def test_what_was_only_to_be_spoilt_was_served(self):
+        answer = self.answer(1, 2, "served", ordered="wrong")
+        self.assertTrue(answer.usable)
+        self.assertEqual(evidence.items([answer])[0].took, 1)
+
+    def test_only_the_limits_count_as_refusal(self):
+        (item,) = evidence.items([self.answer(1, 2, "refused", applied="refused")])
+        self.assertEqual(item.refused, 0)
+
+    def test_at_once(self):
+        together = [self.answer(a, a + 2, "empty") for a in (1, 2, 3, 3.5, 9)]
+        self.assertEqual(evidence.most_at_once(together), 3)
+        after = [self.answer(1, 2, "empty"), self.answer(2, 3, "empty")]
+        self.assertEqual(evidence.most_at_once(after), 1)
+        refused = [self.answer(1, 3, "empty"), *[self.answer(2, 2, "refused")] * 2]
+        self.assertEqual(evidence.most_at_once(refused), 3)
+        self.assertEqual(evidence.most_at_once([]), 0)
+
+    @staticmethod
+    def download(block: str = SHARD, route: str = "internal", at: float = 4) -> evidence.Download:
+        return evidence.Download(block, route, at, at + 1)
+
+    def test_served_is_not_yet_applied(self):
+        """The node may have thrown the answer away and got the block in a broadcast."""
+        served = self.answer(1, 3, "served", block=SHARD)
+        (item,) = evidence.items([served])
+        self.assertEqual((item.took, item.applied), (2, None))
+        (item,) = evidence.items([served], [self.download()])
+        self.assertEqual(item.applied, 4)
+
+    def test_a_download_from_somewhere_else(self):
+        served = self.answer(1, 3, "served", block=SHARD)
+        for other in (
+            self.download(route="public"),
+            self.download(block=SHARD.replace(",5)", ",6)")),
+            self.download(block=MC),
+            self.download(at=0.5),
+            self.download(at=30),
+        ):
+            self.assertFalse(evidence.came_from(other, served), other)
+        for useless in (
+            self.answer(1, 3, "empty", block=SHARD),
+            self.answer(1, 3, "announced", block=SHARD),
+            self.answer(1, 3, "served", block=SHARD, applied="wrong"),
+        ):
+            self.assertFalse(evidence.came_from(self.download(), useless), useless)
+
+    def test_the_blocks_after_one(self):
+        served = self.answer(1, 3, "served", next=True)
+        for seqno, good in ((5, False), (6, True), (15, True), (16, False)):
+            block = MC.replace(",5)", f",{seqno})")
+            self.assertEqual(evidence.came_from(self.download(block), served), good)
+        self.assertFalse(evidence.came_from(self.download(SHARD.replace(",5)", ",6)")), served))
+
+    def test_the_downloads(self):
+        line = json.dumps(
+            {"block": SHARD, "route": "public", "downloaded": 4, "stored": 4.5, "applied": 5}
+        )
+        self.assertEqual(evidence.read_downloads(line + "\n"), [self.download(route="public")])
+        self.assertEqual(evidence.read_downloads(""), [])
+        self.assertIsNone(evidence.read_downloads(line))
+        self.assertIsNone(evidence.read_downloads(line + "\n{}\n"))
+
+
+if __name__ == "__main__":
+    unittest.main()

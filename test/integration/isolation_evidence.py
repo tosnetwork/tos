@@ -1,0 +1,1239 @@
+"""What the rehearsal of the isolation concludes from what it saw.
+
+Nothing here needs a node, a right or a package, so test_isolation_evidence.py runs everywhere.
+What was not seen is never good: a counter, a log or a state with a hole in it decides nothing.
+"""
+
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import stat
+import struct
+from bisect import bisect_right
+from collections import defaultdict
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
+from itertools import pairwise
+from pathlib import Path
+from statistics import fmean, stdev
+from typing import Any, BinaryIO
+
+# Of the rehearsal, in seconds: the longest time without a new block, and the longest time in
+# which a counter or a state may go unread.
+INTERVAL = 5
+LONGEST_GAP = 10
+# Of a log, what is compared at each look to see that it is still the same.
+KNOWN_BYTES = 4096
+# Heights of two nodes are compared only if they were read within this time.
+TOGETHER = 3
+
+# The result.
+
+
+NO_RED = {
+    "A2": "it is itself the red control of A5: the same measurements, and they have to find something",
+    "C0": "it only prepares the load",
+    "D0": "it only prepares the load",
+    "E0": "it only prepares the load",
+}
+
+
+class Stopped(Exception):
+    """The run must not go on."""
+
+
+class NoRoom(Stopped):
+    """The disk is too full to go on. That says nothing about the nodes."""
+
+
+def outcome(verdicts: Collection[str], stopped: Exception | None) -> str:
+    """Of the whole run. What was a failure before the room ended stays one."""
+    no_room = isinstance(stopped, NoRoom)
+    if "FAIL" in verdicts or (stopped is not None and not no_room):
+        return "FAIL"
+    if no_room or not verdicts or "NOT DECIDED" in verdicts:
+        return "NOT DECIDED"
+    return "PASS"
+
+
+@dataclass
+class Check:
+    what: str
+    measured: str
+    limit: str
+    # None: it could not be measured.
+    good: bool | None
+    red: bool
+
+
+class Row:
+    """One row of the plan."""
+
+    def __init__(self, name: str, title: str):
+        self.name: str = name
+        self.title: str = title
+        # Why no red control is possible, if none is.
+        self.no_red: str = NO_RED.get(name, "")
+        self.finished: bool = False
+        # It did not end, or did not begin, only because the disk was too full.
+        self.no_room: bool = False
+        self.checks: list[Check] = []
+
+    def check(self, what: str, measured: object, limit: str, good: bool | None):
+        self.checks.append(Check(what, str(measured), limit, good, red=False))
+
+    def red(self, what: str, measured: object, caught: bool | None):
+        """A red control. `caught` says that the check failed, as it has to."""
+        limit = "the check has to fail"
+        self.checks.append(Check(what, str(measured), limit, caught, red=True))
+
+    def tell(self, what: str, measured: object):
+        """Something to know that decides nothing."""
+        self.check(what, measured, "reported, without a limit", True)
+
+    def at_most(self, what: str, measured: float | None, limit: float):
+        shown = "not measured" if measured is None else f"{measured:.1f} s"
+        good = None if measured is None else measured <= limit
+        self.check(what, shown, f"at most {limit} s", good)
+
+    def within(self, what: str, measured: float | None, low: float, high: float):
+        shown = "not measured" if measured is None else f"{measured:.1f} s"
+        good = None if measured is None else low <= measured <= high
+        self.check(what, shown, f"{low} to {high} s", good)
+
+    def verdict(self, with_red: bool) -> str:
+        if any(check.good is False for check in self.checks):
+            return "FAIL"
+        if not self.finished:
+            return "NOT DECIDED" if self.no_room else "FAIL"
+        controls = [check for check in self.checks if check.red]
+        if (
+            len(controls) == len(self.checks)
+            or any(check.good is None for check in self.checks)
+            or (with_red and not controls and not self.no_red)
+        ):
+            return "NOT DECIDED"
+        return "PASS"
+
+
+# Where this process is.
+
+NAMESPACES = ("user", "net", "mnt", "pid")
+
+
+def namespaces() -> dict[str, str]:
+    return {kind: os.readlink(f"/proc/self/ns/{kind}") for kind in NAMESPACES}
+
+
+def announce_parent() -> int:
+    """A pipe, to be inherited, that says which namespaces the process is in that makes others."""
+    reader, writer = os.pipe()
+    os.write(writer, json.dumps(namespaces()).encode())
+    os.close(writer)
+    os.set_inheritable(reader, True)
+    return reader
+
+
+def read_parent(number: str) -> dict[str, str]:
+    """What the parent said. A number left over in the environment is not a pipe with an answer."""
+    try:
+        reader = int(number)
+        if reader < 3 or not stat.S_ISFIFO(os.fstat(reader).st_mode):
+            raise ValueError
+        os.set_blocking(reader, False)
+        said = json.loads(os.read(reader, 4096))
+        os.close(reader)
+    except (ValueError, OSError) as error:
+        raise Stopped("no parent says which namespaces it is in") from error
+    if not isinstance(said, dict):
+        raise Stopped("no parent says which namespaces it is in")
+    return said
+
+
+def prove_own_world(parent: Mapping[str, str], own: Mapping[str, str], process_id: int):
+    """Before anything is changed: every namespace is another one than the parent's, and this is
+    the first process in them."""
+    shared = [kind for kind in NAMESPACES if not parent.get(kind) or parent[kind] == own[kind]]
+    if shared or process_id != 1:
+        raise Stopped(f"not in namespaces of its own: {shared or 'not the first process'}")
+
+
+# What is recorded.
+
+
+def none_sent(packets: Iterable[int | None]) -> bool | None:
+    counts = list(packets)
+    return False if any(counts) else None if None in counts else True
+
+
+def all_sent(packets: Iterable[int | None]) -> bool | None:
+    counts = list(packets)
+    return False if 0 in counts else None if None in counts else True
+
+
+class Counters:
+    """The readings of counters that only grow. A reading that failed is simply not there."""
+
+    def __init__(self):
+        # When it was asked for, when the answer was there, and the answer.
+        self.readings: list[tuple[float, float, dict[str, int]]] = []
+
+    def add(self, asked: float, answered: float, values: dict[str, int]):
+        self.readings.append((asked, answered, values))
+
+    def grew(self, counter: str, start: float, end: float) -> int | None:
+        """How much it grew from the first reading after `start` to the first one after `end`.
+        If there is no reading at one of the two, or a hole or a new beginning between, only what
+        was seen for certain counts, and it is None if that is nothing. That is a lower bound, so
+        compare the result with zero only: against a higher limit it could pass by mistake."""
+        certain = self.at_least(counter, start, end) or None
+        used = [r for r in self.readings if r[0] >= start]
+        last = next((i for i, r in enumerate(used) if r[0] >= end), None)
+        if last is None or last == 0:
+            return certain
+        used = used[: last + 1]
+        if used[0][0] - start > LONGEST_GAP or used[-1][0] - end > LONGEST_GAP:
+            return certain
+        if any(b[1] - a[0] > LONGEST_GAP for a, b in pairwise(used)):
+            return certain
+        values = [r[2].get(counter) for r in used]
+        known = [v for v in values if v is not None]
+        if len(known) != len(values) or any(b < a for a, b in pairwise(known)):
+            return certain
+        return known[-1] - known[0]
+
+    def at_least(self, counter: str, start: float, end: float = math.inf) -> int:
+        """How much it grew for certain in that time, whatever may be missing."""
+        used = (r for r in self.readings if r[0] >= start and r[1] <= end)
+        known = [r[2][counter] for r in used if counter in r[2]]
+        return sum(max(0, b - a) for a, b in pairwise(known))
+
+
+class Tail:
+    """The whole lines that a log has got since the last look, also if the log was rotated.
+
+    The file stays open, so that the end of a rotated one can still be read."""
+
+    def __init__(self, path: Path):
+        self.path: Path = path
+        self.rotated: Path = path.with_name(path.name + ".old")
+        self.file: BinaryIO | None = None
+        self.offset: int = 0
+        self.rest: bytes = b""
+        # The first bytes, and those before the offset.
+        self.head: bytes = b""
+        self.last: bytes = b""
+        # Something was written that this never saw.
+        self.lost: bool = False
+
+    @staticmethod
+    def identity(path: Path) -> tuple[int, int] | None:
+        try:
+            found = path.stat()
+        except FileNotFoundError:
+            return None
+        return found.st_dev, found.st_ino
+
+    @property
+    def complete(self) -> bool:
+        return self.file is not None and not self.lost
+
+    def close(self):
+        if self.file is not None:
+            self.file.close()
+            self.file = None
+
+    def _same_so_far(self) -> bool:
+        """Whether what was read is still there. The log only grows; if it was cut in place, even
+        if it is longer again by now, its beginning or what is before the offset has changed."""
+        assert self.file is not None
+        for at, known in ((0, self.head), (self.offset - len(self.last), self.last)):
+            self.file.seek(at)
+            if self.file.read(len(known)) != known:
+                return False
+        return True
+
+    def _read(self) -> bytes:
+        assert self.file is not None
+        self.file.seek(self.offset)
+        data = self.file.read()
+        # Checked after reading, so that these bytes are known to follow the earlier ones.
+        if not self._same_so_far():
+            self.lost = True
+            self._from_the_start()
+            self.file.seek(0)
+            data = self.file.read()
+        self.head += data[: KNOWN_BYTES - len(self.head)]
+        self.last = (self.last + data)[-KNOWN_BYTES:]
+        self.offset += len(data)
+        return data
+
+    def _from_the_start(self):
+        self.offset = 0
+        self.head = self.last = b""
+
+    def lines(self) -> list[bytes]:
+        if self.file is None:
+            try:
+                self.file = self.path.open("rb")
+            except FileNotFoundError:
+                return []
+        held = os.fstat(self.file.fileno())
+        now = self.identity(self.path)
+        # In this order: once there is a new file, nobody writes to the old one.
+        data = self._read()
+        if now is not None and now != (held.st_dev, held.st_ino):
+            if self.identity(self.rotated) != (held.st_dev, held.st_ino):
+                # Another one was there in between, or this one was removed.
+                self.lost = True
+            self.file.close()
+            self.file = self.path.open("rb")
+            self._from_the_start()
+            data += self._read()
+        whole, _, self.rest = (self.rest + data).rpartition(b"\n")
+        return whole.splitlines()
+
+
+@dataclass
+class Returns:
+    """The validators that went back to the public network, according to their logs."""
+
+    found: list[str]
+    complete: bool
+
+    @property
+    def none(self) -> bool | None:
+        return False if self.found else True if self.complete else None
+
+    def __str__(self) -> str:
+        return ", ".join(self.found) or ("none" if self.complete else "a log has a hole")
+
+
+class Watch:
+    """When a node was seen, and when it could not be: while it was stopped or paused."""
+
+    def __init__(self):
+        self.seen: list[float] = []
+        # It is not there before its first start.
+        self.away: list[tuple[float, float]] = [(0.0, math.inf)]
+
+    def leaves(self, at: float):
+        if self.away[-1][1] != math.inf:
+            self.away.append((at, math.inf))
+
+    def is_back(self, at: float):
+        self.away[-1] = (self.away[-1][0], at)
+
+    def longest_gap(self, start: float, end: float) -> float:
+        """The longest time in which nobody saw it though it was there."""
+        marks = [start, *(t for t in self.seen if start < t < end), end]
+        longest = 0.0
+        for a, b in pairwise(marks):
+            hidden = sum(max(0.0, min(b, e) - max(a, s)) for s, e in self.away)
+            longest = max(longest, b - a - hidden)
+        return longest
+
+
+class Lacking:
+    """How long something has been wrong. Not knowing neither begins nor ends it."""
+
+    def __init__(self):
+        self.since: float | None = None
+
+    def look(self, at: float, wrong: bool | None) -> float:
+        if wrong:
+            self.since = at if self.since is None else self.since
+            return at - self.since
+        if wrong is False:
+            self.since = None
+        return 0.0
+
+
+class Chain:
+    """The heights, from all nodes together."""
+
+    def __init__(self):
+        self.best: dict[int, int] = {-1: 0, 0: 0}
+        # When each got a new best height, and which one.
+        self.grew: dict[int, list[float]] = {-1: [], 0: []}
+        self.tops: dict[int, list[int]] = {-1: [], 0: []}
+        self.asked: list[float] = []
+        self.hashes: dict[int, bytes] = {}
+
+    def seen(self, at: float, seqno: int, root_hash: bytes, shard: int):
+        known = self.hashes.setdefault(seqno, root_hash)
+        if known != root_hash:
+            raise Stopped(f"two masterchain blocks of height {seqno}")
+        self.asked.append(at)
+        for chain, height in ((-1, seqno), (0, shard)):
+            if height > self.best[chain]:
+                self.best[chain] = height
+                self.grew[chain].append(at)
+                self.tops[chain].append(height)
+
+    @staticmethod
+    def longest(times: list[float], start: float, end: float) -> float:
+        marks = [start, *(t for t in times if start < t < end), end]
+        return max(b - a for a, b in pairwise(marks))
+
+    def interval(self, start: float, end: float) -> float | None:
+        """The longest time in which one of the chains did not grow. None if nobody looked for a
+        while; but one above the limit that was seen before or after that is not forgotten."""
+        marks = [start, *(at for at in self.asked if start < at < end), end]
+        holes = [(a, b) for a, b in pairwise(marks) if b - a > INTERVAL / 2]
+        edges = [start, *(edge for hole in holes for edge in hole), end]
+        # Each time between two holes by itself.
+        worst = max(
+            self.longest(self.grew[chain], a, b)
+            for a, b in zip(edges[::2], edges[1::2], strict=True)
+            for chain in (-1, 0)
+        )
+        return None if holes and worst <= INTERVAL else worst
+
+    def watched(self, start: float, end: float) -> bool:
+        """Whether somebody read the heights all the time, also just before and at the end."""
+        first = bisect_right(self.asked, start)
+        inside = self.asked[max(0, first - 1) : bisect_right(self.asked, end)]
+        if not first or start - inside[0] > INTERVAL / 2:
+            return False
+        return self.longest(inside, start, end) <= INTERVAL / 2
+
+    def heights(self, chain: int, start: float, end: float) -> range | None:
+        """The blocks that the chain got in that time, from what the nodes answered and from no
+        log. None if nobody looked for a while, so that the first or the last is not known."""
+        first, last = (bisect_right(self.grew[chain], at) for at in (start, end))
+        if not first or not self.watched(start, end):
+            return None
+        return range(self.tops[chain][first - 1] + 1, self.tops[chain][last - 1] + 1)
+
+
+# How the consensus went, from the session logs of the validators.
+
+
+def share_of(values: Iterable[float], share: float = 0.95) -> float | None:
+    """The value that this share of the values does not exceed."""
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * share))] if ordered else None
+
+
+@dataclass
+class Session:
+    chain: int = 0
+    leaders: int = 0
+    slots_per_window: int = 0
+    places: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class Period:
+    """What is compared between a time without load and one with it. None: not measured."""
+
+    receive_to_vote: float | None
+    windows_led: int
+    windows_skipped: int
+    interval: dict[int, float | None]
+    longest: dict[int, float | None]
+    received_to_final: float | None
+
+    @property
+    def skipped(self) -> float | None:
+        return self.windows_skipped / self.windows_led if self.windows_led else None
+
+
+Slot = tuple[str, int]
+
+
+class Consensus:
+    def __init__(self):
+        self.sessions: dict[str, Session] = defaultdict(Session)
+        self.received: dict[str, dict[Slot, float]] = defaultdict(dict)
+        self.voted: dict[str, dict[Slot, float]] = defaultdict(dict)
+        # The first of all validators.
+        self.accepted: dict[Slot, float] = {}
+        self.accepted_by: dict[str, set[Slot]] = defaultdict(set)
+        self.final: dict[Slot, float] = {}
+        # The final votes of each.
+        self.decided: dict[str, dict[Slot, float]] = defaultdict(dict)
+        self.blocks: dict[Slot, tuple[int, int]] = {}
+        self.unread: int = 0
+
+    def read(self, name: str, line: bytes):
+        if b'"consensus.stats.events"' not in line:
+            return
+        try:
+            record = json.loads(line)
+            for entry in record["events"]:
+                self._event(name, record["id"], float(entry["ts"]), entry["event"])
+        except (ValueError, KeyError, TypeError):
+            self.unread += 1
+
+    def _event(self, name: str, session: str, at: float, event: dict[str, Any]):
+        def first(times: dict[Slot, float], slot: int):
+            times[session, slot] = min(at, times.get((session, slot), at))
+
+        kind = event["@type"]
+        if kind == "consensus.stats.id":
+            known = self.sessions[session]
+            known.chain = int(event["workchain"])
+            known.leaders = int(event["total_validators"])
+            known.slots_per_window = int(event["slots_per_leader_window"])
+            known.places[name] = int(event["idx"])
+        elif kind == "consensus.stats.candidateReceived":
+            slot = event["id"]["slot"]
+            first(self.received[name], slot)
+            if block := event["block"].get("id"):
+                self.blocks[session, slot] = (int(block["workchain"]), int(block["seqno"]))
+        elif kind == "consensus.stats.blockAccepted":
+            first(self.accepted, event["id"]["slot"])
+            self.accepted_by[name].add((session, event["id"]["slot"]))
+        elif kind == "consensus.simplex.stats.voted":
+            if event["vote"]["@type"] == "consensus.simplex.notarizeVote":
+                first(self.voted[name], event["vote"]["id"]["slot"])
+            elif event["vote"]["@type"] == "consensus.simplex.finalizeVote":
+                first(self.decided[name], event["vote"]["id"]["slot"])
+        elif kind == "consensus.simplex.stats.certObserved":
+            if event["vote"]["@type"] == "consensus.simplex.finalizeVote":
+                first(self.final, event["vote"]["id"]["slot"])
+
+    def slots(self, chain: int) -> dict[int, Slot]:
+        """Where the consensus agreed on each block of the chain, as far as the logs say it."""
+        found: dict[int, Slot] = {}
+        for slot in self.accepted:
+            block = self.blocks.get(slot)
+            if block and block[0] == chain:
+                found.setdefault(block[1], slot)
+        return found
+
+    def holds(self, record: Mapping[int, range | None]) -> bool:
+        """Whether the logs have come to every block that the chains got in that time. What is
+        not in them yet would otherwise be left out unseen."""
+        return all(
+            heights is not None and self.slots(chain).keys() >= set(heights)
+            for chain, heights in record.items()
+        )
+
+    def forget(self, before: float):
+        """Drops what is older, for a run of many hours."""
+        old = {slot for slot, at in self.accepted.items() if at < before}
+        for times in (*self.received.values(), *self.voted.values(), *self.decided.values()):
+            old |= {slot for slot, at in times.items() if at < before and slot not in self.accepted}
+        for by_slot in (
+            *(self.received.values()),
+            *(self.voted.values()),
+            *(self.decided.values()),
+            self.accepted,
+            self.final,
+            self.blocks,
+        ):
+            for slot in old:
+                by_slot.pop(slot, None)
+        for slots in self.accepted_by.values():
+            slots -= old
+
+    def _windows(self, name: str, start: float, end: float) -> tuple[int, int] | None:
+        """The leader windows of this validator, and how many of them brought no block. Only
+        those between two blocks count: before and after them the session may not have run. None if
+        its place in a session is not known."""
+        slots: dict[str, set[int]] = defaultdict(set)
+        for (session, slot), at in self.accepted.items():
+            if start <= at <= end:
+                slots[session].add(slot)
+        led = skipped = 0
+        for session, found in slots.items():
+            known = self.sessions[session]
+            place = known.places.get(name, -1)
+            left = set(range(known.leaders)) - set(known.places.values())
+            if place < 0 and len(left) == 1:
+                # It never spoke in this session. The place is the one nobody else has.
+                place = left.pop()
+            if place < 0 or not known.slots_per_window:
+                return None
+            fruitful = {slot // known.slots_per_window for slot in found}
+            mine = [
+                window
+                for window in range(min(fruitful), max(fruitful) + 1)
+                if window % known.leaders == place
+            ]
+            led += len(mine)
+            skipped += sum(window not in fruitful for window in mine)
+        return led, skipped
+
+    def spoke(self, names: Iterable[str], start: float, end: float) -> bool:
+        """Whether the log of each of them has nearly all the blocks that any of them accepted. If
+        not, the times of the network would be those of the few that spoke."""
+        slots = {slot for slot, at in self.accepted.items() if start <= at <= end}
+        return all(len(slots & self.accepted_by[name]) >= 0.95 * len(slots) for name in names)
+
+    def period(
+        self,
+        name: str,
+        others: Sequence[str],
+        start: float,
+        end: float,
+        record: Mapping[int, range | None],
+    ) -> Period:
+        """`record` has the blocks of both chains in that time, from another source."""
+        complete = self.accepted and others and self.spoke(others, start, end)
+        if not complete or not self.holds(record):
+            nothing = {-1: None, 0: None}
+            return Period(None, 0, 0, dict(nothing), dict(nothing), None)
+        # A block that it did not receive or did not vote for took it longer than any other.
+        received, voted = self.received[name], self.voted[name]
+        waits = [
+            voted[slot] - received[slot] if slot in voted and slot in received else math.inf
+            for slot, at in self.accepted.items()
+            if start <= at <= end
+        ]
+        interval: dict[int, float | None] = {}
+        longest: dict[int, float | None] = {}
+        for chain in (-1, 0):
+            heights: dict[int, float] = {}
+            for slot, at in self.accepted.items():
+                block = self.blocks.get(slot)
+                if block and block[0] == chain and start <= at <= end:
+                    heights[block[1]] = min(at, heights.get(block[1], at))
+            times = sorted(heights.values())
+            gaps = [b - a for a, b in pairwise([start, *times, end])]
+            interval[chain] = share_of(gaps[1:-1])
+            longest[chain] = max(gaps) if times else None
+        firsts: dict[Slot, float] = {}
+        for times_of_one in self.received.values():
+            for slot, at in times_of_one.items():
+                firsts[slot] = min(at, firsts.get(slot, at))
+        finals = [
+            at - firsts[slot]
+            for slot, at in self.final.items()
+            if start <= at <= end and slot in firsts
+        ]
+        led, skipped = self._windows(name, start, end) or (0, 0)
+        return Period(share_of(waits), led, skipped, interval, longest, share_of(finals))
+
+
+def behind(
+    heights: Sequence[tuple[float, str, int]],
+    name: str,
+    others: Sequence[str],
+    start: float,
+    end: float,
+) -> list[int] | None:
+    """How far a validator was behind the best of the others, at each look at it. Its own height
+    says nothing about that. None if there was a time without a look at it or at one of them."""
+    latest: dict[str, tuple[float, int]] = {}
+    times: list[float] = []
+    found: list[int] = []
+    for at, who, height in heights:
+        if at > end:
+            break
+        latest[who] = (at, height)
+        if who != name or at < start:
+            continue
+        fresh = [latest[o][1] for o in others if o in latest and at - latest[o][0] <= TOGETHER]
+        if others and len(fresh) == len(others):
+            times.append(at)
+            found.append(max(0, max(fresh) - height))
+    return found if Chain.longest(times, start, end) <= LONGEST_GAP else None
+
+
+@dataclass
+class Look:
+    """The loaded validator and the network in one period."""
+
+    period: Period
+    behind: list[int] | None
+    # Of its uplink.
+    sent: float
+
+
+def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
+    """What the load may cost: the name, both values, the limit, and whether it is kept."""
+
+    def shown(value: float | None) -> str:
+        return "not measured" if value is None else f"{value:.4g}"
+
+    def line(what: str, a: float | None, b: float | None, limit: str, most: float | None):
+        good = None if a is None or b is None or most in (None, math.inf) else b <= most
+        return what, f"{shown(a)} without, {shown(b)} with load", limit, good
+
+    def times(value: float | None, factor: float) -> float | None:
+        return None if value is None else value * factor
+
+    def plus(value: float | None, more: float) -> float | None:
+        return None if value is None else value + more
+
+    a, b = base.period, load.period
+
+    def far(look: Look, share: float) -> float | None:
+        return share_of(look.behind, share) if look.behind else None
+
+    p95, most = far(base, 0.95), far(base, 1)
+    result = [
+        line("blocks behind, p95", p95, far(load, 0.95), "+1", plus(p95, 1)),
+        line("blocks behind, most", most, far(load, 1), "+1", plus(most, 1)),
+        line(
+            "from a candidate to the vote, p95",
+            a.receive_to_vote,
+            b.receive_to_vote,
+            "x1.2",
+            times(a.receive_to_vote, 1.2),
+        ),
+        line("its windows without a block", a.skipped, b.skipped, "+0.01", plus(a.skipped, 0.01)),
+        line(
+            "from a candidate to the final certificate, p95",
+            a.received_to_final,
+            b.received_to_final,
+            "x1.2",
+            times(a.received_to_final, 1.2),
+        ),
+    ]
+    for chain in (-1, 0):
+        one, two = a.interval[chain], b.interval[chain]
+        result.append(line(f"interval of chain {chain}, p95", one, two, "x1.2", times(one, 1.2)))
+        one, two = a.longest[chain], b.longest[chain]
+        result.append(line(f"longest interval of chain {chain}", one, two, "+1 s", plus(one, 1)))
+    return result
+
+
+# Run D: the signatures of the loaded validator, from all pairs together. Fixed before there were
+# data. The estimate is the mean, over repeated pairs, of how much larger the share of final
+# certificates without its signature is with the load than without.
+
+SIGNATURE_LIMIT = 0.01
+# How often the interval may be looked at. Each time it gets its part of the 5 % for being wrong.
+LOOKS = 3
+CONFIDENCE = 1 - 0.05 / LOOKS
+PAIRS_PER_LOOK = 28
+MOST_PAIRS = LOOKS * PAIRS_PER_LOOK
+# A masterchain session. The validators change their places with each.
+SIGNATURE_PERIOD = 250
+# After each change of the load; not counted.
+SIGNATURE_SETTLE = 45
+PAIR_SECONDS = 2 * (SIGNATURE_SETTLE + SIGNATURE_PERIOD)
+# What decides, for every pair, whether the quiet or the loaded period comes first.
+ORDER_SEED = 20261229
+
+
+def quiet_first(pairs: int = MOST_PAIRS) -> list[bool]:
+    chance = random.Random(ORDER_SEED)
+    return [chance.random() < 0.5 for _ in range(pairs)]
+
+
+@dataclass
+class Tally:
+    """The certificates of one period in the stores of the others, by what became of the final
+    vote of the loaded validator."""
+
+    # Its signature is in the certificate.
+    counted: int = 0
+    # It voted, but the certificate was complete without it. A vote that was lost looks the same.
+    late: int = 0
+    # It did not vote.
+    silent: int = 0
+    # Its signature is not in the certificate, and its log does not come to that block.
+    unlogged: int = 0
+    # The certificate was not found in this store.
+    unknown: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.counted + self.late + self.silent + self.unlogged + self.unknown
+
+    @property
+    def least(self) -> float:
+        """The share without its signature, if every certificate that was not found has it."""
+        return (self.late + self.silent + self.unlogged) / self.total
+
+    @property
+    def most(self) -> float:
+        """The same, if none of them has it."""
+        return self.least + self.unknown / self.total
+
+    def __add__(self, other: "Tally") -> "Tally":
+        return Tally(
+            self.counted + other.counted,
+            self.late + other.late,
+            self.silent + other.silent,
+            self.unlogged + other.unlogged,
+            self.unknown + other.unknown,
+        )
+
+    def without_signatures(self, share: float) -> "Tally":
+        """For the red control."""
+        gone = min(self.counted, math.ceil(self.total * share))
+        return replace(self, counted=self.counted - gone, silent=self.silent + gone)
+
+
+def tally(
+    heights: Iterable[int],
+    voted: Collection[int],
+    unlogged: Collection[int],
+    stores: Iterable[Mapping[int, bool]],
+) -> Tally:
+    """`stores` say of each certificate that was found whether its signature is in it. The stores
+    hold different sets of signatures for one block. So what is missing in one of them is not
+    taken from another, but stays unknown."""
+    result = Tally()
+    every = list(heights)
+    for store in stores:
+        for height in every:
+            signed = store.get(height)
+            if signed is None:
+                result.unknown += 1
+            elif signed:
+                result.counted += 1
+            elif height in voted:
+                result.late += 1
+            elif height in unlogged:
+                result.unlogged += 1
+            else:
+                result.silent += 1
+    return result
+
+
+def student(freedom: int, share: float) -> float:
+    """What a value of the t distribution does not exceed, up or down, with this probability.
+    From the closed form for whole degrees of freedom."""
+
+    def within(angle: float) -> float:
+        sine, square = math.sin(angle), math.cos(angle) ** 2
+        odd = freedom % 2
+        term = math.cos(angle) if odd else 1.0
+        total = 0.0 if freedom == 1 else term
+        for k in range(3 if odd else 2, freedom - 1, 2):
+            term *= square * (k - 1) / k
+            total += term
+        return 2 / math.pi * (angle + sine * total) if odd else sine * total
+
+    low, high = 0.0, math.pi / 2
+    for _ in range(60):
+        middle = (low + high) / 2
+        low, high = (middle, high) if within(middle) < share else (low, middle)
+    return math.tan(low) * math.sqrt(freedom)
+
+
+@dataclass
+class Interval:
+    """A mean and where the true one lies."""
+
+    mean: float
+    low: float
+    high: float
+
+    @staticmethod
+    def of(differences: Sequence[float]) -> "Interval | None":
+        """From the differences of the pairs and nothing else: only they show how much one pair
+        differs from the next. None if they show nothing."""
+        if len(differences) < 2 or (spread := stdev(differences)) == 0:
+            return None
+        mean = fmean(differences)
+        half = student(len(differences) - 1, CONFIDENCE) * spread / math.sqrt(len(differences))
+        return Interval(mean, mean - half, mean + half)
+
+    def good(self) -> bool | None:
+        if self.low <= SIGNATURE_LIMIT < self.high:
+            return None
+        return self.high <= SIGNATURE_LIMIT
+
+    def __str__(self) -> str:
+        return f"{self.mean:+.4f}, {CONFIDENCE:.1%} between {self.low:+.4f} and {self.high:+.4f}"
+
+
+# The quiet and the loaded period. None: not measured, or the load was none.
+Pair = tuple[Tally, Tally] | None
+
+
+def signature_loss(pairs: Sequence[Pair]) -> tuple[Interval, Interval] | None:
+    """The loss if what was not found speaks for the validator, and if it speaks against it. None
+    if one of the pairs was not measured: no pair is left out."""
+    lowest: list[float] = []
+    highest: list[float] = []
+    for pair in pairs:
+        if pair is None or not pair[0].total or not pair[1].total:
+            return None
+        quiet, loaded = pair
+        lowest.append(loaded.least - quiet.most)
+        highest.append(loaded.most - quiet.least)
+    low, high = Interval.of(lowest), Interval.of(highest)
+    return None if low is None or high is None else (low, high)
+
+
+def judge_signatures(pairs: Sequence[Pair]) -> bool | None:
+    """Only after as many pairs as were laid down for a look, and only if both bounds agree."""
+    loss = signature_loss(pairs)
+    if loss is None or len(pairs) % PAIRS_PER_LOOK or len(pairs) > MOST_PAIRS:
+        return None
+    low, high = (interval.good() for interval in loss)
+    return low if low is high else None
+
+
+def pairs_to_add(pairs: Sequence[Pair]) -> int:
+    """More pairs only because it is not decided, always as many, whichever way it leans. A pair
+    that was not measured does not get better by others."""
+    if pairs and (signature_loss(pairs) is None or judge_signatures(pairs) is not None):
+        return 0
+    return max(0, min(PAIRS_PER_LOOK, MOST_PAIRS - len(pairs)))
+
+
+def space_needed(kept_free: float, seconds: float, per_second: float) -> float:
+    """Free space for that much time to go, with a fifth more than it took so far."""
+    return kept_free + 1.2 * seconds * max(0.0, per_second)
+
+
+# The archives.
+
+PACKAGE = 0xAE8FDD01
+ENTRY = 0x1E8B
+BLOCK_NAME = re.compile(r"block_(\((-?\d+),[0-9a-f]+,\d+\):[0-9A-F]{64}:([0-9A-F]{64}))")
+
+
+def whole_entries(data: bytes, first_one: bool) -> Iterator[tuple[str, bytes, int]]:
+    """Each entry that is whole, and where it ends. Before the first one is the head."""
+    at = 0
+    if first_one:
+        if len(data) < 4 or struct.unpack_from("<I", data)[0] != PACKAGE:
+            raise ValueError("not a package")
+        at = 4
+    while at + 8 <= len(data):
+        first, size = struct.unpack_from("<II", data, at)
+        name_end = at + 8 + (first >> 16)
+        if first & 0xFFFF != ENTRY:
+            raise ValueError("no entry where one has to begin")
+        if name_end + size > len(data):
+            return
+        yield data[at + 8 : name_end].decode(), data[name_end : name_end + size], name_end + size
+        at = name_end + size
+
+
+def package(data: bytes) -> Iterator[tuple[str, bytes]]:
+    """The names and contents of a package of the node. It must be whole."""
+    end = 4
+    for name, content, end in whole_entries(data, True):
+        yield name, content
+    if end != len(data):
+        raise ValueError("the package ends in an entry")
+
+
+class Growing:
+    """The packages of one node while it writes them. Each entry is read once."""
+
+    def __init__(self, directory: Path):
+        self.directory: Path = directory
+        self.read_to: dict[Path, int] = {}
+
+    def entries(self) -> Iterator[tuple[str, bytes]]:
+        """What is new. What cannot be read now is tried again the next time."""
+        for path in sorted(self.directory.rglob("*.pack")):
+            at = self.read_to.get(path, 0)
+            # A temporary package may go away at any moment.
+            with suppress(OSError, ValueError):
+                if path.stat().st_size < at + 8:
+                    continue
+                with path.open("rb") as file:
+                    _ = file.seek(at)
+                    data = file.read()
+                for name, content, end in whole_entries(data, at == 0):
+                    self.read_to[path] = at + end
+                    yield name, content
+
+
+def block_ids(data: bytes) -> list[str]:
+    found = (BLOCK_NAME.fullmatch(name) for name, _ in package(data))
+    return [match[1] for match in found if match]
+
+
+def archive_problems(data: bytes, wanted: Sequence[str]) -> list[str]:
+    """An archive is right if it has just the wanted blocks and each has the hash in its name."""
+    problems: list[str] = []
+    names: list[str] = []
+    try:
+        for name, content in package(data):
+            if match := BLOCK_NAME.fullmatch(name):
+                names.append(match[1])
+                if hashlib.sha256(content).hexdigest().upper() != match[3]:
+                    problems.append(f"{match[1]} has another content")
+    except ValueError as error:
+        problems.append(str(error))
+    if sorted(names) != sorted(wanted):
+        problems.append(f"{len(names)} blocks, not the {len(wanted)} wanted ones")
+    return problems
+
+
+# What the clients that make the load say about it.
+
+
+def grown(lines: Iterable[str], start: float, end: float) -> dict[str, int] | None:
+    """How much the counts of one client grew. They begin anew with each new overlay. None if
+    the client was silent for a while."""
+    total: dict[str, int] = defaultdict(int)
+    before: dict[str, int] = {}
+    times = [start]
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        at = float(record["at"])
+        if at > end:
+            break
+        now = {
+            f"{kind} {what}": int(count)
+            for kind in ("slices", "blocks")
+            for what, count in record[kind].items()
+        }
+        if at >= start:
+            times.append(at)
+            for key, count in now.items():
+                old = before.get(key, 0)
+                total[key] += count - old if count >= old else count
+        before = now
+    if any(b - a > LONGEST_GAP for a, b in pairwise([*times, end])):
+        return None
+    return dict(total)
+
+
+# How far a node has come.
+
+
+@dataclass(frozen=True)
+class Progress:
+    """What a node has applied, both as numbers of masterchain blocks: the masterchain itself, and
+    the last block of it of which all shard blocks are applied too. The second one is of the node's
+    own shard client; what a masterchain block names is not yet there."""
+
+    at: float
+    masterchain: int
+    shards: int
+
+    @classmethod
+    def read(cls, at: float, stats: Mapping[str, str]) -> "Progress | None":
+        """From the statistics of the engine. None if one of the two is not there."""
+        block = re.match(r"\(-1,8000000000000000,(\d+)\)", stats.get("masterchainblock", ""))
+        shards = stats.get("shardclientmasterchainseqno", "")
+        return cls(at, int(block[1]), int(shards)) if block and shards.isdecimal() else None
+
+
+# Two nodes that are this near to each other are level.
+NEAR = 5
+
+
+def level_with(
+    own: Progress | None, others: Sequence[Progress | None], since: float
+) -> dict[str, bool | None]:
+    """Whether a node has come as far as the best of the others, for the masterchain and for the
+    shards. None if it, or one of the others, was not read after `since` or not at the same time."""
+    known = [other for other in others if other is not None]
+    if own is None or own.at <= since or not known or len(known) < len(others):
+        return {"masterchain": None, "shards": None}
+    if any(abs(own.at - other.at) > TOGETHER for other in known):
+        return {"masterchain": None, "shards": None}
+    best = max(other.masterchain for other in known)
+    return {
+        "masterchain": own.masterchain + NEAR >= best,
+        "shards": own.shards + NEAR >= best,
+    }
+
+
+# What the members gave to one validator that is isolated, and what became of it.
+
+
+def seqno_of(block: str) -> int:
+    found = re.match(r"\(-?\d+,[0-9a-f]+,(\d+)\)", block)
+    return int(found[1]) if found else -1
+
+
+def chain_of(block: str) -> str:
+    return "masterchain" if block.startswith("(-1,") else "shard"
+
+
+@dataclass(frozen=True)
+class Answer:
+    """One request, as the member wrote it down that got it."""
+
+    member: str
+    asked: float
+    done: float
+    function: int
+    block: str
+    # It was about the blocks after that one.
+    next: bool
+    # What the rehearsal wanted to do to it, and what was really done. Nothing: an empty string.
+    ordered: str
+    applied: str
+    # served, announced (it is there, but these are no data), empty, refused or failed
+    outcome: str
+
+    @property
+    def chain(self) -> str:
+        return chain_of(self.block)
+
+    @property
+    def usable(self) -> bool:
+        """The member gave what was asked for, and the rehearsal did nothing to it."""
+        return self.outcome in ("served", "announced") and not self.applied
+
+
+def lines_of(text: str) -> list[dict[str, Any]] | None:
+    """None if one cannot be read or the last one is cut: nobody knows what it would have said."""
+    if text and not text.endswith("\n"):
+        return None
+    result: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(record, dict):
+            return None
+        result.append(record)
+    return result
+
+
+def read_answers(member: str, text: str, first: str, last: str) -> list[Answer] | None:
+    """All requests between two marks. None if one of the marks is not there, or if a request
+    between them is missing, is there twice, or has no end."""
+    records = lines_of(text)
+    if records is None:
+        return None
+    try:
+        marks = {
+            name: [int(r["queries"]) for r in records if r.get("mark") == name]
+            for name in (first, last)
+        }
+        if any(len(found) != 1 for found in marks.values()):
+            return None
+        # A member that was started again counts anew. Then what it had not written yet is lost.
+        numbers = [int(r["query"]) for r in records if "query" in r]
+        if numbers != list(range(1, len(numbers) + 1)) or marks[last] < marks[first]:
+            return None
+        wanted = range(marks[first][0] + 1, marks[last][0] + 1)
+        begins = [r for r in records if "query" in r and int(r["query"]) in wanted]
+        ends = [r for r in records if "end" in r and int(r["end"]) in wanted]
+        if len(begins) != len(wanted):
+            return None
+        if sorted(int(r["end"]) for r in ends) != list(wanted):
+            return None
+        end_of = {int(r["end"]): r for r in ends}
+        return [
+            Answer(
+                member,
+                float(begin["at"]),
+                float(end["at"]),
+                int(begin["function"]),
+                str(begin["block"]),
+                bool(begin["next"]),
+                str(begin["ordered"]),
+                str(end["applied"]),
+                str(end["outcome"]),
+            )
+            for begin in begins
+            for end in (end_of[int(begin["query"])],)
+        ]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+@dataclass(frozen=True)
+class Download:
+    """A block that a node applied with the bytes that it had downloaded, as it wrote it down."""
+
+    block: str
+    # internal or public
+    route: str
+    downloaded: float
+    applied: float
+
+    @property
+    def chain(self) -> str:
+        return chain_of(self.block)
+
+
+def read_downloads(text: str) -> list[Download] | None:
+    """What is missing here was perhaps applied from a download. So only what is there counts."""
+    records = lines_of(text)
+    if records is None:
+        return None
+    try:
+        return [
+            Download(str(r["block"]), str(r["route"]), float(r["downloaded"]), float(r["applied"]))
+            for r in records
+        ]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def came_from(download: Download, answer: Answer) -> bool:
+    """Whether a member's answer can be what the node downloaded and applied."""
+    if not answer.usable or answer.outcome != "served" or download.route != "internal":
+        return False
+    if not answer.asked <= download.downloaded <= answer.done + LONGEST_GAP:
+        return False
+    if not answer.next:
+        return download.block == answer.block
+    # An answer has at most ten blocks.
+    ahead = seqno_of(download.block) - seqno_of(answer.block)
+    return download.chain == answer.chain and 1 <= ahead <= 10
+
+
+def most_at_once(answers: Iterable[Answer]) -> int:
+    """How many of these requests were open at the same time. One that ends when the next one
+    begins is not open with it."""
+    # A refusal can end in the microsecond in which it began. It was open all the same.
+    ends = ((a.asked, max(a.done, a.asked + 1e-6)) for a in answers)
+    edges = sorted(edge for begin, end in ends for edge in ((begin, 1), (end, -1)))
+    now = most = 0
+    for _, change in edges:
+        now += change
+        most = max(most, now)
+    return most
+
+
+@dataclass(frozen=True)
+class Item:
+    """One block or proof, with everything it took to get it."""
+
+    chain: str
+    requests: int
+    at_once: int
+    # Before it was served, by the limits of the member and not by the rehearsal.
+    refused: int
+    # From the first request to the end of the first good answer. None: no member served it.
+    took: float | None
+    # From the first request until the node had applied what a member gave it.
+    applied: float | None
+
+    @property
+    def not_at_once(self) -> bool:
+        """It was refused by the limits first, or never served."""
+        return self.refused > 0 or self.took is None
+
+
+def items(answers: Iterable[Answer], downloads: Sequence[Download] = ()) -> list[Item]:
+    by_item: dict[tuple[str, int], list[Answer]] = defaultdict(list)
+    for answer in answers:
+        by_item[answer.block, answer.function].append(answer)
+    result: list[Item] = []
+    for found in by_item.values():
+        # A wrong answer and one that came too late were served, but nobody could use them.
+        served = min((a.done for a in found if a.usable), default=None)
+        refused = sum(
+            a.outcome == "refused" and not a.applied and (served is None or a.asked < served)
+            for a in found
+        )
+        first = min(a.asked for a in found)
+        applied = min(
+            (d.applied for d in downloads for a in found if came_from(d, a)), default=None
+        )
+        result.append(
+            Item(
+                found[0].chain,
+                len(found),
+                most_at_once(found),
+                refused,
+                None if served is None else served - first,
+                None if applied is None else applied - first,
+            )
+        )
+    return result

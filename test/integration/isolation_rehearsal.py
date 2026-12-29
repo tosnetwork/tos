@@ -1,0 +1,2907 @@
+#!/usr/bin/env python3
+"""Rehearse the isolation of validators on a local network of its own.
+
+Run A enters the isolation, keeps it for over an hour, moves a validator, and takes away the
+relays, the download sources and the majority. Run B restarts and pauses validators, lets them
+catch up from inside, and changes the validator set. Run C asks one isolated validator for as many
+archives as it gives, and looks whether it still takes its part in the consensus. Run D does the
+same in many short periods, and counts in how many final certificates its signature is missing.
+Run E lets isolated validators miss blocks, while the others are overloaded or answer nothing but
+pings.
+
+Every node has a network namespace. Nothing leads out of them, and nothing outside is touched:
+all of it, the processes included, is gone when the driver ends or is killed. Only the run
+directory stays.
+
+Each row of the result compares what was measured with a limit and is PASS, FAIL or NOT DECIDED.
+A row that was not reached is a FAIL. If the run was stopped for lack of space, it is NOT DECIDED,
+and so is the run, unless something had failed before. The exit status is 0 only if every row is PASS and the red
+controls were run too.
+"""
+
+import argparse
+import asyncio
+import base64
+import fcntl
+import functools
+import hashlib
+import json
+import math
+import os
+import re
+import resource
+import secrets
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import traceback
+import urllib.request
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from ipaddress import IPv4Address
+from pathlib import Path
+from statistics import median
+from typing import TextIO, override
+
+from contract import WalletV1, WalletV1Blueprint
+from isolation_evidence import (
+    INTERVAL,
+    LONGEST_GAP,
+    ORDER_SEED,
+    PAIR_SECONDS,
+    PAIRS_PER_LOOK,
+    SIGNATURE_LIMIT,
+    SIGNATURE_PERIOD,
+    SIGNATURE_SETTLE,
+    Answer,
+    Chain,
+    Consensus,
+    Counters,
+    Download,
+    Growing,
+    Lacking,
+    Look,
+    NoRoom,
+    Pair,
+    Progress,
+    Returns,
+    Row,
+    Stopped,
+    Tail,
+    Tally,
+    Watch,
+    all_sent,
+    announce_parent,
+    archive_problems,
+    behind,
+    block_ids,
+    compare,
+    grown,
+    items,
+    judge_signatures,
+    level_with,
+    most_at_once,
+    namespaces,
+    none_sent,
+    outcome,
+    pairs_to_add,
+    prove_own_world,
+    quiet_first,
+    read_answers,
+    read_downloads,
+    read_parent,
+    share_of,
+    signature_loss,
+    space_needed,
+    tally,
+)
+from pq_mixed_election_rehearsal import (
+    ROOT,
+    TOS,
+    decode_validator_set,
+    eventually,
+    read_parameter,
+    transfer,
+)
+from pytosiq_core import Cell, StateInit, begin_cell
+from registry_rehearsal import (
+    GLOBAL_ID,
+    POOL_FUNDS,
+    QUIC_PORT_OFFSET,
+    VECTORS,
+    Rehearsal,
+    WalletV3Blueprint,
+    parameter_46,
+)
+from tosapi import tos_api
+from tostester.network import DHTNode, FullNode, Network, StartOptions
+from tostester.pq_election_fixture import make_pool_fixture
+from tostester.pq_initial_validator import (
+    MLDSA44,
+    make_deterministic_pq_initial_validator,
+    make_deterministic_pq_spare_validator,
+)
+from tostester.private_dir import PARENT_ENV, make_private_dir
+from tostester.process_backend import LocalProcessBackend
+
+PARENT = "TOS_ISOLATION_REHEARSAL_PARENT"
+SOURCES = "TOS_TEST_INTERNAL_SOURCES"
+LOAD = "TOS_TEST_ARCHIVE_LOAD"
+ANSWERS = "TOS_TEST_INTERNAL_ANSWERS"
+# What the engine for tests has to understand.
+SWITCHES = {"a": (SOURCES,), "b": (), "c": (LOAD,), "d": (LOAD,), "e": (LOAD, ANSWERS)}
+SUBNET = "10.77.0"
+DRIVER = f"{SUBNET}.254"
+MOVED = f"{SUBNET}.33"
+MOVER = "v3"
+METRICS_PORT = 9100
+RPC_PORT = 9200
+
+GIB = 2**30
+FREE_TO_GO_ON = 50 * GIB
+# What a network with load writes in a second, at most, until a run has measured it.
+GROWTH = 8 * GIB / 3600
+# Run D begins only if there is room for its first look, after half an hour of preparation.
+FREE_TO_START = {
+    **dict.fromkeys("abce", 70 * GIB),
+    "d": space_needed(FREE_TO_GO_ON, 1800 + PAIRS_PER_LOOK * PAIR_SECONDS, GROWTH),
+}
+
+# Of the node.
+SETTLE = 600
+FRESH = 60
+# Of the rehearsal, in seconds.
+RECORD_LIFETIME = 3600
+HALT = 300
+FIRST_SET = {"a": 5 * 3600, "b": 9000, "c": 5 * 3600, "d": 20 * 3600, "e": 5 * 3600}
+LATER_SETS = 2700
+ELECTION_OPENS = 1380
+ELECTION_CLOSES = 780
+
+# Of runs C and D. The way of a validator to the others, and what the default limits let it send of it.
+UPLINK = 1_000_000_000 / 8
+DELAY = ("limit", "20000", "delay", "20ms")
+HEAVY_ALLOWANCE = 64
+PERIOD = 1200
+PAIRS = 3
+OTHER_THREE = ("v2", "v3", "v4")
+# What each of the four asks for in a second. A quarter of the allowance is 16 slices, and 24 of
+# all kinds; so some of each kind have to be refused.
+ASKED = {"masterchain": 5, "shard": 13, "blocks": 5}
+ARCHIVE = 100
+ARCHIVES = 10
+SLICE = 2**21
+
+# Of run E. How long a validator stands, so that it misses blocks and has half a minute to get them.
+MISSED = 30
+FAULTS = ("refused", "missing", "wrong", "late")
+# It asks for a thing again a tenth of a second after a failure, until it returns after a minute.
+MOST_REQUESTS = 650
+# An attempt ends after ten seconds, and an answer that is late belongs to the one before.
+MOST_AT_ONCE = 2
+MOST_MEMORY = GIB
+
+# What a validator has to keep while it is isolated. The other two count only on the way in.
+NEEDED_TO_STAY = frozenset(
+    (
+        "option",
+        "not-off",
+        "no-public-duty",
+        "registry",
+        "member",
+        "registered",
+        "in-step",
+        "relay",
+        "internal-sources",
+    )
+)
+
+
+def free_space(path: Path) -> int:
+    disk = os.statvfs(path)
+    return disk.f_bavail * disk.f_frsize
+
+
+def size_of(directory: Path) -> int:
+    total = 0
+    for at, _, names in os.walk(directory):
+        for name in names:
+            # The nodes remove files of their own.
+            with suppress(OSError):
+                total += os.lstat(os.path.join(at, name)).st_blocks * 512
+    return total
+
+
+@dataclass
+class Seen:
+    """What the logs say of one period of run D."""
+
+    start: float
+    end: float
+    # Of the uplink of v1.
+    sent: float
+    # The masterchain blocks, from what the nodes answered.
+    heights: list[int]
+    # For which of them v1 cast its final vote, and to which its log has not come yet.
+    voted: list[int]
+    unlogged: set[int]
+    # How long after the first of the three others, in seconds.
+    late: list[float]
+
+
+# The network.
+
+
+def sh(*command: object, text: str | None = None) -> str:
+    done = subprocess.run(
+        [str(part) for part in command], input=text, check=True, capture_output=True, text=True
+    )
+    return done.stdout
+
+
+def inside(name: str, *command: object) -> list[str]:
+    return ["nsenter", f"--net=/run/netns/{name}", "--", *map(str, command)]
+
+
+class Namespaces(LocalProcessBackend):
+    """Runs each node in the namespace of its name. The names are in the order of creation."""
+
+    def __init__(self, names: Sequence[str]):
+        self.names: list[str] = list(names)
+        self.engines: dict[str, Path] = {}
+
+    def delay(self, name: str, *more: object):
+        sh(*inside(name, "tc", "qdisc", "add", "dev", "eth0", "root", "netem", *DELAY, *more))
+
+    def sent_bytes(self, name: str) -> int:
+        links = json.loads(sh(*inside(name, "ip", "-s", "-j", "link", "show", "eth0")))
+        return int(links[0]["stats64"]["tx"]["bytes"])
+
+    def name(self, node_name: str) -> str:
+        return self.names[int(node_name.rsplit("-", 1)[1])]
+
+    def ip(self, name: str) -> str:
+        return f"{SUBNET}.{self.names.index(name) + 1}"
+
+    def create(self):
+        sh("ip", "link", "set", "lo", "up")
+        sh("ip", "link", "add", "bridge", "type", "bridge")
+        sh("ip", "addr", "add", f"{DRIVER}/24", "dev", "bridge")
+        sh("ip", "link", "set", "bridge", "up")
+        for name in self.names:
+            sh("ip", "netns", "add", name)
+            peer = ("type", "veth", "peer", "name", "eth0", "netns", name)
+            sh("ip", "link", "add", f"to-{name}", *peer)
+            sh("ip", "link", "set", f"to-{name}", "master", "bridge", "up")
+            sh(*inside(name, "ip", "link", "set", "lo", "up"))
+            sh(*inside(name, "ip", "addr", "add", f"{self.ip(name)}/24", "dev", "eth0"))
+            sh(*inside(name, "ip", "link", "set", "eth0", "up"))
+
+    def prove_separation(self):
+        """There is one route, the one to the other nodes, and no way to anything else."""
+        probe = (
+            "import socket\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "try:\n    s.connect(('192.0.2.1', 9))\n"
+            "except OSError as error:\n    print(error.errno)\n"
+        )
+        for name in (None, *self.names):
+            where = (lambda *c: list(c)) if name is None else (lambda *c, n=name: inside(n, *c))
+            routes = sh(*where("ip", "-4", "route")).splitlines()
+            unreachable = sh(*where(sys.executable, "-I", "-c", probe)).strip()
+            if len(routes) != 1 or not routes[0].startswith(f"{SUBNET}.0/24 "):
+                raise Stopped(f"{name or 'the driver'} has other routes: {routes}")
+            if unreachable != "101":
+                raise Stopped(f"{name or 'the driver'} may reach an address outside")
+
+    @override
+    def ipv4_address(self, node_name: str) -> IPv4Address:
+        return IPv4Address(self.ip(self.name(node_name)))
+
+    @override
+    async def spawn(
+        self,
+        node_name: str,
+        executable: Path | str,
+        args: Sequence[str | Path],
+        cwd: Path,
+        env: Mapping[str, str],
+        capture_stdout: bool = False,
+        *,
+        stderr: int = asyncio.subprocess.PIPE,
+    ) -> asyncio.subprocess.Process:
+        name = self.name(node_name)
+        command = inside(name, self.engines.get(name, executable), *args)
+        return await super().spawn(
+            node_name, command[0], command[1:], cwd, env, capture_stdout, stderr=stderr
+        )
+
+
+def count_packets(name: str, members: Iterable[str]):
+    """Counts, in the namespace of a validator, the UDP packets to and from everybody else."""
+    ruleset = f"""
+table inet watch {{
+  counter outside {{ }}
+  counter moved {{ }}
+  counter answers {{ }}
+  set members {{ type ipv4_addr; elements = {{ {", ".join(members)} }}; }}
+  chain sent {{
+    type filter hook output priority 0; policy accept;
+    oifname "lo" accept
+    meta l4proto != udp accept
+    ip daddr {MOVED} counter name moved accept
+    ip daddr @members accept
+    counter name outside
+  }}
+  chain received {{
+    type filter hook input priority 20; policy accept;
+    iifname "lo" accept
+    meta l4proto != udp accept
+    ip saddr {{ {MOVED}, {DRIVER} }} accept
+    ip saddr @members accept
+    counter name answers
+  }}
+}}
+"""
+    sh(*inside(name, "nft", "-f", "-"), text=ruleset)
+
+
+def block_all_but(name: str, allowed: Iterable[str]):
+    """The driver keeps its way in: it asks the console and the lite server."""
+    addresses = ", ".join((DRIVER, *allowed))
+    ruleset = f"""
+table inet block {{ }}
+delete table inet block
+table inet block {{
+  chain received {{
+    type filter hook input priority -10; policy drop;
+    iifname "lo" accept
+    ip saddr {{ {addresses} }} accept
+  }}
+  chain sent {{
+    type filter hook output priority 10; policy drop;
+    oifname "lo" accept
+    ip daddr {{ {addresses} }} accept
+  }}
+}}
+"""
+    sh(*inside(name, "nft", "-f", "-"), text=ruleset)
+
+
+def unblock(name: str):
+    sh(*inside(name, "nft", "delete", "table", "inet", "block"))
+
+
+# What is recorded.
+
+
+class Machine:
+    """A node with everything the driver knows about it."""
+
+    def __init__(self, name: str, node: FullNode):
+        self.name: str = name
+        self.node: FullNode = node
+        self.running: bool = False
+        # The clients are closed with the node, so not while one of them is asked.
+        self.console_lock: asyncio.Lock = asyncio.Lock()
+        self.client_lock: asyncio.Lock = asyncio.Lock()
+        self.log: Tail = Tail(node.log_path)
+        self.log_lost: bool = False
+        self.sessions: Tail = Tail(node.session_log_path)
+        self.events: list[tuple[float, str]] = []
+        self.collated: list[tuple[float, int, int, int, bytes]] = []
+        self.states: list[tuple[float, str, str, frozenset[str]]] = []
+        self.watch: Watch = Watch()
+        self.packets: Counters = Counters()
+        self.packets_lock: asyncio.Lock = asyncio.Lock()
+        self.consensus: Consensus | None = None
+        self.height: tuple[float, int, int] | None = None
+        self.progress: Progress | None = None
+        self.starts: int = 0
+
+    LINE: re.Pattern[bytes] = re.compile(
+        rb"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6})\d*\].*?\b(Isolation: [^\x1b]*)"
+    )
+
+    def read_logs(self):
+        for line in self.log.lines():
+            if match := self.LINE.search(line):
+                at = datetime.fromisoformat(match[1].decode() + "+00:00").timestamp()
+                self.events.append((at, match[2].decode(errors="replace").strip()))
+        for line in self.sessions.lines():
+            if self.consensus is not None:
+                self.consensus.read(self.name, line)
+            if b'"validatorStats.collatedBlock"' not in line:
+                continue
+            with suppress(ValueError, KeyError, TypeError):
+                record = json.loads(line)
+                block = record["block_id"]
+                self.collated.append(
+                    (
+                        float(record["collated_at"]),
+                        int(block["workchain"]),
+                        int(block["shard"]),
+                        int(block["seqno"]),
+                        base64.b64decode(block["root_hash"]),
+                    )
+                )
+
+    def at(self, what: str, since: float) -> tuple[float, str] | None:
+        """The first line of the log since then that says so."""
+        self.read_logs()
+        return next(((t, text) for t, text in self.events if t >= since and what in text), None)
+
+    def left_for_isolation(self, since: float) -> float | None:
+        line = self.at("every condition is met", since)
+        return line and line[0]
+
+    def limited(self, since: float) -> float | None:
+        line = self.at("the transport is limited", since)
+        return line and line[0]
+
+    def returned(self, since: float) -> tuple[float, str] | None:
+        line = self.at("back to the public network", since)
+        return line and (line[0], line[1].split("network, ", 1)[-1])
+
+    @property
+    def log_complete(self) -> bool:
+        return self.log.complete and not self.log_lost
+
+    def fresh_height(self) -> tuple[float, int, int] | None:
+        """The last height, if it was read not long ago."""
+        if self.height is None or time.time() - self.height[0] > LONGEST_GAP:
+            return None
+        return self.height
+
+    def fresh_progress(self) -> Progress | None:
+        """What it had applied last, if that was read not long ago."""
+        if self.progress is None or time.time() - self.progress.at > LONGEST_GAP:
+            return None
+        return self.progress
+
+    def state(self) -> str | None:
+        """What it said last, if that is not long ago."""
+        if not self.states or time.time() - self.states[-1][0] > LONGEST_GAP:
+            return None
+        return self.states[-1][1]
+
+
+class IsolationRehearsal(Rehearsal):
+    def __init__(
+        self,
+        run: str,
+        build: Path,
+        tosctl: Path,
+        order_tool: Path,
+        test_engine: Path | None,
+        out: Path,
+        with_red: bool,
+    ):
+        super().__init__(build, tosctl, order_tool, out)
+        self.kind: str = run
+        self.with_red: bool = with_red
+        self.test_engine: Path | None = test_engine
+        self.seats: list[str] = [
+            f"v{i + 1}" for i in range({"a": 6, "b": 7, "c": 4, "d": 4, "e": 4}[run])
+        ]
+        self.genesis_seats: list[str] = self.seats[:6]
+        # Runs C, D and E: one validator under load, on a network with delay.
+        self.under_load: bool = run in ("c", "d", "e")
+        self.relays: list[str] = ["r1"] if self.under_load else ["r1", "r2"]
+        # Nodes with a certificate for the internal overlays. The first one is a part of the load.
+        self.clients: list[str] = {"c": ["c1", "c2"], "d": ["c1"], "e": ["c1", "c2"]}.get(run, [])
+        self.loaders: list[str] = [*OTHER_THREE, "c1"] if self.under_load else []
+        if run == "e":
+            # Here v4 is the one that needs something.
+            self.loaders = ["v2", "v3", "c1", "c2"]
+        self.outsiders: list[str] = [*self.relays, *self.clients]
+        self.space: Namespaces = Namespaces(["d1", "d2", *self.seats, *self.outsiders, "p"])
+        self.machines: dict[str, Machine] = {}
+        self.dhts: dict[str, DHTNode] = {}
+        self.chain: Chain = Chain()
+        self.halt_limit: float = HALT
+        self.watching_since: float = math.inf
+        self.rows_by_name: dict[str, Row] = {}
+        self.sources_file: Path = out / "sources-v4"
+        self.users: list[WalletV1] = []
+        # Where a validator may send packets. The seventh one belongs to it, because the others
+        # talk to it as soon as it is in the next set.
+        self.members: list[str] = [self.space.ip(name) for name in (*self.seats, *self.outsiders)]
+        self.moved: bool = False
+        self.refused: int = 0
+        self.watchers: list[asyncio.Task[None]] = []
+        self.last_unmet: dict[str, list[str]] = {}
+        self.entered: dict[str, float] = {}
+        self.nobody_returned: bool | None = None
+        # Of the stage that is going on: each finds what has already broken a limit.
+        self.so_far: list[Callable[[], None]] = []
+        # Of run E: what the members do to the answers, the last mark that was ordered, and the one
+        # from which on all of them are known to do so. No log has a mark 0.
+        self.faults: Mapping[str, Mapping[str, str]] = {}
+        self.marks: int = 0
+        self.in_force: int = 0
+        # Of runs C and D.
+        self.more_options: dict[str, list[str]] = {}
+        self.consensus: Consensus = Consensus()
+        self.looks: list[tuple[float, str, int]] = []
+        self.full: list[int] = []
+        self.quiet_look: Look | None = None
+        self.loading: bool = False
+        self.load_changed: float = 0
+        # Quiet and loaded. None: that pair was not measured.
+        self.seen: list[tuple[Seen, Seen] | None] = []
+        self.stores: dict[str, Growing] = {}
+        # Of run E: when each validator was last let in again, and what the first pause did.
+        self.let_in: dict[str, float] = {}
+        self.served_gone: Returns | None = None
+        # Of each of the others: the height, and whose signatures are in the certificate.
+        self.certificates: dict[str, dict[int, list[str]]] = {name: {} for name in OTHER_THREE}
+        # Of the event loop that runs the rehearsal, so made inside it.
+        self.stopped: asyncio.Future[Stopped] = asyncio.get_running_loop().create_future()
+        self.heights: TextIO = (out / "heights.log").open("w", buffering=1)
+        self.state_log: TextIO = (out / "states.log").open("w", buffering=1)
+        self.packet_log: TextIO = (out / "packets.log").open("w", buffering=1)
+        # The wrapper: the commands run beside the public node, whose JSON-RPC is on its loopback.
+        self.wrapper: Path = out / "tosctl-beside-p"
+        self.wrapper.write_text(f'#!/bin/sh\nexec {shlex.join(inside("p", tosctl))} "$@"\n')
+        self.wrapper.chmod(0o700)
+        self.tosctl: Path = self.wrapper
+
+    @override
+    def note(self, text: str):
+        super().note(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {text}")
+
+    def row(self, name: str) -> Row:
+        return self.rows_by_name[name]
+
+    def ip(self, name: str) -> str:
+        return MOVED if name == MOVER and self.moved else self.space.ip(name)
+
+    @override
+    def address(self, seat: int) -> str:
+        return f"{self.ip(self.seats[seat])}:{self.quic_ports[seat]}"
+
+    def seat(self, name: str) -> int:
+        return self.seats.index(name)
+
+    def others(self, *names: str) -> list[str]:
+        return [name for name in self.genesis_seats if name not in names]
+
+    # Starting and stopping.
+
+    def options(self, name: str) -> StartOptions:
+        relay_ids = [self.machines[relay].node._fullnode_key.id.hex() for relay in self.relays]
+        args = ["--registry-allow-private"]
+        env: dict[str, str] = {}
+        if name in self.seats:
+            args += [
+                "--validator-isolation",
+                "--exporter-address",
+                f"{self.ip(name)}:{METRICS_PORT}",
+            ]
+            for relay in relay_ids:
+                args += ["--public-relay", relay, "--auto-sign", relay]
+            if name == "v4" and self.kind == "a":
+                env[SOURCES] = str(self.sources_file)
+        elif name in self.relays:
+            args += ["--public-rebroadcast", "--public-rebroadcast-fanout", "4"]
+            args += ["--accept-certs-from", "*"]
+        elif name == "p":
+            args += ["--archive-ttl", "864000", "--json-rpc-address", f"127.0.0.1:{RPC_PORT}"]
+        if name in (*self.loaders, *self.clients):
+            env[LOAD] = str(self.orders_of(name))
+        if self.kind == "e" and name in self.seats:
+            env[ANSWERS] = str(self.answers_of(name))
+        args += self.more_options.get(name, [])
+        threads = 4 if self.under_load and name in self.seats else 1
+        return StartOptions(threads=threads, verbosity=2, args=args, env=env)
+
+    def orders_of(self, name: str) -> Path:
+        """What the client inside this node is to ask for."""
+        return self.out / f"load-{name}"
+
+    async def start(self, *names: str) -> float:
+        begun = time.time()
+        for name in names:
+            machine = self.machines[name]
+            machine.read_logs()
+            if machine.starts:
+                # A start writes the log anew.
+                machine.log_lost |= not machine.log.complete
+                machine.log.close()
+                machine.node.log_path.rename(
+                    machine.node.log_path.with_name(f"log.{machine.starts}")
+                )
+                machine.log = Tail(machine.node.log_path)
+            machine.starts += 1
+            await machine.node.run(self.options(name))
+        for name in names:
+            port = self.machines[name].node.transport_ports[2]
+
+            async def answers(name=name, port=port):
+                try:
+                    _, writer = await asyncio.open_connection(self.ip(name), port)
+                except OSError:
+                    return None
+                writer.close()
+                return True
+
+            await eventually(f"the console of {name}", answers, 120)
+            self.machines[name].running = True
+            self.machines[name].watch.is_back(time.time())
+        self.note(f"started {', '.join(names)}")
+        return begun
+
+    async def halt(self, *names: str) -> float:
+        """Stops nodes and says when the last one was gone."""
+
+        async def one(machine: Machine):
+            async with machine.console_lock, machine.client_lock:
+                machine.running = False
+                machine.height = machine.progress = None
+                machine.watch.leaves(time.time())
+                await machine.node.stop()
+
+        await asyncio.gather(*(one(self.machines[name]) for name in names))
+        self.note(f"stopped {', '.join(names)}")
+        return time.time()
+
+    # Looking.
+
+    async def isolation(self, name: str) -> tos_api.Engine_validator_isolationStatus:
+        machine = self.machines[name]
+        request = tos_api.Engine_validator_getIsolationStatusRequest()
+        async with machine.console_lock, asyncio.timeout(4):
+            status = request.parse_result(await machine.node.engine_console.request(request))
+        unmet = frozenset(item.condition for item in status.unmet)
+        machine.states.append((time.time(), status.state, status.transport, unmet))
+        machine.watch.seen.append(time.time())
+        return status
+
+    async def set_isolation(self, allowed: bool, *names: str) -> float:
+        for name in names:
+            machine = self.machines[name]
+            request = tos_api.Engine_validator_setIsolationRequest(allowed=allowed)
+            async with machine.console_lock:
+                await machine.node.engine_console.request(request)
+        self.note(f"set-isolation {'auto' if allowed else 'off'} on {', '.join(names)}")
+        return time.time()
+
+    async def watch_heights(self, name: str):
+        machine = self.machines[name]
+        while True:
+            if machine.running:
+                with suppress(Exception):
+                    async with machine.client_lock, asyncio.timeout(4):
+                        client = await machine.node.toslib_client()
+                        head = (await client.get_masterchain_info()).last
+                        if head is None:
+                            raise ValueError("no head")
+                        shards = (await client.get_shards(head)).shards
+                        shard = min((s.seqno for s in shards), default=0)
+                    machine.height = (time.time(), head.seqno, shard)
+                    self.heights.write(f"{time.time():.3f} {name} {head.seqno} {shard}\n")
+                    try:
+                        self.chain.seen(time.time(), head.seqno, head.root_hash, shard)
+                    except Stopped as stop:
+                        self.stop_with(stop)
+            await asyncio.sleep(0.4)
+
+    async def watch_progress(self, name: str):
+        """What the lite server says of its height is neither the masterchain nor the shards: it
+        follows the shards, but if they stay behind it follows the masterchain. So ask the engine."""
+        machine = self.machines[name]
+        request = tos_api.Engine_validator_getStatsRequest()
+        while True:
+            if machine.running:
+                with suppress(Exception):
+                    async with machine.console_lock, asyncio.timeout(4):
+                        answer = await machine.node.engine_console.request(request)
+                    stats = {item.key: item.value for item in request.parse_result(answer).stats}
+                    if (progress := Progress.read(time.time(), stats)) is not None:
+                        machine.progress = progress
+                        if self.kind == "c":
+                            # The shards are never ahead of the masterchain, so this is both.
+                            self.looks.append((progress.at, name, progress.shards))
+                        self.heights.write(
+                            f"{progress.at:.3f} {name} applied {progress.masterchain} "
+                            f"{progress.shards}\n"
+                        )
+            await asyncio.sleep(0.4)
+
+    async def watch_states(self, name: str):
+        """A validator may be isolated only while it has all it needs to stay. An answer that does
+        not come says nothing: `judge_the_watch` sees to it that there were enough of them."""
+        machine = self.machines[name]
+        wrong = Lacking()
+        while True:
+            await asyncio.sleep(1)
+            machine.read_logs()
+            if not machine.running:
+                wrong.look(time.time(), False)
+                continue
+            try:
+                status = await self.isolation(name)
+            except Exception:
+                continue
+            lacking = machine.states[-1][3] & NEEDED_TO_STAY
+            self.state_log.write(
+                f"{time.time():.3f} {name} {status.state} [{status.transport}] "
+                f"{sorted(machine.states[-1][3])}\n"
+            )
+            if wrong.look(time.time(), status.state == "isolated" and bool(lacking)) > 5:
+                self.stop_with(Stopped(f"{name} is isolated without {sorted(lacking)}"))
+
+    def judge_the_watch(self, rows: Iterable[str], start: float, end: float):
+        """The states are watched all the time; with a hole in it nothing follows from that."""
+        gap = max(self.machines[name].watch.longest_gap(start, end) for name in self.seats)
+        for name in rows:
+            self.row(name).check(
+                "longest time in which the state of a running validator was not seen",
+                f"{gap:.1f} s",
+                f"at most {LONGEST_GAP} s",
+                True if gap <= LONGEST_GAP else None,
+            )
+
+    async def count(self, name: str):
+        """Reads the counters of a validator. If that fails there is one reading less."""
+        machine = self.machines[name]
+        async with machine.packets_lock:
+            asked = time.time()
+            process = await asyncio.create_subprocess_exec(
+                *inside(name, "nft", "-j", "list", "counters", "table", "inet", "watch"),
+                stdout=asyncio.subprocess.PIPE,
+            )
+            try:
+                output = (await asyncio.wait_for(process.communicate(), 5))[0]
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+                return
+            if process.returncode != 0:
+                return
+            with suppress(ValueError, KeyError, TypeError):
+                values = {
+                    item["counter"]["name"]: int(item["counter"]["packets"])
+                    for item in json.loads(output)["nftables"]
+                    if "counter" in item
+                }
+                machine.packets.add(asked, time.time(), values)
+                self.packet_log.write(f"{asked:.3f} {name} {json.dumps(values)}\n")
+
+    async def counted(self, *names: str) -> float:
+        """A moment for which there is a reading of the counters."""
+        now = time.time()
+        await asyncio.gather(*map(self.count, names))
+        return now
+
+    async def sent(
+        self, counter: str, start: Mapping[str, float], end: float | None = None
+    ) -> dict[str, int | None]:
+        """Packets of each validator from the first reading after its start until now."""
+        end = await self.counted(*start) if end is None else end
+        return {
+            name: self.machines[name].packets.grew(counter, since, end)
+            for name, since in start.items()
+        }
+
+    async def watch_packets(self, name: str):
+        while True:
+            await self.count(name)
+            await asyncio.sleep(1)
+
+    async def watch_the_run(self):
+        while True:
+            await asyncio.sleep(1)
+            now = time.time()
+            for machine in self.machines.values():
+                pid = machine.node.process_id
+                if machine.running and pid is not None and not Path(f"/proc/{pid}").exists():
+                    self.stop_with(Stopped(f"{machine.name} ended by itself"))
+            for chain in (-1, 0):
+                grew = self.chain.grew[chain]
+                last = max(self.watching_since, grew[-1] if grew else 0)
+                if now - last > self.halt_limit:
+                    self.stop_with(Stopped(f"chain {chain} stands for {now - last:.0f} s"))
+            # The last one, because the first reason counts.
+            if free_space(self.out) < FREE_TO_GO_ON:
+                self.stop_with(
+                    NoRoom("no room on the disk: less than 50 GiB free. The data are kept")
+                )
+
+    def stop_with(self, reason: Stopped):
+        if not self.stopped.done():
+            self.stopped.set_result(reason)
+
+    async def until(self, moment: float):
+        while (left := moment - time.time()) > 0:
+            await asyncio.sleep(min(left, 5))
+
+    # Questions the rows ask.
+
+    async def isolated(self, names: Iterable[str], since: float, timeout: float = 900):
+        """Waits until all are, and says when each one took the first step and the last."""
+        times: dict[str, tuple[float, float]] = {}
+
+        async def all_of_them():
+            for name in names:
+                machine = self.machines[name]
+                first, last = machine.left_for_isolation(since), machine.limited(since)
+                if first is None or last is None or not machine.states:
+                    return None
+                if machine.state() != "isolated" or machine.states[-1][2] != "limited":
+                    return None
+                times[name] = (first, last)
+            return times
+
+        await eventually(f"{', '.join(names)} isolated", all_of_them, math.ceil(timeout))
+        self.note(f"isolated: {', '.join(names)}")
+        return times
+
+    async def return_of(self, name: str, since: float, timeout: float) -> tuple[float, str] | None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if found := self.machines[name].returned(since):
+                return found
+            await asyncio.sleep(0.5)
+        return None
+
+    def leavers(self, names: Iterable[str], since: float, until: float = math.inf) -> Returns:
+        """Who went back to the public network in that time, with the reason."""
+        names = list(names)
+        found = ((name, self.machines[name].returned(since)) for name in names)
+        return Returns(
+            [f"{name}: {back[1]}" for name, back in found if back and back[0] <= until],
+            all(self.machines[name].log_complete for name in names),
+        )
+
+    def meanwhile(
+        self,
+        row: Row,
+        names: Iterable[str],
+        since: float,
+        until: float = math.inf,
+        interval: bool = True,
+    ) -> Callable[[], None]:
+        """Lays down that these do not go back and that the chains go on. A stage judges that at
+        its end. If the room on the disk ends before, what has already happened still counts."""
+        names = list(names)
+
+        def broken():
+            gone = self.leavers(names, since, until)
+            if gone.found:
+                row.check("returns before the run was stopped", gone, "none", False)
+            longest = self.chain.interval(since, time.time()) if interval else None
+            if longest is not None and longest > INTERVAL:
+                row.at_most("longest time without a new block before the stop", longest, INTERVAL)
+
+        self.so_far.append(broken)
+        return broken
+
+    def nothing_outside(self, row: Row, since: Mapping[str, float]):
+        """The same for packets to outside."""
+
+        def broken():
+            sent = {n: self.machines[n].packets.at_least("outside", t) for n, t in since.items()}
+            if any(sent.values()):
+                row.check("packets to outside before the run was stopped", sent, "0", False)
+
+        self.so_far.append(broken)
+
+    async def own_block(self, name: str, since: float, timeout: float = 60) -> float | None:
+        """When this validator first made a block that is in the chain."""
+        machine = self.machines[name]
+        rejected: set[bytes] = set()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            machine.read_logs()
+            for at, workchain, shard, seqno, root_hash in list(machine.collated):
+                if at < since or root_hash in rejected or seqno + 5 > self.chain.best[workchain]:
+                    continue
+                client = await self.machines[self.reader(name)].node.toslib_client()
+                with suppress(Exception):
+                    async with asyncio.timeout(5):
+                        block = await client.lookup_block(workchain, shard, seqno)
+                    if block.root_hash == root_hash:
+                        return at
+                    rejected.add(root_hash)
+            await asyncio.sleep(0.5)
+        return None
+
+    def no_block(self, name: str, made: float | None) -> bool | None:
+        """Whether it is certain that a validator made no block."""
+        if made is not None:
+            return False
+        return True if self.machines[name].sessions.complete else None
+
+    def reader(self, *without: str) -> str:
+        """A validator that runs and has a height, to read the chain from."""
+        best = self.chain.best[-1]
+        for name in self.seats:
+            height = self.machines[name].fresh_height()
+            if name not in without and height and height[1] + 10 >= best:
+                return name
+        raise Stopped("no validator to read the chain from")
+
+    def ports(self, name: str) -> set[int]:
+        sockets = sh(*inside(name, "ss", "-lunH")).splitlines()
+        return {int(line.split()[3].rsplit(":", 1)[1]) for line in sockets}
+
+    async def in_dht(self, names: Iterable[str]) -> dict[str, bool | None]:
+        """Whether the address of a node can be looked up. None if even the address of the
+        public node cannot be, so that nothing follows from an empty answer."""
+        config = self.machines["p"].node.directory / "config.global.json"
+        port = 23_000
+
+        async def lookup(identity: bytes, server: int) -> bool:
+            nonlocal port
+            port += 1
+            process = await asyncio.create_subprocess_exec(
+                *inside("p", self.install.build_dir / "dht/dht-resolve", "-C", config),
+                *("-s", str(server), "-p", str(port), "-k", identity.hex()),
+                *("-n", "address", "-t", "8"),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            return await asyncio.wait_for(process.wait(), 30) == 0
+
+        def identities(name: str) -> list[bytes]:
+            node = self.machines[name].node
+            return [node.adnl_identity, node._fullnode_key.id]
+
+        control = await asyncio.gather(*(lookup(identities("p")[1], server) for server in (0, 1)))
+
+        async def one(name: str) -> bool | None:
+            questions = [lookup(key, server) for server in (0, 1) for key in identities(name)]
+            if any(await asyncio.gather(*questions)):
+                return True
+            return False if all(control) else None
+
+        names = list(names)
+        return dict(zip(names, await asyncio.gather(*map(one, names)), strict=True))
+
+    async def relayed(self, name: str) -> float:
+        """User messages this validator got from relays since its start."""
+
+        def fetch() -> str:
+            with urllib.request.urlopen(
+                f"http://{self.ip(name)}:{METRICS_PORT}/metrics", timeout=5
+            ) as answer:
+                return answer.read().decode()
+
+        text = await asyncio.to_thread(fetch)
+        values = re.findall(r"^\S*externals_from_relays_total\S* (\S+)", text, re.MULTILINE)
+        if len(values) != 1:
+            raise Stopped(f"{name} does not count the messages of relays")
+        return float(values[0])
+
+    async def on_chain(self, wallet: WalletV1) -> int:
+        """The number of messages of a wallet, as a validator has it."""
+        client = await self.machines[self.reader()].node.toslib_client()
+        return (await WalletV1(client, wallet.address, wallet.key).current).seqno
+
+    async def send_round(self, large: bool, timeout: float = 60) -> list[float | None]:
+        """One message from every user, sent to the public node. How long each one took."""
+
+        async def one(wallet: WalletV1) -> float | None:
+            body = begin_cell().store_bytes(secrets.token_bytes(8)).end_cell()
+            if large:
+                parts = [body] * (4 if self.under_load else 1)
+                for _ in range(40):
+                    parts = [
+                        begin_cell()
+                        .store_bytes(secrets.token_bytes(120))
+                        .store_ref(part)
+                        .end_cell()
+                        for part in parts
+                    ]
+                whole = begin_cell()
+                for part in parts:
+                    whole = whole.store_ref(part)
+                body = whole.end_cell() if len(parts) > 1 else parts[0]
+            seqno = await self.on_chain(wallet)
+            sent = time.time()
+            try:
+                await wallet.send(transfer(wallet, wallet.address, body, TOS // 100), seqno)
+            except Exception as error:
+                self.refused += 1
+                self.note(f"a message is refused: {error}")
+                return None
+            while time.time() < sent + timeout:
+                with suppress(Exception):
+                    if await self.on_chain(wallet) > seqno:
+                        return time.time() - sent
+                await asyncio.sleep(1)
+            return None
+
+        return list(await asyncio.gather(*map(one, self.users)))
+
+    async def check_messages(self, row: Row, small_rounds: int):
+        before = {name: await self.relayed(name) for name in self.genesis_seats}
+        for large, rounds in ((False, small_rounds), (True, 1)):
+            took = [time for _ in range(rounds) for time in await self.send_round(large)]
+            arrived = [t for t in took if t is not None]
+            row.check(
+                f"{'above 4096 bytes' if large else 'small'} messages on chain within 60 s",
+                f"{len(arrived)} of {len(took)}, slowest {max(arrived, default=0):.0f} s",
+                "all",
+                len(arrived) == len(took),
+            )
+        grew = {name: await self.relayed(name) - before[name] for name in self.genesis_seats}
+        row.check(
+            "messages from relays, by validator", grew, "each above 0", min(grew.values()) > 0
+        )
+
+    async def check_public_reader(self, row: Row):
+        """The public node has the results, though no validator talks to it."""
+
+        async def same():
+            for wallet in self.users:
+                if (await wallet.current).seqno != await self.on_chain(wallet):
+                    return None
+            return True
+
+        try:
+            good = await eventually("the public node has all results", same, 60)
+        except AssertionError:
+            good = False
+        row.check("the public node reads all results from its own database", good, "yes", good)
+
+    # Setting up.
+
+    @override
+    async def vote(self, index, value, label):
+        """Five of the six votes are enough, and the sixth would find nothing to vote on."""
+        nodes, owners = self.nodes, self.owners
+        self.nodes, self.owners = nodes[:5], owners[:5]
+        try:
+            await super().vote(index, value, label)
+        finally:
+            self.nodes, self.owners = nodes, owners
+
+    async def stake_for(self, seats: Sequence[int], election: int):
+        for seat in seats:
+            await self.stake(seat, election)
+
+        async def accepted():
+            held = await self.participants()
+            return True if held == {self.pools[seat].hash_part for seat in seats} else None
+
+        await eventually(f"stakes of election {election}", accepted, 180)
+        self.staked.add(election)
+
+    def write_custom_overlay(self):
+        """The validators have no address in it: theirs come from the registry."""
+        nodes: list[dict[str, object]] = []
+        for name in (*self.seats, *self.outsiders):
+            node = self.machines[name].node
+            entry: dict[str, object] = {
+                "adnl_id": base64.b64encode(node._fullnode_key.id).decode(),
+                "msg_sender": False,
+                "msg_sender_priority": 0,
+                "block_sender": name in self.seats,
+            }
+            if name in self.outsiders:
+                entry["quic_ip"] = self.space.ip(name)
+                entry["quic_port"] = node.transport_ports[0] + QUIC_PORT_OFFSET
+            nodes.append(entry)
+        overlay = {
+            "name": "relays",
+            "nodes": nodes,
+            "sender_shards": [],
+            "skip_public_msg_send": False,
+            "use_quic": True,
+        }
+        for name in (*self.seats, *self.outsiders):
+            path = self.machines[name].node.directory / "custom-overlays.json"
+            path.write_text(json.dumps({"overlays": [overlay]}))
+
+    def write_sources(self, *names: str):
+        """The members that v4 may use as download sources."""
+        ids = [self.machines[name].node.adnl_identity.hex() for name in names]
+        new = self.sources_file.with_suffix(".new")
+        new.write_text("".join(f"{i.upper()}\n{i}\n" for i in ids))
+        new.replace(self.sources_file)
+
+    async def set_up(self, net: Network):
+        self._net = net
+        config = net.config
+        config.global_id = GLOBAL_ID
+        config.global_version = 16
+        config.shard_validators = len(self.genesis_seats)
+        config.auth_network_tag = hashlib.sha256(b"isolation rehearsal").digest()
+        config.enable_config_voting = True
+        config.validator_economics_profile = True
+        config.validator_election_stage_a_profile = True
+        config.validator_election_stage_a_pq_genesis_count = len(self.genesis_seats)
+        config.validator_election_stage_a_elected_for = LATER_SETS
+        config.validator_election_stage_a_start_before = ELECTION_OPENS
+        config.validator_election_stage_a_end_before = ELECTION_CLOSES
+        config.bootstrap_validator_set_valid_for = FIRST_SET[self.kind]
+        config.validator_election_experiment_faucet_balance_nanotos = 800_000 * TOS
+
+        wallet_code = self.code("wallet3")
+        owners = [WalletV1Blueprint(-1) for _ in self.seats]
+        operators = [WalletV3Blueprint(wallet_code) for _ in self.seats]
+        hex_code = ROOT / "crypto/smartcont/single-nominator-pool/single-nominator-code.hex"
+        pool_code = Cell.one_from_boc(bytes.fromhex(hex_code.read_text().strip()))
+        pools = [
+            make_pool_fixture(pool_code, owner.address, operator.address)
+            for owner, operator in zip(owners, operators, strict=True)
+        ]
+        self.pools = [pool.address for pool in pools]
+
+        for name in ("d1", "d2"):
+            self.dhts[name] = net.create_dht_node()
+        for name in (*self.seats, *self.outsiders, "p"):
+            node = net.create_full_node()
+            for dht in self.dhts.values():
+                node.announce_to(dht)
+            self.machines[name] = Machine(name, node)
+            if name in self.seats:
+                seat = self.seat(name)
+                make = (
+                    make_deterministic_pq_initial_validator
+                    if name in self.genesis_seats
+                    else make_deterministic_pq_spare_validator
+                )
+                make(node, seat, validator_id=self.pools[seat].hash_part, algorithm_id=MLDSA44)
+                self.nodes.append(node)
+                self.quic_ports.append(node.transport_ports[0] + QUIC_PORT_OFFSET)
+                count_packets(name, self.members)
+            else:
+                node._local_config.validators = []
+        self.write_custom_overlay()
+        if self.kind == "a" and self.test_engine is not None:
+            self.space.engines["v4"] = self.test_engine
+            self.write_sources(*self.seats)
+        if self.under_load and self.test_engine is not None:
+            for name in (*(self.seats if self.kind == "e" else self.loaders), *self.clients):
+                self.space.engines[name] = self.test_engine
+            for name in (*self.seats, *self.outsiders):
+                self.space.delay(name, *(("rate", "1gbit") if name in self.seats else ()))
+            for name in self.seats if self.kind != "e" else ():
+                self.machines[name].consensus = self.consensus
+            for name in OTHER_THREE:
+                self.stores[name] = Growing(self.machines[name].node.directory)
+
+        for dht in self.dhts.values():
+            await dht.run(StartOptions(threads=1, verbosity=1))
+        await self.start(*self.machines)
+        await asyncio.wait_for(net.wait_mc_block(4), 180)
+        self.watching_since = time.time()
+        watchers = [self.watch_heights(name) for name in self.machines]
+        watchers += [self.watch_states(name) for name in self.seats]
+        watchers += [self.watch_progress(name) for name in self.seats]
+        watchers += [self.watch_packets(name) for name in self.seats]
+        self.watchers = [asyncio.create_task(w) for w in (*watchers, self.watch_the_run())]
+        for name in self.seats:
+            await self.set_isolation(False, name)
+            console = self.machines[name].node.engine_console
+            for slot, member in enumerate(self.outsiders):
+                key = self.machines[member].node._fullnode_key.id
+                async with self.machines[name].console_lock:
+                    await console.request(
+                        tos_api.Engine_validator_addFastSyncClientRequest(adnl_id=key, slot=slot)
+                    )
+
+        # The public node never stops, so the wallets keep their client.
+        async with self.machines["p"].client_lock:
+            self._client = await self.machines["p"].node.toslib_client()
+        self._faucet = net.zerostate.main_wallet(self.client)
+        for blueprints, wallets in ((owners, self.owners), (operators, self.wallets)):
+            for blueprint in blueprints:
+                await self.fund(blueprint, 100 * TOS)
+                wallets.append(blueprint.materialize(self.client))
+        self.operators = list(self.wallets)
+        for pool in pools:
+            await self.deploy(pool.state_init, POOL_FUNDS)
+        for blueprint in [WalletV1Blueprint(0) for _ in range(0 if self.kind == "b" else 24)]:
+            await self.fund(blueprint, (100 if self.under_load else 5) * TOS)
+            self.users.append(blueprint.materialize(self.client))
+
+        self.configure(make_private_dir("isolation-rehearsal"), RPC_PORT)
+        for seat, wallet in enumerate(self.operators):
+            await self.import_operator(f"operator-{seat + 1}", wallet)
+            self.bind(seat, f"operator-{seat + 1}")
+
+        code = self.code("validator-registry")
+        empty = begin_cell().store_uint(1, 8).store_uint(0, 32).store_uint(0, 16).store_bit(0)
+        assert code.hash.hex() == VECTORS["code_hash"]
+        address = await self.deploy(StateInit(code=code, data=empty.end_cell()), 20 * TOS)
+        assert address == self.registry
+        await self.vote(46, parameter_46(self.registry), "parameter 46")
+        for seat in range(len(self.seats)):
+            await self.owner_registers(seat, self.operators[seat])
+
+    # The rows. A stage fills one or several of them.
+
+    async def a1_all_off(self, name: str = "A1"):
+        row = self.row(name)
+        last = self.seat("v6")
+        for seat in range(len(self.seats)):
+            if seat != last:
+                await self.set_address(seat, self.address(seat))
+        if self.with_red:
+            wanted = self.pools[last].hash_part.hex()
+
+            async def named():
+                for seat in self.genesis_seats:
+                    unmet = {u.condition: u.detail for u in (await self.isolation(seat)).unmet}
+                    if wanted not in unmet.get("registered", "").lower():
+                        return None
+                return True
+
+            try:
+                caught = await eventually("all name v6", named, 60)
+            except AssertionError:
+                caught = False
+            row.red("all name v6 while it has no address", caught, caught)
+        await self.set_address(last, self.address(last))
+
+        async def only_off():
+            unmet = {
+                seat: sorted(u.condition for u in (await self.isolation(seat)).unmet)
+                for seat in self.genesis_seats
+            }
+            self.last_unmet = unmet
+            return True if all(u == ["not-off", "waiting"] for u in unmet.values()) else None
+
+        try:
+            good = await eventually("only off is in the way", only_off, 300)
+        except AssertionError:
+            good = False
+        row.check("unmet conditions", self.last_unmet, "not-off and waiting on all six", good)
+
+    async def a2_public(self):
+        row, a5 = self.row("A2"), self.row("A5")
+        start = await self.counted(*self.genesis_seats)
+        await self.until(start + 300)
+        end = time.time()
+        row.at_most("longest time without a new block", self.chain.interval(start, end), INTERVAL)
+        outside = await self.sent("outside", dict.fromkeys(self.genesis_seats, start))
+        found = await self.in_dht(self.genesis_seats)
+        native = {n: self.native_open(n) for n in self.genesis_seats}
+        row.check("packets to outside", outside, "above 0 for each", all_sent(outside.values()))
+        row.check("addresses in the DHT", found, "all", all(found.values()))
+        a5.red("the packet counter in the public network", outside, all_sent(outside.values()))
+        a5.red("the lookup in the DHT in the public network", found, all(found.values()))
+        a5.red("the port check in the public network", native, all(native.values()))
+
+    def native_open(self, name: str) -> bool:
+        return self.machines[name].node.transport_ports[0] in self.ports(name)
+
+    async def a3_enter(self):
+        row = self.row("A3")
+        start = time.time()
+        _ = self.meanwhile(row, self.genesis_seats, start)
+        allowed: dict[str, float] = {}
+        for i, name in enumerate(self.others("v6")):
+            await self.until(start + 120 * i)
+            allowed[name] = await self.set_isolation(True, name)
+        await self.until(start + 900)
+        last = self.machines["v6"]
+        state = last.state()
+        row.red("v6 is still off after 15 min", state, None if state is None else state == "public")
+        allowed["v6"] = await self.set_isolation(True, "v6")
+        times = await self.isolated(self.genesis_seats, start, 900)
+        for name, (first, _) in times.items():
+            row.within(
+                f"{name}, from auto to leaving", first - allowed[name], SETTLE - 1, SETTLE + 5
+            )
+        gone = self.leavers(self.genesis_seats, start)
+        row.check("returns", gone, "none", gone.none)
+        interval = self.chain.interval(start, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+        self.entered = {name: last for name, (_, last) in times.items()}
+
+    async def a4_to_a7_stretch(self):
+        """More than an hour without a return, so that every old record is gone."""
+        a4, a5, a6, a7 = (self.row(name) for name in ("A4", "A5", "A6", "A7"))
+        start = max(self.entered.values())
+        since = {n: self.entered[n] + 1 for n in self.genesis_seats}
+        _ = self.meanwhile(a4, self.genesis_seats, start)
+        self.nothing_outside(a5, since)
+        await self.until(start + 120)
+        await self.check_messages(a6, 4)
+        await self.check_public_reader(a6)
+
+        await self.until(start + 600)
+        stopped = await self.halt("r1")
+        one_relay = self.meanwhile(a7, self.genesis_seats, stopped, interval=False)
+        await self.until(stopped + 90)
+        await self.check_messages(a7, 1)
+        await self.until(stopped + 300)
+        gone = self.leavers(self.genesis_seats, stopped)
+        a7.check("returns with one relay left", gone, "none", gone.none)
+        self.so_far.remove(one_relay)
+        await self.start("r1")
+
+        await self.until(start + RECORD_LIFETIME + 90)
+        end = time.time()
+        gone = self.leavers(self.genesis_seats, start)
+        a4.check("returns in 61 min", gone, "none", gone.none)
+        interval = self.chain.interval(start, end)
+        a4.at_most("longest time without a new block", interval, INTERVAL)
+        for begun, when in ((start, "first"), (end - 300, "last")):
+            blocks = [await self.own_block(name, begun, 60) for name in self.genesis_seats]
+            made = sum(block is not None and block < begun + 300 for block in blocks)
+            a4.check(f"validators with blocks in the {when} 5 min", made, "6", made == 6)
+
+        packets = await self.sent("outside", since)
+        a5.check(
+            "packets to outside since the first count after the entry",
+            packets,
+            "0 for each",
+            none_sent(packets.values()),
+        )
+        native = {n: self.native_open(n) for n in self.genesis_seats}
+        a5.check("native ports open", native, "none", not any(native.values()))
+        found = await self.in_dht(self.genesis_seats)
+        unknown = None in found.values()
+        good = False if any(found.values()) else None if unknown else True
+        a5.check("addresses in the DHT 61 min after the last entry", found, "none", good)
+
+    def move(self):
+        """Gives the namespace and the configuration of v3 another address."""
+        old, node = self.ip(MOVER), self.machines[MOVER].node
+        self.moved = True
+        sh(*inside(MOVER, "ip", "addr", "add", f"{MOVED}/24", "dev", "eth0"))
+        sh(*inside(MOVER, "ip", "addr", "del", f"{old}/24", "dev", "eth0"))
+        path = node.directory / "config.json"
+        document = json.loads(path.read_text())
+        value = int(IPv4Address(MOVED))
+        document["addrs"][0]["ip"] = value - 2**32 if value >= 2**31 else value
+        path.write_text(json.dumps(document))
+        for address in (node._addr, node._liteserver_addr, node._engine_console_addr):
+            address.ip = IPv4Address(MOVED)
+        document = json.loads(self.config.read_text())
+        server = f"node-{self.seat(MOVER) + 1}"
+        document["nodes"][server]["server_address"] = node._engine_console_addr.address
+        self.write_config(document)
+
+    async def a11_move(self):
+        row, others, seat = self.row("A11"), self.others(MOVER), self.seat(MOVER)
+        begun = await self.halt(MOVER)
+        _ = self.meanwhile(row, others, begun)
+        self.move()
+        await self.start(MOVER)
+
+        async def mismatch():
+            try:
+                answer = await self.status(self.machines[MOVER].node)
+            except Exception:
+                return None
+            return True if answer.reason == "mismatch" else None
+
+        await eventually("v3 sees that its row is old", mismatch, 180)
+        if self.with_red:
+            waited = await self.counted(*others)
+            await self.until(waited + 120)
+            made = await self.own_block(MOVER, waited, 1)
+            dialled = await self.sent("moved", dict.fromkeys(others, waited))
+            row.red(
+                "blocks of v3 without the registration", made or "none", self.no_block(MOVER, made)
+            )
+            row.red("packets to its new address without it", dialled, none_sent(dialled.values()))
+        else:
+            await asyncio.sleep(5)
+        written = await self.counted(*others)
+        await self.set_address(seat, self.address(seat))
+        lines = {n: self.machines[n].limited(written) for n in others}
+        for _ in range(60):
+            if all(lines.values()):
+                break
+            await asyncio.sleep(1)
+            lines = {n: self.machines[n].limited(written) for n in others}
+        took = max(t - written for t in lines.values() if t) if all(lines.values()) else None
+        row.check(
+            "until all five have a new list of addresses",
+            f"{took:.0f} s" if took is not None else "never",
+            "at most 60 s after the command",
+            took is not None,
+        )
+        made = await self.own_block(MOVER, written, 180)
+        shown = "never" if made is None else f"{made - written:.0f} s"
+        row.check("until v3 makes blocks again", shown, "at most 180 s", made is not None)
+        dialled = await self.sent("moved", dict.fromkeys(others, written))
+        good = all_sent(dialled.values())
+        row.check("packets to its new address", dialled, "above 0 for each", good)
+        times = await self.isolated([MOVER], written, SETTLE + 300)
+        self.entered[MOVER] = times[MOVER][1]
+        self.nothing_outside(row, {MOVER: times[MOVER][1] + 1})
+        await self.until(times[MOVER][1] + 120)
+        sent = await self.sent("outside", {MOVER: times[MOVER][1] + 1})
+        what = "packets of v3 to outside since the first count after its entry"
+        row.check(what, sent, "0", none_sent(sent.values()))
+        gone = self.leavers(others, begun)
+        row.check("returns of the others", gone, "none", gone.none)
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+
+    async def a12_sources(self):
+        row, others = self.row("A12"), self.others("v4")
+        begun = time.time()
+        _ = self.meanwhile(row, others, begun)
+        if self.with_red:
+            self.write_sources("v1")
+            await self.until(begun + 150)
+            gone = self.leavers(["v4"], begun)
+            row.red("with one source left v4 stays", gone, gone.none)
+        emptied = time.time()
+        self.write_sources()
+        back = await self.return_of("v4", emptied, 120)
+        self.write_sources(*self.seats)
+        row.within(
+            "from the last source to the return", back and back[0] - emptied, FRESH - 3, FRESH + 8
+        )
+        reason = back[1] if back else "none"
+        row.check("reason", reason, "internal-sources", reason.startswith("internal-sources"))
+        made = await self.own_block("v4", emptied + 10, 5)
+        good = made is not None and back is not None and made < back[0]
+        row.check("v4 made blocks while it had no source", good, "yes", good)
+        gone = self.leavers(others, begun)
+        row.check("returns of the others", gone, "none", gone.none)
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+        await self.isolated(["v4"], emptied + 1, SETTLE + 300)
+
+    async def a8_no_relay(self):
+        a6, a7, a8 = (self.row(name) for name in ("A6", "A7", "A8"))
+        begun = time.time()
+        stopped = await self.halt(*self.relays)
+        if self.with_red:
+            await self.until(stopped + 5)
+            refused = self.refused
+            took = await self.send_round(False, 35)
+            inside_still = self.leavers(self.genesis_seats, begun).none
+            arrived = sum(t is not None for t in took)
+            # A message that the public node refused would prove nothing about the relays.
+            caught = None if self.refused > refused else inside_still and arrived == 0
+            a6.red("messages on chain without a relay", arrived, caught)
+        backs = {n: await self.return_of(n, begun, 120) for n in self.genesis_seats}
+        for name, back in backs.items():
+            a8.within(f"{name}, from the stop to its return", back and back[0] - stopped, 50, 63)
+        reasons = {name: back[1] if back else "none" for name, back in backs.items()}
+        good = all(reason.startswith("relay") for reason in reasons.values())
+        a8.check("reasons", reasons, "relay", good)
+        a7.red("without the second relay nobody stays", reasons, all(backs.values()))
+        a8.red(
+            "with one relay left nobody returned",
+            "see A7",
+            any(c.what == "returns with one relay left" and c.good for c in a7.checks),
+        )
+        last = max((back[0] for back in backs.values() if back), default=time.time())
+        found: dict[str, bool | None] = {}
+        while time.time() < last + 120 and not (found and all(found.values())):
+            found = await self.in_dht(self.genesis_seats)
+        a8.check("addresses in the DHT within 2 min", found, "all", all(found.values()))
+        # A node hands on a message once. So these are new ones, with the numbers of the lost ones.
+        took = await self.send_round(False)
+        arrived = sum(t is not None for t in took)
+        a8.check(
+            "messages on chain now, still without a relay", arrived, "24", arrived == len(took)
+        )
+        interval = self.chain.interval(begun, time.time())
+        a8.at_most("longest time without a new block", interval, INTERVAL)
+        started = await self.start(*self.relays)
+        await self.isolated(self.genesis_seats, started, SETTLE + 300)
+
+    async def a9_halt(self):
+        a4, row = self.row("A4"), self.row("A9")
+        rest, away = ["v1", "v2", "v3"], ["v4", "v5", "v6"]
+        begun = time.time()
+        if self.with_red:
+            await self.halt("v5", "v6")
+            before = self.chain.best[-1]
+            await self.until(time.time() + 100)
+            grew = self.chain.best[-1] - before
+            gone = self.leavers([*rest, "v4"], begun)
+            row.red(
+                "with four of six the chain goes on and nobody returns",
+                f"{grew} blocks, returns: {gone}",
+                grew > 0 and gone.none and time.time() - self.chain.grew[-1][-1] < 30,
+            )
+            await self.halt("v4")
+        else:
+            await self.halt(*away)
+        self.halt_limit = 3 * HALT
+        halted = time.time()
+        backs = {name: await self.return_of(name, halted, 120) for name in rest}
+        last_block = self.chain.grew[-1][-1]
+        for name, back in backs.items():
+            what = f"{name}, from the last block to its return"
+            row.within(what, back and back[0] - last_block, FRESH - 2, FRESH + 4)
+        reasons = {name: back[1] if back else "none" for name, back in backs.items()}
+        good = all(reason.startswith("in-step") for reason in reasons.values())
+        row.check("reasons", reasons, "in-step", good)
+        gap = self.chain.interval(halted, time.time())
+        a4.red("the interval of a halted chain", gap, gap is not None and gap > INTERVAL)
+        height = self.chain.best[-1]
+        started = await self.start("v4")
+        while time.time() < started + HALT and self.chain.best[-1] <= height + 5:
+            await asyncio.sleep(0.5)
+        again = self.chain.best[-1] > height + 5
+        took = f"{time.time() - started:.0f} s" if again else "never"
+        row.check("until blocks come again, four of six up", took, f"at most {HALT} s", again)
+        if not again:
+            raise Stopped("the chain did not start again")
+        self.halt_limit = HALT
+        await self.start("v5", "v6")
+        states = [
+            u.detail
+            for name in rest
+            for u in (await self.isolation(name)).unmet
+            if u.condition == "waiting"
+        ]
+        row.check(
+            "the wait after it",
+            states,
+            "six hours",
+            len(states) == len(rest) and all(int(text.split()[0]) > 5 * 3600 for text in states),
+        )
+        allowed = await self.set_isolation(True, *self.genesis_seats)
+        await self.isolated(self.genesis_seats, allowed, SETTLE + 400)
+
+    async def turn_off(self, row: Row, name: str):
+        """`off`, which needs nothing and nobody."""
+        asked = time.time()
+        await self.set_isolation(False, name)
+        status = await self.isolation(name)
+        took = time.time() - asked
+        row.at_most(
+            f"{name}, from the command to public", took if status.state == "public" else math.inf, 1
+        )
+
+    async def all_off(self, row: Row, names: Sequence[str], keep: str):
+        begun = time.time()
+        for name in names:
+            await self.turn_off(row, name)
+            await asyncio.sleep(5)
+        if self.with_red:
+            since = await self.set_isolation(True, keep)
+            await self.until(since + 30)
+            state = (await self.isolation(keep)).state
+            row.red(f"{keep} got auto instead", state, state == "isolated")
+        found: dict[str, bool | None] = {}
+        while time.time() < begun + 180 and not (found and all(found.values())):
+            found = await self.in_dht(names)
+        row.check("addresses in the DHT", found, "all", all(found.values()))
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+
+    async def a10_off(self):
+        row = self.row("A10")
+        await self.all_off(row, ["v3", "v4", "v5", "v6"], "v2")
+        begun = time.time()
+        await self.halt(*self.relays)
+        await asyncio.gather(*(dht.stop() for dht in self.dhts.values()))
+        still = self.machines["v1"].state()
+        await self.turn_off(row, "v1")
+        row.check(
+            "v1 was isolated without relays and DHT before",
+            still,
+            "isolated",
+            None if still is None else still == "isolated",
+        )
+        for dht in self.dhts.values():
+            await dht.run(StartOptions(threads=1, verbosity=1))
+        await self.start(*self.relays)
+        await self.halt("v1")
+        await self.start("v1")
+
+        async def says_off():
+            with suppress(Exception):
+                status = await self.isolation("v1")
+                return status if status.unmet else None
+            return None
+
+        status = await eventually("v1 answers", says_off, 120)
+        unmet = sorted(u.condition for u in status.unmet)
+        good = status.state == "public" and "not-off" in unmet
+        row.check("v1 after a restart", f"{status.state}, {unmet}", "public, not-off", good)
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+
+    # Run B.
+
+    async def b0_enter(self):
+        await self.a1_all_off("B0")
+        row = self.row("B0")
+        since = await self.set_isolation(True, *self.seats)
+        times = await self.isolated(self.genesis_seats, since, SETTLE + 300)
+        for name, (first, _) in times.items():
+            row.within(f"{name}, from auto to leaving", first - since, SETTLE - 5, SETTLE + 5)
+
+    async def b1_restart(self):
+        row, rest = self.row("B1"), self.others("v2")
+        begun = time.time()
+        _ = self.meanwhile(row, rest, begun)
+        if self.with_red:
+            await self.halt("v2")
+            peers = [self.space.ip(name) for name in self.seats if name != "v2"]
+            keep = [f"{SUBNET}.{i}" for i in range(1, 13) if f"{SUBNET}.{i}" not in peers]
+            block_all_but("v2", keep)
+            started = await self.start("v2")
+            await self.until(started + 60)
+            made = await self.own_block("v2", started, 1)
+            unblock("v2")
+            row.red("blocks of v2 without the members", made or "none", self.no_block("v2", made))
+            made = await self.own_block("v2", time.time(), 180)
+            row.check("v2 makes blocks once it may", made is not None, "yes", made is not None)
+        await self.halt("v2")
+        started = await self.start("v2")
+        made = await self.own_block("v2", started, 180)
+        row.at_most("from its start to its first block", made and made - started, 60)
+        times = await self.isolated(["v2"], started, SETTLE + 300)
+        row.within("from its start to leaving", times["v2"][0] - started, SETTLE, SETTLE + 60)
+        gone = self.leavers(rest, begun)
+        row.check("returns of the others", gone, "none", gone.none)
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+
+    async def paused(self, name: str, seconds: float) -> tuple[float, float]:
+        pid = self.machines[name].node.process_id
+        assert pid is not None
+        begun = await self.counted(name)
+        self.machines[name].watch.leaves(time.time())
+        os.kill(pid, signal.SIGSTOP)
+        try:
+            await self.until(begun + seconds)
+        finally:
+            os.kill(pid, signal.SIGCONT)
+            self.machines[name].watch.is_back(time.time())
+        return begun, time.time()
+
+    def running_others(self, name: str) -> list[Machine]:
+        return [self.machines[n] for n in self.others(name) if self.machines[n].running]
+
+    async def level(
+        self, name: str, since: float, timeout: float
+    ) -> tuple[dict[str, float], dict[str, bool | None]]:
+        """When the node was level with the best of the others, in the masterchain and in the shards,
+        and what was seen last."""
+        reached: dict[str, float] = {}
+        last: dict[str, bool | None] = {}
+        while time.time() < since + timeout and len(reached) < 2:
+            own = self.machines[name].fresh_progress()
+            others = [machine.fresh_progress() for machine in self.running_others(name)]
+            last = level_with(own, others, since)
+            for part, good in last.items():
+                if good and own is not None:
+                    _ = reached.setdefault(part, own.at)
+            await asyncio.sleep(0.3)
+        return reached, last
+
+    async def check_level(
+        self, row: Row, what: str, name: str, since: float, limit: float
+    ) -> float | None:
+        """Whether it is level with the others in time, in each of the two. If it is not, although
+        that can be read of all, it is a failure and not a hole. The time when it was, in both."""
+        reached, last = await self.level(name, since, max(limit, 60))
+        for part in ("masterchain", "shards"):
+            if part not in reached and last.get(part) is False:
+                row.check(f"{what}, {part}", "still behind", f"at most {limit} s", False)
+            else:
+                took = reached[part] - since if part in reached else None
+                row.at_most(f"{what}, {part}", took, limit)
+        return max(reached.values()) if len(reached) == 2 else None
+
+    async def b2_b3_pause(self):
+        b2, b3, rest = self.row("B2"), self.row("B3"), self.others("v4")
+        before = time.time()
+        _ = self.meanwhile(b2, ["v4"], before, interval=False)
+        self.nothing_outside(b2, {"v4": before})
+        begun, resumed = await self.paused("v4", 30)
+        _ = await self.check_level(b2, "until v4 is level with the others", "v4", resumed, 30)
+        await self.until(resumed + 90)
+        gone = self.leavers(["v4"], begun)
+        b2.check("returns of v4", gone, "none", gone.none)
+        packets = await self.sent("outside", {"v4": begun})
+        b2.check("packets to outside", packets, "0", none_sent(packets.values()))
+        # From here on it is to go back.
+        self.so_far.clear()
+
+        _ = self.meanwhile(b3, rest, time.time(), interval=False)
+        begun, resumed = await self.paused("v4", 90)
+        back = await self.return_of("v4", begun, 120)
+        b3.at_most("from the end of the pause to the return", back and back[0] - resumed, 10)
+        reason = back[1] if back else "none"
+        b3.check("reason", reason, "in-step", reason.startswith("in-step"))
+        b2.red("a pause of 90 s", reason, back is not None)
+        b3.red("a pause of 30 s", gone, gone.none)
+        waiting = [u.detail for u in (await self.isolation("v4")).unmet if u.condition == "waiting"]
+        good = bool(waiting) and int(waiting[0].split()[0]) > 5 * 3600
+        b3.check("the wait after it", waiting, "six hours", good)
+        await self.set_isolation(True, "v4")
+        waiting = [u.detail for u in (await self.isolation("v4")).unmet if u.condition == "waiting"]
+        good = bool(waiting) and int(waiting[0].split()[0]) <= SETTLE + 1
+        b3.check("the wait after auto", waiting, "at most 10 min", good)
+        gone = self.leavers(rest, begun)
+        b3.check("returns of the others", gone, "none", gone.none)
+
+    async def catch_up(self, row: Row, name: str, allowed: Sequence[str] | None):
+        """Stops a validator for 15 minutes and lets it catch up, from `allowed` or from all."""
+        begun, rest = time.time(), self.others(name)
+        others_stay = self.meanwhile(row, rest, begun)
+        stopped = await self.halt(name)
+        await self.until(stopped + 900)
+        machine = self.machines[name]
+        if self.with_red:
+            block_all_but(name, ())
+            since = await self.start(name)
+            await self.until(since + 30)
+            low = machine.fresh_progress()
+            await self.until(since + 150)
+            high = machine.fresh_progress()
+            still = None
+            if low is not None and high is not None:
+                still = (low.masterchain, low.shards) == (high.masterchain, high.shards)
+            row.red("with everybody blocked nothing more is applied", (low, high), still)
+        if allowed is not None:
+            block_all_but(name, allowed)
+        elif self.with_red:
+            unblock(name)
+        since = await self.counted(name)
+        if not self.with_red:
+            await self.start(name)
+        level = await self.check_level(row, "until it is within 5 blocks", name, since, 600)
+        looked = time.time()
+        behind_by: list[int | None] = []
+        while level is not None and time.time() < looked + 120:
+            own = machine.fresh_progress()
+            others = [other.fresh_progress() for other in self.running_others(name)]
+            known = [other.masterchain for other in others if other is not None]
+            hole = own is None or not known or len(known) < len(others)
+            behind_by.append(None if hole or own is None else max(known) - own.shards)
+            await asyncio.sleep(1)
+        if level is not None:
+            worst = max((n for n in behind_by if n is not None), default=0)
+            good = False if worst > 10 else None if None in behind_by else True
+            row.check("farthest behind in the 2 min after", worst, "at most 10 blocks", good)
+        answers = (await self.sent("answers", {name: since}))[name]
+        if allowed is not None:
+            unblock(name)
+        gone = self.leavers(rest, begun)
+        row.check("returns of the others", gone, "none", gone.none)
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+        self.so_far.remove(others_stay)
+        return answers
+
+    async def b4_b5_catch_up(self):
+        b4, b5 = self.row("B4"), self.row("B5")
+        members = [self.space.ip(name) for name in self.others("v5")]
+        answers = await self.catch_up(b4, "v5", members)
+        good = None if answers is None else answers == 0
+        b4.check("packets from outside", answers, "0", good)
+        answers = await self.catch_up(b5, "v6", None)
+        good = None if answers is None else answers > 0
+        b5.check("packets from outside", answers, "above 0", good)
+
+    async def active_set(self) -> dict[str, int]:
+        value = decode_validator_set(await read_parameter(self.client, 34))
+        return {"since": value["utime_since"], "until": value["utime_until"]}
+
+    async def change_the_set(self, seats: Sequence[int]) -> tuple[int, int]:
+        """Votes a set in. Its beginning, and the end of the one before."""
+        ends = (await self.active_set())["until"]
+        opens = ends - ELECTION_OPENS
+        if time.time() > ends - ELECTION_CLOSES - 240:
+            raise Stopped("the election is over: the rows before it took too long")
+        await self.until(opens)
+        election = await eventually("an open election", self.new_election, 120)
+        await self.stake_for(seats, election)
+        return election, ends
+
+    async def b6_new_member(self):
+        row, stay = self.row("B6"), self.others("v1")
+        await self.isolated(self.genesis_seats, 0, 900)
+        begun = time.time()
+        _ = self.meanwhile(row, stay, begun)
+        election, ends = await self.change_the_set(range(1, 7))
+        back = await self.return_of("v1", begun, ends + 60 - time.time())
+        early = back and ends - back[0]
+        row.within("v1 returns before the end of its set", early, SETTLE - 10, SETTLE + 5)
+        reason = back[1] if back else "none"
+        row.check("reason", reason, "member", reason.startswith("member"))
+
+        async def active():
+            return True if (await self.active_set())["since"] == election else None
+
+        await eventually(
+            "the new set is active", active, max(1, math.ceil(ends + 180 - time.time()))
+        )
+        switched = time.time()
+        made = await self.own_block("v7", ends, 300)
+        row.at_most("from the new set to the first block of v7", made and made - ends, 300)
+        times = await self.isolated(["v7"], begun, SETTLE + 400)
+        row.within(
+            "from the new set to v7 leaving", times["v7"][0] - ends, SETTLE - 10, SETTLE + 90
+        )
+        gone = self.leavers(stay, begun)
+        row.check("returns of v2 to v6", gone, "none", gone.none)
+        self.nobody_returned = gone.none
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+        self.note(f"the second set began {switched - ends:.0f} s after its time")
+
+    async def b7_member_without_address(self):
+        row, members = self.row("B7"), self.seats[1:]
+        await self.set_address(0, None)
+        begun = time.time()
+        _ = self.meanwhile(row, members, begun, (await self.active_set())["until"] - 2)
+        election, ends = await self.change_the_set(range(7))
+        backs = {
+            name: await self.return_of(name, begun, max(1, ends + 90 - time.time()))
+            for name in members
+        }
+        gone = self.leavers(members, begun, ends - 2)
+        row.check("returns before the new set", gone, "none", gone.none)
+        wanted = self.pools[0].hash_part.hex()
+        for name, back in backs.items():
+            row.within(f"{name}, from the new set to its return", back and back[0] - ends, -2, 30)
+        reasons = {name: back[1] if back else "none" for name, back in backs.items()}
+        good = all(r.startswith("registered") and wanted in r.lower() for r in reasons.values())
+        row.check("reasons", reasons, "registered, naming v1", good)
+        await self.until(ends + 120)
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+        self.row("B6").red("a new member without an address", reasons, all(backs.values()))
+        row.red("a new member with an address", "see B6", self.nobody_returned)
+        assert (await self.active_set())["since"] == election
+
+    async def b8_off(self):
+        written = time.time()
+        await self.set_address(0, self.address(0))
+        await self.isolated(self.seats, written, SETTLE + 400)
+        await self.all_off(self.row("B8"), [n for n in self.seats if n != "v2"], "v2")
+
+    # Runs C and D.
+
+    async def c0_enter(self, name: str = "C0"):
+        """Isolates all, and meanwhile fills the chain: an empty block gives no full slices."""
+        row = self.row(name)
+        for seat in range(len(self.seats)):
+            await self.set_address(seat, self.address(seat))
+        first = self.chain.best[-1] // ARCHIVE + 1
+        since = await self.set_isolation(True, *self.seats)
+
+        async def fill():
+            while self.chain.best[-1] < (first + ARCHIVES + 2) * ARCHIVE:
+                with suppress(Exception):
+                    await self.send_round(True, 30)
+                await asyncio.sleep(0.1)
+
+        filling = asyncio.create_task(fill())
+        try:
+            times = await self.isolated(self.seats, since, SETTLE + 300)
+            await filling
+        finally:
+            filling.cancel()
+        for seat_name, (left, _) in times.items():
+            row.within(f"{seat_name}, from auto to leaving", left - since, SETTLE - 5, SETTLE + 60)
+        self.full = [n * ARCHIVE for n in range(first, first + ARCHIVES)]
+
+        async def stored():
+            chains = ((name, chain) for name in ("v1", "p") for chain in (-1, 0))
+            paths = [self.archive_of(*of, n) for of in chains for n in self.full]
+            return True if all(path.exists() for path in paths) else None
+
+        await eventually("v1 and the public node have the archives", stored, 300)
+        sizes = [self.archive_of("v1", 0, n).stat().st_size for n in self.full]
+        # If they were smaller the load would not fill the uplink, whatever the validator did.
+        good = True if min(sizes) >= SLICE else None
+        row.check("bytes in the shard archives", sizes, f"at least {SLICE} each", good)
+
+    def archive_of(self, name: str, chain: int, seqno: int) -> Path:
+        directory = self.machines[name].node.directory / "archive/packages"
+        shard = "" if chain == -1 else f".{chain}_8000000000000000"
+        return directory / f"arch{seqno // 100_000:04}" / f"archive.{seqno:05}{shard}.pack"
+
+    def order(self, name: str, lines: Iterable[str]):
+        target = self.machines["v1"].node.adnl_identity.hex()
+        archives = [f"archive {n + ARCHIVE // 2}" for n in self.full]
+        path = self.orders_of(name)
+        new = path.with_suffix(".new")
+        new.write_text("\n".join([f"target {target}", *archives, *lines]) + "\n")
+        new.replace(path)
+
+    def begin_load(self, times: int = 1):
+        """From the three other validators, over the connections that the consensus uses, and from
+        a client: together they may use all that the limits allow."""
+        ids = [
+            f"block {block}"
+            for chain in (-1, 0)
+            for block in block_ids(self.archive_of("p", chain, self.full[0]).read_bytes())[:20]
+        ]
+        rates = [f"{what} {rate * times}" for what, rate in ASKED.items()]
+        for name in self.loaders:
+            self.order(name, [*ids, *rates])
+
+    def end_load(self):
+        for name in (*self.loaders, *self.clients):
+            self.orders_of(name).unlink(missing_ok=True)
+
+    def asked(self, start: float, end: float) -> dict[str, int] | None:
+        """What the clients of the load asked for and got, together."""
+        total: Counter[str] = Counter()
+        for name in self.loaders:
+            for chain in ("masterchain", "shard"):
+                path = self.out / f"load-{name}.{chain}.log"
+                counts = grown(path.read_text().splitlines(), start, end) if path.exists() else None
+                if counts is None:
+                    return None
+                total.update(counts)
+        return dict(total)
+
+    @staticmethod
+    def load_checks(
+        sent: float, counts: Mapping[str, int] | None, start: float, end: float
+    ) -> list[tuple[str, str, str, bool | None]]:
+        """Whether the load was one. If not, nothing follows from the rest."""
+        # A refused slice is not answered. More than the allowance was asked for, so some were.
+        heavy = medium = False
+        if counts is not None:
+            most = HEAVY_ALLOWANCE * (end - start)
+            heavy = counts["slices asked"] > most and counts["slices failed"] > 0
+            medium = counts["blocks empty"] > 0
+        shown = str(counts) if counts else "not known"
+        return [
+            ("share of the uplink used", f"{sent:.3f}", "at least 0.8", sent >= 0.8 or None),
+            ("slices and blocks refused", shown, "some of each", (heavy and medium) or None),
+        ]
+
+    async def look(self, start: float, end: float, sent: int) -> Look:
+        """What happened to v1 and to the network in that time."""
+        record = {chain: self.chain.heights(chain, start, end) for chain in (-1, 0)}
+        machines = [self.machines[name] for name in self.seats]
+        # The validators write their session logs with a delay.
+        for delay in (30, 60, 90):
+            await self.until(end + delay)
+            for machine in machines:
+                machine.read_logs()
+            if self.consensus.holds(record):
+                break
+        if self.consensus.unread or not all(machine.sessions.complete for machine in machines):
+            raise Stopped("a session log has a hole")
+        # What v1 is compared with comes from the three others only.
+        others = self.others("v1")
+        return Look(
+            self.consensus.period("v1", others, start, end, record),
+            behind(self.looks, "v1", others, start, end),
+            sent / (UPLINK * (end - start)),
+        )
+
+    async def measure(self, seconds: float) -> tuple[float, float, int]:
+        start, before = time.time(), self.space.sent_bytes("v1")
+        await self.until(start + seconds)
+        return start, time.time(), self.space.sent_bytes("v1") - before
+
+    async def c_pair(self, name: str):
+        row = self.row(name)
+        begun = time.time()
+        _ = self.meanwhile(row, self.seats, begun, interval=False)
+        await self.until(begun + 60)
+        quiet = await self.measure(PERIOD)
+        self.begin_load()
+        try:
+            await self.until(time.time() + 60)
+            loaded = await self.measure(PERIOD)
+        finally:
+            self.end_load()
+        look = await self.look(*loaded)
+        self.quiet_look = await self.look(*quiet)
+        for check in self.load_checks(look.sent, self.asked(*loaded[:2]), *loaded[:2]):
+            row.check(*check)
+        for what, measured, limit, good in compare(self.quiet_look, look):
+            row.check(what, measured, limit, good)
+        gone = self.leavers(self.seats, begun)
+        row.check("returns", gone, "none", gone.none)
+
+    async def d_signatures(self):
+        """Pairs of short periods until the loss of signatures is decided, or there are as many as
+        were laid down, or the disk has no room for more."""
+        row = self.row("D1")
+        begun, before = time.time(), size_of(self.out)
+        _ = self.meanwhile(row, self.seats, begun, interval=False)
+        order = quiet_first()
+        (self.out / "order.json").write_text(json.dumps({"seed": ORDER_SEED, "quiet": order}))
+        growth, why = GROWTH, ""
+        while not why and (more := pairs_to_add(self.pairs())):
+            done = len(self.seen)
+            if done:
+                self.note(f"not decided after {done} pairs: {self.loss()}")
+                growth = (size_of(self.out) - before) / (time.time() - begun)
+            why = self.no_room(more) if not self.room_for(more, growth) else ""
+            if not why:
+                self.note(f"pairs {done + 1} to {done + more} begin")
+                why = await self.d_pairs(order[done : done + more])
+                await self.find_the_rest()
+        self.write_look()
+        if why:
+            row.check("the pairs that were laid down", why, "all of them", None)
+        gone = self.leavers(self.seats, begun)
+        row.check("returns", gone, "none", gone.none)
+        pairs = self.pairs()
+        row.check(
+            f"final certificates without its signature, more with load, mean of {len(pairs)} pairs",
+            self.loss(),
+            f"the interval within +{SIGNATURE_LIMIT}; beyond it is a failure",
+            judge_signatures(pairs),
+        )
+        for number, what in enumerate(("without load", "with load")):
+            whole = sum((pair[number] for pair in pairs if pair), Tally())
+            late = [late for pair in self.seen if pair for late in pair[number].late]
+            row.tell(f"its final votes {what}", self.votes(whole, late))
+        # The same data, but without its signature in one certificate out of twenty.
+        worse = [pair and (pair[0], pair[1].without_signatures(0.05)) for pair in pairs]
+        verdict = judge_signatures(worse)
+        row.red(
+            "5 % of the certificates without its signature in addition",
+            self.loss(worse),
+            None if verdict is None else not verdict,
+        )
+
+    @staticmethod
+    def votes(whole: Tally, late: Sequence[float]) -> str:
+        if not whole.total:
+            return "not known"
+        text = (
+            f"in the certificate {whole.counted / whole.total:.4f}, "
+            f"cast but not among the three {whole.late / whole.total:.4f}, "
+            f"not cast {whole.silent / whole.total:.4f}, "
+            f"not in its log {whole.unlogged / whole.total:.4f}, "
+            f"certificate not found {whole.unknown / whole.total:.4f}"
+        )
+        if late:
+            middle, most = share_of(late, 0.5) or 0, share_of(late) or 0
+            text += f"; after the first vote of the others: {middle:.4f} s, p95 {most:.4f} s"
+        return text
+
+    def loss(self, pairs: Sequence[Pair] | None = None) -> str:
+        found = signature_loss(self.pairs() if pairs is None else pairs)
+        if found is None:
+            return "not measured"
+        low, high = map(str, found)
+        return low if low == high else f"{low} or {high}, by what the missing certificates hold"
+
+    def pairs(self) -> list[Pair]:
+        """From what the stores have shown until now."""
+
+        def one(seen: Seen) -> Tally:
+            stores = (
+                {height: "v1" in names for height, names in found.items()}
+                for found in self.certificates.values()
+            )
+            return tally(seen.heights, set(seen.voted), seen.unlogged, stores)
+
+        return [pair and (one(pair[0]), one(pair[1])) for pair in self.seen]
+
+    def room_for(self, pairs: int, growth: float) -> bool:
+        needed = space_needed(FREE_TO_GO_ON, pairs * PAIR_SECONDS, growth)
+        free = free_space(self.out)
+        self.note(f"{free / GIB:.1f} GiB free, {needed / GIB:.1f} needed for {pairs} pairs")
+        return free >= needed
+
+    def no_room(self, pairs: int) -> str:
+        return f"no room on the disk for {pairs} more after {len(self.seen)}; the data are kept"
+
+    def switch_load(self, on: bool):
+        if on != self.loading:
+            self.begin_load() if on else self.end_load()
+            self.loading, self.load_changed = on, time.time()
+
+    async def d_pairs(self, order: Sequence[bool]) -> str:
+        """Why it ended early, if it did. What a pair has shown is read while the next settles."""
+        ended = time.time()
+        try:
+            for place, quiet in enumerate(order):
+                if not self.room_for(1, GROWTH):
+                    return self.no_room(1)
+                found: dict[bool, tuple[float, float, int]] = {}
+                for loaded in (not quiet, quiet):
+                    self.switch_load(loaded)
+                    await self.until(max(ended, self.load_changed) + SIGNATURE_SETTLE)
+                    found[loaded] = await self.measure(SIGNATURE_PERIOD)
+                    ended = found[loaded][1]
+                self.switch_load(place + 1 < len(order) and not order[place + 1])
+                # The validators write their session logs with a delay.
+                await self.until(ended + 30)
+                if problem := await self.d_seen(quiet, found):
+                    return problem
+        finally:
+            self.switch_load(False)
+        return ""
+
+    async def d_seen(self, quiet: bool, found: Mapping[bool, tuple[float, float, int]]) -> str:
+        """Takes down one pair. What is kept of it is all that the verdict needs."""
+        number = len(self.seen) + 1
+        self.seen.append(None)
+        machines = [self.machines[name] for name in self.seats]
+        for machine in machines:
+            machine.read_logs()
+        if self.consensus.unread or not all(machine.sessions.complete for machine in machines):
+            return f"a session log has a hole in pair {number}"
+        both: list[Seen] = []
+        problems: list[str] = []
+        for loaded in (False, True):
+            start, end, sent = found[loaded]
+            share = sent / (UPLINK * (end - start))
+            heights = self.chain.heights(-1, start, end)
+            if heights is None:
+                problems.append(f"nobody read the heights for {INTERVAL / 2} s")
+            elif not heights:
+                problems.append("no blocks")
+            known = list(heights or ())
+            both.append(Seen(start, end, share, known, [], set(known), []))
+        self.match_votes(both)
+        start, end, _ = found[True]
+        counts = await asyncio.to_thread(self.asked, start, end)
+        for what, measured, limit, good in self.load_checks(both[1].sent, counts, start, end):
+            if not good:
+                problems.append(f"{what}: {measured} ({limit})")
+        record = {
+            "pair": number,
+            "quiet_first": quiet,
+            "quiet": asdict(both[0]) | {"unlogged": sorted(both[0].unlogged)},
+            "loaded": asdict(both[1]) | {"unlogged": sorted(both[1].unlogged)},
+            "load": counts,
+            "problems": problems,
+        }
+        with (self.out / "pairs.jsonl").open("a") as file:
+            _ = file.write(json.dumps(record) + "\n")
+        await self.read_certificates()
+        # What the logs of the last pair did not have may be there now.
+        last = self.seen[-2] if len(self.seen) > 1 else None
+        self.match_votes(last or ())
+        self.consensus.forget(min(seen.start for seen in both) - 60)
+        if problems:
+            return f"pair {number} was not measured: {'; '.join(problems)}"
+        self.seen[-1] = (both[0], both[1])
+        return ""
+
+    def match_votes(self, periods: Iterable[Seen]):
+        """Which blocks v1 voted for, as far as its log goes. The blocks are known without it."""
+        slots, decided = self.consensus.slots(-1), self.consensus.decided
+        for seen in periods:
+            for height in sorted(seen.unlogged):
+                slot = slots.get(height)
+                if slot is None or slot not in self.consensus.accepted_by["v1"]:
+                    continue
+                seen.unlogged.remove(height)
+                if slot not in decided["v1"]:
+                    continue
+                seen.voted.append(height)
+                if first := [decided[name][slot] for name in OTHER_THREE if slot in decided[name]]:
+                    seen.late.append(decided["v1"][slot] - min(first))
+
+    async def read_certificates(self):
+        """Whose signatures are in the certificates that the three others have stored since."""
+        members = {pool.hash_part: name for pool, name in zip(self.pools, self.seats, strict=True)}
+
+        def new(name: str) -> dict[int, list[str]]:
+            found: dict[int, list[str]] = {}
+            for entry, content in self.stores[name].entries():
+                if match := re.match(r"proof_\(-1,[0-9a-f]+,(\d+)\)", entry):
+                    if int(match[1]) not in self.certificates[name]:
+                        found[int(match[1])] = sorted(members[v] for v in self.signers(content))
+            return found
+
+        for name in OTHER_THREE:
+            found = await asyncio.to_thread(new, name)
+            self.certificates[name].update(found)
+            with (self.out / "certificates.jsonl").open("a") as file:
+                for height, names in found.items():
+                    _ = file.write(json.dumps([name, height, names]) + "\n")
+
+    async def find_the_rest(self):
+        """Certificates that were not there yet are looked for once more. What is still missing
+        goes into the bounds."""
+        if any(pair and any(tally.unknown for tally in pair) for pair in self.pairs()):
+            await self.until(time.time() + 60)
+            await self.read_certificates()
+
+    def write_look(self):
+        pairs = [pair and [asdict(tally) for tally in pair] for pair in self.pairs()]
+        (self.out / "tallies.json").write_text(json.dumps(pairs, indent=1) + "\n")
+
+    @staticmethod
+    def signers(proof: bytes) -> set[bytes]:
+        """The last reference of a proof is the set of signatures, by the ids of the validators."""
+        signatures = Cell.one_from_boc(proof).refs[-1].begin_parse()
+        if signatures.load_uint(8) != 0x13:
+            raise Stopped("a proof has another kind of signatures")
+        signatures.load_bits(32 + 32 + 32 + 64)
+        return {value.load_bytes(32) for value in (signatures.load_dict(16) or {}).values()}
+
+    async def c4_archives(self):
+        row = self.row("C4")
+        store = self.out / "archives"
+        store.mkdir()
+        self.begin_load()
+        try:
+            await self.until(time.time() + 60)
+            start, before = time.time(), self.space.sent_bytes("v1")
+            # It asks v1 and nobody else.
+            self.order("c2", [f"store {store}"])
+            wanted = [
+                (
+                    store / f"{'masterchain' if chain == -1 else 'shard'}.{n + ARCHIVE // 2}",
+                    chain,
+                    n,
+                )
+                for chain in (-1, 0)
+                for n in self.full
+            ]
+            while time.time() < start + 600 and not all(path.exists() for path, _, _ in wanted):
+                await asyncio.sleep(1)
+            end = time.time()
+            sent = self.space.sent_bytes("v1") - before
+        finally:
+            self.end_load()
+        there = [found for found in wanted if found[0].exists()]
+        row.check(
+            f"archives of each chain, out of {ARCHIVES}, in {end - start:.0f} s",
+            dict(Counter(chain for _, chain, _ in there)),
+            "all within 600 s",
+            len(there) == len(wanted),
+        )
+        share = sent / (UPLINK * (end - start))
+        row.check(
+            "share of the uplink used meanwhile",
+            f"{share:.3f}",
+            "at least 0.8",
+            share >= 0.8 or None,
+        )
+        problems: list[str] = []
+        for path, chain, n in there:
+            right = block_ids(self.archive_of("p", chain, n).read_bytes())
+            if chain == -1 and len(right) != ARCHIVE:
+                raise Stopped("the public node itself has no whole archive")
+            data = path.read_bytes()
+            problems += [f"{path.name}: {problem}" for problem in archive_problems(data, right)]
+            if self.with_red and path == there[0][0]:
+                spoilt = bytearray(data)
+                spoilt[len(data) // 2] ^= 1
+                found = archive_problems(bytes(spoilt), right)
+                row.red("an archive with one wrong bit", found, bool(found))
+        row.check(
+            "blocks that differ from those of the public node", problems, "none", not problems
+        )
+
+    async def c_too_much(self):
+        """The red control of the pairs: with ten times the allowance the limits must not hold."""
+        assert self.quiet_look is not None
+        await self.halt("v1")
+        factor = 10
+        self.more_options["v1"] = [
+            *("--fullnode-ratelimit-global", str(96 * factor)),
+            *("--fullnode-ratelimit-heavy", str(HEAVY_ALLOWANCE * factor)),
+            *("--fullnode-ratelimit-medium", str(72 * factor)),
+        ]
+        started = await self.start("v1")
+        # The stop may have cut the last line of its session log.
+        self.machines["v1"].read_logs()
+        self.consensus.unread = 0
+        await self.isolated(["v1"], started, SETTLE + 300)
+        self.begin_load(factor)
+        try:
+            await self.until(time.time() + 60)
+            loaded = await self.measure(PERIOD / 2)
+        finally:
+            self.end_load()
+        look = await self.look(*loaded)
+        broken = [
+            f"{what}: {measured}"
+            for what, measured, _, good in compare(self.quiet_look, look)
+            if good is False
+        ]
+        for name, row in self.rows_by_name.items():
+            if name not in ("C0", "C4"):
+                row.red("ten times the allowance", broken or "no limit broken", bool(broken))
+
+    # Run E.
+
+    def answers_of(self, name: str) -> Path:
+        """What this validator is to do with the requests of one other, and what it got."""
+        return self.out / f"answers-{name}"
+
+    def write_orders(self, asker: str):
+        """All members write down what `asker` wants of them, and some also spoil the answers
+        about one chain or both. A new mark says that this is in force, and what came before it."""
+        self.marks += 1
+        identity = self.machines[asker].node.adnl_identity.hex()
+        for name in self.others(asker):
+            faults = self.faults.get(name, {})
+            lines = [f"asker {identity}", *(f"{c} {f}" for c, f in faults.items())]
+            path = self.answers_of(name)
+            new = path.with_suffix(".new")
+            new.write_text("\n".join([*lines, f"mark {self.marks}"]) + "\n")
+            new.replace(path)
+        self.answers_of(asker).unlink(missing_ok=True)
+
+    def answer_log(self, name: str) -> str:
+        path = Path(f"{self.answers_of(name)}.log")
+        return path.read_text() if path.exists() else ""
+
+    async def order_answers(self, asker: str, faults: Mapping[str, Mapping[str, str]]):
+        """Returns when all members do so. Each looks at every query it gets, so also at each ping.
+        If one does not in time, nothing that is read from the logs later is known."""
+        self.faults = faults
+        self.write_orders(asker)
+        wanted = f'"mark":"{self.marks}"'
+        self.in_force = 0
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if all(wanted in self.answer_log(name) for name in self.others(asker)):
+                self.in_force = self.marks
+                return
+            await asyncio.sleep(0.3)
+
+    async def new_answers(self, asker: str) -> list[Answer] | None:
+        """Everything the members were asked for by `asker` since the orders came into force or
+        since the last look, except pings. None if the log of one of them is not whole."""
+        first = self.in_force
+        self.write_orders(asker)
+        self.in_force = 0
+        deadline = time.time() + 30
+        while True:
+            logs = [
+                read_answers(name, self.answer_log(name), str(first), str(self.marks))
+                for name in self.others(asker)
+            ]
+            if all(log is not None for log in logs):
+                self.in_force = self.marks
+                return [answer for log in logs for answer in log or ()]
+            if time.time() > deadline:
+                return None
+            await asyncio.sleep(0.5)
+
+    def downloads_of(self, name: str) -> list[Download]:
+        """The blocks that it applied from its own downloads. One that is not here says nothing."""
+        path = Path(f"{self.answers_of(name)}.applied")
+        return (read_downloads(path.read_text()) or []) if path.exists() else []
+
+    def forget_most_memory(self, name: str) -> int:
+        """Bytes in memory now. The kernel begins anew to look for the most."""
+        pid = self.machines[name].node.process_id
+        Path(f"/proc/{pid}/clear_refs").write_text("5")
+        return self.most_memory(name)
+
+    def most_memory(self, name: str) -> int:
+        status = Path(f"/proc/{self.machines[name].node.process_id}/status").read_text()
+        found = re.search(r"^VmHWM:\s+(\d+) kB$", status, re.MULTILINE)
+        if found is None:
+            raise Stopped(f"the memory of {name} cannot be read")
+        return int(found[1]) * 1024
+
+    def check_cost(self, row: Row, what: str, answers: Sequence[Answer] | None, memory: int):
+        """What the missing blocks cost the one that asked and those that were asked."""
+        found = None if answers is None else items(answers)
+        requests = max((i.requests for i in found), default=0) if found is not None else None
+        good = None if requests is None else requests <= MOST_REQUESTS
+        row.check(f"{what}: most requests for one item", requests, f"at most {MOST_REQUESTS}", good)
+        once = max((i.at_once for i in found), default=0) if found is not None else None
+        good = None if once is None else once <= MOST_AT_ONCE
+        row.check(f"{what}: most of them at once", once, f"at most {MOST_AT_ONCE}", good)
+        row.tell(
+            f"{what}: requests in all, items, most at once",
+            None if answers is None else (len(answers), len(found or ()), most_at_once(answers)),
+        )
+        # There is no growing pause between two attempts, so this is what a refusal costs.
+        again = sorted(i.requests for i in found or () if i.not_at_once)
+        row.tell(
+            f"{what}: requests for each item refused by the limits or never served",
+            f"{len(again)} items, median {median(again):.0f}, most {again[-1]}"
+            if again
+            else "none",
+        )
+        row.check(
+            f"{what}: more memory than before",
+            f"{memory / 2**20:.0f} MiB",
+            f"at most {MOST_MEMORY / 2**20:.0f} MiB",
+            memory <= MOST_MEMORY,
+        )
+
+    async def public_peers(self, name: str, since: float, timeout: float) -> dict[str, str]:
+        """How long after `since` a validator first knew a living peer in the public overlay of each
+        chain. Nothing in the node limits that time, so it is measured and not judged."""
+        machine = self.machines[name]
+        request = tos_api.Engine_validator_getOverlaysStatsRequest()
+        first: dict[str, float] = {}
+        while len(first) < 2 and time.time() < since + timeout:
+            with suppress(Exception):
+                async with machine.console_lock, asyncio.timeout(4):
+                    answer = await machine.node.engine_console.request(request)
+                for overlay in request.parse_result(answer).overlays:
+                    scope = json.loads(overlay.scope)
+                    if scope["type"] == "shard" and any(node.is_alive for node in overlay.nodes):
+                        chain = "masterchain" if scope["workchain_id"] == -1 else "shard"
+                        _ = first.setdefault(chain, time.time() - since)
+            await asyncio.sleep(0.3)
+        return {
+            chain: f"{first[chain]:.1f} s" if chain in first else f"none in {timeout:.0f} s"
+            for chain in ("masterchain", "shard")
+        }
+
+    async def after_the_return(
+        self, row: Row, what: str, name: str, since: float, chains: Sequence[str] = ()
+    ) -> float | None:
+        """It has to become level. That it did so with downloads from the public network is a
+        second question, for the chains that nobody inside gave it."""
+        level, peers = await asyncio.gather(
+            self.check_level(row, f"{what}: from the return until it is level", name, since, 120),
+            self.public_peers(name, since, 120),
+        )
+        row.tell(f"{what}: from the return to the first public peer", peers)
+        found = Counter(
+            d.chain
+            for d in self.downloads_of(name)
+            if d.route == "public" and d.downloaded >= since
+        )
+        shown = dict(sorted(found.items()))
+        for chain in chains:
+            # They may also have come in a broadcast. Then it caught up, but not in this way.
+            row.check(
+                f"{what}: public downloads that it applied, {chain}",
+                shown,
+                "above 0",
+                found[chain] > 0 or None,
+            )
+        if not chains:
+            row.tell(f"{what}: public downloads that it applied", shown)
+        return level
+
+    async def miss_and_catch_up(self, row: Row, what: str) -> list[Answer] | None:
+        """v4 stands for half a minute and gets what it missed from inside."""
+        before = self.forget_most_memory("v4")
+        _, resumed = await self.paused("v4", MISSED)
+        _ = await self.check_level(
+            row, f"{what}: until v4 is level with the others", "v4", resumed, 30
+        )
+        await self.until(resumed + 60)
+        answers = await self.new_answers("v4")
+        self.check_cost(row, what, answers, self.most_memory("v4") - before)
+        # What a member sent is not yet what v4 used: the blocks may also have come in a broadcast
+        # or through the consensus. Then this says nothing about downloads.
+        found = items(answers or (), self.downloads_of("v4"))
+        used = Counter(item.chain for item in found if item.applied is not None)
+        good = len(used) == 2 or None
+        row.check(
+            f"{what}: items from members that v4 applied",
+            dict(sorted(used.items())),
+            "some of each chain",
+            good,
+        )
+        return answers
+
+    async def e1_served(self):
+        row = self.row("E1")
+        since = time.time()
+        _ = self.meanwhile(row, self.seats, since, interval=False)
+        self.nothing_outside(row, {"v4": since})
+        await self.order_answers("v4", {})
+        _ = await self.miss_and_catch_up(row, "all serve")
+        self.served_gone = gone = self.leavers(self.seats, since)
+        row.check("returns", gone, "none", gone.none)
+        packets = await self.sent("outside", {"v4": since})
+        row.check("packets of v4 to outside", packets, "0", none_sent(packets.values()))
+
+    async def e2_overloaded(self):
+        """Only v1 has anything for v4, and four others ask v1 for all that its limits allow."""
+        row = self.row("E2")
+        since = time.time()
+        _ = self.meanwhile(row, self.seats, since, interval=False)
+        self.nothing_outside(row, {"v4": since})
+        nothing = {"masterchain": "missing", "shard": "missing"}
+        await self.order_answers("v4", {"v2": nothing, "v3": nothing})
+        answers: list[Answer] = []
+        known = True
+        self.begin_load()
+        try:
+            await self.until(time.time() + 60)
+            start, before = time.time(), self.space.sent_bytes("v1")
+            for i in range(1, 4):
+                more = await self.miss_and_catch_up(row, f"pause {i}")
+                known &= more is not None
+                answers += more or ()
+            end, sent = time.time(), self.space.sent_bytes("v1") - before
+        finally:
+            self.end_load()
+        for check in self.load_checks(
+            sent / (UPLINK * (end - start)), self.asked(start, end), start, end
+        ):
+            row.check(*check)
+        found = items(answers, self.downloads_of("v4"))
+        after = [i for i in found if i.refused and i.applied is not None]
+        chains = Counter(i.chain for i in after)
+        good = known and len(chains) == 2 or None
+        row.check(
+            "items refused by the limits and then applied", dict(chains), "some of each", good
+        )
+        slowest = max((i.applied for i in after if i.applied is not None), default=None)
+        row.at_most("the slowest of them", slowest, 30)
+        row.tell("items that no member served", sum(i.took is None for i in found))
+        gone = self.leavers(self.seats, since)
+        row.check("returns", gone, "none", gone.none)
+        packets = await self.sent("outside", {"v4": since})
+        row.check("packets of v4 to outside", packets, "0", none_sent(packets.values()))
+
+    async def let_in_again(self, name: str):
+        self.let_in[name] = await self.set_isolation(True, name)
+
+    async def e_pings_only(self, name: str, chain: str):
+        """The members answer pings and go on with the consensus, but one validator cannot use
+        what they say about one chain. Another one each time: each needs ten minutes to be let in
+        again."""
+        row = self.row(name)
+        turn = 0 if chain == "masterchain" else len(FAULTS)
+        for i, fault in enumerate(FAULTS, turn):
+            one = self.seats[i % len(self.seats)]
+            rest = self.others(one)
+            _ = await self.isolated([one], self.let_in.get(one, 0), SETTLE + 300)
+            others_stay = self.meanwhile(row, rest, time.time(), interval=False)
+            what = f"{one}, {fault}"
+            await self.order_answers(one, {member: {chain: fault} for member in rest})
+            before = self.forget_most_memory(one)
+            begun, resumed = await self.paused(one, MISSED)
+            back = await self.return_of(one, begun, 90)
+            # What the members do stays as it is: the rest has to come from the public network.
+            since = back[0] if back else resumed
+            _ = await self.after_the_return(row, what, one, since, (chain,))
+            await self.until(since + 20)
+            answers = await self.new_answers(one)
+            about = [answer for answer in answers or () if answer.chain == chain]
+            touched = sum(answer.applied == fault for answer in about)
+            shown = None if answers is None else touched
+            row.check(f"{what}: answers spoilt", shown, "above 0", touched > 0 or None)
+            # An answer too short to be spoilt, or one that slipped through, was of use.
+            of_use = sum(a.usable and a.outcome == "served" and a.asked < since for a in about)
+            good = None if answers is None or of_use else True
+            shown = None if answers is None else of_use
+            row.check(f"{what}: answers of use before the return", shown, "0", good)
+            if back is None:
+                # It may have got the blocks in another way. That would prove nothing. If it is still
+                # behind, the row has failed above.
+                row.check(f"{what}: the return", "none", "one", None)
+            else:
+                took = back[0] - begun
+                row.within(f"{what}: from the pause to the return", took, FRESH - 5, FRESH + 10)
+                good = back[1].startswith("in-step")
+                row.check(f"{what}: reason", back[1], "in-step", good)
+                late = [a for a in answers or () if a.asked > back[0] + 5]
+                good = None if answers is None else not late
+                shown = None if answers is None else len(late)
+                row.check(f"{what}: requests to members after it", shown, "0", good)
+                if self.with_red:
+                    for other in ("E1", "E2"):
+                        self.row(other).red(f"{what} ({chain})", back[1], touched > 0 or None)
+            self.check_cost(row, what, answers, self.most_memory(one) - before)
+            gone = self.leavers(rest, begun)
+            row.check(f"{what}: returns of the others", gone, "none", gone.none)
+            await self.order_answers(one, {})
+            await self.let_in_again(one)
+            self.so_far.remove(others_stay)
+        if self.with_red:
+            gone = self.served_gone
+            row.red("the same pause while all serve", gone, None if gone is None else gone.none)
+
+    async def e5_off(self):
+        row, one = self.row("E5"), "v1"
+        _ = await self.isolated([one], self.let_in.get(one, 0), SETTLE + 300)
+        nothing = {"masterchain": "refused", "shard": "refused"}
+        await self.order_answers(one, {member: nothing for member in self.others(one)})
+        begun, resumed = await self.paused(one, MISSED)
+        await self.until(resumed + 5)
+        state = (await self.isolation(one)).state
+        if self.with_red:
+            row.red("before the command", state, state == "isolated")
+        told = await self.set_isolation(False, one)
+        back = await self.return_of(one, begun, 30)
+        # The line may be written before the answer to the command is here.
+        row.within("from the command to the return", back and back[0] - told, -1, 1)
+        reason = back[1] if back else "none"
+        row.check("reason", reason, "by command", reason.startswith("turned off by command"))
+        _ = await self.after_the_return(row, one, one, told)
+        answers = await self.new_answers(one)
+        # It still asked for something and got nothing when the command came.
+        refused = sum(
+            answer.applied == "refused" and told - 5 <= answer.asked <= told
+            for answer in answers or ()
+        )
+        good = (state == "isolated" and refused > 0) or None
+        shown = None if answers is None else refused
+        row.check("refused in the 5 s before the command", shown, "above 0", good)
+        await self.order_answers(one, {})
+
+    # The run.
+
+    def plan(self) -> list[tuple[Callable[[], Awaitable[None]], dict[str, str]]]:
+        if self.kind == "a":
+            return [
+                (self.a1_all_off, {"A1": "ready but off"}),
+                (self.a2_public, {"A2": "the public baseline"}),
+                (self.a3_enter, {"A3": "entering one by one"}),
+                (
+                    self.a4_to_a7_stretch,
+                    {
+                        "A4": "61 minutes isolated",
+                        "A5": "nothing leads outside",
+                        "A6": "user messages",
+                        "A7": "one relay away",
+                    },
+                ),
+                (self.a11_move, {"A11": "a validator moves while the others are isolated"}),
+                (self.a12_sources, {"A12": "no download source while consensus goes on"}),
+                (self.a8_no_relay, {"A8": "both relays away"}),
+                (self.a9_halt, {"A9": "a halted chain"}),
+                (self.a10_off, {"A10": "off"}),
+            ]
+        if self.kind == "c":
+            pairs = [
+                (
+                    functools.partial(self.c_pair, f"C{i}"),
+                    {f"C{i}": f"20 minutes of load, pair {i}"},
+                )
+                for i in range(1, PAIRS + 1)
+            ]
+            return [
+                (self.c0_enter, {"C0": "isolated, with full archives to give"}),
+                *pairs,
+                (self.c4_archives, {"C4": "whole archives under the load"}),
+                *([(self.c_too_much, {})] if self.with_red else []),
+            ]
+        if self.kind == "d":
+            return [
+                (
+                    functools.partial(self.c0_enter, "D0"),
+                    {"D0": "isolated, with full archives to give"},
+                ),
+                (self.d_signatures, {"D1": "its signatures under the load"}),
+            ]
+        if self.kind == "e":
+            return [
+                (
+                    functools.partial(self.c0_enter, "E0"),
+                    {"E0": "isolated, with full archives to give"},
+                ),
+                (self.e1_served, {"E1": "30 seconds missed, and all serve"}),
+                (self.e2_overloaded, {"E2": "the same from one overloaded member"}),
+                (
+                    functools.partial(self.e_pings_only, "E3", "masterchain"),
+                    {"E3": "pings only, for the masterchain"},
+                ),
+                (
+                    functools.partial(self.e_pings_only, "E4", "shard"),
+                    {"E4": "pings only, for the shard"},
+                ),
+                (self.e5_off, {"E5": "off while nobody serves"}),
+            ]
+        return [
+            (self.b0_enter, {"B0": "entering together"}),
+            (self.b1_restart, {"B1": "a restart"}),
+            (self.b2_b3_pause, {"B2": "30 seconds behind", "B3": "90 seconds behind"}),
+            (
+                self.b4_b5_catch_up,
+                {"B4": "catching up from inside", "B5": "catching up from everywhere"},
+            ),
+            (self.b6_new_member, {"B6": "a new member"}),
+            (self.b7_member_without_address, {"B7": "a new member without an address"}),
+            (self.b8_off, {"B8": "off after two elections"}),
+        ]
+
+    async def guarded(self, stage: Awaitable[None]):
+        """Runs a stage until it ends or something says that the run must not go on."""
+        self.so_far.clear()
+        task = asyncio.ensure_future(stage)
+        await asyncio.wait(
+            {task, self.stopped, *self.watchers}, return_when=asyncio.FIRST_COMPLETED
+        )
+        crashed = [w for w in self.watchers if w.done()]
+        if not crashed and (task.done() or not self.stopped.done()):
+            return await task
+        if self.stopped.done() and isinstance(self.stopped.result(), NoRoom):
+            for broken in self.so_far:
+                broken()
+        task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+        raise (
+            self.stopped.result()
+            if self.stopped.done()
+            else Stopped(f"a watcher failed: {crashed[0].exception()!r}")
+        )
+
+    async def rehearse(self) -> bool:
+        plan = self.plan()
+        for _, rows in plan:
+            self.rows_by_name |= {name: Row(name, title) for name, title in rows.items()}
+        cause: Exception | None = None
+        try:
+            self.space.create()
+            self.space.prove_separation()
+            async with Network(
+                self.install,
+                self.out / "network",
+                base_port=23_500,
+                process_backend=self.space,
+                direct_node_logs=True,
+            ) as net:
+                try:
+                    await self.guarded(self.set_up(net))
+                    for stage, rows in plan:
+                        self.note(f"rows {', '.join(rows) or 'of the red controls'} begin")
+                        begun = time.time()
+                        await self.guarded(stage())
+                        self.judge_the_watch(rows, begun, time.time())
+                        for name in rows:
+                            self.row(name).finished = True
+                    if self.stopped.done():
+                        raise self.stopped.result()
+                except Exception as error:
+                    # What the end of the network may add is not the reason.
+                    cause = error
+                    raise
+                finally:
+                    for watcher in self.watchers:
+                        watcher.cancel()
+                    await asyncio.gather(*self.watchers, return_exceptions=True)
+        except Exception as error:
+            cause = cause or error
+            self.log.write(traceback.format_exc())
+        return self.report(cause)
+
+    def report(self, cause: Exception | None) -> bool:
+        why = f"{type(cause).__name__}: {cause}" if cause else ""
+        rows = list(self.rows_by_name.values())
+        for row in rows:
+            row.no_room = isinstance(cause, NoRoom)
+        verdicts = {row.name: row.verdict(self.with_red) for row in rows}
+        lines = [f"run {self.kind}, red controls {'on' if self.with_red else 'OFF'}"]
+        for row in rows:
+            lines.append(f"{verdicts[row.name]:<12} {row.name:<4} {row.title}")
+            if not row.finished:
+                lines.append("               did not run to its end")
+            if row.no_red:
+                lines.append(f"               no red control: {row.no_red}")
+            for check in row.checks:
+                mark = {True: "ok", False: "FAILED", None: "not decided"}[check.good]
+                kind = "red control, " if check.red else ""
+                lines.append(
+                    f"               {mark}: {kind}{check.what}: {check.measured} ({check.limit})"
+                )
+        if why:
+            lines.append(f"the run stopped: {why}")
+        result = outcome(verdicts.values(), cause)
+        passed = result == "PASS"
+        if passed and self.with_red:
+            lines.append("ISOLATION_REHEARSAL_OK")
+        elif passed:
+            lines.append("not an acceptance: the red controls were not run")
+        elif result == "NOT DECIDED":
+            lines.append("ISOLATION_REHEARSAL_NOT_DECIDED")
+        else:
+            lines.append("ISOLATION_REHEARSAL_FAILED")
+        if self.kind == "c":
+            lines.append("not an acceptance under load: run D decides on the signatures")
+        text = "\n".join(lines)
+        (self.out / "result.txt").write_text(text + "\n")
+        document = {
+            "run": self.kind,
+            "red_controls": self.with_red,
+            "stopped": why,
+            "result": result,
+            "rows": [
+                {
+                    "row": r.name,
+                    "title": r.title,
+                    "verdict": verdicts[r.name],
+                    "checks": [asdict(c) for c in r.checks],
+                }
+                for r in rows
+            ],
+        }
+        (self.out / "result.json").write_text(json.dumps(document, indent=1) + "\n")
+        self.note(text)
+        return passed and self.with_red
+
+
+# Its own small world.
+
+
+def enter_namespaces():
+    """Starts again with user, network, mount and process namespaces of its own. Whatever runs in
+    them ends with them, also if the driver is killed."""
+    said = os.environ.pop(PARENT, None)
+    if said is None:
+        os.environ[PARENT] = str(announce_parent())
+        flags = ("--user", "--map-root-user", "--net", "--mount", "--pid", "--fork")
+        command = ["unshare", *flags, "--kill-child", "--mount-proc", sys.executable, *sys.argv]
+        os.execvp(command[0], command)
+    # Nothing is mounted and no link is made before this.
+    prove_own_world(read_parent(said), namespaces(), os.getpid())
+    # tosctl keeps its files only where root or the user owns every directory above. Seen from
+    # here the real root directory belongs to nobody, so there has to be another one.
+    cwd = os.getcwd()
+    sh("mount", "-t", "tmpfs", "tmpfs", "/run")
+    root = Path("/run/root")
+    root.mkdir()
+    sh("mount", "-t", "tmpfs", "-o", "mode=755", "tmpfs", root)
+    for entry in Path("/").iterdir():
+        copy = root / entry.name
+        if entry.is_symlink():
+            copy.symlink_to(entry.readlink())
+        elif entry.is_dir():
+            copy.mkdir()
+            if entry.name != "run":
+                sh("mount", "--rbind", entry, copy)
+    sh("mount", "-t", "tmpfs", "tmpfs", root / "run")
+    (root / "private").mkdir(0o700)
+    os.environ[PARENT_ENV] = "/private"
+    os.chroot(root)
+    os.chdir(cwd)
+
+
+def contains(path: Path, text: bytes) -> bool:
+    return text in path.read_bytes()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", choices=tuple(SWITCHES), required=True)
+    parser.add_argument("--build", type=Path, required=True)
+    parser.add_argument("--tosctl", type=Path, required=True)
+    parser.add_argument("--stake-order-tool", type=Path, required=True)
+    parser.add_argument(
+        "--test-engine",
+        type=Path,
+        help="the validator engine built with TOS_INTERNAL_SOURCE_FAULT_INJECTION, for v4 of run a, "
+        "with TOS_ARCHIVE_LOAD_CLIENT, for the nodes that make the load of runs c, d and e, and "
+        "with TOS_INTERNAL_ANSWER_FAULT_INJECTION, for the validators of run e",
+    )
+    parser.add_argument("--out", type=Path, required=True, help="a new directory")
+    parser.add_argument("--red-controls", action="store_true", help="run the red controls too")
+    args = parser.parse_args()
+    build = args.build.resolve()
+    engine = build / "validator-engine/validator-engine"
+    test_engine = args.test_engine and args.test_engine.resolve()
+    if (args.run != "b") != (test_engine is not None):
+        parser.error("every run but b needs --test-engine, and run b must not have it")
+    enter_namespaces()
+
+    wanted = SWITCHES[args.run]
+    if test_engine is not None and not all(contains(test_engine, s.encode()) for s in wanted):
+        parser.error("the test engine was built without a switch for this run")
+    if any(contains(engine, s.encode()) for s in (SOURCES, LOAD, ANSWERS)):
+        parser.error("the ordinary engine contains a switch for tests")
+    out = args.out.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # One run at a time: both write to the same disk, and the intervals are what is measured.
+    lock = (out.parent / "isolation-rehearsal.lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        parser.error("another run is going on")
+    if free_space(out.parent) < FREE_TO_START[args.run]:
+        parser.error(f"less than {FREE_TO_START[args.run] / GIB:.0f} GiB free")
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    out.mkdir()
+    order_tool = args.stake_order_tool.resolve()
+
+    async def rehearse() -> bool:
+        return await IsolationRehearsal(
+            args.run, build, args.tosctl.resolve(), order_tool, test_engine, out, args.red_controls
+        ).rehearse()
+
+    sys.exit(0 if asyncio.run(rehearse()) else 1)
+
+
+if __name__ == "__main__":
+    main()

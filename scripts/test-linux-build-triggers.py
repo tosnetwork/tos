@@ -221,6 +221,7 @@ class TreeTest(unittest.TestCase):
                     "paths": [
                         ".github/workflows/build-tos-linux-node-binaries.yml",
                         "assembly/native/build-node-binaries.sh",
+                        "scripts/check-test-switches.py",
                         "assembly/native/build-quantum-wallet-tools.sh",
                         "scripts/quantum-wallet-tools-package.py",
                         "CMakeLists.txt",

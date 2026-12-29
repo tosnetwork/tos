@@ -1314,6 +1314,12 @@ target_link_libraries(test-isolation-mode PRIVATE full-node validator overlay to
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-isolation-mode PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
+if (TOS_INTERNAL_ANSWER_FAULT_INJECTION)
+  # What a test build notes about its downloads. In no ordinary build.
+  add_executable(test-noted-downloads test/test-td-main.cpp test/test-noted-downloads.cpp)
+  target_link_libraries(test-noted-downloads PRIVATE validator-test-downloads tos_crypto tdutils)
+endif()
+
 # The download queries the production shard actor serves: what each asks of the
 # validator manager, its answer, and what admission refuses.
 add_executable(test-full-node-downloads test/test-td-main.cpp test/test-full-node-downloads.cpp)
@@ -2167,6 +2173,17 @@ set_tests_properties(wallet-quantum-review-sources PROPERTIES LABELS "source-gua
 add_test(NAME wallet-quantum-review-sources-self-test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-wallet-quantum-review-sources.py --self-test)
 set_tests_properties(wallet-quantum-review-sources-self-test PROPERTIES LABELS "source-guard")
+# What makes a node misbehave for a test stays out of production builds.
+add_test(NAME test-switches
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-test-switches.py)
+set_tests_properties(test-switches PROPERTIES LABELS "source-guard")
+add_test(NAME test-switches-self-test
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-test-switches.py --self-test)
+set_tests_properties(test-switches-self-test PROPERTIES LABELS "source-guard")
+# What the rehearsal of the isolation concludes, also from a log or a counter with a hole in it.
+add_test(NAME isolation-evidence
+  COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test/integration/test_isolation_evidence.py)
+set_tests_properties(isolation-evidence PROPERTIES LABELS "source-guard")
 # A bin or example that runs contract code must run it on a thread with the
 # contract execution stack.
 add_test(NAME execution-stack-callers
@@ -2515,6 +2532,9 @@ tos_test(test-full-node-build-record-send)
 tos_test(test-node-build-record-receive)
 tos_test(test-full-node-build-record)
 tos_test(test-full-node-downloads)
+if (TOS_INTERNAL_ANSWER_FAULT_INJECTION)
+  tos_test(test-noted-downloads)
+endif()
 tos_test(test-rldp-http-tunnel)
 tos_test(test-http-listen-address)
 tos_test(test-reserved-tcp-port)
