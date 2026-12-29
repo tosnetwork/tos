@@ -210,6 +210,43 @@ the same time of reading.
 `--registry-allow-private` makes the node accept private addresses in rows. It is for test
 networks on one host or in one private network only.
 
+## Status of a node
+
+`show-registry` in `validator-engine-console` prints what the node has read and what it means
+for the node itself. It needs no right to change the node.
+
+```
+status=ok block=1234 dial_only=no
+contract=-1:2E234BC2454284B725A7CB54CA8CB0A42431EB113726CD05B268FD207B341DD3 balance=99000000000
+not_registered=5500000000000000000000000000000000000000000000000000000000000000
+validator=5500000000000000000000000000000000000000000000000000000000000000 operator=-1:6600000000000000000000000000000000000000000000000000000000000000
+registered=none configured=8.8.8.8:30303 reason=no_address
+```
+
+`reason` compares the row of the node's own staking account with the QUIC address at which
+others dial the node's transport identities in parameters 34 and 36. That is the address of
+`add-quic-addr` when one is configured, and otherwise the node's address with its port plus
+1000:
+
+| Reason | What to do |
+| --- | --- |
+| `none` | Nothing: it is registered as configured, or the account is in neither set |
+| `catching_up` | Wait: `dial_only=yes`, the state is an old one. It is shown and not judged |
+| `no_row` | The owner names an operator |
+| `ambiguous_config` | Correct the node's configuration: these identities must advertise exactly one address, the same for all, and a public one with a port. An address whose port plus 1000 is 65536 has none |
+| `no_address`, `mismatch` | The operator sets the address |
+| `alternate_set` | Wait: parameter 35 or 37 is present, so no node relies on the registry until it is gone |
+| another status | The registry itself is not usable, whether or not the account has a row. `unset`: this network has none |
+
+`not_registered` lists every member of the three sets without a usable address.
+
+Two metrics, without labels, accounts or addresses, tell the operator to act:
+
+| Metric | Value | What to do |
+| --- | --- | --- |
+| `registry_own_mismatch` | 1 if `reason` is anything but `none`; 0 while the node is catching up and while parameter 46 is absent | See the table above. A registration takes a few minutes, so alert after ten |
+| `registry_contract_balance` | Nanotos; absent unless the status is `ok` | Top it up below 25 TOS |
+
 ## Limits
 
 - The rows are as safe as the wallets that write them. Those are Ed25519 wallets, which a

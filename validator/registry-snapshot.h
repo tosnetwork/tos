@@ -120,7 +120,6 @@ struct RegistrySnapshot : RegistryTable {
 };
 
 const char *registry_status_name(RegistryTable::Status status);
-const char *registry_row_state_name(RegistryRow::State state);
 
 struct RegistryReadOptions {
   std::vector<RegistryDeployment> deployments = known_registries();

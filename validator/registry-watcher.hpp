@@ -13,6 +13,7 @@
 #include "td/actor/actor.h"
 #include "validator/latest-only.h"
 #include "validator/registry-snapshot.h"
+#include "validator/registry-status.h"
 #include "validator/startup-catchup.h"
 
 namespace tos::validator {
@@ -68,7 +69,10 @@ class RegistryWatcher : public td::actor::Actor {
   static constexpr double kRepeatSeconds = 30.0;
 
   RegistryWatcher(RegistryReadOptions options, std::shared_ptr<States> states, double repeat = kRepeatSeconds)
-      : reader_(std::move(options)), states_(std::move(states)), repeat_(repeat) {
+      : allow_private_(options.allow_private)
+      , reader_(std::move(options))
+      , states_(std::move(states))
+      , repeat_(repeat) {
   }
 
   void state_changed();
@@ -80,6 +84,12 @@ class RegistryWatcher : public td::actor::Actor {
   // The newest snapshot; an error before the first state.
   void get_snapshot(td::Promise<Snapshot> promise);
 
+  // What the node knows about itself has changed.
+  void set_local(RegistryLocal local);
+
+  // The newest snapshot and what it says about this node; an error before the first state.
+  void get_report(td::Promise<RegistryReport> promise);
+
   void alarm() override;
 
  private:
@@ -90,10 +100,12 @@ class RegistryWatcher : public td::actor::Actor {
 
   void publish();
 
+  const bool allow_private_;
   RegistryReader reader_;
   const std::shared_ptr<States> states_;
   const double repeat_;
   Snapshot snapshot_;
+  RegistryLocal local_;
   std::vector<Subscriber> subscribers_;
 };
 

@@ -877,7 +877,7 @@ target_link_libraries(test-config-transition PRIVATE tos_block tos_crypto tdutil
 add_executable(test-registry-snapshot test/test-td-main.cpp test/test-registry-snapshot.cpp)
 target_include_directories(test-registry-snapshot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${CMAKE_CURRENT_SOURCE_DIR}/crypto ${CMAKE_CURRENT_BINARY_DIR}/crypto)
-target_link_libraries(test-registry-snapshot PRIVATE validator-registry smc-envelope tos_block tos_crypto tdactor tdutils)
+target_link_libraries(test-registry-snapshot PRIVATE validator-registry quic adnl smc-envelope tos_block tos_crypto tdactor tdutils)
 add_dependencies(test-registry-snapshot gen_fif)
 
 add_executable(test-consensus-db-path test/test-td-main.cpp test/test-consensus-db-path.cpp)
@@ -2675,6 +2675,8 @@ add_test(NAME quic-sender-known-peer-address COMMAND test-quic-sender
   -p 17000 -d tmp-dir-test-quic-known-peer-address -f KnownPeerAddress)
 add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
   -p 13000 -d tmp-dir-test-quic-dial-backoff -f DialBackoff)
+add_test(NAME quic-sender-dialed-addresses COMMAND test-quic-sender
+  -p 13500 -d tmp-dir-test-quic-dialed-addresses -f DialedAddresses)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
 set_tests_properties(
   quic-test-ports
@@ -2702,6 +2704,7 @@ set_tests_properties(
   quic-sender-response-timeouts
   quic-sender-restart
   quic-sender-dial-backoff
+  quic-sender-dialed-addresses
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
   test-adnl-network-manager

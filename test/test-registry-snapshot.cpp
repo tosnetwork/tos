@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <set>
 
 #include "block/block-auto.h"
 #include "block/block-parse.h"
@@ -14,6 +15,7 @@
 #include "block/mc-config.h"
 #include "crypto/pq/pq-bytes.h"
 #include "crypto/pq/pq-consensus.h"
+#include "quic/quic-sender.h"
 #include "smc-envelope/SmartContract.h"
 #include "td/actor/actor.h"
 #include "td/utils/JsonBuilder.h"
@@ -21,6 +23,7 @@
 #include "td/utils/filesystem.h"
 #include "td/utils/tests.h"
 #include "validator/registry-snapshot.h"
+#include "validator/registry-status.h"
 #include "validator/registry-watcher.hpp"
 #include "vm/boc.h"
 
@@ -859,6 +862,282 @@ TEST(RegistryWatcher, snapshots_are_given_out_and_repeated) {
   auto later = td::Timestamp::in(0.3);
   run_until([&] { return later.is_in_past(); });
   ASSERT_EQ(4, woken);
+  scheduler.run_in_context([&] { watcher.reset(); });
+  for (int i = 0; i < 10; i++) {
+    scheduler.run(0.001);
+  }
+}
+
+namespace {
+
+td::IPAddress ip4(td::uint32 ip, int port) {
+  td::IPAddress result;
+  result.init_host_port(td::IPAddress::ipv4_to_str(ip), port).ensure();
+  return result;
+}
+
+// A node that validates for `validator` with the transport identities and addresses given.
+RegistryLocal local_node(unsigned validator, std::map<unsigned, std::vector<td::IPAddress>> addresses) {
+  RegistryLocal local;
+  local.validator_id = ValidatorId{id(validator)};
+  for (auto &[adnl, list] : addresses) {
+    local.quic_addresses[adnl_id(adnl)] = std::move(list);
+  }
+  return local;
+}
+
+RegistryReport report_of(const Chain &chain, const RegistryLocal &local, bool allow_private = false,
+                         bool dial_only = false) {
+  RegistryReadOptions options;
+  options.allow_private = allow_private;
+  RegistryReader reader{std::move(options)};
+  return make_registry_report(std::make_shared<RegistrySnapshot>(chain.read(reader, dial_only)), local, allow_private);
+}
+
+bool shows_mismatch(const RegistryReport &report) {
+  return registry_metrics(report).render().find("registry_own_mismatch 1") != std::string::npos;
+}
+
+std::string reason_of(const Chain &chain, const RegistryLocal &local, bool allow_private = false) {
+  return registry_reason_name(report_of(chain, local, allow_private));
+}
+
+}  // namespace
+
+TEST(RegistryStatus, own_row_is_compared_with_the_configuration) {
+  auto chain = Chain::with(kFour, {{1, {kPublicIp, 1001, 11}}, {2, {0, 0, 12}}, {4, {kPrivateIp, 1004, 14}}});
+  const auto address = ip4(kPublicIp, 1001);
+  ASSERT_EQ("", reason_of(chain, local_node(1, {{101, {address}}})));
+  ASSERT_EQ("mismatch", reason_of(chain, local_node(1, {{101, {ip4(kPublicIp, 1002)}}})));
+  ASSERT_EQ("mismatch", reason_of(chain, local_node(1, {{101, {ip4(kPublicIp + 1, 1001)}}})));
+  ASSERT_EQ("no_address", reason_of(chain, local_node(2, {{102, {address}}})));
+  ASSERT_EQ("no_row", reason_of(chain, local_node(3, {{103, {address}}})));
+  // Registered with an address nobody outside can dial.
+  ASSERT_EQ("mismatch", reason_of(chain, local_node(4, {{104, {address}}})));
+  // Not elected, or not a validator: nothing to register.
+  ASSERT_EQ("", reason_of(chain, local_node(9, {{101, {ip4(kPublicIp, 7)}}})));
+  ASSERT_EQ("", reason_of(chain, RegistryLocal{}));
+}
+
+TEST(RegistryStatus, exactly_one_public_address_must_be_advertised) {
+  auto chain = Chain::with(kFour, kFourRows);
+  const auto address = ip4(kPublicIp, 1001), other = ip4(kPublicIp, 1009), reserved = ip4(kPrivateIp, 1001);
+  ASSERT_EQ("ambiguous_config", reason_of(chain, local_node(1, {})));
+  ASSERT_EQ("ambiguous_config", reason_of(chain, local_node(1, {{101, {}}})));
+  ASSERT_EQ("ambiguous_config", reason_of(chain, local_node(1, {{101, {address, other}}})));
+  ASSERT_EQ("ambiguous_config", reason_of(chain, local_node(1, {{101, {reserved}}})));
+  // The addresses of identities that are in no set are not looked at.
+  ASSERT_EQ("", reason_of(chain, local_node(1, {{101, {address}}, {999, {address, other}}})));
+
+  // Two identities in two sets must be reachable at the same address.
+  chain.params[36] = validator_set({{1, 201, 10}, {2, 102, 20}});
+  ASSERT_EQ("ambiguous_config", reason_of(chain, local_node(1, {{101, {address}}, {201, {other}}})));
+  ASSERT_EQ("", reason_of(chain, local_node(1, {{101, {address}}, {201, {address}}})));
+  // One that has served in the previous set need not be.
+  chain.params.erase(36);
+  chain.params[32] = validator_set({{1, 201, 10}});
+  ASSERT_EQ("", reason_of(chain, local_node(1, {{101, {address}}, {201, {other}}})));
+
+  // A local test network registers private addresses.
+  chain = Chain::with(kFour, {{1, {kPrivateIp, 1001, 11}}});
+  ASSERT_EQ("", reason_of(chain, local_node(1, {{101, {reserved}}}), true));
+}
+
+// 64536 plus the offset of the QUIC port wraps to port 0, which cannot be registered.
+TEST(RegistryStatus, a_port_that_wraps_to_zero_is_no_address) {
+  auto chain = Chain::with(kFour, kFourRows);
+  auto reason_with = [&](int udp_port) {
+    adnl::AdnlAddressList list;
+    list.add_udp_adnl_address(ip4(kPublicIp, udp_port)).ensure();
+    auto addresses = quic::QuicSender::dialed_addresses(list);
+    CHECK(addresses.size() == 1);
+    ASSERT_EQ((udp_port + 1000) % 65536, addresses[0].get_port());
+    auto report = report_of(chain, local_node(1, {{101, addresses}}));
+    ASSERT_EQ(udp_port != 64536, report.configured.has_value());
+    return registry_reason_name(report);
+  };
+  ASSERT_EQ("mismatch", reason_with(64535));
+  ASSERT_EQ("ambiguous_config", reason_with(64536));
+  ASSERT_EQ("mismatch", reason_with(64537));
+}
+
+// The state may be from before the address was registered.
+TEST(RegistryStatus, the_own_row_is_shown_but_not_judged_while_catching_up) {
+  auto chain = Chain::with(kFour, {{1, {kPublicIp, 1001, 11}}, {2, {0, 0, 12}}, {4, {kPrivateIp, 1004, 14}}});
+  const auto other = ip4(kPublicIp, 7);
+  const std::map<unsigned, std::string> reasons{{1, "mismatch"}, {2, "no_address"}, {3, "no_row"}, {4, "mismatch"}};
+  for (const auto &[validator, reason] : reasons) {
+    const auto local = local_node(validator, {{100 + validator, {other}}});
+    const auto behind = report_of(chain, local, false, true);
+    auto answer = create_address_status(behind);
+    ASSERT_EQ("catching_up", answer->reason_);
+    ASSERT_TRUE(answer->dial_only_);
+    ASSERT_TRUE(!shows_mismatch(behind));
+    const auto after = report_of(chain, local);
+    ASSERT_EQ(reason, registry_reason_name(after));
+    ASSERT_TRUE(shows_mismatch(after));
+    // Everything that was read is the same in both answers.
+    auto judged = create_address_status(after);
+    ASSERT_EQ(judged->operator_, answer->operator_);
+    ASSERT_EQ(judged->registered_ip_, answer->registered_ip_);
+    ASSERT_EQ(judged->registered_port_, answer->registered_port_);
+    ASSERT_EQ(7, answer->configured_port_);
+  }
+  // Neither is a node without a configured address, nor a registry of an old state.
+  ASSERT_EQ("catching_up", registry_reason_name(report_of(chain, local_node(1, {}), false, true)));
+  chain.registry().kind = Chain::Account::Kind::frozen;
+  const auto behind = report_of(chain, local_node(1, {{101, {other}}}), false, true);
+  ASSERT_EQ("catching_up", registry_reason_name(behind));
+  ASSERT_TRUE(!shows_mismatch(behind));
+}
+
+TEST(RegistryStatus, a_member_of_the_previous_set_alone_has_nothing_to_register) {
+  auto chain = Chain::with(kFour, kFourRows);
+  chain.params[32] = validator_set({{5, 105, 10}});
+  ASSERT_EQ("", reason_of(chain, local_node(5, {})));
+  chain.params[36] = validator_set({{5, 105, 10}});
+  ASSERT_EQ("no_row", reason_of(chain, local_node(5, {{105, {ip4(kPublicIp, 1005)}}})));
+}
+
+TEST(RegistryStatus, the_state_of_the_table_comes_first) {
+  auto chain = Chain::with(kFour, kFourRows);
+  chain.registry().kind = Chain::Account::Kind::frozen;
+  ASSERT_EQ("not_active", reason_of(chain, local_node(1, {{101, {ip4(kPublicIp, 7)}}})));
+}
+
+// A table that cannot be read has no rows, and that must not look like a node without a problem.
+TEST(RegistryStatus, a_table_without_rows_is_a_problem_of_every_validator) {
+  const auto local = local_node(1, {{101, {ip4(kPublicIp, 1001)}}});
+  auto check = [&](const std::string &expected, const RegistrySnapshot &snapshot) {
+    ASSERT_TRUE(snapshot.rows.empty());
+    auto shared = std::make_shared<RegistrySnapshot>(snapshot);
+    const auto report = make_registry_report(shared, local, false);
+    ASSERT_EQ(expected, registry_reason_name(report));
+    ASSERT_EQ(expected, create_address_status(report)->reason_);
+    ASSERT_TRUE(shows_mismatch(report));
+    // A node that does not validate cannot do anything about it.
+    ASSERT_TRUE(!shows_mismatch(make_registry_report(shared, RegistryLocal{}, false)));
+    // An old state is no reason for an alert.
+    shared->dial_only = true;
+    const auto behind = make_registry_report(shared, local, false);
+    ASSERT_EQ("catching_up", registry_reason_name(behind));
+    ASSERT_TRUE(!shows_mismatch(behind));
+  };
+  RegistryReader reader{{}};
+  auto chain = Chain::with(kFour, kFourRows);
+  // The state, a validator set, and a set that is too large.
+  check("unreadable", reader.read(vm::CellBuilder().finalize(), chain.block(), 1001, false, td::Timestamp::now()));
+  chain.params[34] = vm::CellBuilder().store_long(0, 8).finalize();
+  check("unreadable", chain.read(reader));
+  std::vector<Member> many;
+  for (unsigned i = 1; i <= 22; i++) {
+    many.push_back({i, 100 + i, 10});
+  }
+  chain.params[34] = validator_set(many);
+  check("too_many_members", chain.read(reader));
+}
+
+TEST(RegistryStatus, a_matching_row_is_not_enough_with_an_alternate_set) {
+  const auto local = local_node(1, {{101, {ip4(kPublicIp, 1001)}}});
+  for (int number : {35, 37}) {
+    auto chain = Chain::with(kFour, kFourRows);
+    ASSERT_EQ("", reason_of(chain, local));
+    chain.params[number] = validator_set({{9, 109}});
+    auto report = report_of(chain, local);
+    ASSERT_EQ("alternate_set", registry_reason_name(report));
+    ASSERT_TRUE(shows_mismatch(report));
+    // What is wrong with the registry itself comes first, and without one nothing is wrong.
+    chain.registry().kind = Chain::Account::Kind::frozen;
+    ASSERT_EQ("not_active", reason_of(chain, local));
+    chain.params.erase(46);
+    report = report_of(chain, local);
+    ASSERT_EQ("unset", registry_reason_name(report));
+    ASSERT_TRUE(!shows_mismatch(report));
+  }
+}
+
+TEST(RegistryStatus, the_answer_holds_what_was_read) {
+  auto chain = Chain::with(kFour, {{1, {kPublicIp, 1001, 11}}, {2, {0, 0, 12}}});
+  auto answer = create_address_status(report_of(chain, local_node(1, {{101, {ip4(kPublicIp, 1002)}}})));
+  // What the console prints is what comes over the wire.
+  auto wire = serialize_tl_object(answer, true);
+  answer = fetch_tl_object<tos_api::engine_validator_addressStatus>(wire.as_slice(), true).move_as_ok();
+  ASSERT_EQ("ok", answer->status_);
+  ASSERT_TRUE(!answer->dial_only_);
+  ASSERT_EQ(registry_address(), answer->contract_);
+  ASSERT_EQ(static_cast<td::int64>(100 * kCoin), answer->balance_);
+  ASSERT_EQ(1, answer->mc_seqno_);
+  ASSERT_EQ(id(1), answer->validator_id_);
+  ASSERT_EQ(id(11), answer->operator_);
+  ASSERT_EQ(static_cast<td::int32>(kPublicIp), answer->registered_ip_);
+  ASSERT_EQ(1001, answer->registered_port_);
+  ASSERT_EQ(static_cast<td::int32>(kPublicIp), answer->configured_ip_);
+  ASSERT_EQ(1002, answer->configured_port_);
+  ASSERT_EQ("mismatch", answer->reason_);
+  std::set<td::Bits256> missing(answer->not_registered_.begin(), answer->not_registered_.end());
+  ASSERT_TRUE((missing == std::set<td::Bits256>{id(2), id(3), id(4)}));
+
+  // Without the parameter the answer says so, and everything about the contract is empty.
+  chain.params.erase(46);
+  answer = create_address_status(report_of(chain, RegistryLocal{}));
+  ASSERT_EQ("unset", answer->status_);
+  ASSERT_TRUE(answer->contract_.is_zero() && answer->validator_id_.is_zero());
+  ASSERT_EQ("", answer->reason_);
+}
+
+TEST(RegistryStatus, metrics_name_no_addresses) {
+  auto chain = Chain::with(kFour, {{1, {kPublicIp, 1001, 11}}});
+  auto report = report_of(chain, local_node(1, {{101, {ip4(kPublicIp, 1002)}}}));
+  auto text = registry_metrics(report).render();
+  ASSERT_TRUE(text.find("registry_own_mismatch 1") != std::string::npos);
+  ASSERT_TRUE(text.find("registry_contract_balance " + std::to_string(100 * kCoin)) != std::string::npos);
+  ASSERT_TRUE(text.find("8.8.8.8") == std::string::npos);
+  ASSERT_TRUE(text.find(id(1).to_hex()) == std::string::npos);
+  // A registry that cannot be read is a problem of every member, and its balance is unknown.
+  chain.registry().kind = Chain::Account::Kind::frozen;
+  text = registry_metrics(report_of(chain, local_node(1, {{101, {ip4(kPublicIp, 1001)}}}))).render();
+  ASSERT_TRUE(text.find("registry_own_mismatch 1") != std::string::npos);
+  ASSERT_TRUE(text.find("registry_contract_balance") == std::string::npos);
+  chain.params.erase(46);
+  text = registry_metrics(report_of(chain, local_node(1, {}))).render();
+  ASSERT_TRUE(text.find("registry_own_mismatch 0") != std::string::npos);
+}
+
+TEST(RegistryWatcher, the_report_follows_the_configuration) {
+  auto chain = Chain::with(kFour, kFourRows);
+  td::actor::Scheduler scheduler({0});
+  td::actor::ActorOwn<RegistryWatcher> watcher;
+  auto states = std::make_shared<RegistryWatcher::States>();
+  std::vector<std::string> answers;
+  auto ask = [&] {
+    auto count = answers.size();
+    scheduler.run_in_context([&] {
+      td::actor::send_closure(watcher, &RegistryWatcher::get_report, [&](td::Result<RegistryReport> R) {
+        answers.push_back(R.is_ok() ? registry_reason_name(R.ok()) : "not ready");
+      });
+    });
+    auto deadline = td::Timestamp::in(20);
+    while (answers.size() == count) {
+      CHECK(!deadline.is_in_past());
+      scheduler.run(0.001);
+    }
+    return answers.back();
+  };
+  auto set_local = [&](RegistryLocal local) {
+    scheduler.run_in_context([&] { td::actor::send_closure(watcher, &RegistryWatcher::set_local, std::move(local)); });
+  };
+  scheduler.run_in_context(
+      [&] { watcher = td::actor::create_actor<RegistryWatcher>("registry", RegistryReadOptions{}, states); });
+  // The configuration is known before the first state.
+  set_local(local_node(1, {{101, {ip4(kPublicIp, 7)}}}));
+  ASSERT_EQ("not ready", ask());
+  scheduler.run_in_context([&] {
+    CHECK(states->put({chain.root(), chain.block(), 1001, false}));
+    td::actor::send_closure(watcher, &RegistryWatcher::state_changed);
+  });
+  ASSERT_EQ("mismatch", ask());
+  set_local(local_node(1, {{101, {ip4(kPublicIp, 1001)}}}));
+  ASSERT_EQ("", ask());
   scheduler.run_in_context([&] { watcher.reset(); });
   for (int i = 0; i < 10; i++) {
     scheduler.run(0.001);

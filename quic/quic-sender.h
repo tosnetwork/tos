@@ -39,6 +39,9 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
 
   void set_quic_options(QuicServer::Options options);
   void add_id(adnl::AdnlNodeIdShort local_id) override;
+  // The addresses at which this sender dials a node with `addr_list`, the preferred one first: its
+  // QUIC addresses, or else its plain ones with a fixed port offset.
+  static std::vector<td::IPAddress> dialed_addresses(const adnl::AdnlAddressList& addr_list);
   void log_stats(std::string reason = "stats");
 
   struct Stats {

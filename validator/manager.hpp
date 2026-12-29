@@ -445,10 +445,14 @@ class ValidatorManagerImpl : public ValidatorManager {
   td::actor::ActorOwn<RegistryWatcher> registry_watcher_;
   std::shared_ptr<RegistryWatcher::States> registry_states_;
   RegistryCatchUp registry_catch_up_;
-  bool registry_dial_only_ = true;
+  // Empty until the watcher has been given a state.
+  std::optional<bool> registry_dial_only_;
   // Gives the watcher the last masterchain state. A state it had no time for is dropped.
   void update_registry_watcher();
   void get_registry_snapshot(td::Promise<std::shared_ptr<const RegistrySnapshot>> promise) override;
+  void get_registry_report(td::Promise<RegistryReport> promise) override;
+  void set_registry_local(RegistryLocal local) override;
+  void create_registry_watcher();
   // Tells the watcher when the node has caught up, or fallen behind, without a new block.
   void check_registry_catch_up();
   bool registry_catching_up();

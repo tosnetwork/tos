@@ -200,20 +200,6 @@ const char *registry_status_name(RegistryTable::Status status) {
   return "unknown";
 }
 
-const char *registry_row_state_name(RegistryRow::State state) {
-  switch (state) {
-    case RegistryRow::State::missing:
-      return "missing";
-    case RegistryRow::State::no_address:
-      return "no_address";
-    case RegistryRow::State::bad_address:
-      return "bad_address";
-    case RegistryRow::State::ok:
-      return "ok";
-  }
-  return "unknown";
-}
-
 // What one state gives to decode().
 struct RegistryReader::Source {
   std::array<td::Ref<vm::Cell>, kRegistrySets> sets;
