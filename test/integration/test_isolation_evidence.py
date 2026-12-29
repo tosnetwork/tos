@@ -41,6 +41,8 @@ class Namespaces(unittest.TestCase):
 
     def test_a_value_left_over_in_the_environment(self):
         with tempfile.TemporaryFile() as file:
+            _ = file.write(json.dumps(self.PARENT).encode())
+            _ = file.seek(0)
             for value in ("inside", "namespaces", "", "1", "987654", str(file.fileno())):
                 with self.subTest(value), self.assertRaises(evidence.Stopped):
                     evidence.read_parent(value)
