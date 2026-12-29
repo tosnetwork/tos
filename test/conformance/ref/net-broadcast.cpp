@@ -6,8 +6,10 @@
 // wall clock is fixed at the context's `now` (net-node.h), so dates, broadcast ids and signatures are
 // functions of the context.
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +22,7 @@
 #include "overlay/overlay-manager.h"
 #include "overlay/overlay.hpp"
 #include "td/actor/actor.h"
+#include "td/utils/Time.h"
 #include "td/utils/crypto.h"
 #include "tl-utils/tl-utils.hpp"
 
@@ -37,6 +40,9 @@ namespace {
 constexpr std::size_t kMinMembers = 2;
 constexpr std::size_t kMaxMembers = 8;
 constexpr std::size_t kMaxInbound = 64;
+constexpr std::size_t kMaxChecks = 64;
+// The latest time of a context, in seconds after its `now`.
+constexpr td::uint32 kMaxAt = 3600;
 // Messages the members may emit before a context is cut off as not settling.
 constexpr std::size_t kMaxEmitted = 1024;
 constexpr int kMaxRounds = 20000;
@@ -60,7 +66,7 @@ struct Emitted {
 };
 struct Delivered {
   std::size_t member;
-  std::string kind;  // "broadcast" or "message"
+  std::string kind;  // "broadcast", "message" or "check"
   td::Bits256 source;
   std::string data;
   std::string extra;
@@ -200,11 +206,57 @@ class EdgeSender final : public adnl::AdnlSenderEx {
   std::shared_ptr<Record> record_;
 };
 
-// The application above one member's overlay: records what it is given and accepts every broadcast it is
-// asked to check (the overlay asks when the source is not allowed outright by the privacy rules).
+// The answers of the members' applications to the checks they are asked for, by the context's `checks`:
+// the n-th check asked in the context gets the n-th answer, at its time or at once when that has passed.
+// A check without an answer stays open.
+struct Checks {
+  struct Answer {
+    td::uint32 at;
+    bool accept;
+  };
+  std::vector<Answer> answers;
+  td::uint32 at = 0;  // seconds since the context's `now`
+  std::size_t asked = 0;
+  std::map<std::size_t, td::Promise<td::Unit>> open;
+
+  void ask(td::Promise<td::Unit> promise) {
+    open.emplace(asked++, std::move(promise));
+    answer_due();
+  }
+  void answer_due() {
+    for (auto it = open.begin(); it != open.end() && it->first < answers.size();) {
+      const auto &answer = answers[it->first];
+      if (answer.at > at) {
+        ++it;
+        continue;
+      }
+      auto promise = std::move(it->second);
+      it = open.erase(it);
+      if (answer.accept) {
+        promise.set_value(td::Unit());
+      } else {
+        promise.set_error(td::Status::Error("the application refuses the broadcast"));
+      }
+    }
+  }
+};
+
+// The application above one member's overlay: records what it is given. A broadcast it is asked to check
+// (the overlay asks when the source is not allowed outright by the privacy rules) it accepts, unless the
+// context gives the answers; then the checks are recorded too.
 class MemberCallback final : public overlay::Overlays::Callback {
  public:
-  MemberCallback(std::shared_ptr<Record> record, std::size_t member) : record_(std::move(record)), member_(member) {
+  MemberCallback(std::shared_ptr<Record> record, std::shared_ptr<Checks> checks, std::size_t member)
+      : record_(std::move(record)), checks_(std::move(checks)), member_(member) {
+  }
+  void check_broadcast(tos::PublicKeyHash src, overlay::OverlayIdShort, td::BufferSlice data,
+                       td::Promise<td::Unit> promise) override {
+    if (!checks_) {
+      promise.set_value(td::Unit());
+      return;
+    }
+    record_->delivered.push_back(Delivered{member_, "check", src.bits256_value(), data.as_slice().str(), {}});
+    checks_->ask(std::move(promise));
   }
   void receive_message(adnl::AdnlNodeIdShort src, overlay::OverlayIdShort, td::BufferSlice data) override {
     record_->delivered.push_back(Delivered{member_, "message", src.bits256_value(), data.as_slice().str(), {}});
@@ -217,6 +269,7 @@ class MemberCallback final : public overlay::Overlays::Callback {
 
  private:
   std::shared_ptr<Record> record_;
+  std::shared_ptr<Checks> checks_;
   std::size_t member_;
 };
 
@@ -320,7 +373,35 @@ struct Inbound {
   adnl::AdnlNodeIdShort src;
   std::size_t dst;
   std::string data;
+  td::uint32 at;
 };
+
+// `at`: seconds after the context's `now`.
+td::Result<td::uint32> at_field(td::JsonObject &entry) {
+  TRY_RESULT(at, uint32_field(entry, "at"));
+  if (at > kMaxAt) {
+    return td::Status::Error(PSLICE() << "at: at most " << kMaxAt << " seconds");
+  }
+  return at;
+}
+
+td::Result<std::shared_ptr<Checks>> checks_field(td::JsonObject &ctx) {
+  if (!ctx.has_field("checks")) {
+    return std::shared_ptr<Checks>{};
+  }
+  auto checks = std::make_shared<Checks>();
+  TRY_RESULT(value, array_field(ctx, "checks", kMaxChecks));
+  for (auto &item : value.get_array()) {
+    if (item.type() != td::JsonValue::Type::Object) {
+      return td::Status::Error("checks: objects required");
+    }
+    auto &entry = item.get_object();
+    TRY_RESULT(at, at_field(entry));
+    TRY_RESULT(accept, bool_field(entry, "accept"));
+    checks->answers.push_back(Checks::Answer{at, accept});
+  }
+  return checks;
+}
 
 td::Result<std::vector<Inbound>> inbound_field(td::JsonObject &ctx, std::size_t members) {
   std::vector<Inbound> inbound;
@@ -339,7 +420,11 @@ td::Result<std::vector<Inbound>> inbound_field(td::JsonObject &ctx, std::size_t 
     if (dst >= members) {
       return td::Status::Error("inbound.dst: a member index required");
     }
-    inbound.push_back(Inbound{adnl::AdnlNodeIdShort{src}, dst, std::move(data)});
+    td::uint32 at = 0;
+    if (entry.has_field("at")) {
+      TRY_RESULT_ASSIGN(at, at_field(entry));
+    }
+    inbound.push_back(Inbound{adnl::AdnlNodeIdShort{src}, dst, std::move(data), at});
   }
   return inbound;
 }
@@ -358,8 +443,10 @@ std::string member_text(const std::vector<Member> &members, const adnl::AdnlNode
 // One broadcast scenario on a fixed-member overlay: optionally member 0 sends a broadcast through the
 // overlay manager (send_broadcast_ex, or send_broadcast_fec_ex when `broadcast.fec`), and optionally
 // messages arrive at members from given ADNL ids. Every message a member emits is recorded and handed to
-// its destination member, until every member is idle. The effect lists what was emitted (in order, with
-// its bytes), what each member's application received, and the overlay's drops with their classes.
+// its destination member, until every member is idle. Messages and answers to checks with a later time
+// follow then, each after the clocks have moved to that time and the members' timers have run. The effect
+// lists what was emitted (in order, with its bytes), what each member's application received, and the
+// overlay's drops with their classes.
 td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
   TRY_RESULT(now, int32_field(ctx, "now"));
   // The node converts the clock to an unsigned date; a time before 1970 has no defined conversion.
@@ -416,11 +503,33 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
                                       << " bytes for a broadcast on the old FEC path");
   }
   TRY_RESULT(inbound, inbound_field(ctx, members.size()));
+  TRY_RESULT(checks, checks_field(ctx));
+  td::uint32 max_unchecked_fec = 0;
+  if (ctx.has_field("max_unchecked_fec")) {
+    TRY_RESULT_ASSIGN(max_unchecked_fec, uint32_field(ctx, "max_unchecked_fec"));
+  }
+  std::set<td::uint32> times;
+  for (const auto &message : inbound) {
+    times.insert(message.at);
+  }
+  if (checks) {
+    for (const auto &answer : checks->answers) {
+      times.insert(answer.at);
+    }
+  }
+  times.erase(0);
+  if (!times.empty() && static_cast<td::int64>(now) + *times.rbegin() > std::numeric_limits<td::int32>::max()) {
+    return td::Status::Error("at: a time after the last date");
+  }
   // With more than one neighbour the simple, old FEC and Plumtree paths pick neighbours at random (also
   // when relaying a received broadcast); two members leave each one exactly one. Only a two-step send,
-  // with nothing received, goes to every member in a fixed order.
-  if (members.size() != kMinMembers && !(twostep_path && inbound.empty())) {
-    return td::Status::Error("members: exactly two unless the context sends a two-step broadcast and receives nothing");
+  // with nothing received, goes to every member in a fixed order. A context that gives the answers to the
+  // checks and sends nothing may have more members too, as long as no member relays anything.
+  const bool relays_nothing = checks && !send && members.size() != kMinMembers;
+  if (members.size() != kMinMembers && !(twostep_path && inbound.empty()) && !relays_nothing) {
+    return td::Status::Error(
+        "members: exactly two unless the context sends a two-step broadcast and receives nothing, or sends nothing "
+        "and gives the answers to the checks");
   }
 
   overlay::OverlayIdFull overlay_full{td::BufferSlice(name)};
@@ -462,12 +571,13 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
         if (mode == "plumtree") {
           options.enable_plumtree_broadcast_ = true;
         }
+        options.max_unchecked_fec_broadcasts_per_peer_ = max_unchecked_fec;
         auto actor = td::actor::create_actor<overlay::OverlayImpl>(
             "overlay", keyring.get(), td::actor::actor_dynamic_cast<adnl::Adnl>(edge.get()), sender.get(),
             manager.get(), td::actor::ActorId<tos::dht::Dht>{}, members[i].id,
             overlay::OverlayIdFull{overlay_full.clone()}, overlay::OverlayType::FixedMemberList, ids,
             std::vector<tos::PublicKeyHash>{}, overlay::OverlayMemberCertificate{},
-            std::make_unique<MemberCallback>(record, i),
+            std::make_unique<MemberCallback>(record, checks, i),
             overlay::OverlayPrivacyRules{max_unauth_size, rule_flags, authorized}, "conformance", std::move(options));
         td::actor::send_closure(manager, &overlay::OverlayManager::register_overlay, members[i].id, overlay_id,
                                 overlay::OverlayMemberCertificate{}, std::move(actor), td::uint64{0});
@@ -478,16 +588,24 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
     int idle = 0;
     std::size_t seen_emitted = 0;
     std::size_t seen_delivered = 0;
+    // The scenario's time: the wall clock and the clock of the timers move together.
+    td::uint32 elapsed = 0;
+    bool time_moved = false;
+    auto deliver_inbound = [&] {
+      for (auto &message : inbound) {
+        if (message.at == elapsed) {
+          td::actor::send_closure(edge, &EdgeAdnl::deliver, message.src, members[message.dst].id,
+                                  td::BufferSlice(message.data));
+        }
+      }
+    };
     for (int round = 0; round < kMaxRounds && setup_error.is_ok(); ++round) {
       scheduler.run(0);
       if (!started && round >= kIdleRounds) {
         // Every overlay is registered and idle: the scenario starts.
         started = true;
         scheduler.run_in_context([&] {
-          for (auto &message : inbound) {
-            td::actor::send_closure(edge, &EdgeAdnl::deliver, message.src, members[message.dst].id,
-                                    td::BufferSlice(message.data));
-          }
+          deliver_inbound();
           if (send && mode == "plumtree") {
             if (send_fec) {
               td::actor::send_closure(manager, &overlay::OverlayManager::send_broadcast_plumtree_fec, members[0].id,
@@ -532,8 +650,28 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
         seen_delivered = record->delivered.size();
         idle = 0;
       } else if (++idle >= kIdleRounds) {
-        settled = true;
-        break;
+        if (time_moved) {
+          // The timers due at the new time have run: what the context has for it follows.
+          time_moved = false;
+          scheduler.run_in_context([&] {
+            if (checks) {
+              checks->at = elapsed;
+              checks->answer_due();
+            }
+            deliver_inbound();
+          });
+        } else if (!times.empty()) {
+          const td::uint32 next = *times.begin();
+          times.erase(times.begin());
+          clock.set(static_cast<double>(now) + next);
+          td::Time::jump_in_future(td::Time::now() + (next - elapsed));
+          elapsed = next;
+          time_moved = true;
+        } else {
+          settled = true;
+          break;
+        }
+        idle = 0;
       }
     }
     scheduler.run_in_context([&] {
@@ -543,12 +681,22 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
       keyring.reset();
     });
     scheduler.run(0);
+    // An open check is dropped once the overlays are gone, so its end changes nothing.
+    scheduler.run_in_context([&] {
+      if (checks) {
+        checks->open.clear();
+      }
+    });
+    scheduler.run(0);
   }
   if (setup_error.is_error()) {
     return setup_error;
   }
   if (!settled) {
     return td::Status::Error("the overlay members did not settle");
+  }
+  if (relays_nothing && !record->emitted.empty()) {
+    return td::Status::Error("members: exactly two when a member relays a broadcast");
   }
 
   std::string emitted = "[";
