@@ -13,35 +13,8 @@ void RegistryWatcher::state_changed() {
   if (!state) {
     return;
   }
-  auto snapshot = std::make_shared<const RegistrySnapshot>(
-      reader_.read(std::move(state->root), state->block, state->time, state->dial_only, td::Timestamp::now()));
-  snapshot_ = std::move(snapshot);
-  publish();
-}
-
-void RegistryWatcher::publish() {
-  alarm_timestamp() = td::Timestamp::in(repeat_);
-  for (auto &subscriber : subscribers_) {
-    if (subscriber.snapshots->put(snapshot_)) {
-      subscriber.wake();
-    }
-  }
-}
-
-void RegistryWatcher::subscribe(std::shared_ptr<Snapshots> snapshots, std::function<void()> wake) {
-  subscribers_.push_back(Subscriber{std::move(snapshots), std::move(wake)});
-  auto &subscriber = subscribers_.back();
-  if (snapshot_ && subscriber.snapshots->put(snapshot_)) {
-    subscriber.wake();
-  }
-}
-
-void RegistryWatcher::get_snapshot(td::Promise<Snapshot> promise) {
-  if (!snapshot_) {
-    promise.set_error(td::Status::Error(ErrorCode::notready, "no masterchain state was read yet"));
-    return;
-  }
-  promise.set_value(Snapshot{snapshot_});
+  snapshot_ = std::make_shared<const RegistrySnapshot>(
+      reader_.read(std::move(state->root), state->block, state->time, state->dial_only));
 }
 
 void RegistryWatcher::set_local(RegistryLocal local) {
@@ -54,12 +27,6 @@ void RegistryWatcher::get_report(td::Promise<RegistryReport> promise) {
     return;
   }
   promise.set_value(make_registry_report(snapshot_, local_, allow_private_));
-}
-
-void RegistryWatcher::alarm() {
-  if (snapshot_) {
-    publish();
-  }
 }
 
 }  // namespace tos::validator

@@ -62,26 +62,22 @@ std::string describe(const TransportIsolationStatus &status) {
   return outstanding.empty() ? state : state + ", still outstanding: " + outstanding;
 }
 
-void TransportIsolationSwitch::set(TransportIsolation want, td::Promise<td::Unit> quic_done,
-                                   td::Promise<td::Unit> all_done) {
+void TransportIsolationSwitch::set(TransportIsolation want, td::Promise<td::Unit> done) {
   auto is_new = [&]() -> td::Result<bool> {
     TRY_STATUS(check_isolation(want));
     return wanted_.request(want.generation,
                            quic::QuicIpAllowlist{.enabled = want.enabled, .ipv4 = std::move(want.ipv4)});
   }();
   if (is_new.is_error()) {
-    quic_done.set_error(is_new.error().clone());
-    all_done.set_error(is_new.move_as_error());
+    done.set_error(is_new.move_as_error());
     return;
   }
   if (is_new.ok()) {
     LOG(WARNING) << "Transport isolation is turned " << (enabled() ? "on" : "off") << ", generation " << generation()
                  << ", " << wanted_.value().ipv4.size() << " addresses";
-    quic_waiters_.cancel();
-    all_waiters_.cancel();
+    waiters_.cancel();
   }
-  quic_waiters_.add(std::move(quic_done));
-  all_waiters_.add(std::move(all_done));
+  waiters_.add(std::move(done));
   if (enabled()) {
     parts_.set_search(generation(), false);
   }
@@ -145,11 +141,8 @@ void TransportIsolationSwitch::advance(bool again) {
       ask(Part::dht, again);
     }
   }
-  if (is_confirmed(Part::quic)) {
-    quic_waiters_.finish();
-  }
   if (is_confirmed(Part::quic) && is_confirmed(Part::adnl) && is_confirmed(Part::dht)) {
-    all_waiters_.finish();
+    waiters_.finish();
   }
 }
 

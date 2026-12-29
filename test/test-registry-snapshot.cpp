@@ -259,9 +259,9 @@ struct Chain {
     return result;
   }
 
-  RegistrySnapshot read(RegistryReader &reader, bool dial_only = false, double now = 1) const {
+  RegistrySnapshot read(RegistryReader &reader, bool dial_only = false) const {
     auto accounts_dict = accounts();
-    return reader.read(*config(), accounts_dict, block(), 1000 + seqno, dial_only, td::Timestamp::at(now));
+    return reader.read(*config(), accounts_dict, block(), 1000 + seqno, dial_only);
   }
   RegistrySnapshot read(RegistryReadOptions options = {}) const {
     RegistryReader reader{std::move(options)};
@@ -341,14 +341,10 @@ TEST(RegistrySnapshot, registered_members_are_read) {
     ASSERT_EQ(id(10 + i), row->operator_id);
     ASSERT_EQ(PSTRING() << "8.8.8.8:" << 1000 + i,
               PSTRING() << row->endpoint->get_ip_str() << ":" << row->endpoint->get_port());
-    ASSERT_TRUE(row->seats[1] && row->seats[1]->adnl_id == adnl_id(100 + i) && row->seats[1]->weight == 10 * i);
+    ASSERT_TRUE(row->seats[1] && row->seats[1]->adnl_id == adnl_id(100 + i));
     ASSERT_TRUE(!row->seats[0] && !row->seats[2]);
   }
-  const auto &totals = snapshot.totals_of(RegistrySet::current);
-  ASSERT_EQ(100u, totals.total);
-  ASSERT_EQ(100u, totals.registered);
-  ASSERT_EQ(4u, totals.members);
-  ASSERT_EQ(4u, totals.registered_members);
+  ASSERT_EQ(4u, snapshot.totals_of(RegistrySet::current).members);
   ASSERT_EQ(0u, snapshot.totals_of(RegistrySet::next).members);
   ASSERT_TRUE(snapshot.usable_for(chain.block()));
   ASSERT_TRUE(snapshot.find(ValidatorId{id(5)}) == nullptr);
@@ -370,7 +366,6 @@ TEST(RegistrySnapshot, nothing_is_read_while_the_parameter_is_absent) {
     ASSERT_TRUE(state_of(snapshot, 1) == State::missing);
     ASSERT_TRUE(snapshot.addresses().empty());
     ASSERT_EQ(4u, snapshot.totals_of(RegistrySet::current).members);
-    ASSERT_EQ(0u, snapshot.totals_of(RegistrySet::current).registered);
   }
 }
 
@@ -383,7 +378,7 @@ TEST(RegistrySnapshot, a_list_of_relays_changes_nothing) {
   chain.registry().data = registry_data(kFourRows, 0, relays.get_root_cell());
   auto with = chain.read();
   ASSERT_TRUE(with.status == Status::ok);
-  ASSERT_EQ(4u, with.totals_of(RegistrySet::current).registered_members);
+  ASSERT_EQ(4u, with.addresses().size());
   ASSERT_TRUE(with.addresses() == without.addresses());
 }
 
@@ -413,11 +408,11 @@ TEST(RegistrySnapshot, every_known_deployment_is_accepted) {
   auto chain = Chain::with(kFour, kFourRows);
   chain.contracts[registry_address(1)] =
       Chain::Account{Chain::Account::Kind::active, contract_code(), registry_data({{2, {kPublicIp, 5, 12}}}, 1)};
-  ASSERT_EQ(4u, chain.read(options).totals_of(RegistrySet::current).registered_members);
+  ASSERT_EQ(4u, chain.read(options).addresses().size());
   chain.params[46] = registry_param(registry_address(1));
   auto second = chain.read(options);
   ASSERT_TRUE(second.status == Status::ok);
-  ASSERT_EQ(1u, second.totals_of(RegistrySet::current).registered_members);
+  ASSERT_EQ(1u, second.addresses().size());
 }
 
 TEST(RegistrySnapshot, a_contract_that_does_not_run_is_not_active) {
@@ -437,7 +432,6 @@ TEST(RegistrySnapshot, an_unreadable_state_never_stops_the_node) {
     auto snapshot = chain.read(reader);
     LOG_CHECK(snapshot.status == Status::unreadable) << what << ": " << registry_status_name(snapshot.status);
     ASSERT_TRUE(snapshot.addresses().empty());
-    ASSERT_EQ(0u, snapshot.totals_of(RegistrySet::current).registered);
     // The next good state is read again.
     ASSERT_TRUE(good.read(reader).status == Status::ok);
   };
@@ -502,11 +496,9 @@ TEST(RegistrySnapshot, an_unreadable_state_never_stops_the_node) {
       expect_unreadable(sets, "validator set");
     }
   }
-  ASSERT_TRUE(reader.read(td::Ref<vm::Cell>{empty}, good.block(), 1, false, td::Timestamp::at(1)).status ==
-              Status::unreadable);
-  ASSERT_TRUE(reader.read(td::Ref<vm::Cell>{}, good.block(), 1, false, td::Timestamp::at(1)).status ==
-              Status::unreadable);
-  ASSERT_TRUE(reader.read(library, good.block(), 1, false, td::Timestamp::at(1)).status == Status::unreadable);
+  ASSERT_TRUE(reader.read(td::Ref<vm::Cell>{empty}, good.block(), 1, false).status == Status::unreadable);
+  ASSERT_TRUE(reader.read(td::Ref<vm::Cell>{}, good.block(), 1, false).status == Status::unreadable);
+  ASSERT_TRUE(reader.read(library, good.block(), 1, false).status == Status::unreadable);
 }
 
 TEST(RegistrySnapshot, a_set_that_is_too_large_is_refused_by_its_header) {
@@ -539,7 +531,7 @@ TEST(RegistrySnapshot, a_set_that_is_too_large_is_refused_by_its_header) {
   auto largest = chain.read();
   ASSERT_TRUE(largest.status == Status::ok);
   ASSERT_EQ(63u, largest.rows.size());
-  ASSERT_EQ(4u, largest.totals_of(RegistrySet::current).registered_members);
+  ASSERT_EQ(4u, largest.addresses().size());
 }
 
 TEST(RegistrySnapshot, an_alternate_set_makes_it_unusable_but_leaves_the_rows) {
@@ -570,7 +562,6 @@ TEST(RegistrySnapshot, row_states) {
   ASSERT_TRUE(bool(snapshot.find(ValidatorId{id(2)})->endpoint));
   ASSERT_TRUE(state_of(snapshot, 3) == State::bad_address);
   ASSERT_TRUE(state_of(snapshot, 4) == State::missing);
-  ASSERT_EQ(0u, snapshot.totals_of(RegistrySet::current).registered);
   ASSERT_TRUE(snapshot.addresses().empty());
 
   RegistryReadOptions options;
@@ -578,7 +569,6 @@ TEST(RegistrySnapshot, row_states) {
   auto local = chain.read(options);
   ASSERT_TRUE(state_of(local, 2) == State::ok);
   ASSERT_TRUE(state_of(local, 3) == State::bad_address);
-  ASSERT_EQ(20u, local.totals_of(RegistrySet::current).registered);
   ASSERT_EQ(1u, local.addresses().size());
 }
 
@@ -621,16 +611,12 @@ TEST(RegistrySnapshot, an_incomplete_state_is_read_again) {
 TEST(RegistrySnapshot, catching_up_is_seen_without_a_change_on_the_chain) {
   auto chain = Chain::with(kFour, kFourRows);
   RegistryReader reader{{}};
-  auto before = chain.read(reader, true, 5);
+  auto before = chain.read(reader, true);
   ASSERT_TRUE(before.dial_only && !before.usable_for(chain.block()));
   ASSERT_EQ(4u, before.addresses().size());
-  auto after = chain.read(reader, false, 9);
+  auto after = chain.read(reader, false);
   ASSERT_TRUE(!after.dial_only && after.usable_for(chain.block()));
   ASSERT_EQ(1u, reader.decoded());
-  // The same block: it was read at 5, not at 9.
-  ASSERT_EQ(5.0, after.confirmed_at.at());
-  chain.seqno++;
-  ASSERT_EQ(12.0, chain.read(reader, false, 12).confirmed_at.at());
 }
 
 TEST(RegistrySnapshot, usable_for_one_block_only) {
@@ -673,7 +659,6 @@ TEST(RegistrySnapshot, new_transport_identities_keep_the_registered_address) {
     ASSERT_EQ(static_cast<int>(1000 + i), addresses.at(adnl_id(200 + i)).get_port());
   }
   ASSERT_EQ(5u, snapshot.totals_of(RegistrySet::next).members);
-  ASSERT_EQ(4u, snapshot.totals_of(RegistrySet::next).registered_members);
 }
 
 TEST(RegistrySnapshot, a_shared_transport_identity_goes_to_the_current_holder) {
@@ -702,7 +687,7 @@ TEST(RegistrySnapshot, what_the_contract_writes_is_what_is_read) {
   ASSERT_EQ(id(11), row->operator_id);
   ASSERT_EQ("8.8.8.9", row->endpoint->get_ip_str().str());
   ASSERT_EQ(30303, row->endpoint->get_port());
-  ASSERT_EQ(30u, registered.totals_of(RegistrySet::current).registered);
+  ASSERT_TRUE(state_of(registered, 2) == State::ok);
   send_register(chain, 11, 1, 11, 0, 0);
   ASSERT_TRUE(state_of(chain.read(), 1) == State::no_address);
 }
@@ -710,7 +695,7 @@ TEST(RegistrySnapshot, what_the_contract_writes_is_what_is_read) {
 TEST(RegistrySnapshot, a_whole_state_is_read_like_its_parts) {
   auto chain = Chain::with(kFour, kFourRows);
   RegistryReader reader{{}};
-  auto snapshot = reader.read(chain.root(), chain.block(), 1001, false, td::Timestamp::at(1));
+  auto snapshot = reader.read(chain.root(), chain.block(), 1001, false);
   ASSERT_TRUE(snapshot.status == Status::ok);
   ASSERT_EQ(4u, snapshot.addresses().size());
   ASSERT_TRUE(snapshot.usable_for(chain.block()));
@@ -821,40 +806,39 @@ TEST(LatestOnly, a_reader_is_woken_once_and_finds_the_newest) {
   ASSERT_TRUE(slot.put(4));
 }
 
-TEST(RegistryWatcher, snapshots_are_given_out_and_repeated) {
+TEST(RegistryWatcher, only_the_newest_state_is_read) {
   auto chain = Chain::with(kFour, kFourRows);
   td::actor::Scheduler scheduler({0});
   td::actor::ActorOwn<RegistryWatcher> watcher;
   auto states = std::make_shared<RegistryWatcher::States>();
-  auto snapshots = std::make_shared<RegistryWatcher::Snapshots>();
   int woken = 0;
-  std::vector<bool> answers;
-  auto run_until = [&](const std::function<bool()> &done) {
-    auto deadline = td::Timestamp::in(20);
-    while (!done()) {
-      CHECK(!deadline.is_in_past());
-      scheduler.run(0.001);
-    }
-  };
+  std::vector<std::shared_ptr<const RegistrySnapshot>> answers;
   auto put = [&](bool dial_only) {
     if (states->put({chain.root(), chain.block(), 1000 + chain.seqno, dial_only})) {
+      woken++;
       td::actor::send_closure(watcher, &RegistryWatcher::state_changed);
     }
   };
   auto ask = [&] {
-    td::actor::send_closure(watcher, &RegistryWatcher::get_snapshot,
-                            [&](td::Result<RegistryWatcher::Snapshot> R) { answers.push_back(R.is_ok()); });
+    td::actor::send_closure(watcher, &RegistryWatcher::get_report, [&](td::Result<RegistryReport> R) {
+      answers.push_back(R.is_ok() ? R.ok().snapshot : nullptr);
+    });
+  };
+  auto run_until_answered = [&](size_t count) {
+    auto deadline = td::Timestamp::in(20);
+    while (answers.size() < count) {
+      CHECK(!deadline.is_in_past());
+      scheduler.run(0.001);
+    }
   };
   scheduler.run_in_context([&] {
-    watcher = td::actor::create_actor<RegistryWatcher>("registry", RegistryReadOptions{}, states, 0.05);
-    td::actor::send_closure(watcher, &RegistryWatcher::subscribe, snapshots, std::function<void()>([&] { woken++; }));
+    watcher = td::actor::create_actor<RegistryWatcher>("registry", RegistryReadOptions{}, states);
     ask();
   });
-  run_until([&] { return answers.size() == 1; });
+  run_until_answered(1);
   ASSERT_TRUE(!answers[0]);
-  ASSERT_EQ(0, woken);
 
-  // Three states come before the watcher runs: only the last one is read.
+  // Three states come before the watcher runs: it is woken once, and only the last one is read.
   scheduler.run_in_context([&] {
     put(true);
     chain.seqno++;
@@ -863,21 +847,9 @@ TEST(RegistryWatcher, snapshots_are_given_out_and_repeated) {
     put(false);
     ask();
   });
-  run_until([&] { return woken == 1 && answers.size() == 2; });
-  ASSERT_TRUE(answers[1]);
-  auto first = snapshots->take();
-  ASSERT_TRUE(first && (*first)->usable_for(chain.block()));
-
-  // No new block: the same snapshot again, with the time it was read at.
-  run_until([&] { return woken == 3 || (woken == 2 && (snapshots->take(), false)); });
-  auto repeated = snapshots->take();
-  ASSERT_TRUE(repeated && *repeated == *first);
-
-  // A reader that does not take what it was woken for is not woken again.
-  run_until([&] { return woken == 4; });
-  auto later = td::Timestamp::in(0.3);
-  run_until([&] { return later.is_in_past(); });
-  ASSERT_EQ(4, woken);
+  run_until_answered(2);
+  ASSERT_EQ(1, woken);
+  ASSERT_TRUE(answers[1] && answers[1]->usable_for(chain.block()));
   scheduler.run_in_context([&] { watcher.reset(); });
   for (int i = 0; i < 10; i++) {
     scheduler.run(0.001);
@@ -1074,7 +1046,7 @@ TEST(RegistryStatus, a_table_without_rows_is_a_problem_of_every_validator) {
   RegistryReader reader{{}};
   auto chain = Chain::with(kFour, kFourRows);
   // The state, a validator set, and a set that is too large.
-  check("unreadable", reader.read(vm::CellBuilder().finalize(), chain.block(), 1001, false, td::Timestamp::now()));
+  check("unreadable", reader.read(vm::CellBuilder().finalize(), chain.block(), 1001, false));
   chain.params[34] = vm::CellBuilder().store_long(0, 8).finalize();
   check("unreadable", chain.read(reader));
   std::vector<Member> many;

@@ -360,11 +360,8 @@ class ValidatorManagerInterface : public td::actor::Actor, public metrics::Async
     promise.set_error(td::Status::Error("validator metrics unavailable"));
   }
 
-  // The validator registry as the newest masterchain state that was read shows it.
-  virtual void get_registry_snapshot(td::Promise<std::shared_ptr<const RegistrySnapshot>> promise) {
-    promise.set_error(td::Status::Error(ErrorCode::notready, "this node does not read the validator registry"));
-  }
-  // The same with what it says about this node.
+  // The validator registry as the newest masterchain state that was read shows it, and what it says
+  // about this node.
   virtual void get_registry_report(td::Promise<RegistryReport> promise) {
     promise.set_error(td::Status::Error(ErrorCode::notready, "this node does not read the validator registry"));
   }

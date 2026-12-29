@@ -3765,11 +3765,6 @@ void ValidatorManagerImpl::update_registry_watcher() {
   }
 }
 
-void ValidatorManagerImpl::get_registry_snapshot(td::Promise<std::shared_ptr<const RegistrySnapshot>> promise) {
-  create_registry_watcher();
-  td::actor::send_closure(registry_watcher_, &RegistryWatcher::get_snapshot, std::move(promise));
-}
-
 bool ValidatorManagerImpl::registry_catching_up() {
   // Startup sets both before it applies a block. The registry must not be what depends on that order:
   // a manager that has no block of the shard client yet is not in sync.

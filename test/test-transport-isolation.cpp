@@ -72,20 +72,12 @@ struct SwitchTest {
   FakeParts parts;
   TransportIsolationSwitch isolation{parts};
 
-  // How the two promises of one request ended.
-  struct Done {
-    std::string quic = "waiting";
-    std::string all = "waiting";
-  };
-  std::shared_ptr<Done> set(td::uint64 generation, bool enabled, std::set<td::uint32> ipv4 = {}) {
-    auto done = std::make_shared<Done>();
-    auto into = [done](std::string Done::*field) {
-      return [done, field](td::Result<td::Unit> result) {
-        (*done).*field = result.is_ok() ? "ok" : result.error().message().str();
-      };
-    };
-    isolation.set(TransportIsolation{.generation = generation, .enabled = enabled, .ipv4 = std::move(ipv4)},
-                  into(&Done::quic), into(&Done::all));
+  // How the request ended.
+  std::shared_ptr<std::string> set(td::uint64 generation, bool enabled, std::set<td::uint32> ipv4 = {}) {
+    auto done = std::make_shared<std::string>("waiting");
+    isolation.set(
+        TransportIsolation{.generation = generation, .enabled = enabled, .ipv4 = std::move(ipv4)},
+        [done](td::Result<td::Unit> result) { *done = result.is_ok() ? "ok" : result.error().message().str(); });
     return done;
   }
   std::vector<std::string> take_asked() {
@@ -118,20 +110,18 @@ TEST(TransportIsolationSwitch, TurnsOnStepByStep) {
   SwitchTest test;
   auto done = test.set(1, true, {SwitchTest::kPeer});
   ASSERT_TRUE(test.take_asked() == (Asked{"search 1 off", "quic 1 listed 1"}));
-  ASSERT_EQ("waiting", done->quic);
 
   test.isolation.confirmed(Part::quic, 1);
-  ASSERT_EQ("ok", done->quic);
   ASSERT_TRUE(test.take_asked() == (Asked{"dht 1 off"}));
   ASSERT_TRUE(test.isolation.dht_enabled());
 
   test.isolation.confirmed(Part::dht, 1);
   ASSERT_TRUE(!test.isolation.dht_enabled());
   ASSERT_TRUE(test.take_asked() == (Asked{"adnl 1 off"}));
-  ASSERT_EQ("waiting", done->all);
+  ASSERT_EQ("waiting", *done);
 
   test.isolation.confirmed(Part::adnl, 1);
-  ASSERT_EQ("ok", done->all);
+  ASSERT_EQ("ok", *done);
   ASSERT_TRUE(test.take_asked().empty());
 }
 
@@ -142,18 +132,17 @@ TEST(TransportIsolationSwitch, TurnsOffWithoutWaitingForTheNativePorts) {
   auto done = test.set(2, false);
   ASSERT_TRUE(test.take_asked() == (Asked{"quic 2 all 0", "adnl 2 on"}));
   test.isolation.confirmed(Part::quic, 2);
-  ASSERT_EQ("ok", done->quic);
-  ASSERT_EQ("waiting", done->all);
+  ASSERT_EQ("waiting", *done);
   ASSERT_TRUE(test.take_asked().empty());
 
   test.isolation.confirmed(Part::adnl, 2);
   ASSERT_TRUE(test.take_asked() == (Asked{"dht 2 on"}));
-  ASSERT_EQ("waiting", done->all);
+  ASSERT_EQ("waiting", *done);
   ASSERT_TRUE(!test.isolation.dht_enabled());
   test.isolation.confirmed(Part::dht, 2);
   ASSERT_TRUE(test.take_asked() == (Asked{"search 2 on", "publish"}));
   ASSERT_TRUE(test.isolation.dht_enabled());
-  ASSERT_EQ("ok", done->all);
+  ASSERT_EQ("ok", *done);
 }
 
 TEST(TransportIsolationSwitch, OffIsCompleteOnlyWithQuic) {
@@ -162,11 +151,9 @@ TEST(TransportIsolationSwitch, OffIsCompleteOnlyWithQuic) {
   auto done = test.set(2, false);
   test.isolation.confirmed(Part::adnl, 2);
   test.isolation.confirmed(Part::dht, 2);
-  ASSERT_EQ("waiting", done->quic);
-  ASSERT_EQ("waiting", done->all);
+  ASSERT_EQ("waiting", *done);
   test.isolation.confirmed(Part::quic, 2);
-  ASSERT_EQ("ok", done->quic);
-  ASSERT_EQ("ok", done->all);
+  ASSERT_EQ("ok", *done);
 }
 
 // The late confirmations of an abandoned request must not advance the new one.
@@ -176,20 +163,19 @@ TEST(TransportIsolationSwitch, TurnsBackHalfway) {
   test.isolation.confirmed(Part::quic, 1);
   test.take_asked();
   auto off = test.set(2, false);
-  ASSERT_EQ("ok", on->quic);
-  ASSERT_EQ(tos::kSupersededGeneration, on->all);
+  ASSERT_EQ(tos::kSupersededGeneration, *on);
   ASSERT_TRUE(test.take_asked() == (Asked{"quic 2 all 0", "adnl 2 on"}));
 
   for (auto part : {Part::quic, Part::dht, Part::adnl}) {
     test.isolation.confirmed(part, 1);
   }
   ASSERT_TRUE(test.take_asked().empty());
-  ASSERT_EQ("waiting", off->quic);
+  ASSERT_EQ("waiting", *off);
 
   for (auto part : {Part::quic, Part::adnl, Part::dht}) {
     test.isolation.confirmed(part, 2);
   }
-  ASSERT_EQ("ok", off->all);
+  ASSERT_EQ("ok", *off);
   ASSERT_TRUE(test.isolation.dht_enabled());
 
   // And from off to on.
@@ -198,13 +184,13 @@ TEST(TransportIsolationSwitch, TurnsBackHalfway) {
   test.isolation.confirmed(Part::adnl, 4);
   auto on_again = test.set(5, true, {SwitchTest::kPeer});
   test.take_asked();
-  ASSERT_EQ(tos::kSupersededGeneration, half_off->quic);
+  ASSERT_EQ(tos::kSupersededGeneration, *half_off);
   test.isolation.confirmed(Part::dht, 4);
   ASSERT_TRUE(test.take_asked().empty());
   for (auto part : {Part::quic, Part::dht, Part::adnl}) {
     test.isolation.confirmed(part, 5);
   }
-  ASSERT_EQ("ok", on_again->all);
+  ASSERT_EQ("ok", *on_again);
   ASSERT_TRUE(!test.isolation.dht_enabled());
 }
 
@@ -213,17 +199,14 @@ TEST(TransportIsolationSwitch, NumbersDecide) {
   test.isolate(5);
 
   auto repeated = test.set(5, true, {SwitchTest::kPeer});
-  ASSERT_EQ("ok", repeated->quic);
-  ASSERT_EQ("ok", repeated->all);
+  ASSERT_EQ("ok", *repeated);
   test.take_asked();
 
   for (auto &other : {test.set(5, true, {SwitchTest::kPeer, 7}), test.set(5, false)}) {
-    ASSERT_EQ(tos::kGenerationConflict, other->quic);
-    ASSERT_EQ(tos::kGenerationConflict, other->all);
+    ASSERT_EQ(tos::kGenerationConflict, *other);
   }
   auto older = test.set(4, false);
-  ASSERT_EQ(tos::kStaleGeneration, older->quic);
-  ASSERT_EQ(tos::kStaleGeneration, older->all);
+  ASSERT_EQ(tos::kStaleGeneration, *older);
   ASSERT_TRUE(test.take_asked().empty());
   ASSERT_TRUE(test.isolation.enabled());
 
@@ -233,7 +216,7 @@ TEST(TransportIsolationSwitch, NumbersDecide) {
   for (auto part : {Part::quic, Part::dht, Part::adnl}) {
     test.isolation.confirmed(part, 6);
   }
-  ASSERT_EQ("ok", replaced->all);
+  ASSERT_EQ("ok", *replaced);
 }
 
 // Any message to or from a part may be lost. The owner repeats the request, which reaches the parts
@@ -249,12 +232,11 @@ TEST(TransportIsolationSwitch, RepeatingARequestMakesUpForLostMessages) {
   auto second = test.set(2, false);
   ASSERT_TRUE(test.take_asked() == (Asked{"quic 2 all 0", "dht 2 on"}));
   test.isolation.confirmed(Part::quic, 2);
-  ASSERT_EQ("ok", first->quic);
-  ASSERT_EQ("ok", second->quic);
+  ASSERT_EQ("waiting", *first);
   ASSERT_TRUE(test.take_asked().empty());
   test.isolation.confirmed(Part::dht, 2);
-  ASSERT_EQ("ok", first->all);
-  ASSERT_EQ("ok", second->all);
+  ASSERT_EQ("ok", *first);
+  ASSERT_EQ("ok", *second);
   // A second confirmation, from the repeated request, changes nothing.
   test.take_asked();
   test.isolation.confirmed(Part::dht, 2);
@@ -269,8 +251,8 @@ TEST(TransportIsolationSwitch, InvalidContentDoesNotUseUpTheNumber) {
   }
   auto is_refused = [&](bool enabled, std::set<td::uint32> ipv4) {
     auto done = test.set(1, enabled, std::move(ipv4));
-    return done->quic != "waiting" && done->all == done->quic && test.isolation.generation() == 0 &&
-           !test.isolation.enabled() && test.take_asked().empty();
+    return *done != "waiting" && test.isolation.generation() == 0 && !test.isolation.enabled() &&
+           test.take_asked().empty();
   };
   ASSERT_TRUE(is_refused(true, {0u}));
   ASSERT_TRUE(is_refused(true, {0xffffffffu}));
@@ -280,7 +262,7 @@ TEST(TransportIsolationSwitch, InvalidContentDoesNotUseUpTheNumber) {
   ASSERT_TRUE(is_refused(false, {SwitchTest::kPeer}));
 
   many.erase(many.begin());
-  ASSERT_EQ("waiting", test.set(1, true, many)->quic);
+  ASSERT_EQ("waiting", *test.set(1, true, many));
   ASSERT_EQ(1u, test.isolation.generation());
 }
 
@@ -370,8 +352,8 @@ class NodeOwner final : public td::actor::Actor {
   void confirmed(Part part, td::uint64 generation) {
     switch_.confirmed(part, generation);
   }
-  void set(TransportIsolation want, td::Promise<td::Unit> quic_done, td::Promise<td::Unit> all_done) {
-    switch_.set(std::move(want), std::move(quic_done), std::move(all_done));
+  void set(TransportIsolation want, td::Promise<td::Unit> done) {
+    switch_.set(std::move(want), std::move(done));
   }
   void get_status(td::Promise<TransportIsolationStatus> promise) {
     parts_.get_status(TransportIsolationStatus{.generation = switch_.generation(),
@@ -537,26 +519,18 @@ class NodesTest {
         .move_as_status();
   }
 
-  // Whether each of the two promises of one request has been confirmed.
-  struct Done {
-    PublishedValue<bool> quic_answer;
-    PublishedValue<bool> all_answer;
-    bool quic() {
-      return quic_answer.has_value() && *quic_answer;
-    }
-    bool all() {
-      return all_answer.has_value() && *all_answer;
-    }
-  };
-  std::shared_ptr<Done> set(Node &node, TransportIsolation want) {
-    auto done = std::make_shared<Done>();
+  // The answer of a request, empty until it comes.
+  using Done = std::shared_ptr<PublishedValue<bool>>;
+  Done set(Node &node, TransportIsolation want) {
+    auto done = std::make_shared<PublishedValue<bool>>();
     scheduler_.run_in_context([&] {
-      td::actor::send_closure(
-          node.owner, &NodeOwner::set, std::move(want),
-          [done](td::Result<td::Unit> r) { done->quic_answer.set(r.is_ok()); },
-          [done](td::Result<td::Unit> r) { done->all_answer.set(r.is_ok()); });
+      td::actor::send_closure(node.owner, &NodeOwner::set, std::move(want),
+                              [done](td::Result<td::Unit> r) { done->set(r.is_ok()); });
     });
     return done;
+  }
+  bool completes(const Done &done) {
+    return wait_for([&] { return done->has_value(); }) && **done;
   }
 
   template <class F>
@@ -604,8 +578,7 @@ TEST(TransportIsolation, ANodeIsolatesAndReturns) {
   ASSERT_TRUE(test.wait_for([&] { return test.find(b, a.identity.id).is_ok(); }));
 
   auto done = test.set(a, {.generation = 1, .enabled = true, .ipv4 = {loopback(1).get_ipv4()}});
-  ASSERT_TRUE(test.wait_for([&] { return done->all(); }));
-  ASSERT_TRUE(done->quic());
+  ASSERT_TRUE(test.completes(done));
   auto status = test.status(a);
   ASSERT_EQ(1u, status.quic_servers.at(0).confirmed_generation);
   ASSERT_TRUE(status.adnl_ports.at(0).state == tos::adnl::AdnlNetworkManager::PortStatus::State::closed);
@@ -622,12 +595,11 @@ TEST(TransportIsolation, ANodeIsolatesAndReturns) {
 
   // Back again: open for QUIC at once, and complete when the port is free.
   done = test.set(a, {.generation = 2, .enabled = false, .ipv4 = {}});
-  ASSERT_TRUE(test.wait_for([&] { return done->quic(); }));
+  ASSERT_TRUE(test.wait_for([&] { return test.status(a).quic_servers.at(0).confirmed_generation == 2; }));
   test.run_for(1.5);
-  ASSERT_TRUE(!done->all());
+  ASSERT_TRUE(!done->has_value());
   status = test.status(a);
   ASSERT_TRUE(status.adnl_ports.at(0).state == tos::adnl::AdnlNetworkManager::PortStatus::State::retrying);
-  ASSERT_TRUE(status.adnl_ports.at(0).failed_attempts >= 2);
   ASSERT_TRUE(!status.dht_enabled);
   ASSERT_EQ(2u, status.quic_servers.at(0).confirmed_generation);
   ASSERT_EQ(PSTRING() << "open, still outstanding: ADNL port " << a.port << ", DHT", describe(status));
@@ -637,7 +609,7 @@ TEST(TransportIsolation, ANodeIsolatesAndReturns) {
             describe(status));
 
   other_program = nullptr;
-  ASSERT_TRUE(test.wait_for([&] { return done->all(); }));
+  ASSERT_TRUE(test.completes(done));
   ASSERT_TRUE(test.status(a).dht_enabled);
   // The address is published at once, not with the next regular round minutes later.
   ASSERT_TRUE(test.wait_for([&] { return test.find(b, late.id).is_ok(); }, 10.0));
@@ -652,10 +624,10 @@ TEST(TransportIsolation, FiftyTurns) {
     }
     auto done = test.set(test.a, std::move(want));
     // Every third request is overtaken by the next one before it can finish.
-    ASSERT_TRUE(generation % 3 == 1 || test.wait_for([&] { return done->all(); }));
+    ASSERT_TRUE(generation % 3 == 1 || test.completes(done));
   }
   auto done = test.set(test.a, {.generation = 101, .enabled = false, .ipv4 = {}});
-  ASSERT_TRUE(test.wait_for([&] { return done->all(); }));
+  ASSERT_TRUE(test.completes(done));
   ASSERT_TRUE(test.wait_for([&] { return test.find(test.b, test.a.identity.id).is_ok(); }));
 }
 

@@ -303,7 +303,7 @@ class Net {
       row.validator_id = ValidatorId{bits(100 + i)};
       row.state = RegistryRow::State::ok;
       row.endpoint = address(1 + i);
-      row.seats[kCurrent] = RegistrySeat{id_of(i), 1};
+      row.seats[kCurrent] = RegistrySeat{id_of(i)};
       table.rows.push_back(row);
     }
     table.totals[kCurrent].members = kMembers;

@@ -223,7 +223,7 @@ class Node {
         row.state = RegistryRow::State::ok;
         row.endpoint.emplace();
         row.endpoint->init_ipv4_port(member.ip, member.port).ensure();
-        row.seats[static_cast<size_t>(RegistrySet::current)] = RegistrySeat{id_of(member.id), 1};
+        row.seats[static_cast<size_t>(RegistrySet::current)] = RegistrySeat{id_of(member.id)};
         snapshot->rows.push_back(std::move(row));
       }
     }
