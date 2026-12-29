@@ -37,6 +37,7 @@
 #include "full-node-fast-sync-overlays.hpp"
 #include "full-node-relay-dedup.h"
 #include "rate-limiter.h"
+#include "rebroadcaster-metrics.h"
 #include "validator-transport-authority.h"
 
 namespace tos {
@@ -147,10 +148,11 @@ class FullNodeImpl : public FullNode {
   void observe_build_record_reception();
   void collect(metrics::MetricsPromise promise) override;
   std::optional<metrics::CollectionReservation> reservation() const override {
-    return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies + nodeinfo::kSendMetricFamilies,
-                                                 nodeinfo::kMetricResults + nodeinfo::kMetricFamilies +
-                                                     nodeinfo::kSendResultCount + nodeinfo::kSendMetricFamilies,
-                                                 1, 64, 96);
+    return metrics::labelled_metrics_reservation(
+        nodeinfo::kMetricFamilies + nodeinfo::kSendMetricFamilies + RebroadcasterMetrics::kFamilies,
+        nodeinfo::kMetricResults + nodeinfo::kMetricFamilies + nodeinfo::kSendResultCount +
+            nodeinfo::kSendMetricFamilies + RebroadcasterMetrics::kMetrics,
+        RebroadcasterMetrics::kMaxLabels, 64, 96);
   }
 
   void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
@@ -259,9 +261,9 @@ class FullNodeImpl : public FullNode {
     std::map<adnl::AdnlNodeIdShort, td::actor::ActorOwn<FullNodeCustomOverlay>> actors_;  // our local id -> actor
   };
   std::map<std::string, CustomOverlayInfo> custom_overlays_;
-  void relay_verified_finality(BlockFinalityBroadcast finality) {
-    public_relay_.offer_finality(finality);
-  }
+  void relay_verified_finality(BlockFinalityBroadcast finality, BroadcastSource source);
+  static RebroadcasterMetrics::Source rebroadcast_source(BroadcastSource source);
+  RebroadcasterMetrics rebroadcaster_metrics_;
   CustomOverlayRelay public_relay_{10000};
   CustomOverlayRelay custom_overlays_relay_{10000};
 
