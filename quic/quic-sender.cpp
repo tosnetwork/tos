@@ -1036,12 +1036,22 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
       co_return td::Unit{};
     }
   }
+  // Searching may have been switched off while those were dialled.
+  known = co_await ask(adnl_, &adnl::AdnlPeerTable::get_quic_endpoints, path.second);
   if (!known.search_allowed) {
     co_return std::move(last_error);
   }
   // What this node knows of the peer otherwise. A peer with no address at all is looked up in the DHT.
   auto node = co_await ask(adnl_, &adnl::Adnl::get_peer_node, path.first, path.second).wrap();
   auto address = node.is_ok() ? get_ip_address(node.ok()) : td::Result<td::IPAddress>(node.move_as_error());
+  // The lookup takes time as well. If searching is off now, its result counts only if it is stated.
+  known = co_await ask(adnl_, &adnl::AdnlPeerTable::get_quic_endpoints, path.second);
+  if (!known.search_allowed) {
+    auto stated = stated_addresses(known);
+    if (address.is_error() || std::find(stated.begin(), stated.end(), address.ok()) == stated.end()) {
+      co_return std::move(last_error);
+    }
+  }
   if (address.is_ok()) {
     if (co_await try_address(address.ok())) {
       co_return td::Unit{};
@@ -1052,7 +1062,8 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
   }
 
   // Every address known here is dead, so the peer may have moved. Its new address is dialled within this
-  // round, before the failure counts.
+  // round, before the failure counts. The peer table refuses the search, and what it finds, while
+  // searching is off.
   node = co_await ask(adnl_, &adnl::AdnlPeerTable::search_quic_peer, path.second).wrap();
   if (node.is_ok()) {
     address = get_ip_address(node.ok());
