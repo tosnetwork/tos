@@ -946,7 +946,7 @@ TEST(RegistryStatus, exactly_one_public_address_must_be_advertised) {
 // One address that only the reader accepts would make the transport refuse the whole list.
 TEST(RegistryStatus, the_transport_takes_every_address_that_is_read) {
   struct Case {
-    const char *ip;
+    td::CSlice ip;
     bool with_private;
     bool without;
   };
