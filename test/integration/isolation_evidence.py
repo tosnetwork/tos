@@ -186,25 +186,28 @@ class Counters:
 
     def grew(self, counter: str, start: float, end: float) -> int | None:
         """How much it grew from the first reading after `start` to the first one after `end`.
-        None if there is no reading at one of the two, or a hole or a new beginning between."""
+        If there is no reading at one of the two, or a hole or a new beginning between, only what
+        was seen for certain counts, and it is None if that is nothing."""
+        certain = self.at_least(counter, start, end) or None
         used = [r for r in self.readings if r[0] >= start]
         last = next((i for i, r in enumerate(used) if r[0] >= end), None)
         if last is None or last == 0:
-            return None
+            return certain
         used = used[: last + 1]
         if used[0][0] - start > LONGEST_GAP or used[-1][0] - end > LONGEST_GAP:
-            return None
+            return certain
         if any(b[1] - a[0] > LONGEST_GAP for a, b in pairwise(used)):
-            return None
+            return certain
         values = [r[2].get(counter) for r in used]
         known = [v for v in values if v is not None]
         if len(known) != len(values) or any(b < a for a, b in pairwise(known)):
-            return None
+            return certain
         return known[-1] - known[0]
 
-    def at_least(self, counter: str, start: float) -> int:
-        """How much it grew for certain since then, whatever may be missing."""
-        known = [r[2][counter] for r in self.readings if r[0] >= start and counter in r[2]]
+    def at_least(self, counter: str, start: float, end: float = math.inf) -> int:
+        """How much it grew for certain in that time, whatever may be missing."""
+        used = (r for r in self.readings if r[0] >= start and r[1] <= end)
+        known = [r[2][counter] for r in used if counter in r[2]]
         return sum(max(0, b - a) for a, b in pairwise(known))
 
 
@@ -376,9 +379,18 @@ class Chain:
         return max(b - a for a, b in pairwise(marks))
 
     def interval(self, start: float, end: float) -> float | None:
-        """The longest time in which one of the chains did not grow; None if nobody looked."""
-        worst = max(self.longest(self.grew[chain], start, end) for chain in (-1, 0))
-        return None if self.longest(self.asked, start, end) > INTERVAL / 2 else worst
+        """The longest time in which one of the chains did not grow. None if nobody looked for a
+        while; but one above the limit that was seen before or after that is not forgotten."""
+        marks = [start, *(at for at in self.asked if start < at < end), end]
+        holes = [(a, b) for a, b in pairwise(marks) if b - a > INTERVAL / 2]
+        edges = [start, *(edge for hole in holes for edge in hole), end]
+        # Each time between two holes by itself.
+        worst = max(
+            self.longest(self.grew[chain], a, b)
+            for a, b in zip(edges[::2], edges[1::2], strict=True)
+            for chain in (-1, 0)
+        )
+        return None if holes and worst <= INTERVAL else worst
 
     def watched(self, start: float, end: float) -> bool:
         """Whether somebody read the heights all the time, also just before and at the end."""

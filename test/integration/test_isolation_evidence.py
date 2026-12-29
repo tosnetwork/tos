@@ -113,6 +113,17 @@ class CountersOfPackets(unittest.TestCase):
         self.assertIsNone(self.readings(*range(20, 35)).grew("outside", 5, 50))
         self.assertEqual(self.readings(20, 21, 22).grew("outside", 5, 50), 0)
 
+    def test_a_packet_that_was_seen_is_not_forgotten(self):
+        for counters, end in (
+            (self.readings(*range(20, 35), values=lambda at: 7 + (at >= 15)), 50),
+            (self.readings(*range(20, 61), values=lambda at: 7 + (at >= 15)), 50),
+            (self.readings(values=lambda at: (at >= 15) if at < 30 else 0), 50),
+        ):
+            self.assertEqual(counters.grew("outside", 5, end), 1)
+        # Not one that may have been sent after the end.
+        after = self.readings(*range(40, 55), values=lambda at: 7 + (at >= 55))
+        self.assertIsNone(after.grew("outside", 5, 42))
+
     def test_a_counter_that_begins_anew(self):
         counters = self.readings(values=lambda at: 7 if at < 30 else 0)
         self.assertIsNone(counters.grew("outside", 5, 50))
@@ -160,6 +171,27 @@ class Watching(unittest.TestCase):
             chain.seen(at, at, str(at).encode(), at)
         self.assertEqual(chain.interval(0, 19), 1)
         self.assertIsNone(chain.interval(0, 40))
+
+    def test_a_halt_that_was_seen_is_not_forgotten(self):
+        """The chain stands for 8 s while somebody looks each second; then, or before, nobody looks
+        for 6 s."""
+
+        def interval(halt: range, hole: range, end: float) -> float | None:
+            chain, height = evidence.Chain(), 0
+            for at in range(60):
+                height += at not in halt
+                if at not in hole:
+                    chain.seen(at, height, bytes([height]), height)
+            return chain.interval(0, end)
+
+        nothing, late, early = range(0), range(30, 36), range(5, 11)
+        for end in (32.0, 50.0):  # The stop comes in the hole, and the stage ends long after it.
+            self.assertEqual(interval(range(15, 22), late, end), 8)
+            self.assertIsNone(interval(nothing, late, end))
+        self.assertEqual(interval(range(15, 22), early, 50), 8)
+        # The hole itself proves no halt, nor do shorter times on both sides of it.
+        self.assertIsNone(interval(range(27, 39), late, 50))
+        self.assertEqual(interval(range(15, 22), nothing, 50), 8)
 
 
 class Logs(unittest.TestCase):
@@ -311,7 +343,7 @@ class NoRoomOnTheDisk(unittest.TestCase):
         for at, count in ((0, 3), (1, 3), (60, 5), (61, 0), (62, 1)):
             counters.add(at, at, {"outside": count})
         counters.add(63, 63, {})
-        self.assertIsNone(counters.grew("outside", 0, 62))
+        self.assertEqual(counters.grew("outside", 0, 62), 3)
         self.assertEqual(counters.at_least("outside", 0), 3)
         self.assertEqual(counters.at_least("outside", 62), 0)
 
