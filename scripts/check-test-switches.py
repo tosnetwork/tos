@@ -44,6 +44,11 @@ SWITCHES = (
         "TOS_TEST_ARCHIVE_LOAD",
         ("validator/test-archive-load.cpp", "validator/test-archive-load.h"),
     ),
+    Switch(
+        "TOS_INTERNAL_ANSWER_FAULT_INJECTION",
+        "TOS_TEST_INTERNAL_ANSWERS",
+        ("validator/test-internal-answers.cpp", "validator/test-internal-answers.h"),
+    ),
 )
 # Whatever may build something that is released, or tell somebody how to.
 RECIPES = (".github", "assembly", "docker", "Dockerfile*", "CMakePresets.json", "flake.nix")

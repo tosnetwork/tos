@@ -40,6 +40,9 @@
 #ifdef TOS_ARCHIVE_LOAD_CLIENT
 #include "test-archive-load.h"
 #endif
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+#include "test-internal-answers.h"
+#endif
 
 namespace tos::validator::fullnode {
 
@@ -228,6 +231,11 @@ void FullNodeFastSyncOverlay::receive_query(adnl::AdnlNodeIdShort src, td::Buffe
   if (shard_.is_masterchain()) {
     td::actor::send_closure(full_node_, &FullNode::internal_member_seen, src.pubkey_hash());
   }
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+  if (!touch_answer_for_test(src, query, promise)) {
+    return;
+  }
+#endif
   query_handler_.receive_query(src, std::move(query), std::move(promise));
 }
 

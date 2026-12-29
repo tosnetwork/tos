@@ -325,6 +325,14 @@ if (TOS_ARCHIVE_LOAD_CLIENT)
   set_property(SOURCE full-node-fast-sync-overlays.cpp APPEND PROPERTY
                COMPILE_DEFINITIONS TOS_ARCHIVE_LOAD_CLIENT)
 endif()
+# Test builds only: while a file named by the test exists, one member gets no data or bad data from this node.
+option(TOS_INTERNAL_ANSWER_FAULT_INJECTION "Let a test spoil the answers to one member (test builds only)" OFF)
+if (TOS_INTERNAL_ANSWER_FAULT_INJECTION)
+  message(WARNING "TOS_INTERNAL_ANSWER_FAULT_INJECTION: this build is for tests only and must not be released")
+  list(APPEND FULL_NODE_SOURCE test-internal-answers.cpp)
+  set_property(SOURCE full-node-fast-sync-overlays.cpp APPEND PROPERTY
+               COMPILE_DEFINITIONS TOS_INTERNAL_ANSWER_FAULT_INJECTION)
+endif()
 add_library(validator-disk STATIC ${DISK_VALIDATOR_SOURCE})
 add_library(validator-hardfork STATIC ${HARDFORK_VALIDATOR_SOURCE})
 add_library(full-node STATIC ${FULL_NODE_SOURCE})
