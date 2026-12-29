@@ -71,12 +71,16 @@ pub enum RegistryAction {
 
 #[derive(clap::Args, Clone)]
 #[command(group(clap::ArgGroup::new("what").required(true).args(["address", "clear"])))]
+#[command(group(clap::ArgGroup::new("who").required(true).args(["node", "wallet"])))]
 pub struct SetAddressCmd {
     /// Node whose binding names the wallet and the pool
     #[arg(short = 'n', long = "node")]
-    node: String,
-    /// Change the address of this relay instead, by its ADNL id in hexadecimal. The wallet of the
-    /// node has to be the operator the validators have named
+    node: Option<String>,
+    /// The wallet itself, in place of a node. Only with --relay: a relay needs no validator
+    #[arg(short = 'w', long = "wallet", requires = "relay")]
+    wallet: Option<String>,
+    /// Change the address of this relay instead, by its ADNL id in hexadecimal. The wallet has to
+    /// be the operator the validators have named
     #[arg(long, value_parser = relay::parse_id)]
     relay: Option<relay::Id>,
     /// Public IPv4 address and QUIC port, as <ip>:<port>
@@ -101,14 +105,21 @@ impl RegistryCmd {
             RegistryAction::Relay(cmd) => return cmd.run(path).await,
         };
         let chain = live::LiveChain::open(path)?;
-        let (chain, wallet) = chain.with_wallet_of(&cmd.node).await?;
-        let (account, chain) = match cmd.relay {
-            None => (
-                Account::from_config(chain.config(), &cmd.node, wallet)?,
-                chain.with_node(&cmd.node).await?,
-            ),
-            // Its row belongs to no staking account, and the node is not asked for its address.
-            Some(_) => (Account { validator_id: wallet.clone(), wallet }, chain),
+        // The row of a relay belongs to no staking account, and no node is asked for its address.
+        let of_relay = |(chain, wallet): (live::LiveChain, MsgAddressInt)| {
+            (Account { validator_id: wallet.clone(), wallet }, chain)
+        };
+        let (account, chain) = match (&cmd.node, &cmd.wallet, cmd.relay) {
+            (Some(node), None, None) => {
+                let (chain, wallet) = chain.with_wallet_of(node).await?;
+                let account = Account::from_config(chain.config(), node, wallet)?;
+                (account, chain.with_node(node).await?)
+            }
+            (Some(node), None, Some(_)) => of_relay(chain.with_wallet_of(node).await?),
+            (None, Some(name), Some(_)) => of_relay(chain.with_wallet(name).await?),
+            (_, Some(_), None) | (Some(_), Some(_), _) | (None, None, _) => {
+                anyhow::bail!("give --node, or --wallet together with --relay")
+            }
         };
         let order = Order {
             relay: cmd.relay.map(|id| id.0),

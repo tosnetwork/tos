@@ -149,14 +149,15 @@ apart. **So never sign a hash that somebody gives you.** Sign a relay change onl
 | `tosctl registry relay propose --adnl <id> --operator <account> --address <a.b.c.d:port>`, or `--adnl <id> --remove` | who wants the change | Writes the file. Sends nothing |
 | `tosctl registry relay sign <file> --node <name>` | a validator | Shows the content, what the list says now and how long the file is good. Asks, lets the node sign, checks the signature and writes it into a file. Uses no wallet |
 | `tosctl registry relay submit <file> <signature files> --wallet <name>` | who wants the change | Checks and counts the signatures, sends one message and reads the result back |
-| `tosctl registry set-address --node <name> --relay <id> --address <a.b.c.d:port>` | the operator of the relay | Changes the address with the wallet of that node |
+| `tosctl registry set-address --wallet <name> --relay <id> --address <a.b.c.d:port>` | the operator of the relay | Changes the address with that wallet. `--node <name>` in place of `--wallet` takes the wallet that this node is bound to |
 
 All sign the same file, because the time at which it was written is part of it. People send
 the files to each other; the tool does not. Both kinds of file are public.
 
 `sign` refuses a file for another registry, one that has expired, one from more than five
 minutes in the future, one that the list has overtaken, and one with any content it does not
-know. It always asks. The node signs for the validator set it knows; when that is not the set
+know. It always asks and has no `--yes`: the node sees only a hash, so a person has to read what it
+stands for. The node signs for the validator set it knows; when that is not the set
 of the chain, which happens at a change of the set, the command asks the node again and never
 writes a signature that does not fit.
 

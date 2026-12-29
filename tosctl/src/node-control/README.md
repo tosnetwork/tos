@@ -880,6 +880,7 @@ See [the validator registry](../../../doc/validator-registry.md#changing-ones-ow
 |------|------------|-------------|
 | `--node <NAME>` | `-n` | Node whose binding names the wallet and the pool |
 | `--relay <ID>` | | Change the address of this relay instead, by its ADNL id. The wallet must be its operator |
+| `--wallet <NAME>` | `-w` | The wallet itself, in place of `--node`. Only with `--relay` |
 | `--address <IP:PORT>` | | Public IPv4 address and QUIC port |
 | `--clear` | | Remove the address instead |
 | `--yes` | | Do not ask before sending |
@@ -887,6 +888,7 @@ See [the validator registry](../../../doc/validator-registry.md#changing-ones-ow
 
 ```bash
 tosctl registry set-address --node node0 --address 203.0.113.7:31303
+tosctl registry set-address --wallet wallet0 --relay <ID> --address 203.0.113.9:31303
 ```
 
 #### `registry relay`
