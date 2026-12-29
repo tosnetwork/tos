@@ -199,8 +199,9 @@ struct QuicSenderTest : QuicSender {
     co_return td::Unit{};
   }
 
-  // One address of a dial round goes silent, and another one connects. A query on that connection then ends
-  // with the sender, which is no timeout.
+  // All addresses of a dial round share one connection object, so a dial that goes silent must leave no idle
+  // mark on it. This checks only the mark: the test calls on_closed for the silent dial itself, adds a query to
+  // the same object and drops the object. No second address connects, and no sender stops.
   td::actor::Task<td::Unit> a_silent_dial_leaves_no_idle_mark() {
     auto connection = std::make_shared<Connection>();
     connection->path = dial_path(2);
@@ -7207,32 +7208,44 @@ TEST(QuicIpAllowlist, SenderAppliesItToEveryServer) {
   });
 }
 
-// A connection that this node ends itself, because the address is no longer listed or because the sender
-// stops, is no silent peer: its open queries fail at once, and not as timeouts.
-TEST(QuicIpAllowlist, OwnClosesAreNoResponseTimeouts) {
+// This node ends a connection itself while a query on it is open. That is no silent peer: the query fails at
+// once, and not as a timeout.
+td::actor::Task<td::Unit> expect_own_close_is_no_timeout(TestRunner& t, std::string name,
+                                                         std::function<td::actor::Task<td::Unit>(TestNode&)> close) {
+  auto a = co_await t.create_node(name + "-a", next_port());
+  auto b = co_await t.create_node(name + "-b", next_port());
+  t.add_peer(a, b);
+  t.add_peer(b, a);
+  t.set_slow_echo(b, 5.0);
+  ASSERT_EQ((co_await t.send_query(a, b, "open")).as_slice(), td::Slice("Qopen"));
+  auto pending = t.send_slow_query_ex(a, b, "slow", 50.0, 1024).start_immediate();
+  co_await td::actor::coro_sleep(td::Timestamp::in(0.2));
+  ASSERT_TRUE(!pending.await_ready());
+  td::Timer timer;
+  co_await close(a);
+  auto result = co_await std::move(pending).wrap();
+  ASSERT_TRUE(result.is_error());
+  ASSERT_TRUE(result.error().code() != tos::ErrorCode::timeout);
+  ASSERT_TRUE(timer.elapsed() < 3.0);
+  co_return td::Unit{};
+}
+
+TEST(QuicIpAllowlist, AnAddressNoLongerListedIsNoResponseTimeout) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
-    for (bool stop : {false, true}) {
-      std::string name = stop ? "own-close-stop" : "own-close-list";
-      auto a = co_await t.create_node(name + "-a", next_port());
-      auto b = co_await t.create_node(name + "-b", next_port());
-      t.add_peer(a, b);
-      t.add_peer(b, a);
-      t.set_slow_echo(b, 5.0);
-      ASSERT_EQ((co_await t.send_query(a, b, "open")).as_slice(), td::Slice("Qopen"));
-      auto pending = t.send_slow_query_ex(a, b, "slow", 50.0, 1024).start_immediate();
-      co_await td::actor::coro_sleep(td::Timestamp::in(0.2));
-      ASSERT_TRUE(!pending.await_ready());
-      td::Timer timer;
-      if (stop) {
-        a.quic_sender.reset();
-      } else {
-        co_await set_allowlist(a, 1, allow_only({}));
-      }
-      auto result = co_await std::move(pending).wrap();
-      ASSERT_TRUE(result.is_error());
-      ASSERT_TRUE(result.error().code() != tos::ErrorCode::timeout);
-      ASSERT_TRUE(timer.elapsed() < 3.0);
-    }
+    co_await expect_own_close_is_no_timeout(t, "own-close-list", [](TestNode& node) -> td::actor::Task<td::Unit> {
+      co_await set_allowlist(node, 1, allow_only({}));
+      co_return td::Unit{};
+    });
+    co_return td::Unit{};
+  });
+}
+
+TEST(QuicSender, ResponseTimeoutNotForAStoppedSender) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    co_await expect_own_close_is_no_timeout(t, "own-close-stop", [](TestNode& node) -> td::actor::Task<td::Unit> {
+      node.quic_sender.reset();
+      co_return td::Unit{};
+    });
     co_return td::Unit{};
   });
 }

@@ -996,18 +996,24 @@ class NodeHarness {
       quic_->add_peer(*silent_);
       silent_->add_peer(*quic_);
     });
-    // Keys and ports are registered in the background.
-    for (std::atomic<bool> connected{false}; !connected;) {
+    // Keys and ports are registered in the background, so the first queries can fail. All tries together have
+    // one deadline.
+    const auto deadline = td::Timestamp::in(15.0);
+    td::Status last = td::Status::Error("no query was sent");
+    while (last.is_error() && !deadline.is_in_past()) {
       std::atomic<bool> done{false};
       scheduler_.run_in_context([&] {
-        quic_->ask(*silent_, "", td::Timestamp::in(2.0), [&](td::Result<td::BufferSlice> R) {
-          connected = R.is_ok();
+        auto timeout = td::Timestamp::in(2.0);
+        timeout.relax(deadline);
+        quic_->ask(*silent_, "", timeout, [&](td::Result<td::BufferSlice> R) {
+          last = R.is_ok() ? td::Status::OK() : R.move_as_error();
           done = true;
         });
       });
       run_until([&] { return done.load(); });
       run_for(0.05);
     }
+    LOG_CHECK(last.is_ok()) << "the QUIC connection to the silent peer is not ready: " << last;
     on(overlays_, [&](Overlays &overlays) {
       overlays.transport = [this](td::Promise<td::BufferSlice> promise, td::Timestamp timeout, td::BufferSlice data) {
         quic_->ask(*silent_, data.as_slice(), timeout, std::move(promise));
