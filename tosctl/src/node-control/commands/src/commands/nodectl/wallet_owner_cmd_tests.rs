@@ -4491,6 +4491,128 @@ async fn the_online_ledger_does_not_answer_for_the_wallet_on_the_signing_machine
     assert!(!error.contains("more)"), "{error}");
 }
 
+/// A look at the outcome answers for nothing and keeps the wallet's state only where it
+/// may write: with the signed file. Without it the ledger stays as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_moves_no_mark_and_keeps_a_state_only_with_the_signed_file() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    setup.world().advance(60);
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    setup.sign("pay-1").await.unwrap();
+    // Somebody else sends it; the online machine has not seen the wallet since.
+    setup.deliver_signed("pay-1");
+
+    // Looked at with the signing machine's own ledger, which holds the marks.
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(setup.path("online.json")).unwrap()).unwrap();
+    config["ledger"] = setup.path("offline-ledger.json").to_str().unwrap().into();
+    std::fs::write(setup.path("shared.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    std::fs::copy(setup.path("online-identity.json"), setup.path("shared-identity.json")).unwrap();
+    let marks = setup.ledger_json("offline")["accounted"].clone();
+    assert!(marks["daily"].is_object() && marks["rescue"].is_object(), "{marks}");
+    for look in [Look::Request, Look::Signed] {
+        let cmd = SubmitCmd { files: setup.files("shared"), ..setup.given("pay-1", look, true) };
+        let outcome = setup.submit_as(&cmd).await.unwrap();
+        assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+        let ledger = setup.ledger_json("offline");
+        assert_eq!(ledger["accounted"], marks, "{look:?}");
+        assert!(ledger.get("adoptions").is_none(), "{look:?}");
+    }
+
+    // With the online machine's ledger: the look without the signed file writes nothing,
+    // the look with it keeps the state the wallet has now.
+    let before = setup.ledger_json("online");
+    let states = |ledger: &serde_json::Value| {
+        ledger.get("states").and_then(|list| list.as_array()).map_or(0, Vec::len)
+    };
+    let outcome = setup.observe("pay-1", Look::Request).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    assert_eq!(setup.ledger_json("online"), before);
+    let outcome = setup.observe("pay-1", Look::Signed).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    let after = setup.ledger_json("online");
+    assert_eq!(states(&after), states(&before) + 1, "{after}");
+    assert!(after.get("accounted").is_none() && after.get("adoptions").is_none(), "{after}");
+}
+
+/// A frozen account and an account that is gone are named by a look as by every other
+/// command. Neither reads as a request that is still open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_at_a_frozen_or_deleted_wallet_is_refused_and_never_open() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.world().advance(60);
+    setup.prepare("deposit-1", deposit(5)).await.unwrap();
+    setup.sign("deposit-1").await.unwrap();
+    let (kept, sent) = (setup.kept(), setup.sent());
+    setup.freeze();
+    for look in [Look::Request, Look::Signed] {
+        let cmd = setup.given("deposit-1", look, true);
+        let error = format!("{:#}", setup.submit_as(&cmd).await.unwrap_err());
+        assert!(error.contains("is frozen") && error.contains("restore-state"), "{error}");
+    }
+    setup.delete();
+    for look in [Look::Request, Look::Signed] {
+        let cmd = setup.given("deposit-1", look, true);
+        let error = format!("{:#}", setup.submit_as(&cmd).await.unwrap_err());
+        assert!(error.contains("does not exist on the chain"), "{error}");
+    }
+    assert_eq!((setup.kept(), setup.sent()), (kept, sent));
+}
+
+/// A look that stops after it stored the proof of an expiry gives the same answer when
+/// it is run again, from either file.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_seen_without_the_signature_reads_the_same_after_a_stop() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    setup.world().advance(60);
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    setup.sign("pay-1").await.unwrap();
+    setup.world().advance(DEFAULT_VALIDITY_SECONDS);
+    let cmd = setup.given("pay-1", Look::Request, true);
+    stopped("submit-expiry-noted", setup.submit_as(&cmd)).await;
+    assert_eq!(setup.expiries().len(), 1);
+    let kept = setup.kept();
+    let again = setup.observe("pay-1", Look::Request).await;
+    assert_result(&again, OrderResult::Expired, "prepare it again");
+    assert_eq!(setup.kept(), kept);
+    let signed = setup.observe("pay-1", Look::Signed).await;
+    assert_eq!(signed.result, again.result);
+    assert_eq!(signed.detail, again.detail);
+    assert_eq!(setup.expiries().len(), 1);
+}
+
+/// A look sends nothing, so it passes none of the places where sending can stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_reaches_no_stop_of_sending() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let keys = setup.new_keys("keys-2", 0x7b).await;
+    setup.world().advance(60);
+    setup.prepare("migrate-1", migrate(&keys, 1)).await.unwrap();
+    setup.sign("migrate-1").await.unwrap();
+    let sending = [
+        "submit-observed",
+        "submit-candidate",
+        "submit-recorded",
+        "submit-before-kept",
+        "submit-sent",
+    ];
+    for point in sending {
+        for look in [Look::Request, Look::Signed] {
+            crash::arm(point);
+            let outcome = setup.observe("migrate-1", look).await;
+            assert_eq!(outcome.result, OrderResult::Open, "{point} {look:?}");
+            assert!(crash::armed(), "{point} was reached by a look");
+            crash::reset();
+        }
+    }
+}
+
 /// Every place where a command can stop between its first write and its last. The tests
 /// below stop a command there and run it again.
 const PREPARE_STOPS: &[&str] = &["prepare-observed", "prepare-noted", "prepare-placed"];
@@ -4505,7 +4627,7 @@ const SUBMIT_STOPS: &[&str] = &[
 ];
 /// Stops that only an operation on the wallet itself reaches.
 const CONTROL_STOPS: &[&str] = &["sign-candidate", "submit-candidate", "submit-before-kept"];
-const OTHER_STOPS: &[&str] = &["sign-ledger-opened", "submit-expired"];
+const OTHER_STOPS: &[&str] = &["sign-ledger-opened", "submit-expired", "submit-expiry-noted"];
 
 #[test]
 fn every_stop_in_the_commands_has_a_test() {

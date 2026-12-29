@@ -1002,6 +1002,43 @@ fn looking_at_the_wallet_answers_for_nothing() {
     assert_eq!(ledger.unaccounted(&later(16, 1_600, 1, (0, 0)), &BOTH), [step]);
 }
 
+/// A ledger with every list of the newer formats at once is written and read, and neither
+/// a kept expiry nor a look that takes nothing over answers for the wallet's use.
+#[test]
+fn a_ledger_holds_every_newer_field_at_once() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let start = state(100, 1_000, (3, 0));
+    begin(&mut ledger, &start);
+    let kept = KeptState {
+        state_hash: "0a".repeat(32),
+        data_boc: "data".to_owned(),
+        seqno: 100,
+        account_utime: 1_000,
+    };
+    ledger.keep_state(kept.clone()).unwrap();
+    let late = state(101, 2_000, (3, 0));
+    let slot = start.slot(SlotRole::Daily);
+    ledger.note_expired("one", &pay(1), &slot, 2_000, &hash('1'), &late).unwrap();
+    let text = std::fs::read_to_string(&at.path).unwrap();
+    for field in ["\"states\"", "\"adoptions\"", "\"accounted\"", "\"expired\""] {
+        assert!(text.contains(field), "{field} is missing in {text}");
+    }
+    drop(ledger);
+    let ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    assert!(ledger.proven_expiry(&hash('1'), "one").unwrap().is_some());
+    assert_eq!(ledger.kept_state(&"0a".repeat(32)), Some(&kept));
+    assert_eq!(ledger.adoptions().len(), 1);
+    // The expiry was kept without taking its state over, and it explains no nonce: the
+    // nonce it left free was used by a request that this ledger does not hold.
+    assert_eq!(ledger.latest(), Some(&start));
+    let used = state(102, 2_100, (4, 0));
+    ledger.require_not_behind(&used).unwrap();
+    let daily = Gap::Nonces { epoch: 0, role: SlotRole::Daily, from: 3, to: 4, unsigned: 1 };
+    assert_eq!(ledger.unaccounted(&used, &BOTH), [daily]);
+    assert_eq!(std::fs::read_to_string(&at.path).unwrap(), text);
+}
+
 /// A ledger answers for a key only from the first signing run that held it.
 #[test]
 fn a_key_that_comes_later_is_asked_about_the_whole_history() {
@@ -1078,7 +1115,7 @@ fn a_ledger_without_the_newer_fields_answers_only_for_its_requests() {
     ledger.observe(&seen).unwrap();
     drop(ledger);
     let text = std::fs::read_to_string(&at.path).unwrap();
-    for field in ["\"states\"", "\"adoptions\"", "\"accounted\""] {
+    for field in ["\"states\"", "\"adoptions\"", "\"accounted\"", "\"expired\""] {
         assert!(!text.contains(field), "{text}");
     }
     let mut ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();

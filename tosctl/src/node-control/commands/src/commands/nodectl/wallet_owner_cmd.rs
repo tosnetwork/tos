@@ -2345,7 +2345,11 @@ async fn step(
                     &record.request_hash,
                     &state,
                 )?;
-                return Ok(Some((OrderResult::Expired, expired_detail(&ledger, record))));
+                let detail = expired_detail(&ledger, record);
+                drop(ledger);
+                // The proof is stored, and no result was given yet.
+                crash::at("submit-expiry-noted")?;
+                return Ok(Some((OrderResult::Expired, detail)));
             }
             ledger.adopt(record.clone(), &state)?;
             ledger.observe(&state)?;
