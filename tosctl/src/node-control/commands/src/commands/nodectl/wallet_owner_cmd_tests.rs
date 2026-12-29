@@ -649,7 +649,7 @@ impl Setup {
 
     /// Freeze the wallet's account as the storage phase does when the fees it owes exceed
     /// what it holds: the chain keeps only the hash of its state, which is returned.
-    fn freeze(&self) -> String {
+    fn freeze_wallet(&self) -> String {
         let mut world = self.world();
         let mut account = world.chain.get_account(&self.wallet).unwrap().clone();
         account.try_freeze_for_transaction().unwrap();
@@ -667,7 +667,7 @@ impl Setup {
         world.advance(60);
     }
 
-    fn status(&self) -> AccountStatus {
+    fn wallet_status(&self) -> AccountStatus {
         self.world().chain.get_account(&self.wallet).unwrap().status()
     }
 
@@ -3919,8 +3919,8 @@ async fn a_frozen_wallet_takes_no_order_and_is_restored_with_its_kept_state() {
         setup.sign("deposit-1").await.unwrap();
         let before = setup.stored();
         let sent = setup.world().broadcasts.len();
-        let frozen = setup.freeze();
-        assert_eq!(setup.status(), AccountStatus::AccStateFrozen);
+        let frozen = setup.freeze_wallet();
+        assert_eq!(setup.wallet_status(), AccountStatus::AccStateFrozen);
 
         // Nothing is prepared or sent for a frozen wallet, and each command says what to do.
         let error = setup.not_prepared("deposit-2", deposit(5), false).await;
@@ -3950,13 +3950,13 @@ async fn a_frozen_wallet_takes_no_order_and_is_restored_with_its_kept_state() {
         let mut signed = signed_message(&setup, "deposit-1.signed");
         signed.set_state_init(state);
         assert!(!setup.world().deliver(signed));
-        assert_eq!(setup.status(), AccountStatus::AccStateFrozen);
+        assert_eq!(setup.wallet_status(), AccountStatus::AccStateFrozen);
 
         // The online ledger kept the state when it read the wallet last. A transfer from
         // any account carries it, and the account is as it was.
         setup.restore_state(None, "state.boc").await.unwrap();
         assert!(setup.send_state("state.boc"));
-        assert_eq!(setup.status(), AccountStatus::AccStateActive);
+        assert_eq!(setup.wallet_status(), AccountStatus::AccStateActive);
         let after = setup.stored();
         assert_eq!(
             (after.epoch, after.primary_nonce, after.rescue_nonce, after.seqno, after.retired),
@@ -4000,7 +4000,7 @@ async fn a_frozen_wallet_is_restored_only_with_the_state_it_was_frozen_with() {
     let error = refused(Some("kept.json"), "bad-0").await;
     assert!(error.contains("there is nothing to restore"), "{error}");
 
-    let frozen = setup.freeze();
+    let frozen = setup.freeze_wallet();
     let kept: StateFile = read_json(&setup.path("kept.json")).unwrap();
     assert_eq!(kept.state_hash, frozen);
     let error = format!("{:#}", setup.keep_state("late.json").await.unwrap_err());
@@ -4060,7 +4060,7 @@ async fn a_frozen_wallet_is_restored_only_with_the_state_it_was_frozen_with() {
         let error = refused(Some("rubbish.json"), "bad-6").await;
         assert!(error.contains(expected), "{error}");
     }
-    assert_eq!(setup.status(), AccountStatus::AccStateFrozen);
+    assert_eq!(setup.wallet_status(), AccountStatus::AccStateFrozen);
 
     // A state that is not the frozen one restores nothing on the chain either.
     let wrong =
@@ -4069,10 +4069,10 @@ async fn a_frozen_wallet_is_restored_only_with_the_state_it_was_frozen_with() {
     let boc = write_boc(&wrong.write_to_new_cell().unwrap().into_cell().unwrap()).unwrap();
     std::fs::write(setup.path("wrong.boc"), STANDARD.encode(boc)).unwrap();
     setup.send_state("wrong.boc");
-    assert_eq!(setup.status(), AccountStatus::AccStateFrozen);
+    assert_eq!(setup.wallet_status(), AccountStatus::AccStateFrozen);
 
     assert!(setup.send_state("file.boc"));
-    assert_eq!(setup.status(), AccountStatus::AccStateActive);
+    assert_eq!(setup.wallet_status(), AccountStatus::AccStateActive);
     let outcome = setup.run("deposit-2", deposit(5)).await;
     assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
 }
@@ -4116,7 +4116,7 @@ async fn a_wallet_that_is_gone_is_never_deployed_with_its_first_keys() {
         world.fund(&wallet, 100 * TOS);
         world.advance(60);
     }
-    assert_eq!(setup.status(), AccountStatus::AccStateUninit);
+    assert_eq!(setup.wallet_status(), AccountStatus::AccStateUninit);
     let error = setup.not_prepared("deposit-3", deposit(5), false).await;
     assert!(error.contains("FIRST keys") && error.contains("nothing is prepared"), "{error}");
     let error = format!("{:#}", setup.submit_for("deposit-1", 1).await.unwrap_err());
@@ -4138,7 +4138,7 @@ async fn a_wallet_that_is_gone_is_never_deployed_with_its_first_keys() {
     let error = setup.refused("fresh-1").await;
     assert!(error.contains("FIRST keys"), "{error}");
     assert_eq!(setup.world().broadcasts.len(), sent);
-    assert_eq!(setup.status(), AccountStatus::AccStateUninit);
+    assert_eq!(setup.wallet_status(), AccountStatus::AccStateUninit);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4766,7 +4766,7 @@ async fn a_look_at_a_frozen_or_deleted_wallet_is_refused_and_never_open() {
     setup.prepare("deposit-1", deposit(5)).await.unwrap();
     setup.sign("deposit-1").await.unwrap();
     let (kept, sent) = (setup.kept(), setup.sent());
-    setup.freeze();
+    setup.freeze_wallet();
     for look in [Look::Request, Look::Signed] {
         let cmd = setup.given("deposit-1", look, true);
         let error = format!("{:#}", setup.submit_as(&cmd).await.unwrap_err());
@@ -5700,6 +5700,24 @@ async fn the_signing_machine_pays_only_the_wallet_it_computed_with(payer: Profil
     assert!(!setup.path("swapped.signed").exists());
     assert_eq!(setup.records("offline"), before);
     keep_sample("refused-another-wallet-than-the-trusted-file.stderr", &error);
+    // The refusal comes before the ledger is opened: with `--new-ledger` it leaves no
+    // empty ledger behind, and the stop after opening is not reached.
+    let ledger = setup.path("offline-ledger.json");
+    std::fs::rename(&ledger, setup.path("aside.json")).unwrap();
+    let cmd = SignCmd {
+        new_ledger: true,
+        recipient_identity: Some(meant.file.clone()),
+        ..setup.sign_cmd("swapped", "swapped.signed")
+    };
+    crash::arm("sign-ledger-opened");
+    let refusal = sign(&cmd, setup.clock(), &setup.vault_url, |_| Ok(())).await;
+    let reached = !crash::armed();
+    crash::reset();
+    let refusal = format!("{:#}", refusal.expect_err("it was signed"));
+    assert!(refusal.contains("pays another wallet than the trusted recipient"), "{refusal}");
+    assert!(!reached, "the ledger was opened before the refusal");
+    assert!(!ledger.exists());
+    std::fs::rename(setup.path("aside.json"), &ledger).unwrap();
     // Without the trusted file the screen shows the other address, and says what to do.
     let text = setup.shown("swapped", None).await.unwrap();
     assert!(text.contains(&format!("           recipient  {}", other.address)), "{text}");
@@ -5972,6 +5990,8 @@ fn the_recipient_options_parse_as_documented() {
     }
     let line = format!("{sign} --recipient-identity");
     assert!(Cli::try_parse_from(line.split_whitespace()).is_err());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_expired_request_reads_the_same_after_a_stop() {
     let setup = Setup::new(Profile::MlDsa87).await;

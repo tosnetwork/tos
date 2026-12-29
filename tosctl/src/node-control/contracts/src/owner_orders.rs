@@ -1182,6 +1182,54 @@ mod tests {
         }
     }
 
+    /// The request of a payment to a typed address in workchain 0, byte for byte as this
+    /// tool built it before it learned other kinds of recipients. A request that was
+    /// prepared earlier must be rebuilt to the same bytes, or `sign` refuses it.
+    #[test]
+    fn a_typed_transfer_in_workchain_0_keeps_its_request_bytes() {
+        let frozen = [
+            (
+                Profile::MlDsa44,
+                1312,
+                "b5ee9c720101050100ee0001ff515350310000002a424242424242424242424242424242424242424242424242424242424242424280095ad4e842926f786e503d7e3a31b3b5c958c611dedf690c8ebf97bf215e599d29ff7da6d8bd08d87fce73dc90c0a1a43e2f1932a0dc1f49d50fca3dd05f07894020000000000000008000000000000000400000fa00100101084558454302020a0ec3c86d030304000000ad680095ad4e842926f786e503d7e3a31b3b5c958c611dedf690c8ebf97bf215e599d30000808080808080808080808080808080808080808080808080808080808080809404a817c8000000000000000000000000000040",
+            ),
+            (
+                Profile::MlDsa87,
+                2592,
+                "b5ee9c720101050100ee0001ff515350320000002a4242424242424242424242424242424242424242424242424242424242424242801efbe46e1b7b828893714b6a603b7c7de45e45bc9f9a4c236996adf30f9bcd0975321d2a1501c68abbad686735ecf4a34ace8f2d479a5f3d2f5d7c300397b1aac020000000000000008000000000000000400000fa00100101084558454302020a0ec3c86d030304000000ad6801efbe46e1b7b828893714b6a603b7c7de45e45bc9f9a4c236996adf30f9bcd0970000808080808080808080808080808080808080808080808080808080808080809404a817c8000000000000000000000000000040",
+            ),
+            (
+                Profile::MlDsa65,
+                1952,
+                "b5ee9c720101050100ee0001ff515350330000002a4242424242424242424242424242424242424242424242424242424242424242801a82e9f0f5aaa92c6e8da9f6e617a079d80ec480eb657087509c2c209cf1b7b4d42515c334d77ec0061ba26de737e0849b0b37a24ff2c15ec84a6d564d603dc9a020000000000000008000000000000000400000fa00100101084558454302020a0ec3c86d030304000000ad6801a82e9f0f5aaa92c6e8da9f6e617a079d80ec480eb657087509c2c209cf1b7b4d0000808080808080808080808080808080808080808080808080808080808080809404a817c8000000000000000000000000000040",
+            ),
+        ];
+        for (profile, key_bytes, bytes) in frozen {
+            let birth = Birth {
+                profile,
+                global_id: 42,
+                namespace: [0x42; 32],
+                wallet_id: 7,
+                primary_key: vec![1; key_bytes],
+                rescue_key: [3; 32],
+            };
+            let ours = OwnerWallet::new(birth, vec![pool()]).unwrap();
+            let order = OwnerOrder::Transfer {
+                recipient: format!("0:{}", "02".repeat(32)),
+                amount_nanotos: 5_000_000_000,
+            };
+            let terms = RequestTerms {
+                role: PaymentRole::Primary,
+                authority_hash: ours.birth().authority().hash().unwrap(),
+                epoch: 4,
+                nonce: 2,
+                deadline: 2_000,
+            };
+            let (_, request) = ours.request("pay-1", &order, &terms).unwrap();
+            assert_eq!(hex::encode(write_boc(&request).unwrap()), bytes, "{profile:?}");
+        }
+    }
+
     #[test]
     fn only_a_deployment_carries_code_and_does_not_come_back() {
         let ours = wallet(vec![pool()]).unwrap();

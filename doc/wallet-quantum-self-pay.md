@@ -426,7 +426,8 @@ other wallet. Only a reference that did not travel with the request tells the tw
 
   `sign` then compares the address and all six birth items with the request. A difference
   in any of them ends with `the request pays another wallet than the trusted recipient file
-  names` and nothing is signed. When they agree the screen says `recipient matches the
+  names` and nothing is signed. This refusal comes before the ledger is opened, so with
+  `--new-ledger` it starts no ledger. When they agree the screen says `recipient matches the
   trusted file <path>`. The option is refused for a request that was not made with
   `--to-identity`.
 - Without that file: compare the address on the screen, character by character, with the

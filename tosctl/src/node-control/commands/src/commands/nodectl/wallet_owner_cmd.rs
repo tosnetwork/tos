@@ -1608,6 +1608,9 @@ async fn sign(
     ensure!(request.schema == REQUEST_SCHEMA, "unsupported request format");
     check_name(&request.operation, "the operation id")?;
     let received = STANDARD.decode(&request.request_boc).context("invalid request encoding")?;
+    // Before the ledger is opened or started: a request for another wallet than the trusted
+    // file names gets nothing from this machine, not even a signature it made earlier.
+    require_trusted_recipient(cmd, &request)?;
     if cmd.new_ledger {
         println!("\n{NEW_LEDGER_WARNING}\n");
         println!("Type '{NEW_LEDGER_ANSWER}' to start a ledger, or anything else to stop.");
@@ -1655,8 +1658,8 @@ async fn sign(
         "the request is not for the wallet state its proof shows"
     );
     require_same_request(&received, &evaluated.request)?;
-    // Before the ledger is asked: a request for another wallet than the trusted file names
-    // gets nothing from this machine, not even a signature it made earlier.
+    // Once more with what was rebuilt, before the ledger is asked for an earlier
+    // signature: the address that is paid is the one of the trusted file's wallet.
     let recipient_lines = recipient_lines(cmd, &request, &evaluated)?;
 
     let request_hash = hash_text(&evaluated.request);
@@ -2844,6 +2847,37 @@ fn require_above_storage_debt(recipient: &chain_block::Account, amount: u64) -> 
 /// The lines about the recipient that follow the screen of a payment to an identity, and
 /// the comparison with the recipient's identity file that this machine trusts.
 ///
+/// What can be said from the request and the trusted file alone, before anything is read
+/// or opened: the request names the wallet that the trusted file names, and the option
+/// belongs to this kind of order.
+fn require_trusted_recipient(cmd: &SignCmd, request: &RequestFile) -> anyhow::Result<()> {
+    match &request.order {
+        OwnerOrder::TransferToIdentity { recipient, .. } => {
+            if let Some(path) = &cmd.recipient_identity {
+                let named =
+                    read_recipient(path).context("the trusted recipient file is not usable")?;
+                ensure!(
+                    named == *recipient,
+                    "the request pays another wallet than the trusted recipient file names"
+                );
+            }
+        }
+        OwnerOrder::DeployPool { .. }
+        | OwnerOrder::Deposit { .. }
+        | OwnerOrder::Withdraw { .. }
+        | OwnerOrder::ChangeOperator { .. }
+        | OwnerOrder::Transfer { .. }
+        | OwnerOrder::Pause
+        | OwnerOrder::Lock
+        | OwnerOrder::Migrate { .. } => ensure!(
+            cmd.recipient_identity.is_none(),
+            "--recipient-identity belongs to a transfer made with --to-identity; this request \
+             is not one. Nothing was signed"
+        ),
+    }
+    Ok(())
+}
+
 /// The address on the screen was computed from the identity in the request. That proves
 /// that the address belongs to that identity, not that the identity is the one the owner
 /// means: somebody may have put another wallet's whole identity into the request. Only a
