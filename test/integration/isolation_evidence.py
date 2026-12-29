@@ -130,6 +130,21 @@ class Row:
         return "PASS"
 
 
+def keep_failures(row: Row, judge: Callable[[Row], object]):
+    """Judges by what is known when the run has to end. What has already broken a limit stays a
+    failure. All the rest was not looked at to its end, and says nothing."""
+    trial = Row(row.name, row.title)
+    try:
+        judge(trial)
+    except Exception as error:
+        row.check("what happened before the stop", repr(error), "readable", None)
+    row.checks += [
+        replace(check, what=f"before the stop: {check.what}")
+        for check in trial.checks
+        if check.good is False and not check.red
+    ]
+
+
 # Where this process is.
 
 NAMESPACES = ("user", "net", "mnt", "pid")
@@ -1250,6 +1265,17 @@ class Item:
     def not_at_once(self) -> bool:
         """It was refused by the limits first, or never served."""
         return self.refused > 0 or self.took is None
+
+
+def answers_until_now(member: str, text: str, first: str) -> list[Answer]:
+    """The requests since a mark that have ended, up to the first one that has not. What they show
+    can only grow."""
+    records = lines_of("".join(text.rpartition("\n")[:2])) or []
+    ended = {int(r["end"]) for r in records if "end" in r}
+    begun = sorted(int(r["query"]) for r in records if "query" in r)
+    last = next((n - 1 for n in begun if n not in ended), begun[-1] if begun else 0)
+    now = json.dumps({"mark": "now", "queries": last})
+    return read_answers(member, "\n".join([*map(json.dumps, records), now, ""]), first, "now") or []
 
 
 def items(answers: Iterable[Answer], downloads: Sequence[Download] = ()) -> list[Item]:

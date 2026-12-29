@@ -1014,6 +1014,15 @@ class AnswersOfMembers(unittest.TestCase):
     def read(lines: list[str], end: str = "\n") -> list[evidence.Answer] | None:
         return evidence.read_answers("v1", "\n".join(lines) + end, "a", "b")
 
+    def test_what_is_known_before_the_last_mark(self):
+        lines = self.whole()
+        known = evidence.answers_until_now("v1", "\n".join(lines[:-2]) + "\n", "a")
+        self.assertEqual([a.outcome for a in known], ["refused", "served"])
+        # The end of the second is not there yet, and the last line is not whole.
+        for text in ("\n".join(lines[:6]) + "\n", "\n".join(lines[:7])[:-5]):
+            self.assertEqual(evidence.answers_until_now("v1", text, "a"), [])
+        self.assertEqual(evidence.answers_until_now("v1", "", "a"), [])
+
     def test_between_two_marks(self):
         found = self.read(self.whole())
         assert found is not None
