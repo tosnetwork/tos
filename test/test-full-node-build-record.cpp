@@ -366,8 +366,14 @@ class Overlays final : public overlay::Overlays {
                                  overlay::OverlayMemberCertificate) override {
     ++membership_updates;
   }
+  void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                           std::vector<adnl::AdnlNodeIdShort>,
+                                           std::vector<adnl::AdnlNodeIdShort>) override {
+    ++membership_updates;
+  }
   void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate) override {
+                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
+                               overlay::OverlayPrivacyRules) override {
     ++membership_updates;
   }
   void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override {

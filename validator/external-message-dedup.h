@@ -49,13 +49,10 @@ class ExternalMessageDedup {
   enum class Sender { Validator, ApprovedRelay, Other };
   enum class Answer { Check, Duplicate, NoPlace };
 
-  static constexpr std::size_t max_approved_relays() {
-    return 16;
-  }
   static constexpr std::size_t max_checks_of_validators() {
     return 1024;
   }
-  // For each approved relay on its own.
+  // For each approved relay on its own. The registry has no more than `kMaxRelays`.
   static constexpr std::size_t max_checks_of_relay() {
     return 512;
   }

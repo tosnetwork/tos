@@ -145,10 +145,9 @@ class FullNodeImpl : public FullNode {
   void internal_member_seen(PublicKeyHash member) override;
   void internal_overlay_not_ready() override;
   void internal_message_not_admitted() override;
-  // Every approved relay with the seconds since it was last seen in the
+  // Every relay in the registry with the seconds since it was last seen in the
   // internal masterchain overlay, or nothing if it never was. That it was seen
-  // means that it runs, that its member certificate is valid and that it
-  // reaches this node. It does not mean that it forwards anything.
+  // means that it runs and that it reaches this node. It does not mean that it forwards anything.
   std::map<PublicKeyHash, std::optional<double>> relay_status() const;
 
   void shard_actor_gone(td::uint64 number) override;

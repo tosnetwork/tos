@@ -106,7 +106,7 @@ std::optional<std::string> no_relay(const IsolationInputs &in) {
     }
     names.push_back(id.bits256_value().to_hex() + (can_be_dialled ? " not seen" : " without a registered address"));
   }
-  return names.empty() ? "none configured" : list(names);
+  return names.empty() ? "none in the registry" : list(names);
 }
 
 std::optional<std::string> not_reachable(const IsolationInputs &in) {

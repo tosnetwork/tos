@@ -413,9 +413,9 @@ class Fixture {
   std::size_t add_internal(td::uint64 owner, std::size_t node = kLocal) {
     scheduler_.run_in_context([&] {
       internal_.push_back(td::actor::create_actor<FullNodeFastSyncOverlay>(
-          "internal", id(node), ShardIdFull{masterchainId}, kZeroStateFileHash, transport_keys(), ids_,
-          OverlayMemberCertificate{}, false, false, true, 1.0, keyring_.get(), adnl_.get(), manager_.get(),
-          validator_manager_.get(), td::actor::ActorId<FullNode>{}, 65535, owner,
+          "internal", id(node), ShardIdFull{masterchainId}, kZeroStateFileHash, transport_keys(), members(),
+          std::set<adnl::AdnlNodeIdShort>{}, OverlayMemberCertificate{}, false, false, true, 1.0, keyring_.get(),
+          adnl_.get(), manager_.get(), validator_manager_.get(), td::actor::ActorId<FullNode>{}, 65535, owner,
           make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
                                                             k_default_ratelimit_medium)),
           std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},
@@ -424,14 +424,25 @@ class Fixture {
     settle();
     return creates().size() - 1;
   }
-  void recreate_internal_overlay(std::size_t index) {
-    // The same members and the same size again would leave the overlay as it is.
-    max_user_message_size_--;
+  // In order, as the chain gives them.
+  std::vector<adnl::AdnlNodeIdShort> members() const {
+    auto result = ids_;
+    std::sort(result.begin(), result.end());
+    return result;
+  }
+  void set_internal_members(std::size_t index, std::vector<adnl::AdnlNodeIdShort> members,
+                            td::uint32 max_user_message_size = 65535) {
+    std::sort(members.begin(), members.end());
     scheduler_.run_in_context([&] {
-      td::actor::send_closure(internal_.at(index), &FullNodeFastSyncOverlay::set_validators, transport_keys(), ids_,
-                              max_user_message_size_);
+      td::actor::send_closure(internal_.at(index), &FullNodeFastSyncOverlay::set_validators, transport_keys(),
+                              std::move(members), max_user_message_size);
     });
     settle();
+  }
+  // The node is no validator for a moment, and each change makes the actor create its overlay again.
+  void recreate_internal_overlay(std::size_t index) {
+    set_internal_members(index, {id(kPeer)});
+    set_internal_members(index, members());
   }
   void drop_internal(std::size_t index) {
     scheduler_.run_in_context([&] { internal_.at(index).reset(); });
@@ -680,7 +691,6 @@ class Fixture {
   td::actor::ActorOwn<FullNodeImpl> node_;
   std::vector<td::actor::ActorOwn<FullNodeShard>> shards_;
   std::vector<td::actor::ActorOwn<FullNodeFastSyncOverlay>> internal_;
-  td::uint32 max_user_message_size_ = 65535;
 };
 
 }  // namespace
@@ -830,11 +840,25 @@ TEST(OverlaySwitch, OwnOverlayIsReplaced) {
   Fixture g;
   g.add_internal(1);
   g.recreate_internal_overlay(0);
-  ASSERT_EQ(2u, g.creates().size());
-  ASSERT_TRUE(g.only_works(Fixture::internal_overlay_id(), 1));
+  ASSERT_EQ(3u, g.creates().size());
+  ASSERT_TRUE(g.only_works(Fixture::internal_overlay_id(), 2));
   const auto last = g.add_internal(2);
   g.recreate_internal_overlay(0);
   ASSERT_TRUE(g.only_works(Fixture::internal_overlay_id(), last));
+}
+
+// Other members or another size of the messages leave the internal overlay in place, with what it knows.
+TEST(InternalOverlaySwitch, OtherMembersKeepTheOverlay) {
+  Fixture f;
+  f.add_internal(1);
+  f.set_internal_members(0, f.members(), 1000);
+  auto more = f.members();
+  more.push_back(adnl::AdnlNodeIdShort{bits(7)});
+  f.set_internal_members(0, more, 1000);
+  f.set_internal_members(0, f.members());
+  ASSERT_EQ(1u, f.creates().size());
+  ASSERT_EQ(0u, f.deletes());
+  ASSERT_TRUE(f.only_works(Fixture::internal_overlay_id(), 0));
 }
 
 // The first actor waits for its identity while many others come and go.

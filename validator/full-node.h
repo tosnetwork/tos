@@ -94,13 +94,6 @@ struct FullNodeOptions {
   FullNodeConfig config_;
   bool public_rebroadcast_enabled_ = false;
   td::uint32 public_rebroadcast_fanout_ = 50;
-  // The relays the operator approves of, by the transport key they sign with:
-  // user messages from each have places of their own among the checks in
-  // progress. At most ExternalMessageDedup::max_approved_relays().
-  std::set<PublicKeyHash> approved_relays_{};
-  // Adds one relay, named by its full-node ADNL id in hexadecimal. The same
-  // relay twice counts once.
-  static td::Status add_approved_relay(std::set<PublicKeyHash>& relays, td::Slice id);
   double public_broadcast_speed_multiplier_ = 1.0;
   double private_broadcast_speed_multiplier_ = 1.0;
   double fast_sync_broadcast_speed_multiplier_ = 1.0;

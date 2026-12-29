@@ -492,6 +492,9 @@ void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std
                                       opts_.fast_sync_broadcast_speed_multiplier_, keyring_, adnl_, overlays_,
                                       validator_manager_, actor_id(this), limiter_, refusal_answers_,
                                       opts_.archive_budget);
+  std::erase_if(relays_seen_at_, [&](const auto &seen) {
+    return !fast_sync_overlays_.relays().contains(adnl::AdnlNodeIdShort{seen.first});
+  });
   update_validator_telemetry_collector();
 }
 
@@ -569,32 +572,20 @@ void FullNodeImpl::internal_overlay_not_ready() {
   external_message_stats_.refuse(ExternalMessageStats::Refusal::NoInternalOverlay);
 }
 
-td::Status FullNodeOptions::add_approved_relay(std::set<PublicKeyHash> &relays, td::Slice id) {
-  td::Bits256 value;
-  if (value.from_hex(id) != 256) {
-    return td::Status::Error("a relay is named by its ADNL id, 64 hexadecimal digits");
-  }
-  const PublicKeyHash relay{value};
-  if (!relays.contains(relay) && relays.size() >= ExternalMessageDedup::max_approved_relays()) {
-    return td::Status::Error(PSTRING() << "more than " << ExternalMessageDedup::max_approved_relays() << " relays");
-  }
-  relays.insert(relay);
-  return td::Status::OK();
-}
-
 void FullNodeImpl::internal_message_not_admitted() {
   ++external_message_stats_.not_admitted;
 }
 
 void FullNodeImpl::internal_member_seen(PublicKeyHash member) {
-  if (opts_.approved_relays_.contains(member)) {
+  if (fast_sync_overlays_.relays().contains(adnl::AdnlNodeIdShort{member})) {
     relays_seen_at_[member] = td::Time::now();
   }
 }
 
 std::map<PublicKeyHash, std::optional<double>> FullNodeImpl::relay_status() const {
   std::map<PublicKeyHash, std::optional<double>> status;
-  for (const auto &relay : opts_.approved_relays_) {
+  for (const auto &id : fast_sync_overlays_.relays()) {
+    const auto relay = id.pubkey_hash();
     auto it = relays_seen_at_.find(relay);
     status[relay] = it == relays_seen_at_.end() ? std::nullopt : std::optional<double>{td::Time::now() - it->second};
   }
@@ -605,8 +596,8 @@ ExternalMessageDedup::Sender FullNodeImpl::external_message_sender(PublicKeyHash
   if (fast_sync_overlays_.is_validator(src)) {
     return ExternalMessageDedup::Sender::Validator;
   }
-  return opts_.approved_relays_.contains(src) ? ExternalMessageDedup::Sender::ApprovedRelay
-                                              : ExternalMessageDedup::Sender::Other;
+  return fast_sync_overlays_.relays().contains(adnl::AdnlNodeIdShort{src}) ? ExternalMessageDedup::Sender::ApprovedRelay
+                                                                           : ExternalMessageDedup::Sender::Other;
 }
 
 void FullNodeImpl::receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) {
