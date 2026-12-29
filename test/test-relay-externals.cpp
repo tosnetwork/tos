@@ -490,6 +490,40 @@ class Fixture {
     settle();
   }
 
+  // The certificates on the wire, or nothing where none is attached: of one message of the relay's internal
+  // overlay before it gets this certificate, and of one directly after.
+  std::vector<std::optional<std::string>> certificates_around_update(const OverlayMemberCertificate &next) {
+    const auto id = overlay_name().compute_short_id();
+    const td::Slice mark{"no broadcast"};
+    std::vector<std::optional<std::string>> seen;
+    set_filter([&](auto src, auto, td::Slice data) {
+      if (src == ids_[kRelay] && data.size() >= mark.size() && data.substr(data.size() - mark.size()) == mark) {
+        auto with_extra = fetch_tl_prefix<tos_api::overlay_messageWithExtra>(data, true);
+        if (with_extra.is_ok() && with_extra.ok()->extra_->certificate_) {
+          seen.push_back(serialize_tl_object(with_extra.ok()->extra_->certificate_, true).as_slice().str());
+        } else {
+          seen.push_back(std::nullopt);
+        }
+      }
+      return false;
+    });
+    const auto send = [&] {
+      td::actor::send_closure(manager_, &OverlayManager::send_message, ids_[kValidator], ids_[kRelay], id,
+                              td::BufferSlice(mark));
+    };
+    scheduler_.run_in_context([&] {
+      send();
+      td::actor::send_closure(manager_, &OverlayManager::update_member_certificate, ids_[kRelay], id, next);
+      send();
+    });
+    settle();
+    set_filter({});
+    return seen;
+  }
+  static std::string wire_form(const OverlayMemberCertificate &certificate) {
+    return serialize_tl_object(certificate.tl(), true).as_slice().str();
+  }
+
   // What the first relay puts on the wire for a message in another overlay.
   enum class Kind { Public, Custom, Certificated, CertificatedAttaching };
   std::string sent_in(Kind kind, td::Slice payload) {
@@ -1161,9 +1195,9 @@ TEST(RelayExternals, ANewSetAdmitsNobodyByOldKnowledge) {
 }
 
 // A certificate comes with every message, and its signature is checked once.
-// New ones cost a check each, up to a bound that does not depend on how many
-// come: one bad signature closes the door to its sender for five seconds, and
-// an issuer has 60 checks in a minute.
+// A new one costs a check. A bad signature closes the door to its sender for
+// five seconds. Only checks that succeed count towards the 60 in a minute that
+// an issuer has, so failed ones of many senders have no common limit.
 TEST(RelayExternals, ChecksOfCertificatesAreBounded) {
   auto count = td::NamedPerfCounter::get_default().get_counter("check_signature_overlay_member_certificate").count;
   Fixture f;
@@ -1227,8 +1261,23 @@ TEST(RelayExternals, OnlyInternalOverlaysCarryTheCertificate) {
   ASSERT_TRUE(attached.at(f.id(kValidator)) == std::set<bool>{false});
 }
 
+// A message carries the certificate its sender has at that moment, and none
+// once that one has expired.
+TEST(RelayExternals, TheAttachedCertificateIsTheCurrentOne) {
+  Fixture f;
+  using Seen = std::vector<std::optional<std::string>>;
+  const auto first = f.sign_certificate(kValidator, f.id(kRelay), 0, 1000);
+  const auto second = f.sign_certificate(kOtherValidator, f.id(kRelay), 1, 2000);
+  const auto expired = f.sign_certificate(kValidator, f.id(kRelay), 0, -10);
+  f.give_certificate(kRelay, first);
+  ASSERT_TRUE(f.certificates_around_update(second) == (Seen{Fixture::wire_form(first), Fixture::wire_form(second)}));
+  ASSERT_TRUE(f.certificates_around_update(expired) == (Seen{Fixture::wire_form(second), std::nullopt}));
+  ASSERT_TRUE(f.certificates_around_update(first) == (Seen{std::nullopt, Fixture::wire_form(first)}));
+}
+
 // A validator raises the size it takes from other validators only. The largest
-// messages of a relay, with the certificate, have to pass without that.
+// messages of a relay, with the certificate, have to pass without that. This
+// measures the messages as handed to the transport, not the transport itself.
 TEST(RelayExternals, TheCertificateFitsIntoTheLargestMessages) {
   const std::size_t envelope = Fixture::wrap(message('x', 1000)).size() - 1000;
   const std::size_t largest = (kMaxUserMessage + 1024) & ~std::size_t{3};
