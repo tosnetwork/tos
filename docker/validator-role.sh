@@ -215,6 +215,7 @@ LONG_OPTIONS_WITH_ARGUMENT="
   json-rpc-cache-ttl
   json-rpc-trusted-proxy
   json-rpc-source-budget
+  public-relay
   public-rebroadcast-fanout
   quic-flood-control
   persistent-state-download-cap
@@ -250,6 +251,7 @@ LONG_OPTIONS_WITHOUT_ARGUMENT="
   test-state-serializer-no-delay
   disable-state-serializer
   permanent-celldb
+  registry-allow-private
   skip-key-sync
   parallel-validation
   health-native-core-v2

@@ -717,6 +717,8 @@ add_executable(test-adnl-peer-pair-cap test/test-adnl-peer-pair-cap.cpp)
 target_link_libraries(test-adnl-peer-pair-cap adnl adnltest dht tl_api)
 add_executable(test-adnl-peer-pair-hardening test/test-td-main.cpp test/test-adnl-peer-pair-hardening.cpp)
 target_link_libraries(test-adnl-peer-pair-hardening adnl dht tl_api tdutils)
+add_executable(test-adnl-network-manager test/test-td-main.cpp test/test-adnl-network-manager.cpp)
+target_link_libraries(test-adnl-network-manager adnl dht tl_api tdutils)
 add_executable(test-dht test/test-dht.cpp)
 target_link_libraries(test-dht adnl adnltest dht tl_api)
 add_executable(test-rldp2 test/test-rldp2.cpp)
@@ -736,6 +738,8 @@ add_executable(bench-adnl-quic-message test/net/bench-adnl-quic-message.cpp)
 target_link_libraries(bench-adnl-quic-message adnl dht tl_api quic ${JEMALLOC_LIBRARIES})
 add_executable(test-quic-sender test/net/test-quic-sender.cpp)
 target_link_libraries(test-quic-sender adnl dht tl_api quic)
+add_executable(test-quic-endpoints test/test-td-main.cpp test/test-quic-endpoints.cpp)
+target_link_libraries(test-quic-endpoints quic dht adnl tl_api)
 add_executable(test-quorum test/test-quorum.cpp)
 target_link_libraries(test-quorum tos_block tdutils)
 add_executable(test-quorum-portable test/test-quorum.cpp)
@@ -870,6 +874,13 @@ target_include_directories(test-rate-limiter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 
 add_executable(test-config-transition test/test-td-main.cpp test/test-config-transition.cpp)
 target_link_libraries(test-config-transition PRIVATE tos_block tos_crypto tdutils)
+
+# Runs the compiled registry contract, so it needs the generated code.
+add_executable(test-registry-snapshot test/test-td-main.cpp test/test-registry-snapshot.cpp)
+target_include_directories(test-registry-snapshot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto ${CMAKE_CURRENT_BINARY_DIR}/crypto)
+target_link_libraries(test-registry-snapshot PRIVATE validator-registry quic adnl smc-envelope tos_block tos_crypto tdactor tdutils)
+add_dependencies(test-registry-snapshot gen_fif)
 
 add_executable(test-consensus-db-path test/test-td-main.cpp test/test-consensus-db-path.cpp)
 target_include_directories(test-consensus-db-path PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1940,6 +1951,8 @@ if (NOT TOS_ONLY_TOSLIB)
 tos_test(test-adnl)
 tos_test(test-adnl-peer-pair-cap)
 tos_test(test-adnl-peer-pair-hardening)
+tos_test(test-adnl-network-manager)
+tos_test(test-quic-endpoints)
 tos_test(test-dht)
 tos_test(test-rldp2)
 tos_test(test-rldp2-connection-cap)
@@ -2376,6 +2389,7 @@ tos_test(test-msg-envelope)
 tos_test(test-rate-limiter)
 tos_test(test-full-node-shard-admission)
 tos_test(test-config-transition)
+tos_test(test-registry-snapshot)
 tos_test(test-json-rpc-explorer)
 tos_test(test-json-rpc-parse)
 tos_test(test-json-rpc-contract)
@@ -2687,9 +2701,26 @@ add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
 add_test(NAME quic-sender-known-peer-address COMMAND test-quic-sender
-  -p 17000 -d tmp-dir-test-quic-known-peer-address -f KnownPeerAddress)
+  -p 35000 -d tmp-dir-test-quic-known-peer-address -f KnownPeerAddress)
 add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
   -p 13000 -d tmp-dir-test-quic-dial-backoff -f DialBackoff)
+add_test(NAME quic-sender-dialed-addresses COMMAND test-quic-sender
+  -p 13500 -d tmp-dir-test-quic-dialed-addresses -f DialedAddresses)
+add_test(NAME quic-ip-allowlist COMMAND test-quic-sender
+  -p 17000 -d tmp-dir-test-quic-ip-allowlist -f QuicIpAllowlist)
+# The admission limits hold for listed addresses too: the same cases again with an allowlist in force.
+add_test(NAME quic-half-open-allowlist COMMAND test-quic-sender
+  -p 19000 -d tmp-dir-test-quic-half-open-allowlist --with-allowlist -f QuicHalfOpen)
+add_test(NAME quic-retry-first-allowlist COMMAND test-quic-sender
+  -p 23000 -d tmp-dir-test-quic-retry-first-allowlist --with-allowlist -f QuicRetryFirst)
+add_test(NAME quic-source-share-allowlist COMMAND test-quic-sender
+  -p 25000 -d tmp-dir-test-quic-source-share-allowlist --with-allowlist -f QuicSourceShare)
+add_test(NAME quic-dial COMMAND test-quic-sender
+  -p 27000 -d tmp-dir-test-quic-dial -f Test_QuicDial_)
+add_test(NAME quic-replace COMMAND test-quic-sender
+  -p 29000 -d tmp-dir-test-quic-replace -f QuicReplace)
+add_test(NAME quic-path-record COMMAND test-quic-sender
+  -p 33000 -d tmp-dir-test-quic-path-record -f QuicPathRecord)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
 set_tests_properties(
   quic-test-ports
@@ -2717,8 +2748,18 @@ set_tests_properties(
   quic-sender-response-timeouts
   quic-sender-restart
   quic-sender-dial-backoff
+  quic-sender-dialed-addresses
+  quic-ip-allowlist
+  quic-half-open-allowlist
+  quic-retry-first-allowlist
+  quic-source-share-allowlist
+  quic-dial
+  quic-replace
+  quic-path-record
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
+  test-adnl-network-manager
+  test-quic-endpoints
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
   test-overlay-instances

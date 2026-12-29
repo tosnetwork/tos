@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -42,6 +43,8 @@
 
 #include "adnl/adnl-test-loopback-implementation.h"
 #include "adnl/adnl.h"
+#include "block/block-auto.h"
+#include "block/signature-set.h"
 #include "common/errorlog.h"
 #include "dht/dht.h"
 #include "keyring/keyring.h"
@@ -68,11 +71,22 @@
 #include "validator/manager.hpp"
 #include "validator/validator-transport-authority.h"
 #include "vm/boc.h"
+#include "vm/dict.h"
 
 namespace tos::validator::fullnode {
 struct FastSyncSelectionTest {
   static td::uint64 last_number(const FullNodeFastSyncOverlays &overlays) {
     return overlays.last_actor_number_;
+  }
+  static std::vector<PublicKeyHash> shard_keys(const FullNodeImpl &node) {
+    std::vector<PublicKeyHash> keys;
+    for (const auto &[_, info] : node.shards_) {
+      keys.push_back(info.local_id);
+    }
+    return keys;
+  }
+  static std::size_t shard_actors(const FullNodeImpl &node) {
+    return node.shard_actors_.size();
   }
 };
 }  // namespace tos::validator::fullnode
@@ -181,6 +195,15 @@ class NotingManager final : public OverlayManager {
     ++deletes;
     OverlayManager::delete_numbered_overlay(local_id, overlay_id, owner_number);
   }
+  void confirm_previous(td::Promise<td::Unit> done) override {
+    if (hold_confirmations) {
+      held.push_back(std::move(done));
+    } else {
+      OverlayManager::confirm_previous(std::move(done));
+    }
+  }
+  bool hold_confirmations = false;
+  std::vector<td::Promise<td::Unit>> held;
   std::vector<Created> creates;
   std::size_t deletes = 0;
 
@@ -437,10 +460,13 @@ class Fixture {
     settle();
     CHECK(started);
   }
-  static td::Ref<MasterchainState> genesis() {
+  static td::Ref<MasterchainState> genesis(bool registry = false) {
     auto file =
         td::read_file((std::filesystem::path(__FILE__).parent_path() / "pq-native/data/c04-pq-genesis.boc").string());
     auto root = vm::std_boc_deserialize(file.move_as_ok()).move_as_ok();
+    if (registry) {
+      root = with_registry(std::move(root));
+    }
     const BlockIdExt id{masterchainId, shardIdAll, 0, root->get_hash().bits(), FileHash::zero()};
     return MasterchainStateQ::fetch(id, td::BufferSlice{}, root).move_as_ok();
   }
@@ -457,10 +483,97 @@ class Fixture {
     });
     settle();
   }
-  void node_shards(std::set<ShardIdFull> shards) {
-    scheduler_.run_in_context(
-        [&] { td::actor::send_closure(node_, &FullNodeImpl::on_new_masterchain_block, genesis(), std::move(shards)); });
+  void node_shards(std::set<ShardIdFull> shards, bool registry = false) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNodeImpl::on_new_masterchain_block, genesis(registry), std::move(shards));
+    });
     settle();
+  }
+  // Empty until the node has answered.
+  using Answer = std::shared_ptr<std::optional<bool>>;
+  Answer leave() {
+    auto answer = std::make_shared<std::optional<bool>>();
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNodeImpl::leave_public_overlays,
+                              td::PromiseCreator::lambda([answer](td::Result<td::Unit> R) { *answer = R.is_ok(); }));
+    });
+    settle();
+    return answer;
+  }
+  void join() {
+    scheduler_.run_in_context([&] { td::actor::send_closure(node_, &FullNodeImpl::join_public_overlays); });
+    settle();
+  }
+  // The manager keeps its confirmations until the test hands them over.
+  void hold_confirmations(bool hold) {
+    manager_.get_actor_unsafe().hold_confirmations = hold;
+  }
+  std::size_t held_confirmations() {
+    return manager_.get_actor_unsafe().held.size();
+  }
+  void confirm(std::size_t from, std::size_t count) {
+    scheduler_.run_in_context([&] {
+      auto &held = manager_.get_actor_unsafe().held;
+      for (std::size_t i = from; i < from + count; i++) {
+        held.at(i).set_value(td::Unit());
+      }
+      held.erase(held.begin() + from, held.begin() + from + count);
+    });
+    settle();
+  }
+  // Runs on the node's own actor, as a callback that answers there does.
+  void in_node(std::function<void(FullNodeImpl &)> f) {
+    scheduler_.run_in_context([&] { td::actor::send_lambda(node_, [this, f] { f(node_.get_actor_unsafe()); }); });
+    settle();
+  }
+  // From here on nobody receives what is sent to the manager.
+  void stop_manager() {
+    scheduler_.run_in_context([&] { manager_.reset(); });
+    settle();
+  }
+  FullNodeImpl &node() {
+    return node_.get_actor_unsafe();
+  }
+  // Everything the node does with the public overlays apart from a new block.
+  // Returns the error code of the download, or 0 while it has no answer.
+  int use_public_overlays() {
+    auto download = std::make_shared<int>(0);
+    const BlockIdExt block{basechainId, shardIdAll, 1, bits(3), bits(4)};
+    std::vector<block::PQBlockSignature> signatures;
+    signatures.push_back({ValidatorId{bits(5)}, pq::PQAlgorithmId::mldsa87,
+                          td::BufferSlice(std::string(pq::mldsa87_signature_bytes, 's'))});
+    auto candidate = create_tl_object<tos_api::consensus_candidateHashDataEmpty>(
+        create_tl_block_id(block), create_tl_object<tos_api::consensus_candidateId>(1, block.root_hash));
+    auto set = block::BlockSignatureSet::create_simplex_pq_final(std::move(signatures), 7, 1, block.root_hash, 2,
+                                                                 std::move(candidate));
+    BlockFinalityBroadcast finality{block, set.move_as_ok(), 0};
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNodeImpl::send_ext_message, AccountIdPrefixFull{basechainId, 0},
+                              td::BufferSlice("message"));
+      td::actor::send_closure(node_, &FullNodeImpl::send_block_candidate, block, 1, 1, td::BufferSlice("data"),
+                              FullNode::broadcast_mode_public);
+      td::actor::send_closure(node_, &FullNodeImpl::send_block_finality_broadcast, std::move(finality),
+                              FullNode::broadcast_mode_public);
+      td::actor::send_closure(node_, &FullNodeImpl::download_block, block, 1, td::Timestamp::in(1.0),
+                              td::PromiseCreator::lambda([download](td::Result<ReceivedBlock> R) {
+                                *download = R.is_error() ? R.error().code() : -1;
+                              }));
+      td::actor::send_closure(node_, &FullNodeImpl::update_adnl_id, id(kLocal), [](td::Result<td::Unit>) {});
+    });
+    settle();
+    return *download;
+  }
+  // The node is told to use another identity and to leave before it has done so.
+  Answer change_identity_and_leave(std::size_t node) {
+    auto answer = std::make_shared<std::optional<bool>>();
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure_later(node_, &FullNodeImpl::update_adnl_id, id(node), [](td::Result<td::Unit>) {});
+      td::actor::send_closure_later(
+          node_, &FullNodeImpl::leave_public_overlays,
+          td::PromiseCreator::lambda([answer](td::Result<td::Unit> R) { *answer = R.is_ok(); }));
+    });
+    settle();
+    return answer;
   }
   void change_node_identity(std::size_t node) {
     bool done = false;
@@ -475,9 +588,9 @@ class Fixture {
     CHECK(done);
   }
 
-  static OverlayIdShort public_overlay_id() {
+  static OverlayIdShort public_overlay_id(WorkchainId workchain = masterchainId) {
     return named_by(create_hash_tl_object<tos_api::tosNode_shardPublicOverlayId>(
-        masterchainId, static_cast<td::int64>(shardIdAll), kZeroStateFileHash));
+        workchain, static_cast<td::int64>(shardIdAll), kZeroStateFileHash));
   }
   static OverlayIdShort internal_overlay_id() {
     return named_by(create_hash_tl_object<tos_api::tosNode_fastSyncOverlayId>(
@@ -485,6 +598,26 @@ class Fixture {
   }
 
  private:
+  // The state with configuration parameter 46 naming a registry.
+  static td::Ref<vm::Cell> with_registry(td::Ref<vm::Cell> root) {
+    block::gen::ShardStateUnsplit::Record shard;
+    block::gen::McStateExtra::Record extra;
+    block::gen::ConfigParams::Record params;
+    CHECK(tlb::unpack_cell(root, shard));
+    CHECK(tlb::unpack_cell(shard.custom->prefetch_ref(), extra));
+    CHECK(tlb::csr_unpack(extra.config, params));
+    vm::Dictionary config{params.config, 32};
+    auto value = vm::CellBuilder().store_long(1, 8).store_bits(bits(46).bits(), 256).finalize();
+    CHECK(config.set_ref(td::BitArray<32>{46}, std::move(value)));
+    params.config = std::move(config).extract_root_cell();
+    td::Ref<vm::Cell> cell;
+    CHECK(tlb::pack_cell(cell, params));
+    extra.config = vm::load_cell_slice_ref(cell);
+    CHECK(tlb::pack_cell(cell, extra));
+    shard.custom = vm::load_cell_slice_ref(vm::CellBuilder().store_long(1, 1).store_ref(cell).finalize());
+    CHECK(tlb::pack_cell(root, shard));
+    return root;
+  }
   void add_identity(const PrivateKey &key) {
     td::actor::send_closure(keyring_, &keyring::Keyring::add_key, key, true, [](td::Result<>) {});
     td::actor::send_closure(adnl_, &adnl::Adnl::add_id, adnl::AdnlNodeIdFull{key.compute_public_key()},
@@ -754,4 +887,244 @@ TEST(InternalOverlaySwitch, NodeNumbersItsActors) {
   f.update_internal(overlays, state, {seat});
   ASSERT_EQ(2u, FastSyncSelectionTest::last_number(overlays));
   f.update_internal(overlays, state, {});
+}
+
+const std::set<ShardIdFull> kBothShards{ShardIdFull{masterchainId}, ShardIdFull{basechainId}};
+
+// The answer comes once the manager has confirmed the last deletion, and no
+// overlay is left. An actor that creates its overlay again on its way out
+// counts too.
+TEST(PublicOverlaySwitch, LeaveWaitsForEveryDeletion) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  const auto master = Fixture::public_overlay_id();
+  const auto base = Fixture::public_overlay_id(basechainId);
+  ASSERT_TRUE(f.runs(master) && f.runs(base));
+  f.hold_confirmations(true);
+  auto left = f.leave();
+  ASSERT_TRUE(!f.runs(master) && !f.runs(base));
+  ASSERT_EQ(2u, f.held_confirmations());
+  ASSERT_TRUE(!left->has_value());
+  f.confirm(0, 1);
+  ASSERT_TRUE(!left->has_value());
+  f.confirm(0, 1);
+  ASSERT_TRUE(left->has_value() && **left);
+  // The node is out already: the answer comes at once.
+  auto again = f.leave();
+  ASSERT_TRUE(again->has_value() && **again);
+
+  f.hold_confirmations(false);
+  f.join();
+  ASSERT_TRUE(f.runs(master));
+  const auto creates = f.creates().size();
+  auto moved = f.change_identity_and_leave(kPeer);
+  ASSERT_TRUE(moved->has_value() && **moved);
+  ASSERT_EQ(creates + 2, f.creates().size());
+  for (auto node : {kLocal, kPeer}) {
+    ASSERT_TRUE(!f.runs(master, node) && !f.runs(base, node));
+  }
+}
+
+// Nothing brings an overlay back but a join. It brings back those that are
+// active then: what became inactive while the node was away stays away.
+TEST(PublicOverlaySwitch, NothingRecreatesAfterLeave) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  auto left = f.leave();
+  ASSERT_TRUE(left->has_value() && **left);
+  const auto creates = f.creates().size();
+  ASSERT_EQ(static_cast<int>(ErrorCode::notready), f.use_public_overlays());
+  f.node_shards(kBothShards, true);
+  ASSERT_EQ(static_cast<int>(ErrorCode::notready), f.use_public_overlays());
+  ASSERT_EQ(creates, f.creates().size());
+  f.join();
+  ASSERT_TRUE(f.runs(Fixture::public_overlay_id()) && f.runs(Fixture::public_overlay_id(basechainId)));
+
+  f.leave();
+  f.node_shards({ShardIdFull{masterchainId}}, true);
+  f.join();
+  ASSERT_TRUE(f.runs(Fixture::public_overlay_id()));
+  ASSERT_TRUE(!f.runs(Fixture::public_overlay_id(basechainId)));
+}
+
+TEST(PublicOverlaySwitch, JoinDoesNotWait) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  f.hold_confirmations(true);
+  auto left = f.leave();
+  ASSERT_TRUE(!left->has_value());
+  f.join();
+  ASSERT_TRUE(left->has_value() && !**left);
+  const auto last = f.creates().size();
+  ASSERT_TRUE(f.runs(Fixture::public_overlay_id()) && f.runs(Fixture::public_overlay_id(basechainId)));
+  // The late confirmations change nothing, and a second join does not either.
+  f.confirm(0, f.held_confirmations());
+  f.join();
+  ASSERT_TRUE(f.runs(Fixture::public_overlay_id()) && f.runs(Fixture::public_overlay_id(basechainId)));
+  ASSERT_EQ(last, f.creates().size());
+}
+
+// Leave, join, leave, and the overlays of the first stay are confirmed late:
+// neither set of confirmations alone ends the second leave.
+TEST(PublicOverlaySwitch, ALateConfirmationHoldsTheNextLeave) {
+  for (bool first_stay_first : {true, false}) {
+    Fixture f;
+    f.start_node();
+    f.node_shards(kBothShards, true);
+    f.hold_confirmations(true);
+    auto first = f.leave();
+    f.join();
+    auto second = f.leave();
+    ASSERT_TRUE(first->has_value() && !**first);
+    ASSERT_EQ(4u, f.held_confirmations());
+    f.confirm(first_stay_first ? 0 : 2, 2);
+    ASSERT_TRUE(!second->has_value());
+    f.confirm(0, 1);
+    ASSERT_TRUE(!second->has_value());
+    f.confirm(0, 1);
+    ASSERT_TRUE(second->has_value() && **second);
+    ASSERT_TRUE(!f.runs(Fixture::public_overlay_id()));
+  }
+}
+
+// The one who asked last gets the answer.
+TEST(PublicOverlaySwitch, TheNewCallerReplacesTheOld) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  f.hold_confirmations(true);
+  auto first = f.leave();
+  auto second = f.leave();
+  ASSERT_TRUE(first->has_value() && !**first);
+  ASSERT_TRUE(!second->has_value());
+  f.confirm(0, f.held_confirmations());
+  ASSERT_TRUE(second->has_value() && **second);
+}
+
+// The replaced caller joins on its error, at once. It asked last, so the node
+// is back, and the caller that replaced it gets an error too.
+TEST(PublicOverlaySwitch, TheReplacedCallerJoins) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  f.hold_confirmations(true);
+  std::optional<bool> second;
+  f.in_node([&](FullNodeImpl &node) {
+    node.leave_public_overlays(td::PromiseCreator::lambda([&](td::Result<td::Unit> R) {
+      if (R.is_error()) {
+        node.join_public_overlays();
+      }
+    }));
+  });
+  f.in_node([&](FullNodeImpl &node) {
+    node.leave_public_overlays(td::PromiseCreator::lambda([&](td::Result<td::Unit> R) { second = R.is_ok(); }));
+  });
+  ASSERT_TRUE(second.has_value() && !*second);
+  ASSERT_TRUE(f.runs(Fixture::public_overlay_id()) && f.runs(Fixture::public_overlay_id(basechainId)));
+}
+
+// The caller joins and leaves again as soon as it has its answer. The second
+// leave gets one of its own, after its own deletions.
+TEST(PublicOverlaySwitch, TheAnsweredCallerLeavesAgain) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  f.hold_confirmations(true);
+  std::optional<bool> second;
+  f.in_node([&](FullNodeImpl &node) {
+    node.leave_public_overlays(td::PromiseCreator::lambda([&](td::Result<td::Unit>) {
+      node.join_public_overlays();
+      node.leave_public_overlays(td::PromiseCreator::lambda([&](td::Result<td::Unit> R) { second = R.is_ok(); }));
+    }));
+  });
+  f.confirm(0, 2);
+  ASSERT_TRUE(!second.has_value());
+  ASSERT_EQ(2u, f.held_confirmations());
+  f.confirm(0, 2);
+  ASSERT_TRUE(second.has_value() && *second);
+}
+
+// Shards and the identity change while the deletions are not confirmed. The
+// node comes back with what holds then.
+TEST(PublicOverlaySwitch, ShardsAndIdentityChangeWhileLeaving) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  const auto master = Fixture::public_overlay_id();
+  const auto base = Fixture::public_overlay_id(basechainId);
+  f.hold_confirmations(true);
+  auto left = f.leave();
+  f.node_shards({ShardIdFull{masterchainId}}, true);
+  f.change_node_identity(kPeer);
+  f.node_shards(kBothShards, true);
+  for (auto node : {kLocal, kPeer}) {
+    ASSERT_TRUE(!f.runs(master, node) && !f.runs(base, node));
+  }
+  ASSERT_TRUE(!left->has_value());
+  f.confirm(0, 2);
+  ASSERT_TRUE(left->has_value() && **left);
+  f.join();
+  ASSERT_TRUE(f.runs(master, kPeer) && f.runs(base, kPeer) && !f.runs(master) && !f.runs(base));
+}
+
+// A change of identity comes between a join and the next leave, while the
+// first stay is not confirmed.
+TEST(PublicOverlaySwitch, IdentityChangesBeforeTheNextLeave) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  f.hold_confirmations(true);
+  auto first = f.leave();
+  f.join();
+  auto second = f.change_identity_and_leave(kPeer);
+  ASSERT_TRUE(first->has_value() && !**first);
+  ASSERT_TRUE(!second->has_value());
+  for (auto node : {kLocal, kPeer}) {
+    ASSERT_TRUE(!f.runs(Fixture::public_overlay_id(), node));
+    ASSERT_TRUE(!f.runs(Fixture::public_overlay_id(basechainId), node));
+  }
+  f.confirm(0, f.held_confirmations());
+  ASSERT_TRUE(second->has_value() && **second);
+}
+
+// A request to a manager that is gone is dropped. The caller is answered.
+TEST(PublicOverlaySwitch, LeaveEndsWithoutTheManager) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  f.stop_manager();
+  auto left = f.leave();
+  ASSERT_TRUE(left->has_value() && **left);
+}
+
+TEST(PublicOverlaySwitch, RepeatedSwitch) {
+  Fixture f;
+  f.start_node();
+  f.node_shards(kBothShards, true);
+  const auto keys = FastSyncSelectionTest::shard_keys(f.node());
+  for (int i = 0; i < 100; i++) {
+    auto left = f.leave();
+    ASSERT_TRUE(left->has_value() && **left);
+    ASSERT_EQ(0u, FastSyncSelectionTest::shard_actors(f.node()));
+    f.join();
+    ASSERT_EQ(2u, FastSyncSelectionTest::shard_actors(f.node()));
+  }
+  ASSERT_TRUE(keys == FastSyncSelectionTest::shard_keys(f.node()));
+  ASSERT_TRUE(f.only_works(Fixture::public_overlay_id(), f.creates().size() - 2));
+}
+
+TEST(PublicOverlaySwitch, NothingWithoutParameter46) {
+  Fixture f;
+  f.start_node();
+  auto early = f.leave();
+  ASSERT_TRUE(early->has_value() && !**early);
+  f.node_shards(kBothShards, false);
+  const auto creates = f.creates().size();
+  auto left = f.leave();
+  ASSERT_TRUE(left->has_value() && !**left);
+  ASSERT_TRUE(f.runs(Fixture::public_overlay_id()) && f.runs(Fixture::public_overlay_id(basechainId)));
+  ASSERT_EQ(creates, f.creates().size());
 }

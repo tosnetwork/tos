@@ -385,6 +385,8 @@ td::actor::Task<> FullNodeImpl::get_next_blocks_loop() {
 
 void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std::set<ShardIdFull> shards_to_monitor) {
   CHECK(shards_to_monitor.count(ShardIdFull(masterchainId)));
+  auto registry = state->get_validator_registry_address();
+  has_validator_registry_ = registry.is_ok() && registry.ok();
   bool join_all_overlays = !sign_cert_by_.is_zero();
   std::set<ShardIdFull> all_shards;
   std::set<ShardIdFull> new_active;
@@ -437,7 +439,8 @@ void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std
   for (ShardIdFull shard : all_shards) {
     bool active = new_active.contains(shard);
     bool overlay_exists = !shards_[shard].actor.empty();
-    if (active || join_all_overlays || overlay_exists) {
+    // While the node has left, only the flags change: they tell it what to join.
+    if (active || join_all_overlays || overlay_exists || public_overlays_left_) {
       const bool enable_plumtree_broadcast = true;
       update_shard_actor(shard, active, enable_plumtree_broadcast);
     }
@@ -474,7 +477,9 @@ std::set<adnl::AdnlNodeIdShort> FullNodeImpl::local_adnl_ids() const {
 
 void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enable_plumtree_broadcast) {
   ShardInfo &info = shards_[shard];
-  if (info.actor.empty()) {
+  if (public_overlays_left_) {
+    // No actor and no overlay.
+  } else if (info.actor.empty()) {
     if (info.local_id.is_zero()) {
       auto private_key = tos::PrivateKey{tos::privkeys::Ed25519::random()};
       info.local_id = private_key.compute_short_id();
@@ -485,6 +490,7 @@ void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enabl
         FullNodeShard::create(shard, info.local_id, adnl_id_, zero_state_file_hash_, opts_, limiter_, refusal_answers_,
                               keyring_, adnl_, overlays_, validator_manager_, client_, actor_id(this), active,
                               enable_plumtree_broadcast, build_record_budget_, ++last_shard_actor_number_);
+    shard_actors_.insert(last_shard_actor_number_);
     if (!validator_transport_roots_.empty()) {
       td::actor::send_closure(info.actor, &FullNodeShard::update_validators, validator_transport_roots_, sign_cert_by_);
     }
@@ -510,7 +516,8 @@ void FullNodeImpl::send_ihr_message(AccountIdPrefixFull dst, td::BufferSlice dat
 }
 
 void FullNodeImpl::relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) {
-  if (!opts_.public_rebroadcast_enabled_ || opts_.config_.ext_messages_broadcast_disabled_) {
+  if ((!opts_.public_rebroadcast_enabled_ && !public_overlays_left_) ||
+      opts_.config_.ext_messages_broadcast_disabled_) {
     return;
   }
   send_external_message_to_fast_sync(shard, std::move(data));
@@ -525,6 +532,34 @@ void FullNodeImpl::send_external_message_to_fast_sync(ShardIdFull shard, td::Buf
     return;
   }
   td::actor::send_closure(target, &FullNodeFastSyncOverlay::send_external_message, std::move(data));
+}
+
+td::Status FullNodeOptions::add_approved_relay(std::set<PublicKeyHash> &relays, td::Slice id) {
+  td::Bits256 value;
+  if (value.from_hex(id) != 256) {
+    return td::Status::Error("a relay is named by its ADNL id, 64 hexadecimal digits");
+  }
+  const PublicKeyHash relay{value};
+  if (!relays.contains(relay) && relays.size() >= ExternalMessageDedup::max_approved_relays()) {
+    return td::Status::Error(PSTRING() << "more than " << ExternalMessageDedup::max_approved_relays() << " relays");
+  }
+  relays.insert(relay);
+  return td::Status::OK();
+}
+
+void FullNodeImpl::internal_member_seen(PublicKeyHash member) {
+  if (opts_.approved_relays_.contains(member)) {
+    relays_seen_at_[member] = td::Time::now();
+  }
+}
+
+std::map<PublicKeyHash, std::optional<double>> FullNodeImpl::relay_status() const {
+  std::map<PublicKeyHash, std::optional<double>> status;
+  for (const auto &relay : opts_.approved_relays_) {
+    auto it = relays_seen_at_.find(relay);
+    status[relay] = it == relays_seen_at_.end() ? std::nullopt : std::optional<double>{td::Time::now() - it->second};
+  }
+  return status;
 }
 
 ExternalMessageDedup::Sender FullNodeImpl::external_message_sender(PublicKeyHash src) const {
@@ -617,10 +652,11 @@ void FullNodeImpl::send_ext_message(AccountIdPrefixFull dst, td::BufferSlice dat
     }
   }
 
-  // A relay hands what its own clients send to the validators directly too.
+  // A relay hands what its own clients send to the validators directly too. A
+  // node that has left the public overlays has no other way.
   relay_external_message_to_fast_sync(dst.as_leaf_shard(), data.clone());
 
-  if (!skip_public) {
+  if (!skip_public && !public_overlays_left_) {
     auto shard = get_shard(dst);
     if (shard.empty()) {
       VLOG(FULL_NODE_WARNING) << "dropping OUT ext message to unknown shard";
@@ -642,7 +678,7 @@ void FullNodeImpl::send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_se
                               validator_set_hash, data.clone());
     }
   }
-  if (mode & broadcast_mode_public) {
+  if ((mode & broadcast_mode_public) && !public_overlays_left_) {
     auto shard = get_shard(block_id.shard_full());
     if (shard.empty()) {
       VLOG(FULL_NODE_WARNING) << "dropping OUT Plumtree block candidate message to unknown shard";
@@ -676,7 +712,7 @@ void FullNodeImpl::send_block_finality_broadcast(BlockFinalityBroadcast finality
                               finality.clone());
     }
   }
-  if (mode & broadcast_mode_public) {
+  if ((mode & broadcast_mode_public) && !public_overlays_left_) {
     auto shard = get_shard(finality.block_id.shard_full());
     if (shard.empty()) {
       VLOG(FULL_NODE_WARNING) << "dropping OUT block finality broadcast to unknown shard";
@@ -887,6 +923,49 @@ void FullNodeImpl::download_out_msg_queue_proof(ShardIdFull dst_shard, std::vect
                           timeout, std::move(promise));
 }
 
+void FullNodeImpl::leave_public_overlays(td::Promise<td::Unit> done) {
+  if (!has_validator_registry_) {
+    done.set_error(td::Status::Error(ErrorCode::notready, "the network has no validator registry"));
+    return;
+  }
+  public_overlays_left_ = true;
+  for (auto &[_, info] : shards_) {
+    info.actor = {};
+  }
+  // An earlier caller still waiting gets an error: its promise is dropped here,
+  // at the end, because its callback may join or leave at once.
+  auto replaced = std::exchange(leave_done_, std::move(done));
+  finish_leaving();
+}
+
+void FullNodeImpl::join_public_overlays() {
+  if (!public_overlays_left_) {
+    return;
+  }
+  public_overlays_left_ = false;
+  leave_done_ = {};
+  // The masterchain is the first in the order of shards.
+  for (auto &[shard, info] : shards_) {
+    if (info.active || !sign_cert_by_.is_zero()) {
+      update_shard_actor(shard, info.active, info.enable_plumtree_broadcast);
+    }
+  }
+}
+
+void FullNodeImpl::shard_actor_gone(td::uint64 number) {
+  shard_actors_.erase(number);
+  finish_leaving();
+}
+
+void FullNodeImpl::finish_leaving() {
+  // An actor of an earlier stay may still be stopping, so it is not enough
+  // that no shard has an actor now.
+  if (leave_done_ && shard_actors_.empty()) {
+    // The callback may leave again, and then leave_done_ is that caller's.
+    leave_done_.set_value(td::Unit());
+  }
+}
+
 td::actor::ActorId<FullNodeShard> FullNodeImpl::get_shard(ShardIdFull shard, bool historical) {
   if (shard.is_masterchain()) {
     return shards_[ShardIdFull{masterchainId}].actor.get();
@@ -1014,12 +1093,31 @@ void FullNodeImpl::process_block_finality_broadcast(BlockFinalityBroadcast final
       .detach("full-node finality broadcast");
 }
 
+RebroadcasterMetrics::Source FullNodeImpl::rebroadcast_source(BroadcastSource source) {
+  return source == BroadcastSource::custom_overlay ? RebroadcasterMetrics::Source::custom
+                                                   : RebroadcasterMetrics::Source::fast_sync;
+}
+
+void FullNodeImpl::relay_verified_finality(BlockFinalityBroadcast finality, BroadcastSource source) {
+  const auto type = RebroadcasterMetrics::Type::finality;
+  const auto from = rebroadcast_source(source);
+  rebroadcaster_metrics_.arrived(finality.block_id, type, from);
+  if (public_relay_.offer_finality(finality)) {
+    rebroadcaster_metrics_.broadcast(finality.block_id, type, from, td::Clocks::system());
+  }
+}
+
 void FullNodeImpl::process_block_candidate_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno,
                                                      td::uint32 validator_set_hash, td::BufferSlice data,
                                                      BroadcastSource source, bool send_to_custom) {
   if (opts_.public_rebroadcast_enabled_ &&
       (source == BroadcastSource::fast_sync_overlay || source == BroadcastSource::custom_overlay)) {
-    public_relay_.offer_candidate(block_id, cc_seqno, validator_set_hash, data);
+    const auto type = RebroadcasterMetrics::Type::candidate;
+    const auto from = rebroadcast_source(source);
+    rebroadcaster_metrics_.arrived(block_id, type, from);
+    if (public_relay_.offer_candidate(block_id, cc_seqno, validator_set_hash, data)) {
+      rebroadcaster_metrics_.broadcast(block_id, type, from, td::Clocks::system());
+    }
   }
   if (send_to_custom) {
     custom_overlays_relay_.offer_candidate(block_id, cc_seqno, validator_set_hash, data);
@@ -1080,6 +1178,10 @@ void FullNodeImpl::collect(metrics::MetricsPromise promise) {
   auto set = nodeinfo::build_record_metrics(build_records_.stats(), build_record_budget_->dropped_total());
   auto sent = nodeinfo::build_record_send_metrics(build_record_sender_.stats());
   for (auto &family : sent.families) {
+    set.families.push_back(std::move(family));
+  }
+  auto relayed = rebroadcaster_metrics_.collect(opts_.public_rebroadcast_enabled_, opts_.public_rebroadcast_fanout_);
+  for (auto &family : relayed.families) {
     set.families.push_back(std::move(family));
   }
   set.families.push_back(metrics::MetricFamily::make_scalar("externals_from_relays_total", "counter",
@@ -1162,7 +1264,7 @@ void FullNodeImpl::start_up() {
     }
     void relay_verified_finality(const BlockFinalityBroadcast &finality, BroadcastSource source) override {
       if (relay_ && (source == BroadcastSource::fast_sync_overlay || source == BroadcastSource::custom_overlay)) {
-        td::actor::send_closure(id_, &FullNodeImpl::relay_verified_finality, finality.clone());
+        td::actor::send_closure(id_, &FullNodeImpl::relay_verified_finality, finality.clone(), source);
       }
     }
     void send_block_finality_broadcast(BlockFinalityBroadcast finality, int mode) override {

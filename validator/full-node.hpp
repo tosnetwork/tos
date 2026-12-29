@@ -39,6 +39,7 @@
 #include "full-node-fast-sync-overlays.hpp"
 #include "full-node-relay-dedup.h"
 #include "rate-limiter.h"
+#include "rebroadcaster-metrics.h"
 #include "validator-transport-authority.h"
 
 namespace tos {
@@ -143,6 +144,24 @@ class FullNodeImpl : public FullNode {
 
   void relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) override;
   void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) override;
+  void internal_member_seen(PublicKeyHash member) override;
+  // Every approved relay with the seconds since it was last seen in the
+  // internal masterchain overlay, or nothing if it never was. That it was seen
+  // means that it runs, that its member certificate is valid and that it
+  // reaches this node. It does not mean that it forwards anything.
+  std::map<PublicKeyHash, std::optional<double>> relay_status() const;
+
+  void shard_actor_gone(td::uint64 number) override;
+
+  // The node starts in the public overlays. After `leave_public_overlays` it is
+  // in none of them until `join_public_overlays`. `done` is answered once every
+  // overlay is deleted; an error means that the node has not left, has been told
+  // to join again, or has been asked to leave once more. A network without a
+  // validator registry has no other way to reach the validators, so there the
+  // node does not leave. Joining starts at once and has no answer.
+  void leave_public_overlays(td::Promise<td::Unit> done);
+  void join_public_overlays();
+
   void check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) override;
   const ExternalMessageStats& external_message_stats() const {
     return external_message_stats_;
@@ -160,11 +179,13 @@ class FullNodeImpl : public FullNode {
   void observe_build_record_reception();
   void collect(metrics::MetricsPromise promise) override;
   std::optional<metrics::CollectionReservation> reservation() const override {
-    return metrics::labelled_metrics_reservation(
-        nodeinfo::kMetricFamilies + nodeinfo::kSendMetricFamilies + kExternalMessageMetricFamilies,
-        nodeinfo::kMetricResults + nodeinfo::kMetricFamilies + nodeinfo::kSendResultCount +
-            nodeinfo::kSendMetricFamilies + ExternalMessageStats::kRefusals + kExternalMessageMetricFamilies,
-        1, 64, 96);
+    return metrics::labelled_metrics_reservation(nodeinfo::kMetricFamilies + nodeinfo::kSendMetricFamilies +
+                                                     RebroadcasterMetrics::kFamilies + kExternalMessageMetricFamilies,
+                                                 nodeinfo::kMetricResults + nodeinfo::kMetricFamilies +
+                                                     nodeinfo::kSendResultCount + nodeinfo::kSendMetricFamilies +
+                                                     RebroadcasterMetrics::kMetrics + ExternalMessageStats::kRefusals +
+                                                     kExternalMessageMetricFamilies,
+                                                 RebroadcasterMetrics::kMaxLabels, 64, 96);
   }
 
   void import_fast_sync_member_certificate(adnl::AdnlNodeIdShort local_id,
@@ -216,6 +237,12 @@ class FullNodeImpl : public FullNode {
   td::actor::ActorId<FullNodeShard> get_shard(ShardIdFull shard, bool historical = false);
   std::map<ShardIdFull, ShardInfo> shards_;
   td::uint64 last_shard_actor_number_ = 0;
+  // Every shard actor whose overlay may still exist: running or stopping.
+  std::set<td::uint64> shard_actors_;
+  bool public_overlays_left_ = false;
+  td::Promise<td::Unit> leave_done_;
+  void finish_leaving();
+  bool has_validator_registry_ = false;
 
   // Each download takes one way for all of its time: through an own overlay, or
   // through the public one. The way is chosen here, anew for every download; an
@@ -280,6 +307,8 @@ class FullNodeImpl : public FullNode {
   FullNodeFastSyncOverlays fast_sync_overlays_;
 
   static constexpr std::size_t kExternalMessageMetricFamilies = 2;
+  // Approved relays only.
+  std::map<PublicKeyHash, double> relays_seen_at_;
   ExternalMessageDedup external_messages_;
   ExternalMessageStats external_message_stats_;
   ExternalMessageDedup::Sender external_message_sender(PublicKeyHash src) const;
@@ -292,9 +321,9 @@ class FullNodeImpl : public FullNode {
     std::map<adnl::AdnlNodeIdShort, td::actor::ActorOwn<FullNodeCustomOverlay>> actors_;  // our local id -> actor
   };
   std::map<std::string, CustomOverlayInfo> custom_overlays_;
-  void relay_verified_finality(BlockFinalityBroadcast finality) {
-    public_relay_.offer_finality(finality);
-  }
+  void relay_verified_finality(BlockFinalityBroadcast finality, BroadcastSource source);
+  static RebroadcasterMetrics::Source rebroadcast_source(BroadcastSource source);
+  RebroadcasterMetrics rebroadcaster_metrics_;
   CustomOverlayRelay public_relay_{10000};
   CustomOverlayRelay custom_overlays_relay_{10000};
 

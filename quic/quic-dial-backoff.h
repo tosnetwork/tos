@@ -110,6 +110,12 @@ class DialBackoff {
     return entry.delay;
   }
 
+  // Forgets every failure, so each dial may start at once.
+  void clear() {
+    entries_.clear();
+    next_collectable_ = std::numeric_limits<double>::infinity();
+  }
+
   void on_success(const Key &key) {
     entries_.erase(key);
   }

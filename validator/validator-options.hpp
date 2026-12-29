@@ -131,6 +131,9 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   td::uint32 get_archive_prefetch() const override {
     return archive_prefetch_;
   }
+  bool get_registry_allow_private() const override {
+    return registry_allow_private_;
+  }
   double get_archive_preload_period() const override {
     return archive_preload_period_;
   }
@@ -287,6 +290,9 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   void set_archive_prefetch(td::uint32 value) override {
     archive_prefetch_ = value;
   }
+  void set_registry_allow_private(bool value) override {
+    registry_allow_private_ = value;
+  }
   void set_archive_preload_period(double value) override {
     archive_preload_period_ = value;
   }
@@ -429,6 +435,7 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   size_t max_open_archive_files_ = ValidatorManagerOptions::default_max_open_archive_files();
   td::uint32 archive_shard_retries_ = ValidatorManagerOptions::default_archive_shard_retries();
   td::uint32 archive_prefetch_ = 0;
+  bool registry_allow_private_ = false;
   double archive_preload_period_ = 0.0;
   bool disable_rocksdb_stats_;
   // On by default; see ValidatorManagerOptions::get_validator_consensus_cleanup_enabled.

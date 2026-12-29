@@ -81,6 +81,13 @@ struct FastSyncSelectionTest {
     own.overlays_[ShardIdFull{masterchainId}] = std::move(actor);
     node.fast_sync_overlays_.current_validators_adnl_ = std::move(validators);
   }
+  static std::size_t members_noted(const FullNodeImpl &node) {
+    return node.relays_seen_at_.size();
+  }
+  // As a network that has a validator registry.
+  static void allow_leaving(FullNodeImpl &node) {
+    node.has_validator_registry_ = true;
+  }
   static td::actor::ActorId<FullNodeFastSyncOverlay> overlay(FullNodeImpl &node) {
     return node.fast_sync_overlays_.choose_overlay(ShardIdFull{masterchainId}, false).first;
   }
@@ -204,10 +211,12 @@ using Mode = CheckingManager::Mode;
 
 class Fixture {
  public:
-  explicit Fixture(FullNodeOptions relay_options = relay_defaults(), td::uint32 receiver_limit = kMaxUserMessage)
+  explicit Fixture(FullNodeOptions relay_options = relay_defaults(), td::uint32 receiver_limit = kMaxUserMessage,
+                   td::int32 certificate_lifetime = 3600)
       : directory_(td::mkdtemp(td::get_temporary_dir(), "relay-externals").move_as_ok())
       , network_(std::make_shared<SimNetwork>())
-      , scheduler_({0}, true) {
+      , scheduler_({0}, true)
+      , certificate_lifetime_(certificate_lifetime) {
     for (std::size_t i = 0; i < kNodes; ++i) {
       keys_.push_back(make_key(PSTRING() << "relay-externals-node-" << i));
       ids_.emplace_back(keys_.back().compute_public_key().compute_short_id());
@@ -317,11 +326,39 @@ class Fixture {
     });
     settle();
   }
+  bool leave_public_overlays(std::size_t node) {
+    bool left = false;
+    scheduler_.run_in_context([&] {
+      FastSyncSelectionTest::allow_leaving(nodes_.at(node).get_actor_unsafe());
+      td::actor::send_closure(
+          nodes_.at(node), &FullNodeImpl::leave_public_overlays,
+          td::PromiseCreator::lambda([&left](td::Result<td::Unit> result) { left = result.is_ok(); }));
+    });
+    settle();
+    return left;
+  }
   // The overlay actor of that node sends it, without the full node.
   void send_internal(std::size_t node, td::Slice message) {
     scheduler_.run_in_context([&] {
       td::actor::send_closure(FastSyncSelectionTest::overlay(nodes_.at(node).get_actor_unsafe()),
                               &FullNodeFastSyncOverlay::send_external_message, td::BufferSlice(message));
+    });
+    settle();
+  }
+
+  std::map<PublicKeyHash, std::optional<double>> relay_status(std::size_t node) {
+    return nodes_.at(node).get_actor_unsafe().relay_status();
+  }
+  std::size_t members_noted(std::size_t node) {
+    return FastSyncSelectionTest::members_noted(nodes_.at(node).get_actor_unsafe());
+  }
+  // What each member asks validators every second or so.
+  void ask_capabilities(std::size_t from, std::size_t to) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(
+          manager_, &OverlayManager::send_query, ids_.at(to), ids_.at(from), overlay_name().compute_short_id(),
+          "capabilities", [](td::Result<td::BufferSlice>) {}, td::Timestamp::in(1.0),
+          create_serialize_tl_object<tos_api::tosNode_getCapabilities>(), adnl::Adnl::get_mtu());
     });
     settle();
   }
@@ -463,7 +500,7 @@ class Fixture {
   }
   // Signed by the first validator, as an operator gives it to a relay.
   OverlayMemberCertificate certificate(std::size_t node) const {
-    const auto expire_at = static_cast<td::int32>(td::Clocks::system()) + 3600;
+    const auto expire_at = static_cast<td::int32>(td::Clocks::system()) + certificate_lifetime_;
     const auto slot = static_cast<td::int32>(node - kRelay);
     const auto issuer = keys_[kValidator].compute_public_key();
     OverlayMemberCertificate unsigned_one{issuer, 0, slot, expire_at, td::BufferSlice()};
@@ -475,6 +512,7 @@ class Fixture {
   std::string directory_;
   std::shared_ptr<SimNetwork> network_;
   td::actor::Scheduler scheduler_;
+  td::int32 certificate_lifetime_;
   std::vector<PrivateKey> keys_;
   std::vector<adnl::AdnlNodeIdShort> ids_;
   std::set<std::pair<adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort>> held_back_;
@@ -848,4 +886,69 @@ TEST(RelayExternals, UncheckedPartsAreBounded) {
   ASSERT_EQ(0u, f.times_checked(kValidator, large(300)));
   f.send_internal(kRelay, large(301));
   ASSERT_TRUE(f.wait([&] { return f.times_checked(kValidator, large(301)) == 1; }));
+}
+
+// A validator notes when each relay it approves of last asked it something.
+// Nobody else leaves a trace, and a relay that stops grows older.
+TEST(Relays, OnlyListedMembersAreSeen) {
+  Fixture f;
+  const auto relay = f.source(kRelay);
+  auto status = f.relay_status(kValidator);
+  ASSERT_EQ(1u, status.size());
+  ASSERT_TRUE(!status.at(relay).has_value());
+
+  f.ask_capabilities(kRelay, kValidator);
+  f.ask_capabilities(kSecondRelay, kValidator);
+  f.ask_capabilities(kOtherValidator, kValidator);
+  status = f.relay_status(kValidator);
+  ASSERT_EQ(1u, status.size());
+  ASSERT_EQ(1u, f.members_noted(kValidator));
+  ASSERT_TRUE(status.at(relay).has_value());
+  ASSERT_TRUE(*status.at(relay) < 1.0);
+  // It has shown itself to one validator, not to the other.
+  ASSERT_TRUE(!f.relay_status(kOtherValidator).at(relay).has_value());
+
+  f.jump(30.0);
+  ASSERT_TRUE(*f.relay_status(kValidator).at(relay) >= 30.0);
+  f.ask_capabilities(kSecondRelay, kValidator);
+  ASSERT_TRUE(*f.relay_status(kValidator).at(relay) >= 30.0);
+  f.ask_capabilities(kRelay, kValidator);
+  ASSERT_TRUE(*f.relay_status(kValidator).at(relay) < 1.0);
+}
+
+// A relay in the list whose member certificate has expired is not a member.
+TEST(Relays, AnExpiredCertificateIsNotSeen) {
+  Fixture f{Fixture::relay_defaults(), kMaxUserMessage, -60};
+  f.ask_capabilities(kRelay, kValidator);
+  ASSERT_TRUE(!f.relay_status(kValidator).at(f.source(kRelay)).has_value());
+}
+
+TEST(Relays, MoreThanSixteenAreRefused) {
+  std::set<PublicKeyHash> relays;
+  const auto name = [](td::uint64 i) { return bits(i).to_hex(); };
+  for (td::uint64 i = 1; i <= 16; i++) {
+    ASSERT_TRUE(FullNodeOptions::add_approved_relay(relays, name(i)).is_ok());
+  }
+  ASSERT_TRUE(relays.contains(key(1)));
+  ASSERT_TRUE(FullNodeOptions::add_approved_relay(relays, name(17)).is_error());
+  // The same one again is no seventeenth.
+  ASSERT_TRUE(FullNodeOptions::add_approved_relay(relays, name(16)).is_ok());
+  ASSERT_EQ(ExternalMessageDedup::max_approved_relays(), relays.size());
+
+  std::set<PublicKeyHash> none;
+  for (const std::string &bad : {std::string{}, name(1).substr(1), name(1) + "0", std::string(64, 'g')}) {
+    ASSERT_TRUE(FullNodeOptions::add_approved_relay(none, bad).is_error());
+  }
+  ASSERT_TRUE(none.empty());
+}
+
+// A validator that is no relay gives its clients' messages to the public
+// overlay alone. Once it has left that, they go to the validators directly.
+TEST(PublicOverlaySwitch, OwnClientsStillReachTheValidators) {
+  Fixture f;
+  f.submit(kValidator, "before");
+  ASSERT_EQ(0u, f.times_checked(kOtherValidator, "before"));
+  ASSERT_TRUE(f.leave_public_overlays(kValidator));
+  f.submit(kValidator, "after");
+  ASSERT_TRUE(f.wait([&] { return f.times_checked(kOtherValidator, "after") == 1; }));
 }
