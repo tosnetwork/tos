@@ -252,6 +252,7 @@ LONG_OPTIONS_WITHOUT_ARGUMENT="
   disable-state-serializer
   permanent-celldb
   registry-allow-private
+  validator-isolation
   skip-key-sync
   parallel-validation
   health-native-core-v2

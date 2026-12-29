@@ -2779,6 +2779,14 @@ void ValidatorEngine::start_full_node() {
     td::actor::send_closure(quic, &tos::quic::QuicSender::get_path_records, local, std::move(peers),
                             std::move(promise));
   };
+  full_node_options.isolation_.set_transport_ = [SelfId = actor_id(this)](auto number, auto only, auto promise) {
+    td::actor::send_closure(
+        SelfId, &ValidatorEngine::set_transport_isolation,
+        tos::TransportIsolation{.generation = number,
+                                .enabled = only.has_value(),
+                                .ipv4 = std::move(only).value_or(std::set<td::uint32>{})},
+        [](td::Result<td::Unit>) {}, std::move(promise));
+  };
   full_node_ = tos::validator::fullnode::FullNode::create(
       full_node_id_, validator_options_->zero_block_id().file_hash, full_node_options, keyring_.get(), adnl_.get(),
       default_dht_node_.is_zero() ? td::actor::ActorId<tos::dht::Dht>{} : dht_nodes_[default_dht_node_].get(),
@@ -7129,6 +7137,13 @@ int main(int argc, char *argv[]) {
         auto window = static_cast<td::uint32>(v);
         acts.push_back([&x, window]() { td::actor::send_closure(x, &ValidatorEngine::set_archive_prefetch, window); });
         return td::Status::OK();
+      });
+  p.add_option(
+      '\0', "validator-isolation",
+      "leave the public network while this node is a validator and every condition of `isolation-status` in the "
+      "console is met; turned off at any time with `set-isolation off`",
+      [&]() {
+        acts.push_back([&x]() { td::actor::send_closure(x, &ValidatorEngine::set_validator_isolation, true); });
       });
   p.add_option(
       '\0', "registry-allow-private",

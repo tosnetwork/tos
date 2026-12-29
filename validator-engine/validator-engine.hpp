@@ -445,6 +445,9 @@ class ValidatorEngine : public td::actor::Actor {
   void set_archive_prefetch(td::uint32 value) {
     archive_prefetch_ = value;
   }
+  void set_validator_isolation(bool value) {
+    full_node_options_.isolation_.enabled_ = value;
+  }
   void set_registry_allow_private(bool value) {
     registry_allow_private_ = value;
   }

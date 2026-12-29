@@ -364,6 +364,10 @@ class FullNodeImpl : public FullNode {
   void got_paths(td::Result<std::vector<quic::QuicSender::PathRecord>> result);
   IsolationInputs isolation_inputs() const;
   void update_isolation();
+  // `reason` is why the node returns; without one it is the first condition that is not met.
+  void carry_out(IsolationPolicy::Action action, std::string reason = {});
+  void left_public_overlays(td::uint64 number, td::Result<td::Unit> result);
+  void transport_limited(td::uint64 number, td::Result<td::Unit> result);
   std::string isolation_off_file() const {
     return db_root_ + "/validator-isolation-off";
   }

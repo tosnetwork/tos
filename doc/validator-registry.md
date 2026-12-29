@@ -345,7 +345,7 @@ Two metrics, without labels, accounts or addresses, tell the operator to act:
 
 ## Isolation
 
-A validator can leave the public network and talk only to the members of the three validator
+A validator that is started with `--validator-isolation` can leave the public network and talk only to the members of the three validator
 sets and to the relays of its custom overlays. Two commands of `validator-engine-console` belong
 to it:
 
@@ -371,7 +371,7 @@ An answer that is missing counts as a condition that is not met:
 
 | Condition | What has to hold |
 | --- | --- |
-| `option` | The node was started with isolation enabled |
+| `option` | The node was started with `--validator-isolation` |
 | `not-off` | `set-isolation off` is not in force |
 | `no-public-duty` | No public forwarding, no external masterchain nodes, and `--archive-ttl` not above its default |
 | `registry` | The snapshot is usable, and the node is not catching up |
@@ -382,6 +382,11 @@ An answer that is missing counts as a condition that is not met:
 | `internal-sources` | In the internal overlay of the masterchain and of every shard, a member has answered a ping sent within the last 60 seconds |
 | `reachable` | This node and every other member of the current set have reached each other at the registered addresses within 60 seconds. Asked for only before the node leaves |
 | `waiting` | All of this has held for ten minutes, and for six hours after a node returned because it was not `in-step` |
+
+Look at `isolation-status` on a node without the option first: it shows the same conditions, and
+the node changes nothing. Once all of them hold, the node leaves the public overlays, and then
+limits QUIC to the addresses of the members and relays, closes its native ADNL ports and turns
+its DHT off. Its log says so, and says why whenever it returns.
 
 If a node in isolation no longer meets one of them, except `reachable` and `waiting`, it returns
 to the public network by itself.
