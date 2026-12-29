@@ -570,6 +570,10 @@ class Net {
     CHECK(result);
     return std::move(*result);
   }
+  void in_scheduler(const std::function<void()> &run) {
+    scheduler_->run_in_context(run);
+    settle();
+  }
   std::string off_file() const {
     return directory_ + "/validator-isolation-off";
   }
@@ -1102,4 +1106,50 @@ TEST(IsolationMode, ARunningDownloadFailsAtTheSwitch) {
   auto next = net.download();
   ASSERT_TRUE(next->has_value());
   ASSERT_EQ(ErrorCode::notready, next->value().code());
+}
+
+// The transport never says that it is limited. The node goes back all the same, with a new number, when a
+// condition fails and when it is told to; it does not wait for the answer.
+TEST(IsolationMode, ASilentTransportDoesNotKeepTheNode) {
+  Net net;
+  net.enable();
+  std::vector<td::Promise<td::Unit>> unanswered;
+  net.options.isolation_.set_transport_ = [&](td::uint64 number, std::optional<std::set<td::uint32>> only,
+                                              td::Promise<td::Unit> promise) {
+    net.transport.push_back({number, std::move(only)});
+    unanswered.push_back(std::move(promise));
+  };
+  net.start();
+  net.run(3);
+  auto overlays = net.overlays();
+  net.run(605);
+  ASSERT_EQ("isolated", net.state());
+  ASSERT_EQ(1u, net.transport.size());
+
+  net.relay = false;
+  net.run(700);
+  ASSERT_EQ("public", net.state());
+  ASSERT_EQ(2u, net.transport.size());
+  ASSERT_TRUE(!net.transport[1].only && net.transport[1].number > net.transport[0].number);
+  ASSERT_EQ(overlays, net.overlays());
+
+  net.relay = true;
+  for (int i = 0; i < 4000 && net.state() == "public"; i++) {
+    net.second();
+  }
+  ASSERT_EQ("isolated", net.state());
+  net.set_isolation(false).ensure();
+  ASSERT_EQ("public", net.state());
+  ASSERT_EQ(4u, net.transport.size());
+  ASSERT_TRUE(!net.transport[3].only && net.transport[3].number > net.transport[2].number);
+  ASSERT_EQ(overlays, net.overlays());
+
+  // The answers that come in the end belong to old numbers.
+  net.in_scheduler([&] {
+    for (auto &promise : std::exchange(unanswered, {})) {
+      promise.set_error(td::Status::Error("late"));
+    }
+  });
+  ASSERT_EQ("public", net.state());
+  ASSERT_EQ(4u, net.transport.size());
 }

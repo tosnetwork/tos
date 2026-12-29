@@ -131,6 +131,13 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     td::Promise<td::Unit> promise;
   };
 
+  // A dial round waits for this once every known address is dead.
+  struct Search {
+    std::optional<td::Result<adnl::AdnlNode>> answer{};
+    // Set while the round has nothing else to do: ends its wait.
+    td::Promise<td::Unit> wake{};
+  };
+
   struct Connection {
     bool init_started = false;
     bool is_ready = false;
@@ -146,6 +153,9 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     td::Promise<td::Unit> dial_attempt{};
     // The allowlist in force when an attempt last failed for a reason that counts against the peer.
     std::optional<td::uint64> peer_failed_under{};
+    // The peer has completed a handshake of its own since the running dial round started.
+    bool peer_connected = false;
+    std::shared_ptr<Search> search{};
     td::actor::ActorId<QuicServer> server;
     // Live callers only; overflow evicts the oldest.
     static constexpr size_t MAX_WAITERS = 1024;
@@ -237,6 +247,11 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   td::actor::Task<td::Unit> init_connection(AdnlPath path, std::shared_ptr<Connection> connection);
   void on_dial_round_failed(AdnlPath path, const std::shared_ptr<Connection>& connection, td::Status status);
   td::actor::Task<td::Unit> dial_round(AdnlPath path, std::shared_ptr<Connection> conn);
+  // How long a round waits for the DHT, as long as a lookup of a peer without any address may take. After
+  // it, a round only finishes the dials it still has. The search itself goes on in the peer table, where
+  // the next round joins it or, until 30 seconds after its start, finds its result.
+  static constexpr double kMaxSearchWait = 10.0;
+  void end_search(std::shared_ptr<Search> search, td::Result<adnl::AdnlNode> answer);
   td::actor::Task<td::Unit> dial_address(AdnlPath path, std::shared_ptr<Connection> conn, td::IPAddress address);
   void on_endpoints_changed(adnl::QuicEndpointMap endpoints);
   const adnl::QuicEndpointEntry* authoritative_endpoint(const adnl::AdnlNodeIdShort& peer) const;

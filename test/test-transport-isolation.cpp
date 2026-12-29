@@ -28,7 +28,9 @@
 #include "auto/tl/tos_api.hpp"
 #include "keyring/keyring.h"
 #include "keys/encryptor.h"
+#include "net/scripted-dht.h"
 #include "td/utils/port/path.h"
+#include "td/utils/port/sleep.h"
 #include "td/utils/tests.h"
 #include "tl-utils/tl-utils.hpp"
 #include "validator-engine/transport-isolation.h"
@@ -294,6 +296,61 @@ TEST(TransportIsolationSwitch, ANewDhtNodeStartsLikeTheOthers) {
   ASSERT_TRUE(!test.isolation.dht_setting().value());
   test.isolation.confirmed(Part::adnl, 2);
   ASSERT_TRUE(test.isolation.dht_setting().value());
+}
+
+// Asks two DHT nodes and deletes one of them while it is still busy with something else.
+class DhtNodesOwner final : public td::actor::Actor {
+ public:
+  explicit DhtNodesOwner(std::shared_ptr<std::atomic<td::uint64>> confirmed) : confirmed_(std::move(confirmed)) {
+  }
+  void start_up() override {
+    parts_.start({}, {}, {}, [confirmed = confirmed_](Part part, td::uint64 generation) {
+      CHECK(part == Part::dht);
+      *confirmed = generation;
+    });
+    for (auto *node : {&stays_, &goes_}) {
+      *node = td::actor::create_actor<tos::test::ScriptedDht>("dht", std::make_shared<tos::test::ScriptedDht::State>());
+      parts_.add_dht_node(node->get());
+    }
+    auto busy = std::make_shared<std::atomic<bool>>(false);
+    td::actor::send_lambda_later(goes_, [busy] {
+      *busy = true;
+      td::usleep_for(200000);
+    });
+    while (!*busy) {
+      td::usleep_for(100);
+    }
+    parts_.set_dht(1, false);
+    CHECK(*confirmed_ == 0);
+    parts_.del_dht_node(goes_.get());
+    goes_.reset();
+  }
+
+ private:
+  std::shared_ptr<std::atomic<td::uint64>> confirmed_;
+  td::actor::ActorOwn<tos::dht::Dht> stays_, goes_;
+  tos::NodeTransportParts parts_;
+};
+
+// The node still answers what it was asked before its deletion. The full node asks for a state only once,
+// so a lost answer would leave the switch unfinished for good.
+TEST(NodeTransportParts, ADeletedDhtNodeStillAnswers) {
+  auto confirmed = std::make_shared<std::atomic<td::uint64>>(0);
+  td::actor::Scheduler scheduler{{3}};
+  td::actor::ActorOwn<DhtNodesOwner> owner;
+  scheduler.run_in_context([&] { owner = td::actor::create_actor<DhtNodesOwner>("owner", confirmed); });
+  auto deadline = td::Timestamp::in(3.0);
+  while (*confirmed == 0 && !deadline.is_in_past()) {
+    scheduler.run(0.01);
+  }
+  auto generation = confirmed->load();
+  scheduler.run_in_context([&] {
+    owner.reset();
+    td::actor::SchedulerContext::get().stop();
+  });
+  while (scheduler.run(0.01)) {
+  }
+  ASSERT_EQ(1u, generation);
 }
 
 // The owner of the switch in a running node, with the parts of one.
