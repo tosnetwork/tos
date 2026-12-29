@@ -1127,7 +1127,8 @@ td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<
       next = known.search_allowed ? std::move(before) : stated_addresses(known);
     }
     for (const auto &candidate : next) {
-      // Searching may be switched off during each of these dials. From then on only a stated address counts.
+      // Searching may be switched off during each of these dials. What is read here decides about the next
+      // one: without searching, only a stated address is dialled.
       known = co_await ask(adnl_, &adnl::AdnlPeerTable::get_quic_endpoints, path.second);
       auto stated = stated_addresses(known);
       if (!known.search_allowed && std::find(stated.begin(), stated.end(), candidate) == stated.end()) {
