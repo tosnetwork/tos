@@ -682,8 +682,11 @@ impl Setup {
     async fn submit_for(&self, operation: &str, wait_seconds: u64) -> anyhow::Result<Outcome> {
         let cmd = SubmitCmd {
             files: self.files("online"),
-            signed: self.path(&format!("{operation}.signed")),
+            signed: Some(self.path(&format!("{operation}.signed"))),
             wait_seconds,
+            expect_request: None,
+            no_broadcast: false,
+            request: None,
         };
         submit(&cmd, self.clock(), &self.rpc, Duration::from_millis(100)).await
     }
@@ -1880,7 +1883,14 @@ async fn every_command_refuses_a_remote_vault_first() {
             output: nowhere.clone(),
             new_ledger: false,
         }),
-        OwnerAction::Submit(SubmitCmd { files, signed: nowhere, wait_seconds: 1 }),
+        OwnerAction::Submit(SubmitCmd {
+            files,
+            signed: Some(nowhere),
+            wait_seconds: 1,
+            expect_request: None,
+            no_broadcast: false,
+            request: None,
+        }),
     ];
     for action in actions {
         let url = Zeroizing::new("hashicorp://127.0.0.1:1?api_token=secret".to_owned());
@@ -2009,7 +2019,10 @@ async fn the_first_name_submitted_for_a_payment_binds() {
                 world.publish();
             }
             OrderResult::Expired => setup.world().advance(DEFAULT_VALIDITY_SECONDS),
-            OrderResult::Unknown | OrderResult::Failed | OrderResult::Already => {}
+            OrderResult::Unknown
+            | OrderResult::Failed
+            | OrderResult::Already
+            | OrderResult::Open => {}
         }
         let first = format!("first-{operation}");
         // The request was prepared on another machine; this one has no name for it yet.
@@ -3053,4 +3066,744 @@ fn a_refused_vault_directory_is_named() {
     // A malformed address is not quoted: it can hold the password.
     let error = format!("{:#}", require_file_vault("file:///tmp/v.json?abab").unwrap_err());
     assert!(error.contains("not a valid vault address") && !error.contains("abab"), "{error}");
+}
+
+/// Which file `submit` is given.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Look {
+    Signed,
+    Request,
+}
+
+impl Setup {
+    /// `submit` for the signed file of an operation, or for its request directory.
+    fn given(&self, operation: &str, look: Look, no_broadcast: bool) -> SubmitCmd {
+        let (signed, request) = match look {
+            Look::Signed => (Some(self.path(&format!("{operation}.signed"))), None),
+            Look::Request => (None, Some(self.path(operation))),
+        };
+        SubmitCmd {
+            files: self.files("online"),
+            signed,
+            wait_seconds: 1,
+            expect_request: None,
+            no_broadcast,
+            request,
+        }
+    }
+
+    async fn submit_as(&self, cmd: &SubmitCmd) -> anyhow::Result<Outcome> {
+        submit(cmd, self.clock(), &self.rpc, Duration::from_millis(100)).await
+    }
+
+    /// One look that sends nothing.
+    async fn observe(&self, operation: &str, look: Look) -> Outcome {
+        self.submit_as(&self.given(operation, look, true)).await.unwrap()
+    }
+
+    /// The hash `prepare` printed for a request directory.
+    fn request_hash(&self, directory: &str) -> String {
+        let request: RequestFile = read_json(&self.path(directory).join(REQUEST_FILE)).unwrap();
+        let bytes = STANDARD.decode(&request.request_boc).unwrap();
+        hash_text(&read_single_root_boc(bytes).unwrap())
+    }
+
+    /// Everything the online machine keeps: its ledger and its identity file.
+    fn kept(&self) -> (Vec<u8>, Vec<u8>) {
+        let read = |name: &str| std::fs::read(self.path(name)).unwrap();
+        (read("online-ledger.json"), read("online-identity.json"))
+    }
+
+    fn sent(&self) -> usize {
+        self.world().broadcasts.len()
+    }
+
+    /// The expiries the online ledger keeps for requests it holds no signature of.
+    fn expiries(&self) -> Vec<serde_json::Value> {
+        let text = std::fs::read(self.path("online-ledger.json")).unwrap();
+        let ledger: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        ledger.get("expired").and_then(|list| list.as_array()).cloned().unwrap_or_default()
+    }
+
+    /// Somebody else sends the signed message of an operation.
+    fn deliver_signed(&self, operation: &str) {
+        let message = signed_message(self, &format!("{operation}.signed"));
+        let mut world = self.world();
+        assert!(world.deliver(message));
+        world.publish();
+    }
+}
+
+fn line(outcome: &Outcome) -> serde_json::Value {
+    serde_json::to_value(outcome).unwrap()
+}
+
+/// Keep a real result line, or the text of a refusal, for the programs that read them.
+/// Only when a directory is named; no test depends on it.
+fn keep_sample(name: &str, text: &str) {
+    let Some(directory) = std::env::var_os("TOS_OWNER_SUBMIT_SAMPLES") else { return };
+    std::fs::write(Path::new(&directory).join(name), format!("{text}\n")).unwrap();
+}
+
+fn keep_line(name: &str, outcome: &Outcome) {
+    keep_sample(&format!("{name}.json"), &serde_json::to_string(outcome).unwrap());
+}
+
+/// The fields of a result line that only some results have.
+const AMOUNT_FIELDS: [&str; 4] =
+    ["requested_nanotos", "credited_nanotos", "pool_paid_nanotos", "arrived_nanotos"];
+
+/// Look with the request file, then with the signed file. The two result lines differ only
+/// in the message hash, which a request file does not have; nothing was sent; and the
+/// look without the signed file left this machine as it was, but for the proof of an
+/// expiry.
+async fn look_both_ways(setup: &Setup, operation: &str) -> Outcome {
+    let (kept, sent) = (setup.kept(), setup.sent());
+    let unsigned = setup.observe(operation, Look::Request).await;
+    let mut ledger: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(setup.path("online-ledger.json")).unwrap()).unwrap();
+    let expiry = ledger.as_object_mut().unwrap().remove("expired");
+    assert_eq!(expiry.is_some(), unsigned.result == OrderResult::Expired, "{unsigned:?}");
+    let then: serde_json::Value = serde_json::from_slice(&kept.0).unwrap();
+    assert_eq!(ledger, then, "a look without the signed file changed the ledger");
+    assert_eq!(setup.kept().1, kept.1, "a look without the signed file changed the identity file");
+
+    let signed = setup.observe(operation, Look::Signed).await;
+    assert_eq!(setup.sent(), sent, "an observation sent something");
+    let (mut first, mut second) = (line(&unsigned), line(&signed));
+    assert!(first["message_hash"].is_null(), "{first}");
+    let file: SignedFile = read_json(&setup.path(&format!("{operation}.signed"))).unwrap();
+    let message = read_single_root_boc(STANDARD.decode(&file.message_boc).unwrap()).unwrap();
+    assert_eq!(second["message_hash"], hash_text(&message));
+    for line in [&mut first, &mut second] {
+        line.as_object_mut().unwrap().remove("message_hash");
+        if unsigned.result == OrderResult::Expired {
+            // The second answer comes from the ledger, which reads no wallet state.
+            line.as_object_mut().unwrap().remove("authority_changed");
+        }
+    }
+    assert_eq!(first, second);
+    assert_eq!(signed.request_hash, setup.request_hash(operation));
+    assert_eq!(signed.operation, operation);
+    signed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observation_sends_nothing_and_reads_the_same_from_either_file() {
+    an_observation_sends_nothing_and_reads_the_same_from_either_file_with(Profile::MlDsa87).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observation_sends_nothing_and_reads_the_same_from_either_file_mldsa65() {
+    an_observation_sends_nothing_and_reads_the_same_from_either_file_with(Profile::MlDsa65).await;
+}
+
+async fn an_observation_sends_nothing_and_reads_the_same_from_either_file_with(profile: Profile) {
+    let setup = Setup::new(profile).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    assert_eq!(setup.sent(), 1);
+
+    // Open: signed, not sent, the deadline ahead. Looking records nothing as sent.
+    setup.world().advance(60);
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    setup.sign("pay-1").await.unwrap();
+    let records = setup.records("online");
+    let outcome = look_both_ways(&setup, "pay-1").await;
+    assert_result(&outcome, OrderResult::Open, "nothing was sent");
+    assert_eq!(outcome.authority_changed, Some(false));
+    assert_eq!(setup.records("online"), records);
+    assert!(AMOUNT_FIELDS.iter().all(|field| line(&outcome).get(field).is_none()));
+    keep_line("open", &outcome);
+    let balance = setup.world().balance(&friend);
+
+    // Confirmed: somebody else sent it.
+    setup.deliver_signed("pay-1");
+    let outcome = look_both_ways(&setup, "pay-1").await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.000000000 TOS");
+    assert!(setup.world().balance(&friend) > balance + u128::from(4 * TOS));
+
+    // Failed: the wallet used the request and had no money for the transfer.
+    setup.world().advance(60);
+    setup.prepare("deposit-1", deposit(800)).await.unwrap();
+    setup.sign("deposit-1").await.unwrap();
+    {
+        let mut world = setup.world();
+        let mut poor = world.chain.get_account(&setup.wallet).unwrap().clone();
+        poor.set_balance(CurrencyCollection::with_coins(5 * TOS));
+        world.chain.set_account(setup.wallet.clone(), poor);
+    }
+    setup.deliver_signed("deposit-1");
+    let outcome = look_both_ways(&setup, "deposit-1").await;
+    assert_result(&outcome, OrderResult::Failed, "skipped the transfer");
+    assert!(AMOUNT_FIELDS.iter().all(|field| line(&outcome).get(field).is_none()));
+    keep_line("failed", &outcome);
+    setup.world().fund(&setup.wallet, 1_000 * TOS);
+
+    // Unknown: the wallet used the request, and the endpoint has no history of the target.
+    setup.world().advance(60);
+    setup.prepare("pay-2", transfer(&friend, 6)).await.unwrap();
+    setup.sign("pay-2").await.unwrap();
+    setup.deliver_signed("pay-2");
+    setup.world().hidden.insert(friend.to_string());
+    let outcome = look_both_ways(&setup, "pay-2").await;
+    assert_result(&outcome, OrderResult::Unknown, "the target account is not found");
+    assert!(outcome.detail.ends_with("; run this command again"), "{outcome:?}");
+    assert_eq!(outcome.authority_changed, Some(false));
+    keep_line("unknown", &outcome);
+    // An observation looks once, however long it is told to wait.
+    for look in [Look::Request, Look::Signed] {
+        let cmd = SubmitCmd { wait_seconds: 7_200, ..setup.given("pay-2", look, true) };
+        let once = tokio::time::timeout(Duration::from_secs(120), setup.submit_as(&cmd)).await;
+        assert_eq!(once.expect("the observation waited").unwrap().result, OrderResult::Unknown);
+    }
+    setup.world().hidden.clear();
+
+    // Expired: never sent, and the chain is at the deadline.
+    setup.world().advance(60);
+    setup.prepare("pay-3", transfer(&friend, 7)).await.unwrap();
+    setup.sign("pay-3").await.unwrap();
+    setup.world().advance(DEFAULT_VALIDITY_SECONDS);
+    let outcome = look_both_ways(&setup, "pay-3").await;
+    assert_result(&outcome, OrderResult::Expired, "prepare it again");
+    keep_line("expired", &outcome);
+
+    // Through all of it only the deployment went over the endpoint.
+    assert_eq!(setup.sent(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_in_the_place_of_another_is_refused_before_anything_is_sent() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    // Two payments are signed and neither is sent: one by each key.
+    setup.world().advance(60);
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    setup.sign("pay-1").await.unwrap();
+    let rescue =
+        PrepareCmd { rescue: true, ..setup.prepare_cmd("pay-2", "pay-2", transfer(&friend, 7)) };
+    prepare(&rescue, setup.clock()).await.unwrap();
+    setup.sign("pay-2").await.unwrap();
+    let (first, second) = (setup.request_hash("pay-1"), setup.request_hash("pay-2"));
+    assert_ne!(first, second);
+    let (kept, sent) = (setup.kept(), setup.sent());
+    let refused = async |cmd: SubmitCmd| {
+        let error = format!("{:#}", setup.submit_as(&cmd).await.expect_err("it was accepted"));
+        assert_eq!(setup.kept(), kept, "{error}");
+        assert_eq!(setup.sent(), sent, "{error}");
+        error
+    };
+
+    // The signed file of the second payment where the first is expected, with and without
+    // the leave to send.
+    for no_broadcast in [false, true] {
+        let cmd = SubmitCmd {
+            expect_request: Some(first.clone()),
+            ..setup.given("pay-2", Look::Signed, no_broadcast)
+        };
+        let error = refused(cmd).await;
+        let expected = format!(
+            "the signed file holds the request {second}, not the expected {first}; nothing was \
+             sent"
+        );
+        assert_eq!(error, expected);
+        keep_sample("refused-another-request.stderr", &error);
+    }
+    // The same for a request directory.
+    let cmd = SubmitCmd {
+        expect_request: Some(first.clone()),
+        ..setup.given("pay-2", Look::Request, true)
+    };
+    let error = refused(cmd).await;
+    assert!(
+        error.starts_with(&format!("the request file holds the request {second}, not the")),
+        "{error}"
+    );
+
+    // The first payment under another name. Its signature does not hold the name, so the
+    // hash is the expected one; the machine that prepared it knows its name.
+    rename_signed(&setup, "pay-1", "other");
+    let cmd = SubmitCmd {
+        expect_request: Some(first.clone()),
+        ..setup.given("other", Look::Signed, false)
+    };
+    let error = refused(cmd).await;
+    assert!(error.contains("prepared on this machine as the operation pay-1"), "{error}");
+    keep_sample("refused-another-name.stderr", &error);
+
+    // An expected hash has one spelling.
+    for malformed in [String::new(), "abc".to_owned(), first.to_uppercase(), format!("{first}0")] {
+        let cmd = SubmitCmd {
+            expect_request: Some(malformed),
+            ..setup.given("pay-1", Look::Signed, false)
+        };
+        let error = refused(cmd).await;
+        assert!(error.contains("64 lowercase hex digits"), "{error}");
+    }
+
+    // The expected file goes on, and its result line names the request and the order.
+    let cmd = SubmitCmd {
+        expect_request: Some(first.clone()),
+        ..setup.given("pay-1", Look::Signed, false)
+    };
+    let outcome = setup.submit_as(&SubmitCmd { wait_seconds: 60, ..cmd }).await.unwrap();
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    assert_eq!((outcome.operation.as_str(), outcome.order), ("pay-1", "transfer"));
+    assert_eq!(outcome.request_hash, first);
+    assert_eq!(setup.sent(), sent + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_file_counts_only_as_the_request_it_stores() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.world().advance(60);
+    setup.prepare("withdraw-1", withdraw(10)).await.unwrap();
+    let hash = setup.request_hash("withdraw-1");
+    let path = setup.path("withdraw-1").join(REQUEST_FILE);
+    let original = std::fs::read(&path).unwrap();
+    let (kept, sent) = (setup.kept(), setup.sent());
+    let refused = async |cmd: SubmitCmd| {
+        let error = format!("{:#}", setup.submit_as(&cmd).await.expect_err("it was accepted"));
+        assert_eq!(setup.kept(), kept, "{error}");
+        assert_eq!(setup.sent(), sent, "{error}");
+        error
+    };
+    let look = || SubmitCmd {
+        expect_request: Some(hash.clone()),
+        ..setup.given("withdraw-1", Look::Request, true)
+    };
+
+    // Each of these fields alone would give the request another fate: an expired one, a
+    // used one, one of another epoch, key, amount or name. The stored bytes are as they were.
+    type Edit = fn(&mut serde_json::Value);
+    let cases: [(&str, Edit); 7] = [
+        ("deadline", |r| r["terms"]["deadline"] = START.into()),
+        ("nonce", |r| r["terms"]["nonce"] = 0.into()),
+        ("epoch", |r| r["terms"]["epoch"] = 1.into()),
+        ("key", |r| r["terms"]["rescue"] = true.into()),
+        ("authority", |r| r["terms"]["authority_hash"] = "ab".repeat(32).into()),
+        ("order", |r| r["order"]["withdraw"]["amount_nanotos"] = (11 * TOS).into()),
+        ("operation", |r| r["operation"] = "withdraw-2".into()),
+    ];
+    for (name, edit) in cases {
+        std::fs::write(&path, &original).unwrap();
+        setup.edit_request("withdraw-1", edit);
+        let error = refused(look()).await;
+        let expected =
+            "the request file is not the request its terms produce; nothing was recorded";
+        assert_eq!(error, expected, "{name}");
+        keep_sample("refused-edited-request.stderr", &error);
+    }
+    // A field the format does not have, and another format.
+    std::fs::write(&path, &original).unwrap();
+    setup.edit_request("withdraw-1", |r| r["note"] = "x".into());
+    assert!(refused(look()).await.contains("unexpected content"));
+    std::fs::write(&path, &original).unwrap();
+    setup.edit_request("withdraw-1", |r| r["schema"] = "tos-owner-request-v0".into());
+    assert!(refused(look()).await.contains("unsupported request format"));
+    std::fs::write(&path, &original).unwrap();
+
+    // A request directory only observes, and takes the place of the signed file.
+    let error = refused(SubmitCmd { no_broadcast: false, ..look() }).await;
+    assert_eq!(error, "--request only observes; add --no-broadcast");
+    keep_sample("refused-request-without-no-broadcast.stderr", &error);
+    let both = SubmitCmd { signed: Some(setup.path("withdraw-1.signed")), ..look() };
+    assert!(refused(both).await.contains("not both"));
+    let neither = SubmitCmd { request: None, ..look() };
+    assert!(refused(neither).await.contains("--signed"));
+
+    // Neither the proofs beside the file nor its checkpoint are read.
+    std::fs::remove_dir_all(setup.path("withdraw-1").join(WALLET_PROOF)).unwrap();
+    std::fs::remove_dir_all(setup.path("withdraw-1").join(POOL_PROOF)).unwrap();
+    setup.edit_request("withdraw-1", |r| r["checkpoint"]["seqno"] = 1.into());
+    let outcome = setup.submit_as(&look()).await.unwrap();
+    assert_result(&outcome, OrderResult::Open, "nothing was sent");
+    assert_eq!(line(&outcome)["message_hash"], serde_json::Value::Null);
+    assert_eq!((outcome.order, outcome.request_hash.as_str()), ("withdraw", hash.as_str()));
+    assert_eq!((setup.kept(), setup.sent()), (kept.clone(), sent));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_seen_without_the_signature_is_kept_when_the_nonce_is_used_later() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    setup.world().advance(60);
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    // It is signed, and the signed file is not at hand on the online machine.
+    setup.sign("pay-1").await.unwrap();
+    let hash = setup.request_hash("pay-1");
+    setup.world().advance(DEFAULT_VALIDITY_SECONDS);
+
+    let (records, identity) = (setup.records("online"), setup.kept().1);
+    let first = setup.observe("pay-1", Look::Request).await;
+    assert_result(&first, OrderResult::Expired, "prepare it again");
+    assert_eq!(first.authority_changed, Some(false));
+    // Only the proof is kept: no signed record, and the identity file as it was.
+    let expiries = setup.expiries();
+    assert_eq!(expiries.len(), 1, "{expiries:?}");
+    assert_eq!(expiries[0]["request_hash"], hash);
+    assert_eq!(expiries[0]["operation"], "pay-1");
+    let deadline = expiries[0]["deadline"].as_u64().unwrap();
+    assert!(expiries[0]["proven_by"]["account_utime"].as_u64().unwrap() >= deadline);
+    assert_eq!(setup.records("online"), records);
+    assert_eq!(setup.kept().1, identity);
+
+    // The run stopped before its answer was read. The next one gives the same answer from
+    // the ledger, without a look at the chain.
+    let kept = setup.kept();
+    let again = setup.observe("pay-1", Look::Request).await;
+    assert_result(&again, OrderResult::Expired, "prepare it again");
+    assert_eq!(again.authority_changed, None);
+    assert_eq!(setup.kept(), kept);
+
+    // The business goes on under its name with a new request, which uses the nonce.
+    setup.world().advance(60);
+    let cmd = setup.prepare_cmd("pay-1", "again", transfer(&friend, 5));
+    prepare(&cmd, setup.clock()).await.unwrap();
+    setup.sign("again").await.unwrap();
+    assert_result(&setup.submit("again").await, OrderResult::Confirmed, "received 5.0");
+
+    // The first request is still known to have expired, from either file, also with the
+    // leave to send; nothing is sent and no signed record is made for it.
+    let (records, sent) = (setup.records("online"), setup.sent());
+    let unsigned = setup.observe("pay-1", Look::Request).await;
+    assert_result(&unsigned, OrderResult::Expired, "went on with another request");
+    for no_broadcast in [true, false] {
+        let cmd = setup.given("pay-1", Look::Signed, no_broadcast);
+        let signed = setup.submit_as(&cmd).await.unwrap();
+        assert_result(&signed, OrderResult::Expired, "went on with another request");
+        assert_eq!(signed.request_hash, hash);
+    }
+    assert_eq!((setup.records("online"), setup.sent()), (records, sent));
+    assert_eq!(setup.expiries().len(), 1);
+
+    // The proof belongs to the name it was stored under. A transfer does not hold its
+    // name, so a file that gives it another one stores the same request.
+    setup.forget_prepared();
+    setup.edit_request("pay-1", |request| request["operation"] = "other".into());
+    let cmd = setup.given("pay-1", Look::Request, true);
+    let error = format!("{:#}", setup.submit_as(&cmd).await.unwrap_err());
+    assert!(error.contains("recorded as expired under the operation pay-1"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_change_of_authority_only_a_found_transaction_decides() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    // One deposit is executed. A second one is signed and not sent. Then the daily key
+    // is paused, which voids the second.
+    assert_eq!(setup.run("deposit-1", deposit(5)).await.result, OrderResult::Confirmed);
+    setup.world().advance(60);
+    setup.prepare("deposit-2", deposit(6)).await.unwrap();
+    setup.sign("deposit-2").await.unwrap();
+    assert_eq!(setup.run("pause-1", OrderArgs::Pause).await.result, OrderResult::Confirmed);
+    let sent = setup.sent();
+
+    // Executed, and within the transactions that are searched: confirmed, from either file.
+    let outcome = look_both_ways(&setup, "deposit-1").await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    assert_eq!(outcome.authority_changed, Some(true));
+
+    // Not executed. Without the signed file nothing is recorded, and the answer is
+    // unknown: that no transaction was found does not prove that there is none.
+    let (kept, pool) = (setup.kept(), setup.world().balance(&setup.pool));
+    let unsigned = setup.observe("deposit-2", Look::Request).await;
+    assert_result(&unsigned, OrderResult::Unknown, "the transaction of the wallet is not found");
+    assert_eq!(unsigned.authority_changed, Some(true));
+    assert_eq!(setup.kept(), kept);
+    assert!(setup.expiries().is_empty());
+    keep_line("unknown-authority-changed", &unsigned);
+    // The signing machine does not sign the name again.
+    setup.world().advance(60);
+    let cmd = PrepareCmd { rescue: true, ..setup.prepare_cmd("deposit-2", "again", deposit(6)) };
+    prepare(&cmd, setup.clock()).await.unwrap();
+    let error = setup.refused("again").await;
+    assert!(error.contains("earlier wallet authority"), "{error}");
+    // With the signed file the answer is the same, and the online machine does not
+    // prepare the name again either.
+    let signed = setup.observe("deposit-2", Look::Signed).await;
+    assert_result(&signed, OrderResult::Unknown, "the transaction of the wallet is not found");
+    assert_eq!(signed.authority_changed, Some(true));
+    let cmd = PrepareCmd { rescue: true, ..setup.prepare_cmd("deposit-2", "again-2", deposit(6)) };
+    let error = format!("{:#}", prepare(&cmd, setup.clock()).await.unwrap_err());
+    assert!(error.contains("earlier wallet authority"), "{error}");
+    // Time does not turn it into an expiry.
+    setup.world().advance(2 * DEFAULT_VALIDITY_SECONDS);
+    for look in [Look::Request, Look::Signed] {
+        let outcome = setup.observe("deposit-2", look).await;
+        assert_eq!(outcome.result, OrderResult::Unknown, "{outcome:?}");
+        assert_eq!(outcome.authority_changed, Some(true));
+    }
+    assert!(setup.expiries().is_empty());
+
+    // An endpoint without the wallet's history, and an execution further back than the
+    // search goes, leave the executed deposit unknown as well.
+    setup.world().hidden.insert(setup.wallet.to_string());
+    let outcome = setup.observe("deposit-1", Look::Request).await;
+    assert_result(&outcome, OrderResult::Unknown, "the transaction of the wallet is not found");
+    assert_eq!(outcome.authority_changed, Some(true));
+    setup.world().hidden.clear();
+    {
+        let mut world = setup.world();
+        for _ in 0..HISTORY_LIMIT {
+            world.fund(&setup.wallet, TOS / 100);
+        }
+        world.publish();
+    }
+    for look in [Look::Request, Look::Signed] {
+        let outcome = setup.observe("deposit-1", look).await;
+        assert_result(&outcome, OrderResult::Unknown, "budget exhausted");
+        assert_eq!(outcome.authority_changed, Some(true));
+    }
+    assert_eq!(setup.sent(), sent);
+    assert_eq!(setup.world().balance(&setup.pool), pool);
+
+    // There is no result that would release a name after a change of authority.
+    let names: Vec<_> = [
+        OrderResult::Confirmed,
+        OrderResult::Failed,
+        OrderResult::Already,
+        OrderResult::Expired,
+        OrderResult::Unknown,
+        OrderResult::Open,
+    ]
+    .iter()
+    .map(|result| serde_json::to_value(result).unwrap())
+    .collect();
+    assert_eq!(names, ["confirmed", "failed", "already", "expired", "unknown", "open"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsigned_look_at_a_change_of_the_keys_records_no_authority() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let keys = setup.new_keys("keys-2", 0x64).await;
+    setup.world().advance(60);
+    setup.prepare("migrate-1", migrate(&keys, 1)).await.unwrap();
+    setup.sign("migrate-1").await.unwrap();
+    // Somebody else sends the migration. This machine never read the wallet before it.
+    setup.deliver_signed("migrate-1");
+    let kept = setup.kept();
+    let unsigned = setup.observe("migrate-1", Look::Request).await;
+    assert_result(&unsigned, OrderResult::Unknown, "did not read the wallet's state before");
+    assert_eq!((unsigned.order, unsigned.authority_changed), ("migrate", Some(true)));
+    // Neither a signed record nor a candidate: the files are as they were.
+    assert_eq!(setup.kept(), kept);
+    assert!(setup.identity("online").get("candidate").is_none());
+    // The signed file gives the same answer and keeps the authority as a candidate.
+    let signed = setup.observe("migrate-1", Look::Signed).await;
+    assert_result(&signed, OrderResult::Unknown, "did not read the wallet's state before");
+    assert_eq!(setup.identity("online")["candidate"]["operation"], "migrate-1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_result_line_carries_the_amounts_of_each_order() {
+    the_result_line_carries_the_amounts_of_each_order_with(Profile::MlDsa87).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_result_line_carries_the_amounts_of_each_order_mldsa65() {
+    the_result_line_carries_the_amounts_of_each_order_with(Profile::MlDsa65).await;
+}
+
+async fn the_result_line_carries_the_amounts_of_each_order_with(profile: Profile) {
+    let setup = Setup::new(profile).await;
+    let friend = setup.friend();
+    let nano = |tos: u64| (u128::from(tos) * u128::from(TOS)).to_string();
+    // The fields of a line, with the amounts as numbers.
+    let numbers = |outcome: &Outcome| -> BTreeMap<String, u128> {
+        let line = line(outcome);
+        AMOUNT_FIELDS
+            .iter()
+            .filter_map(|field| {
+                Some(((*field).to_owned(), line.get(field)?.as_str()?.parse().ok()?))
+            })
+            .collect()
+    };
+    let fields = |outcome: &Outcome| -> Vec<String> { numbers(outcome).into_keys().collect() };
+    let sample = |name: &str, outcome: &Outcome| {
+        if profile == Profile::MlDsa87 {
+            keep_line(name, outcome);
+        }
+    };
+
+    // A deployment, a deposit and a transfer: what was ordered, and what the target was
+    // credited with.
+    let outcome = setup.deploy().await;
+    assert_eq!(outcome.result, OrderResult::Confirmed, "{outcome:?}");
+    assert_eq!(outcome.order, "deploy-pool");
+    assert_eq!(fields(&outcome), ["credited_nanotos", "requested_nanotos"]);
+    assert_eq!(line(&outcome)["requested_nanotos"], nano(100));
+    assert_eq!(line(&outcome)["credited_nanotos"], nano(100));
+    assert_eq!(outcome.authority_changed, Some(false));
+    sample("confirmed-deploy-pool", &outcome);
+
+    let outcome = setup.run("deposit-1", deposit(50)).await;
+    assert_eq!((outcome.result, outcome.order), (OrderResult::Confirmed, "deposit"));
+    assert_eq!(fields(&outcome), ["credited_nanotos", "requested_nanotos"]);
+    assert_eq!(line(&outcome)["requested_nanotos"], nano(50));
+    assert_eq!(line(&outcome)["credited_nanotos"], nano(50));
+    sample("confirmed-deposit", &outcome);
+
+    let outcome = setup.run("pay-1", transfer(&friend, 3)).await;
+    assert_eq!((outcome.result, outcome.order), (OrderResult::Confirmed, "transfer"));
+    assert_eq!(fields(&outcome), ["credited_nanotos", "requested_nanotos"]);
+    assert_eq!(line(&outcome)["requested_nanotos"], nano(3));
+    assert_eq!(line(&outcome)["credited_nanotos"], nano(3));
+    sample("confirmed-transfer", &outcome);
+
+    // A withdrawal: what was ordered, what the pool took from its balance, and what the
+    // wallet was credited with.
+    let withdrawal = async |operation: &str, order: OrderArgs| {
+        let pool = setup.world().balance(&setup.pool);
+        let outcome = setup.run(operation, order).await;
+        assert_eq!((outcome.result, outcome.order), (OrderResult::Confirmed, "withdraw"));
+        assert_eq!(fields(&outcome), ["arrived_nanotos", "pool_paid_nanotos", "requested_nanotos"]);
+        let amounts = numbers(&outcome);
+        // The pool's balance fell by what the line says it paid, and by its storage fee.
+        let left = setup.world().balance(&setup.pool);
+        let storage = (pool - left).checked_sub(amounts["pool_paid_nanotos"]);
+        assert!(storage.is_some_and(|fee| fee < u128::from(TOS / 1_000)), "{outcome:?}");
+        // What arrived is the payment and the rest of the attached value.
+        let most = amounts["pool_paid_nanotos"] + u128::from(DEFAULT_WITHDRAW_ATTACH);
+        assert!(amounts["arrived_nanotos"] <= most, "{outcome:?}");
+        assert!(amounts["arrived_nanotos"] >= amounts["pool_paid_nanotos"], "{outcome:?}");
+        (outcome, amounts, left)
+    };
+    let (outcome, amounts, _) = withdrawal("withdraw-1", withdraw(30)).await;
+    assert_eq!(amounts["requested_nanotos"], u128::from(30 * TOS));
+    assert_eq!(amounts["pool_paid_nanotos"], u128::from(30 * TOS));
+    sample("confirmed-withdraw", &outcome);
+
+    // More than the pool has above its reserve: it pays less, and the line says how much.
+    let (outcome, amounts, left) = withdrawal("withdraw-2", withdraw(500)).await;
+    assert_eq!(amounts["requested_nanotos"], u128::from(500 * TOS));
+    assert!(amounts["pool_paid_nanotos"] < u128::from(121 * TOS), "{outcome:?}");
+    assert!(amounts["pool_paid_nanotos"] > u128::from(118 * TOS), "{outcome:?}");
+    assert!(left <= u128::from(TOS), "{left}");
+    sample("confirmed-withdraw-partial", &outcome);
+
+    // Everything: the order names an amount that no pool holds. The line keeps that
+    // amount as it was ordered, beside what the pool paid.
+    assert_eq!(setup.run("deposit-2", deposit(40)).await.result, OrderResult::Confirmed);
+    let all = OrderArgs::Withdraw {
+        pool: "main".to_owned(),
+        amount_nanotos: 1_000_000_000 * TOS,
+        attach_nanotos: DEFAULT_WITHDRAW_ATTACH,
+    };
+    let (outcome, amounts, left) = withdrawal("withdraw-3", all).await;
+    assert_eq!(line(&outcome)["requested_nanotos"], "1000000000000000000");
+    assert!(amounts["pool_paid_nanotos"] > u128::from(39 * TOS), "{outcome:?}");
+    assert!(amounts["pool_paid_nanotos"] < u128::from(41 * TOS), "{outcome:?}");
+    assert!(left <= u128::from(TOS), "{left}");
+    sample("confirmed-withdraw-all", &outcome);
+
+    // The other orders move no amount of their own.
+    let outcome = setup.run("operator-1", change_operator(NEW_OPERATOR)).await;
+    assert_eq!((outcome.result, outcome.order), (OrderResult::Confirmed, "change-operator"));
+    assert!(fields(&outcome).is_empty(), "{outcome:?}");
+    sample("confirmed-change-operator", &outcome);
+    let keys = setup.new_keys("keys-2", 0x65).await;
+    for (operation, order, name) in [
+        ("migrate-1", migrate(&keys, 1), "migrate"),
+        ("pause-1", OrderArgs::Pause, "pause"),
+        ("lock-1", OrderArgs::Lock, "lock"),
+    ] {
+        let outcome = setup.run(operation, order).await;
+        assert_eq!((outcome.result, outcome.order), (OrderResult::Confirmed, name), "{outcome:?}");
+        assert!(fields(&outcome).is_empty(), "{outcome:?}");
+        // The request was made for the epoch before this operation.
+        assert_eq!(outcome.authority_changed, Some(true));
+        sample(&format!("confirmed-{name}"), &outcome);
+    }
+    // Every line has the same fields before the amounts.
+    let last = line(&outcome);
+    let mut names: Vec<&String> = last.as_object().unwrap().keys().collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "authority_changed",
+            "detail",
+            "message_hash",
+            "operation",
+            "order",
+            "request_hash",
+            "result"
+        ]
+    );
+}
+
+#[test]
+fn the_submit_options_parse_as_documented() {
+    use clap::Parser;
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        owner: OwnerCmd,
+    }
+    let hash = "0123456789abcdef".repeat(4);
+    let head = "owner submit --quantum-identity i --owner-config c";
+    let parse = |tail: &str| Cli::try_parse_from(format!("{head} {tail}").split_whitespace());
+    for tail in [
+        "--signed s".to_owned(),
+        "--signed s --wait-seconds 30".to_owned(),
+        format!("--signed s --expect-request {hash}"),
+        format!("--signed s --expect-request {hash} --no-broadcast"),
+        format!("--request d --expect-request {hash} --no-broadcast"),
+        // Refused by the command itself, with the words to add.
+        "--request d".to_owned(),
+    ] {
+        assert!(parse(&tail).is_ok(), "{tail}");
+    }
+    for tail in [
+        String::new(),
+        "--no-broadcast".to_owned(),
+        "--signed s --request d --no-broadcast".to_owned(),
+        "--signed s --expect-request abc".to_owned(),
+        format!("--signed s --expect-request {}", hash.to_uppercase()),
+        format!("--signed s --expect-request {hash}0"),
+        "--signed s --expect-request".to_owned(),
+    ] {
+        assert!(parse(&tail).is_err(), "{tail}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observation_does_not_judge_by_a_state_behind_the_ledger() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    setup.world().advance(60);
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    setup.sign("pay-1").await.unwrap();
+    // The newest block before the payment executes, as the verifier proves it.
+    let earlier = std::fs::read(setup.path("world.json")).unwrap();
+    assert_result(&setup.submit("pay-1").await, OrderResult::Confirmed, "received 5.0");
+    // The ledger sees the wallet with the nonce used, when the next business is prepared.
+    setup.world().advance(60);
+    setup.prepare("pay-2", transfer(&friend, 6)).await.unwrap();
+    for look in [Look::Request, Look::Signed] {
+        assert_eq!(setup.observe("pay-1", look).await.result, OrderResult::Confirmed);
+    }
+
+    // The source of the proofs falls back to the earlier block: a verified state in which
+    // the request is unused and its deadline ahead. Neither look calls the request open.
+    std::fs::write(setup.path("world.json"), &earlier).unwrap();
+    let (kept, sent) = (setup.kept(), setup.sent());
+    for look in [Look::Request, Look::Signed] {
+        let cmd = setup.given("pay-1", look, true);
+        let error = format!("{:#}", setup.submit_as(&cmd).await.expect_err("it gave a result"));
+        assert!(error.contains("older than one this ledger has seen"), "{look:?}: {error}");
+        assert_eq!((setup.kept(), setup.sent()), (kept.clone(), sent), "{look:?}");
+        keep_sample("refused-state-behind-the-ledger.stderr", &error);
+    }
+    // With the newest block again, both read the result.
+    setup.world().publish();
+    for look in [Look::Request, Look::Signed] {
+        assert_eq!(setup.observe("pay-1", look).await.result, OrderResult::Confirmed);
+    }
 }

@@ -352,6 +352,7 @@ command failed, with the reason. A script reads the result from standard output 
 | `already` | The wallet was in the state the operation leads to before the request ran (`pause`, `lock`, `migrate` only) | Nothing; the request changed only the epoch |
 | `expired` | The deadline passed and the wallet never used the request | Prepare it again under the same name, unless `detail` says that the operation went on with another request; then submit that request's signed file |
 | `unknown` | The evidence does not decide it | Run `submit` again with the same signed file |
+| `open` | The wallet has not used the request and its deadline has not passed (`--no-broadcast` only) | Send it with `submit` without `--no-broadcast`, or wait |
 
 `submit` finds the wallet's transaction by the signed request, also when somebody sent a
 copy of the message under another message hash. It looks at the newest 256 transactions of
@@ -364,6 +365,91 @@ signed file, the request was not used.
 After `unknown`, never prepare the business under another name. The pool pays at most its
 balance less 1 TOS, so `detail` of a withdrawal shows the amount that really arrived.
 
+A pause, a lock or a migration voids every request that was signed before it and not
+executed. `submit` cannot tell such a request from one that executed further back than it
+searches, so its answer stays `unknown`, and neither `prepare` nor `sign` takes the name
+again. No result releases the name. Finish or let expire what is open before you change the
+wallet's keys.
+
+#### The result line for programs
+
+The line is one JSON object. A program reads these fields and not the sentence in `detail`:
+
+| Field | Value |
+| --- | --- |
+| `operation` | The operation name of the file that was given |
+| `request_hash` | The hash of the request, as `prepare` printed it |
+| `order` | `deploy-pool`, `deposit`, `withdraw`, `change-operator`, `transfer`, `pause`, `lock` or `migrate` |
+| `result` | One of the results above |
+| `message_hash` | The hash of the signed message; `null` when a request directory was given |
+| `authority_changed` | `true` when the proven wallet is in another epoch, or under other keys, than the request was made for; `false` when it is not; `null` when the answer came from the ledger and no wallet state was read |
+| `detail` | A sentence for a person |
+
+A `confirmed` order that moves an amount adds it in nanotos, as decimal text:
+
+| Order | Fields |
+| --- | --- |
+| `deploy-pool`, `deposit`, `transfer` | `requested_nanotos`: the amount of the order. `credited_nanotos`: what the target account was credited with |
+| `withdraw` | `requested_nanotos`: the amount of the order. `pool_paid_nanotos`: what the pool took from its own balance. `arrived_nanotos`: what the wallet was credited with, which also holds the rest of the attached value |
+
+Other orders and other results have none of these four fields. A withdrawal of more than the
+pool can pay is `confirmed` with a smaller `pool_paid_nanotos`. To take everything, order an
+amount that no pool holds: `requested_nanotos` repeats it as it was ordered, so the line
+still shows that everything was asked for.
+
+#### Bind a submission to its request
+
+`--expect-request <request_hash>` takes the hash that `prepare` printed, in 64 lowercase
+hex digits. `submit` rebuilds the request of the file it was given and compares. When the
+file holds another request, it stops with an error before it reads the ledger: nothing is
+sent, nothing is recorded, and standard output stays empty. A program that keeps several
+requests passes this option every time, and compares `operation` and `request_hash` of the
+result line with what it asked for.
+
+```sh
+"$wallet_tosctl" wallet owner submit --quantum-identity wallet-identity.json \
+  --owner-config owner-online.json --signed signed-1.json --expect-request "$REQUEST_HASH"
+```
+
+#### Look without sending
+
+`--no-broadcast` reads the outcome once and sends nothing to the endpoint, whatever the
+state. It does not wait, and it does not record the request as sent. Use it to find out what
+became of a request before you decide anything else: after an interrupted run, before a
+check that would refuse the business now although the order has already executed, and when
+the signed file may no longer be wanted. A request that could still be sent answers `open`.
+
+A look judges by a newly proven wallet state. When that state is older than the newest one
+the ledger has seen, the command stops with an error and gives no result: the source of
+the proofs is behind. Run it again later.
+
+```sh
+"$wallet_tosctl" wallet owner submit --quantum-identity wallet-identity.json \
+  --owner-config owner-online.json --signed signed-1.json --no-broadcast
+```
+
+Without the signed file, give the request directory instead. `--request` works only
+together with `--no-broadcast`, and not together with `--signed`:
+
+```sh
+"$wallet_tosctl" wallet owner submit --quantum-identity wallet-identity.json \
+  --owner-config owner-online.json --request request-1 --no-broadcast \
+  --expect-request "$REQUEST_HASH"
+```
+
+Only `request.json` of the directory is read; its proofs and its checkpoint are not used.
+The command rebuilds the request from your identity file and from the operation, the order
+and the terms written in the file, and goes on only when the result is, byte for byte, the
+request stored in the file. A file with an edited deadline, nonce or order is refused and
+nothing is recorded.
+
+A look with the signed file may record what it proves, as `submit` does: a request that the
+wallet has moved past is kept under its name, and an expiry is noted. A look with the
+request directory records one thing only: the proof that this request expired unused. The
+ledger keeps that proof apart from the signed requests, and every later `submit` of the
+request, with either file, answers `expired` from it and sends nothing, also after another
+request has used the nonce.
+
 ### The signing ledger
 
 Each machine records every signed request before the signature leaves it, and the newest
@@ -372,6 +458,8 @@ wallet state it has seen. The ledger refuses:
 - an older state than one it has seen;
 - a second request for a nonce until the first one has provably expired;
 - an operation that was used, or that may still be used, also through the other key;
+- an operation whose request was signed before a pause, a lock or a migration and was
+  not proven expired before it;
 - the same order under another name while the first is open;
 - a second process at the same time.
 

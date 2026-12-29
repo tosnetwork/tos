@@ -29,8 +29,8 @@ use contracts::{
     MasterchainCheckpoint,
     agent_account_auth::read_byte_chain,
     owner_order_receipts::{
-        ControlClaim, ProvenAfter, TargetStep, Verdict, WalletStep, control_verdict, follow_step,
-        target_step, wallet_step,
+        Amounts, ControlClaim, ProvenAfter, TargetStep, Verdict, WalletStep, control_verdict,
+        credited_amounts, follow_step, target_step, wallet_step, withdrawn_amounts,
     },
     owner_orders::{
         BuiltControl, BuiltOrder, DEFAULT_CHANGE_ATTACH, DEFAULT_VALIDITY_SECONDS,
@@ -190,11 +190,32 @@ struct SubmitCmd {
     #[command(flatten)]
     files: TrustedFiles,
     /// The file written by `sign`.
-    #[arg(long)]
-    signed: PathBuf,
+    #[arg(long, conflicts_with = "request", required_unless_present = "request")]
+    signed: Option<PathBuf>,
     /// How long to wait for the result. Run the command again to continue.
     #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..=7200))]
     wait_seconds: u64,
+    /// Refuse a file that holds another request than this one: the request hash that
+    /// `prepare` printed, 64 lowercase hex digits. Nothing is read from the ledger or
+    /// sent before the comparison.
+    #[arg(long, value_parser = expected_request)]
+    expect_request: Option<String>,
+    /// Look at the request's outcome once and send nothing, whatever the state.
+    #[arg(long)]
+    no_broadcast: bool,
+    /// Instead of --signed, with --no-broadcast: the request directory written by
+    /// `prepare`. Only its request.json is read.
+    #[arg(long)]
+    request: Option<PathBuf>,
+}
+
+/// A request hash as an argument: one hash has one spelling.
+fn expected_request(text: &str) -> Result<String, String> {
+    if canonical_hash(text) {
+        Ok(text.to_owned())
+    } else {
+        Err("a request hash is 64 lowercase hex digits".to_owned())
+    }
 }
 
 const AMOUNT: std::ops::RangeFrom<u64> = 1..;
@@ -1488,14 +1509,31 @@ enum OrderResult {
     Expired,
     /// The evidence does not decide it. Run `submit` again with the same file.
     Unknown,
+    /// The wallet has not used the request and its deadline has not passed. Only an
+    /// observation that sends nothing answers this.
+    Open,
 }
 
 #[derive(Debug, Serialize)]
 struct Outcome {
     operation: String,
-    message_hash: String,
+    /// Absent when the request was read without its signed message.
+    message_hash: Option<String>,
     result: OrderResult,
     detail: String,
+    request_hash: String,
+    order: &'static str,
+    /// Whether the proven wallet is in another epoch, or under another authority, than
+    /// the request was made for. Absent when no wallet state was read.
+    authority_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_nanotos: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credited_nanotos: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pool_paid_nanotos: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arrived_nanotos: Option<String>,
 }
 
 /// What a signed file orders, rebuilt without a look at the chain.
@@ -1508,9 +1546,10 @@ enum Signed {
 struct Rebuilt {
     built: Signed,
     request: Cell,
-    message: Cell,
+    /// Absent when only the request file was read: there is nothing that could be sent.
+    message: Option<Cell>,
     /// The message as it is sent.
-    bytes: Vec<u8>,
+    bytes: Option<Vec<u8>>,
 }
 
 /// Rebuild the complete signed message from the order and its signature, and refuse a
@@ -1518,14 +1557,7 @@ struct Rebuilt {
 fn check_signed(trusted: &Trusted, signed: &SignedFile) -> anyhow::Result<Rebuilt> {
     ensure!(signed.schema == SIGNED_SCHEMA, "unsupported signed order format");
     let terms = signed.terms.parse()?;
-    let (built, request) = if signed.order.is_control() {
-        let (built, request) =
-            trusted.wallet.control_request(&signed.operation, &signed.order, &terms)?;
-        (Signed::Control(built), request)
-    } else {
-        let (built, request) = trusted.wallet.request(&signed.operation, &signed.order, &terms)?;
-        (Signed::Order(Box::new(built)), request)
-    };
+    let (built, request) = rebuild(trusted, &signed.operation, &signed.order, &terms)?;
     let bytes = STANDARD.decode(&signed.message_boc).context("invalid message encoding")?;
     let root = read_single_root_boc(&bytes)?;
     let message = Message::construct_from_cell(root)?;
@@ -1547,7 +1579,7 @@ fn check_signed(trusted: &Trusted, signed: &SignedFile) -> anyhow::Result<Rebuil
         bytes == write_boc(&rebuilt)?,
         "the signed message is not the one this order produces; nothing was sent"
     );
-    Ok(Rebuilt { built, request, message: rebuilt, bytes })
+    Ok(Rebuilt { built, request, message: Some(rebuilt), bytes: Some(bytes) })
 }
 
 async fn submit(
@@ -1557,8 +1589,36 @@ async fn submit(
     pause: Duration,
 ) -> anyhow::Result<Outcome> {
     let mut trusted = Trusted::load(&cmd.files, clock)?;
-    let signed: SignedFile = read_json(&cmd.signed)?;
-    let rebuilt = check_signed(&trusted, &signed)?;
+    if let Some(expected) = &cmd.expect_request {
+        ensure!(canonical_hash(expected), "--expect-request takes 64 lowercase hex digits");
+    }
+    let (reach, given, rebuilt) = match (&cmd.signed, &cmd.request) {
+        (Some(path), None) => {
+            let signed: SignedFile = read_json(path)?;
+            let rebuilt = check_signed(&trusted, &signed)?;
+            let reach = if cmd.no_broadcast { Reach::Observe } else { Reach::Send };
+            (reach, signed, rebuilt)
+        }
+        (None, Some(directory)) => {
+            ensure!(cmd.no_broadcast, "--request only observes; add --no-broadcast");
+            let (given, rebuilt) = check_request(&trusted, directory)?;
+            (Reach::ObserveUnsigned, given, rebuilt)
+        }
+        (Some(_), Some(_)) => bail!("give --signed or --request, not both"),
+        (None, None) => bail!("give the signed file with --signed"),
+    };
+    let signed = &given;
+    let request_hash = hash_text(&rebuilt.request);
+    if let Some(expected) = &cmd.expect_request {
+        // Before the ledger is read: a file put in the place of another one decides nothing
+        // and leaves no trace.
+        ensure!(
+            request_hash == *expected,
+            "the {} holds the request {request_hash}, not the expected {expected}; nothing was \
+             sent",
+            reach.file()
+        );
+    }
     let provider = trusted.online()?;
     let pin = network_pin(&trusted, &provider)?;
     let record = SignedRecord {
@@ -1571,25 +1631,54 @@ async fn submit(
             nonce: signed.terms.nonce,
         },
         deadline: signed.terms.deadline,
-        request_hash: hash_text(&rebuilt.request),
+        request_hash,
         message_boc: signed.message_boc.clone(),
         proven_expired: false,
         adopted: false,
         before: None,
     };
-    let outcome = |result, detail| Outcome {
-        operation: signed.operation.clone(),
-        message_hash: hash_text(&rebuilt.message),
-        result,
-        detail,
+    let mut run = Run { reach, sent: false, authority_changed: None, amounts: None };
+    let outcome = |result, detail, run: &Run| {
+        let amount = |value: u128| Some(value.to_string());
+        // The receipts give amounts for a confirmed order only.
+        let (requested, credited, pool_paid, arrived) = match &run.amounts {
+            Some(Amounts::Credited { requested, credited }) => {
+                (amount(*requested), amount(*credited), None, None)
+            }
+            Some(Amounts::Withdrawn { requested, pool_paid, arrived }) => {
+                (amount(*requested), None, amount(*pool_paid), amount(*arrived))
+            }
+            None => (None, None, None, None),
+        };
+        Outcome {
+            operation: signed.operation.clone(),
+            message_hash: rebuilt.message.as_ref().map(hash_text),
+            result,
+            detail,
+            request_hash: record.request_hash.clone(),
+            order: order_name(&signed.order),
+            authority_changed: run.authority_changed,
+            requested_nanotos: requested,
+            credited_nanotos: credited,
+            pool_paid_nanotos: pool_paid,
+            arrived_nanotos: arrived,
+        }
     };
     // The ledger is asked first. It refuses a file that gives a known payment another name,
     // and it knows a request that expired, whose nonce another request may have used.
     {
         let ledger = trusted.ledger(false)?;
         let stored = ledger.stored(&record.request_hash, &record.operation, &record.order)?;
-        if stored.is_some_and(|stored| stored.proven_expired) {
-            return Ok(outcome(OrderResult::Expired, expired_detail(&ledger, &record)));
+        // A request that was looked at without its signature has its expiry kept apart.
+        let noted = ledger.proven_expiry(&record.request_hash, &record.operation)?.is_some();
+        if stored.is_some_and(|stored| stored.proven_expired) || noted {
+            let detail = expired_detail(&ledger, &record);
+            drop(ledger);
+            if noted && reach != Reach::ObserveUnsigned {
+                // It never executed: the authority it would have installed is no candidate.
+                trusted.drop_candidate(&record.request_hash)?;
+            }
+            return Ok(outcome(OrderResult::Expired, detail, &run));
         }
         // The name the owner was shown when the request was prepared here is the name it
         // is recorded and reported under.
@@ -1597,20 +1686,21 @@ async fn submit(
     }
     let started = Instant::now();
     let limit = Duration::from_secs(cmd.wait_seconds);
-    let mut sent = false;
     loop {
         let mut reason = "the wallet has not used the request yet".to_owned();
-        match step(&mut trusted, &provider, rpc, &pin, &rebuilt, &record, &mut sent).await {
-            Ok(Some((result, detail))) => return Ok(outcome(result, detail)),
+        match step(&mut trusted, &provider, rpc, &pin, &rebuilt, &record, &mut run).await {
+            Ok(Some((result, detail))) => return Ok(outcome(result, detail, &run)),
             Ok(None) => {}
             // Before anything was sent an error means that this file must not be sent.
-            Err(error) if !sent => return Err(error),
+            Err(error) if !run.sent => return Err(error),
             Err(error) => reason = format!("{error:#}"),
         }
-        if started.elapsed().saturating_add(pause) >= limit {
+        // An observation looks once and does not wait.
+        if reach != Reach::Send || started.elapsed().saturating_add(pause) >= limit {
             return Ok(outcome(
                 OrderResult::Unknown,
-                format!("{reason}; run this command again with the same signed file"),
+                format!("{reason}; {}", reach.advice()),
+                &run,
             ));
         }
         tokio::time::sleep(pause).await;
@@ -1682,12 +1772,22 @@ async fn step(
     pin: &RelayNetworkDomainPin,
     rebuilt: &Rebuilt,
     record: &SignedRecord,
-    sent: &mut bool,
+    run: &mut Run,
 ) -> anyhow::Result<Option<(OrderResult, String)>> {
     let address = trusted.wallet.address().clone();
     let wallet = provider.read_funded_account_with_config(&address, &[], &ReadPolicy::Live).await?;
     let installed = trusted.installed(&wallet)?;
     let state = trusted.observation(&wallet, &installed)?;
+    if run.reach != Reach::Send {
+        // An observation judges by this state without taking it into the ledger. A state
+        // from before the newest one the ledger has seen would show a request as unused
+        // that the ledger knows the wallet has moved past. Sending refuses such a state
+        // where it records it; an observation refuses it here, and gives no result.
+        trusted.ledger(false)?.require_not_behind(&state)?;
+    }
+    run.authority_changed = Some(
+        state.epoch != record.slot.epoch || state.authority_hash != record.slot.authority_hash,
+    );
     let terms = Terms {
         rescue: record.slot.role == PaymentRole::Rescue.into(),
         authority_hash: record.slot.authority_hash.clone(),
@@ -1705,6 +1805,19 @@ async fn step(
             // already recorded keeps this proof only through `observe`: its nonce may be
             // used later, and would then say that it was executed.
             let mut ledger = trusted.ledger(false)?;
+            if run.reach == Reach::ObserveUnsigned {
+                // Without a signature there is no signed record to keep. Only the proof
+                // of the expiry is stored, under the request's hash.
+                ledger.note_expired(
+                    &record.operation,
+                    &record.order,
+                    &record.slot,
+                    record.deadline,
+                    &record.request_hash,
+                    &state,
+                )?;
+                return Ok(Some((OrderResult::Expired, expired_detail(&ledger, record))));
+            }
             ledger.adopt(record.clone(), &state)?;
             ledger.observe(&state)?;
             let detail = expired_detail(&ledger, record);
@@ -1717,15 +1830,20 @@ async fn step(
             // Before a result is given: a file with another name for it is refused from now
             // on, and so is this file when its name belongs to another payment.
             let mut ledger = trusted.ledger(false)?;
-            ledger.adopt(record.clone(), &state)?;
+            if run.reach != Reach::ObserveUnsigned {
+                ledger.adopt(record.clone(), &state)?;
+            }
             let before = ledger
                 .stored(&record.request_hash, &record.operation, &record.order)?
                 .and_then(|stored| stored.before.clone());
             drop(ledger);
-            *sent = true;
+            run.sent = true;
             let verdict = match (&rebuilt.built, &claim) {
                 (Signed::Order(built), _) => {
-                    receipts(trusted, provider, rpc, built, &rebuilt.request, &wallet).await?
+                    let (verdict, amounts) =
+                        receipts(trusted, provider, rpc, built, &rebuilt.request, &wallet).await?;
+                    run.amounts = amounts;
+                    verdict
                 }
                 (Signed::Control(control), Some((_, claimed))) => {
                     let transaction = ProvenTransaction::find_request_rpc(
@@ -1758,6 +1876,16 @@ async fn step(
                 }
                 (Signed::Control(_), None) => bail!("a control operation has its claim"),
             };
+            if run.reach == Reach::ObserveUnsigned {
+                // A result that was read without the signed file changes neither the
+                // ledger nor the identity file.
+                return Ok(Some(match verdict {
+                    Verdict::Confirmed(detail) => (OrderResult::Confirmed, detail),
+                    Verdict::Failed(detail) => (OrderResult::Failed, detail),
+                    Verdict::Already(detail) => (OrderResult::Already, detail),
+                    Verdict::Unknown(detail) => (OrderResult::Unknown, detail),
+                }));
+            }
             let (result, detail) = match verdict {
                 Verdict::Confirmed(detail) => {
                     if let Some((_, claimed)) = &claim {
@@ -1793,7 +1921,16 @@ async fn step(
             Ok(Some((result, detail)))
         }
         Fate::Open => {
-            if *sent {
+            if run.reach != Reach::Send {
+                // An observation ends here: nothing is recorded as sent, and nothing is sent.
+                return Ok(Some((
+                    OrderResult::Open,
+                    "the wallet has not used the request and its deadline has not passed; \
+                     nothing was sent"
+                        .to_owned(),
+                )));
+            }
+            if run.sent {
                 return Ok(None);
             }
             let now = seconds(&trusted.clock)?;
@@ -1832,11 +1969,12 @@ async fn step(
             if now < u64::from(record.deadline) {
                 // An error here means that nothing was sent. The endpoint's answer decides
                 // nothing: the wallet's state does.
-                let answer = rpc.submit_exact_boc_pinned(&rebuilt.bytes, pin).await?;
+                let bytes = rebuilt.bytes.as_ref().context("there is no signed message to send")?;
+                let answer = rpc.submit_exact_boc_pinned(bytes, pin).await?;
                 eprintln!("{}", serde_json::to_string(&answer)?);
             }
             // After the deadline the next blocks prove whether it was used.
-            *sent = true;
+            run.sent = true;
             Ok(None)
         }
     }
@@ -1849,7 +1987,7 @@ async fn receipts(
     built: &BuiltOrder,
     request: &Cell,
     wallet: &ProvenAccountState,
-) -> anyhow::Result<Verdict> {
+) -> anyhow::Result<(Verdict, Option<Amounts>)> {
     let find = async |state: &ProvenAccountState, message: &Cell, what: &str| {
         ProvenTransaction::find_inbound_rpc(state, message, HISTORY_LIMIT, LOOKUP_TIMEOUT, rpc)
             .await
@@ -1864,19 +2002,130 @@ async fn receipts(
             .context("the transaction of the wallet is not found")?;
     let sent = match wallet_step(built, transaction.transaction())? {
         WalletStep::Sent(cell) => cell,
-        WalletStep::NotSent(reason) => return Ok(Verdict::Failed(reason)),
+        WalletStep::NotSent(reason) => return Ok((Verdict::Failed(reason), None)),
     };
     let target = read(&built.destination).await?;
     let arrival = find(&target, &sent, "the target account").await?;
     let step =
         target_step(built, trusted.wallet.address(), arrival.transaction(), target.account())?;
     let payment = match step {
-        TargetStep::Done(verdict) => return Ok(verdict),
+        TargetStep::Done(verdict) => {
+            let amounts = match &verdict {
+                Verdict::Confirmed(_) => credited_amounts(built, arrival.transaction())?,
+                Verdict::Failed(_) | Verdict::Already(_) | Verdict::Unknown(_) => None,
+            };
+            return Ok((verdict, amounts));
+        }
         TargetStep::Follow(payment) => payment,
     };
     let wallet = read(trusted.wallet.address()).await?;
     let end = find(&wallet, &payment, "the wallet's receipt").await?;
-    follow_step(built, arrival.transaction(), end.transaction())
+    let verdict = follow_step(built, arrival.transaction(), end.transaction())?;
+    let amounts = match &verdict {
+        Verdict::Confirmed(_) => {
+            Some(withdrawn_amounts(built, arrival.transaction(), end.transaction())?)
+        }
+        Verdict::Failed(_) | Verdict::Already(_) | Verdict::Unknown(_) => None,
+    };
+    Ok((verdict, amounts))
+}
+
+/// How far one run of `submit` goes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reach {
+    /// Send the signed message while the request is open, and wait for its result.
+    Send,
+    /// Look once at the outcome of a signed file. Nothing is sent.
+    Observe,
+    /// Look once at the outcome of a request without its signed file. Nothing is sent,
+    /// and nothing is written but the proof of an expiry.
+    ObserveUnsigned,
+}
+
+impl Reach {
+    /// The file this run was given, as messages name it.
+    fn file(self) -> &'static str {
+        match self {
+            Self::Send | Self::Observe => "signed file",
+            Self::ObserveUnsigned => "request file",
+        }
+    }
+
+    /// What to do after a result that the evidence did not decide. Both kinds of
+    /// observation say the same, so that their result lines are the same.
+    fn advice(self) -> &'static str {
+        match self {
+            Self::Send => "run this command again with the same signed file",
+            Self::Observe | Self::ObserveUnsigned => "run this command again",
+        }
+    }
+}
+
+/// One run of `submit`: what it may do, and what it has learned for the result line.
+struct Run {
+    reach: Reach,
+    /// Whether the message was sent, or the wallet is past the request.
+    sent: bool,
+    authority_changed: Option<bool>,
+    amounts: Option<Amounts>,
+}
+
+/// The name of an order in the result line, as `prepare` takes it.
+fn order_name(order: &OwnerOrder) -> &'static str {
+    match order {
+        OwnerOrder::DeployPool { .. } => "deploy-pool",
+        OwnerOrder::Deposit { .. } => "deposit",
+        OwnerOrder::Withdraw { .. } => "withdraw",
+        OwnerOrder::ChangeOperator { .. } => "change-operator",
+        OwnerOrder::Transfer { .. } => "transfer",
+        OwnerOrder::Pause => "pause",
+        OwnerOrder::Lock => "lock",
+        OwnerOrder::Migrate { .. } => "migrate",
+    }
+}
+
+/// Rebuild what an order turns into under its terms, from this machine's own identity
+/// file. A signed file and a request file are both checked against the result.
+fn rebuild(
+    trusted: &Trusted,
+    operation: &str,
+    order: &OwnerOrder,
+    terms: &RequestTerms,
+) -> anyhow::Result<(Signed, Cell)> {
+    if order.is_control() {
+        let (built, request) = trusted.wallet.control_request(operation, order, terms)?;
+        Ok((Signed::Control(built), request))
+    } else {
+        let (built, request) = trusted.wallet.request(operation, order, terms)?;
+        Ok((Signed::Order(Box::new(built)), request))
+    }
+}
+
+/// Read the request file of a request directory for an observation without the signed
+/// order. The deadline, the nonce and the order written in the file count only after the
+/// request rebuilt from them is, byte for byte, the request the file stores: a file with
+/// an edited field names no request. The proofs beside the file and its checkpoint are
+/// not read; the outcome is judged by a new proof.
+fn check_request(trusted: &Trusted, directory: &Path) -> anyhow::Result<(SignedFile, Rebuilt)> {
+    let file: RequestFile = read_json(&directory.join(REQUEST_FILE))?;
+    ensure!(file.schema == REQUEST_SCHEMA, "unsupported request format");
+    check_name(&file.operation, "the operation id")?;
+    let terms = file.terms.parse()?;
+    let (built, request) = rebuild(trusted, &file.operation, &file.order, &terms)?;
+    let stored = STANDARD.decode(&file.request_boc).context("invalid request encoding")?;
+    ensure!(
+        stored == write_boc(&request)?,
+        "the request file is not the request its terms produce; nothing was recorded"
+    );
+    // The same fields as a signed file has, without a message: none exists here.
+    let given = SignedFile {
+        schema: SIGNED_SCHEMA.to_owned(),
+        operation: file.operation,
+        order: file.order,
+        terms: file.terms,
+        message_boc: String::new(),
+    };
+    Ok((given, Rebuilt { built, request, message: None, bytes: None }))
 }
 
 #[cfg(all(test, feature = "owner-order-tests"))]
