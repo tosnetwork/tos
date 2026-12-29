@@ -22,9 +22,13 @@ import isolation_rehearsal as rehearsal  # noqa: E402
 class Node:
     """What the log of a validator says about it. Nothing here changes by itself."""
 
-    log_complete: bool = True
-
-    def __init__(self, left: float | None = None, back: tuple[float, str] | None = None):
+    def __init__(
+        self,
+        left: float | None = None,
+        back: tuple[float, str] | None = None,
+        log_complete: bool = True,
+    ):
+        self.log_complete: bool = log_complete
         self.left: float | None = left
         self.back: tuple[float, str] | None = back
 
@@ -133,7 +137,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
             async def stage(driver: Any = driver, row: evidence.Row = row):
                 _ = await driver.returns_in_time(
-                    *(row, ["v1", "v2"], now, now + 120, "{}, back", lambda at: at - now),
+                    *(row, ["v1", "v2"], now, lambda: 120, "{}, back", lambda at: at - now),
                     *(5, 63, lambda reason: reason.startswith("relay"), "relay"),
                 )
 
@@ -150,10 +154,10 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             row = driver.rows_by_name["A6"] = evidence.Row("A6", "")
             rounds = iter([took])
 
-            async def send(*_: object) -> list[float | None]:
+            async def send(_: bool, seen: list[float | None]):
                 if (found := next(rounds, None)) is None:
                     await asyncio.sleep(60)
-                return found or []
+                seen += found or []
 
             async def counts() -> dict[str, float]:
                 return {"v1": 0.0}
@@ -164,6 +168,40 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ):
                 stage = driver.check_messages(row, 4)
                 self.assertEqual(await self.end(driver, "A6", stage, 0.2), wanted)
+
+    async def test_a_message_that_was_refused_while_another_is_on_its_way(self):
+        for refused, wanted in ((False, "NOT DECIDED"), (True, "FAIL")):
+            driver = self.driver("a", {"v1": Node()})
+            row = driver.rows_by_name["A6"] = evidence.Row("A6", "")
+            wallets = [mock.Mock(send=mock.AsyncMock()) for _ in range(2)]
+            if refused:
+                wallets[0].send.side_effect = ConnectionError("refused")
+            driver.users, driver.under_load, driver.refused = cast(Any, wallets), False, 0
+            with (
+                self.subTest(refused),
+                mock.patch.object(rehearsal, "transfer"),
+                mock.patch.multiple(
+                    driver,
+                    on_chain=mock.AsyncMock(return_value=0),
+                    relayed_to_all=mock.AsyncMock(return_value={"v1": 0.0}),
+                ),
+            ):
+                stage = driver.check_messages(row, 1)
+                self.assertEqual(await self.end(driver, "A6", stage, 0.2), wanted)
+
+    async def test_a_missing_line_counts_only_in_a_whole_log(self):
+        allowed = time.time() - 700
+        for whole, wanted in ((True, "FAIL"), (False, "NOT DECIDED")):
+            driver = self.driver("b", {"v1": Node(log_complete=whole)})
+            row = driver.rows_by_name["B0"] = evidence.Row("B0", "")
+
+            async def stage(driver: Any = driver, row: evidence.Row = row):
+                entry = (row, allowed, {"v1": allowed}, "{}, from auto to leaving", 595, 605, 900)
+                with mock.patch.object(driver, "isolated", lambda *_: asyncio.sleep(60)):
+                    _ = await driver.entered_in_time(*entry)
+
+            with self.subTest(whole):
+                self.assertEqual(await self.end(driver, "B0", stage(), 0.2), wanted)
 
     async def test_blocks_that_came_too_late_for_one_chain(self):
         for took, wanted in ((1, "NOT DECIDED"), (31, "FAIL")):

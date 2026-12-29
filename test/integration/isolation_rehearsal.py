@@ -918,10 +918,12 @@ class IsolationRehearsal(Rehearsal):
         low: float,
         high: float,
     ):
-        """Those that have left for the isolation, and those that should have by now."""
+        """Those that have left for the isolation, and those that should have by now. That a line is
+        missing says so only in a whole log."""
         for name, at in allowed.items():
             left = self.machines[name].left_for_isolation(since)
-            if left is not None or time.time() - at > high:
+            overdue = time.time() - at > high and self.machines[name].log_complete
+            if left is not None or overdue:
                 row.within(what.format(name), (left or math.inf) - at, low, high)
 
     async def entered_in_time(
@@ -951,7 +953,7 @@ class IsolationRehearsal(Rehearsal):
         row: Row,
         names: Sequence[str],
         since: float,
-        deadline: float,
+        timeout: Callable[[], float],
         what: str,
         took: Callable[[float], float],
         low: float,
@@ -971,7 +973,7 @@ class IsolationRehearsal(Rehearsal):
 
         with self.if_stopped(row, judge):
             for name in names:
-                _ = await self.return_of(name, since, max(1, deadline - time.time()))
+                _ = await self.return_of(name, since, timeout())
         judge(row, whole=True)
         return {name: self.machines[name].returned(since) for name in names}
 
@@ -1103,8 +1105,12 @@ class IsolationRehearsal(Rehearsal):
         client = await self.machines[self.reader()].node.toslib_client()
         return (await WalletV1(client, wallet.address, wallet.key).current).seqno
 
-    async def send_round(self, large: bool, timeout: float = 60) -> list[float | None]:
-        """One message from every user, sent to the public node. How long each one took."""
+    async def send_round(
+        self, large: bool, timeout: float = 60, seen: list[float | None] | None = None
+    ) -> list[float | None]:
+        """One message from every user, sent to the public node. How long each one took. `seen` gets
+        that as soon as it is known."""
+        seen = [] if seen is None else seen
 
         async def one(wallet: WalletV1) -> float | None:
             body = begin_cell().store_bytes(secrets.token_bytes(8)).end_cell()
@@ -1137,7 +1143,11 @@ class IsolationRehearsal(Rehearsal):
                 await asyncio.sleep(1)
             return None
 
-        return list(await asyncio.gather(*map(one, self.users)))
+        async def told(wallet: WalletV1) -> float | None:
+            seen.append(result := await one(wallet))
+            return result
+
+        return list(await asyncio.gather(*map(told, self.users)))
 
     async def check_messages(self, row: Row, small_rounds: int):
         before = await self.relayed_to_all()
@@ -1155,7 +1165,7 @@ class IsolationRehearsal(Rehearsal):
 
             with self.if_stopped(row, judge):
                 for _ in range(rounds):
-                    took += await self.send_round(large)
+                    _ = await self.send_round(large, seen=took)
             judge(row)
         after = await self.relayed_to_all()
         grew = {name: after[name] - before[name] for name in self.genesis_seats}
@@ -1640,7 +1650,7 @@ class IsolationRehearsal(Rehearsal):
             caught = None if self.refused > refused else inside_still and arrived == 0
             a6.red("messages on chain without a relay", arrived, caught)
         backs = await self.returns_in_time(
-            *(a8, self.genesis_seats, begun, time.time() + 120),
+            *(a8, self.genesis_seats, begun, lambda: 120),
             *("{}, from the stop to its return", lambda at: at - stopped, 50, 63),
             *(lambda reason: reason.startswith("relay"), "relay"),
         )
@@ -1657,11 +1667,16 @@ class IsolationRehearsal(Rehearsal):
             found = await self.in_dht(self.genesis_seats)
         a8.check("addresses in the DHT within 2 min", found, "all", all(found.values()))
         # A node hands on a message once. So these are new ones, with the numbers of the lost ones.
-        took = await self.send_round(False)
-        arrived = sum(t is not None for t in took)
-        a8.check(
-            "messages on chain now, still without a relay", arrived, "24", arrived == len(took)
-        )
+        took = []
+
+        def judge(row: Row):
+            arrived = sum(t is not None for t in took)
+            what = "messages on chain now, still without a relay"
+            row.check(what, arrived, "24", arrived == len(took))
+
+        with self.if_stopped(a8, judge):
+            _ = await self.send_round(False, seen=took)
+        judge(a8)
         interval = self.chain.interval(begun, time.time())
         a8.at_most("longest time without a new block", interval, INTERVAL)
         started = await self.start(*self.relays)
@@ -1688,7 +1703,7 @@ class IsolationRehearsal(Rehearsal):
         self.halt_limit = 3 * HALT
         halted = time.time()
         _ = await self.returns_in_time(
-            *(row, rest, halted, halted + 120, "{}, from the last block to its return"),
+            *(row, rest, halted, lambda: 120, "{}, from the last block to its return"),
             *(lambda at: at - self.chain.grew[-1][-1], FRESH - 2, FRESH + 4),
             *(lambda reason: reason.startswith("in-step"), "in-step"),
         )
@@ -2047,7 +2062,8 @@ class IsolationRehearsal(Rehearsal):
         election, ends = await self.change_the_set(range(7))
         wanted = self.pools[0].hash_part.hex()
         backs = await self.returns_in_time(
-            *(row, members, begun, ends + 90, "{}, from the new set to its return"),
+            *(row, members, begun, lambda: max(1, ends + 90 - time.time())),
+            "{}, from the new set to its return",
             *(lambda at: at - ends, -2, 30),
             *(lambda why: why.startswith("registered") and wanted in why.lower(),),
             "registered, naming v1",
