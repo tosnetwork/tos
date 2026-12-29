@@ -1,0 +1,496 @@
+// Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
+//! `tosctl registry relay`: the list of relays, which the validators decide on.
+//!
+//! One person writes a change into a file. Validators sign it with the consensus key of their
+//! node, without a wallet, and anyone who has enough signatures submits it. The files come from
+//! other people, so nothing in them is trusted: they are read with limits, and each signature is
+//! checked against the present validator set.
+use super::{
+    Entry, Journal, Outcome, RegistryChain, Ui, find_registry, live, read_registry, shown,
+};
+use anyhow::{Context, ensure};
+use chain_block::{MLDSA44_ALGORITHM_ID, MsgAddressInt};
+use common::time_format::format_ts;
+use contracts::validator_registry::{
+    MAX_RELAYS, RELAY_CHANGE_LIFETIME, RelayChange, RelayRow, RelaySignature, relay_rows,
+    relay_submission_body,
+};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Read, Write},
+    net::SocketAddrV4,
+    path::{Path, PathBuf},
+};
+
+/// More than a file of either kind can need.
+const MAX_FILE_BYTES: u64 = 16 * 1024;
+const MAX_SIGNATURE_FILES: usize = 256;
+/// How far the clock of whoever wrote a change may be ahead of the chain when it is signed.
+const MAX_AHEAD: u64 = 5 * 60;
+/// The validator set can change between the signature of the node and the reading of the set.
+const SIGN_ATTEMPTS: usize = 3;
+pub(super) const ELECTION_WARNING: &str = "warning: an election is open. If this wallet also \
+                                           stakes, send the stake first: both would use the \
+                                           same sequence number";
+
+/// The ADNL id of a relay.
+#[derive(Clone, Copy)]
+pub(super) struct Id(pub(super) [u8; 32]);
+
+pub(super) fn parse_id(text: &str) -> Result<Id, String> {
+    let mut id = [0; 32];
+    hex::decode_to_slice(text, &mut id).map_err(|_| "expected 64 hexadecimal digits")?;
+    Ok(Id(id))
+}
+
+fn parse_account(text: &str) -> anyhow::Result<Id> {
+    let account = text.parse::<MsgAddressInt>()?;
+    ensure!(account.workchain_id() == -1, "{account} is not on the masterchain");
+    Ok(Id(account.address().get_bytestring(0).as_slice().try_into()?))
+}
+
+#[derive(clap::Args, Clone)]
+pub struct RelayCmd {
+    #[command(subcommand)]
+    action: RelayAction,
+}
+
+#[derive(clap::Subcommand, Clone)]
+enum RelayAction {
+    /// Show the relays
+    List,
+    /// Write a change into a file for the validators to sign. Sends nothing
+    Propose(ProposeCmd),
+    /// Show a change, and sign it with the consensus key of this validator. Uses no wallet
+    Sign(SignCmd),
+    /// Send a change that enough validators have signed
+    Submit(SubmitCmd),
+}
+
+#[derive(clap::Args, Clone)]
+struct ProposeCmd {
+    /// ADNL id of the relay, in hexadecimal
+    #[arg(long, value_parser = parse_id)]
+    adnl: Id,
+    /// Masterchain account that may change the address of the relay later
+    #[arg(
+        long,
+        value_parser = parse_account,
+        allow_hyphen_values = true,
+        required_unless_present = "remove"
+    )]
+    operator: Option<Id>,
+    /// Public IPv4 address and QUIC port, as <ip>:<port>
+    #[arg(long, required_unless_present = "remove")]
+    address: Option<SocketAddrV4>,
+    /// Remove the relay
+    #[arg(long, conflicts_with_all = ["operator", "address"])]
+    remove: bool,
+    /// The file to write; by default its name contains the hash
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Clone)]
+struct SignCmd {
+    /// The file with the change
+    file: PathBuf,
+    /// The validator node that signs
+    #[arg(short = 'n', long = "node")]
+    node: String,
+    /// The file to write; by default its name contains the hash and the validator
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Clone)]
+struct SubmitCmd {
+    /// The file with the change
+    file: PathBuf,
+    /// The files with the signatures
+    #[arg(required = true)]
+    signatures: Vec<PathBuf>,
+    /// The wallet that sends and pays
+    #[arg(short = 'w', long = "wallet")]
+    wallet: String,
+    /// Do not ask before sending
+    #[arg(long)]
+    yes: bool,
+    /// Give up on an earlier message whose result cannot be read any more. Always asks
+    #[arg(long, conflicts_with = "yes")]
+    forget_earlier: bool,
+}
+
+impl RelayCmd {
+    pub(super) async fn run(&self, config: &Path) -> anyhow::Result<()> {
+        let ui = &mut live::Terminal;
+        match &self.action {
+            RelayAction::List => list(&live::LiveChain::open(config)?, ui).await,
+            RelayAction::Propose(cmd) => {
+                let chain = live::LiveChain::open(config)?;
+                let operator = cmd.operator.map(|id| id.0);
+                let change = propose(&chain, cmd.adnl.0, operator, cmd.address, ui).await?;
+                let name = format!("relay-change-{:.8}.boc", hex::encode(change.hash()?));
+                write_new(cmd.out.as_deref().unwrap_or(Path::new(&name)), &change.to_boc()?)
+            }
+            RelayAction::Sign(cmd) => {
+                let change = read_change(&cmd.file)?;
+                let chain = live::LiveChain::open(config)?.with_node(&cmd.node).await?;
+                let Some(signature) = sign(&chain, &change, ui).await? else {
+                    println!("Cancelled: nothing was signed.");
+                    return Ok(());
+                };
+                let name = format!(
+                    "relay-change-{:.8}-{:.8}.sig",
+                    hex::encode(&signature.change),
+                    hex::encode(&signature.validator_id)
+                );
+                write_new(cmd.out.as_deref().unwrap_or(Path::new(&name)), &signature.to_boc()?)
+            }
+            RelayAction::Submit(cmd) => {
+                let change = read_change(&cmd.file)?;
+                let (chain, wallet) =
+                    live::LiveChain::open(config)?.with_wallet(&cmd.wallet).await?;
+                let submission = Submission {
+                    change,
+                    signatures: &cmd.signatures,
+                    wallet,
+                    yes: cmd.yes,
+                    forget_earlier: cmd.forget_earlier,
+                };
+                // One name for one file, so that two paths to it do not have two records.
+                let config = std::fs::canonicalize(config)?;
+                submit(&chain, &submission, &config, ui).await?.report()
+            }
+        }
+    }
+}
+
+/// Reads a file of somebody else.
+fn read_small(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let read = || -> anyhow::Result<Vec<u8>> {
+        // Opening a pipe would wait for its other end.
+        ensure!(std::fs::metadata(path)?.is_file(), "not a file");
+        let mut bytes = Vec::new();
+        File::open(path)?.take(MAX_FILE_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
+        ensure!(
+            u64::try_from(bytes.len())? <= MAX_FILE_BYTES,
+            "longer than the {MAX_FILE_BYTES} bytes it can need"
+        );
+        Ok(bytes)
+    };
+    read().with_context(|| format!("cannot read {}", path.display()))
+}
+
+pub(super) fn read_change(path: &Path) -> anyhow::Result<RelayChange> {
+    RelayChange::from_boc(&read_small(path)?).with_context(|| path.display().to_string())
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    File::create_new(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    println!("Written: {}", path.display());
+    Ok(())
+}
+
+fn operator(id: Option<[u8; 32]>) -> String {
+    id.map_or_else(|| "none".to_owned(), |id| format!("-1:{}", hex::encode(id)))
+}
+
+/// When a change that was written at `created_at` can no longer be carried out.
+fn end(created_at: u32) -> u64 {
+    u64::from(created_at).saturating_add(u64::from(RELAY_CHANGE_LIFETIME))
+}
+
+pub(super) async fn list(chain: &dyn RegistryChain, ui: &mut dyn Ui) -> anyhow::Result<()> {
+    let registry = find_registry(chain).await?;
+    let (data, now) = read_registry(chain, &registry).await?;
+    let rows = relay_rows(data)?;
+    let in_use = rows.values().filter(|row| row.operator.is_some()).count();
+    ui.show(&format!("registry: {registry}"));
+    ui.show(&format!("relays:   {in_use} of at most {MAX_RELAYS}"));
+    for (id, row) in rows {
+        let changed = format_ts(row.changed_at.into());
+        if row.operator.is_some() {
+            ui.show(&format!(
+                "{}  {}  operator {}  signed change of {changed}",
+                hex::encode(id),
+                shown(row.address),
+                operator(row.operator)
+            ));
+        } else if now < end(row.changed_at) {
+            ui.show(&format!("{}  removed by the change of {changed}", hex::encode(id)));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a change that the registry would refuse, and describes the others: what the change
+/// says, beside what the list says now.
+async fn examine(
+    chain: &dyn RegistryChain,
+    registry: &MsgAddressInt,
+    change: &RelayChange,
+    ahead: u64,
+) -> anyhow::Result<(Vec<String>, Option<RelayRow>)> {
+    ensure!(
+        registry.address().get_bytestring(0)[..] == change.registry[..],
+        "the change is for the registry -1:{}, and the one of this network is {registry}",
+        hex::encode(change.registry)
+    );
+    let (data, now) = read_registry(chain, registry).await?;
+    let (written, end) = (u64::from(change.created_at), end(change.created_at));
+    ensure!(now < end, "the change has expired: it was good until {}", format_ts(end));
+    ensure!(
+        written <= now.saturating_add(ahead),
+        "the change is from the future: it was written at {}, and the chain has {}",
+        format_ts(written),
+        format_ts(now)
+    );
+    let rows = relay_rows(data)?;
+    let row = rows.get(&change.adnl_id).copied();
+    let present = row.filter(|row| row.operator.is_some());
+    let what = match (change.operator, present) {
+        (None, Some(_)) => "remove this relay",
+        (None, None) => "keep this relay out; it is not in the list now",
+        (Some(_), Some(_)) => "replace the entry of this relay",
+        (Some(_), None) => "add this relay",
+    };
+    let lines = vec![
+        format!("change:   {what}"),
+        format!("relay:    {}", hex::encode(change.adnl_id)),
+        format!(
+            "operator: {} -> {}",
+            operator(present.and_then(|row| row.operator)),
+            operator(change.operator)
+        ),
+        format!(
+            "address:  {} -> {}",
+            shown(present.and_then(|row| row.address)),
+            shown(change.address)
+        ),
+        format!("written:  {}", format_ts(written)),
+        format!("good until: {}", format_ts(end)),
+        format!("hash:     {}", hex::encode(change.hash()?)),
+    ];
+    // Left to the caller when it is this very change: then there is nothing more to do.
+    if row != Some(row_after(change)) {
+        ensure!(
+            row.is_none_or(|row| row.changed_at < change.created_at),
+            "a change of this relay that is as new or newer has already been carried out"
+        );
+        let in_use = rows.values().filter(|row| row.operator.is_some()).count();
+        ensure!(
+            change.operator.is_none() || present.is_some() || in_use < MAX_RELAYS,
+            "the list already has {MAX_RELAYS} relays; one has to be removed first"
+        );
+    }
+    Ok((lines, row))
+}
+
+fn row_after(change: &RelayChange) -> RelayRow {
+    RelayRow { address: change.address, operator: change.operator, changed_at: change.created_at }
+}
+
+pub(super) async fn propose(
+    chain: &dyn RegistryChain,
+    adnl_id: [u8; 32],
+    operator: Option<[u8; 32]>,
+    address: Option<SocketAddrV4>,
+    ui: &mut dyn Ui,
+) -> anyhow::Result<RelayChange> {
+    let registry = find_registry(chain).await?;
+    // The time of the chain: a wrong clock of this machine must not spoil the signatures.
+    let (_, now) = read_registry(chain, &registry).await?;
+    let change = RelayChange {
+        registry: registry.address().get_bytestring(0).as_slice().try_into()?,
+        created_at: u32::try_from(now).context("the time of the chain does not fit")?,
+        adnl_id,
+        operator,
+        address,
+    };
+    let (lines, row) = examine(chain, &registry, &change, 0).await?;
+    ensure!(row != Some(row_after(&change)), "this change has just been carried out");
+    lines.iter().for_each(|line| ui.show(line));
+    Ok(change)
+}
+
+/// The node sees nothing but a hash, so the content is shown here, before it is asked.
+pub(super) async fn sign(
+    chain: &dyn RegistryChain,
+    change: &RelayChange,
+    ui: &mut dyn Ui,
+) -> anyhow::Result<Option<RelaySignature>> {
+    let registry = find_registry(chain).await?;
+    let (lines, row) = examine(chain, &registry, change, MAX_AHEAD).await?;
+    ensure!(row != Some(row_after(change)), "this change has already been carried out");
+    let network = chain.network_id().await?;
+    ui.show(&format!("network:  {network}"));
+    ui.show(&format!("registry: {registry}"));
+    lines.iter().for_each(|line| ui.show(line));
+    if !ui.confirm("Sign this change as a validator?")? {
+        return Ok(None);
+    }
+    let hash = change.hash()?;
+    for _ in 0..SIGN_ATTEMPTS {
+        let (validator_id, vote) = chain.vote(&hash).await?;
+        let (set, validators) = chain.validators().await?;
+        let signature = RelaySignature::from_vote(&vote, validator_id, set)
+            .context("the node's answer cannot be read")?;
+        ensure!(signature.change == hash, "the node signed something else");
+        for validator in validators.list() {
+            if validator.validator_id()? == signature.validator_id
+                && validator.pq_key().is_some_and(|key| signature.is_right(network, key))
+            {
+                return Ok(Some(signature));
+            }
+        }
+        chain.pause().await;
+    }
+    anyhow::bail!(
+        "the node's signature does not fit the present validator set, so nothing was written. If \
+         the set has just changed, repeat the command in a minute"
+    )
+}
+
+pub(super) struct Submission<'a> {
+    pub(super) change: RelayChange,
+    pub(super) signatures: &'a [PathBuf],
+    pub(super) wallet: MsgAddressInt,
+    pub(super) yes: bool,
+    pub(super) forget_earlier: bool,
+}
+
+/// The signatures to send, by the present position of the validators, and how many of them are
+/// of the smallest suite and of the others.
+struct Chosen {
+    signatures: BTreeMap<u16, RelaySignature>,
+    narrow: i64,
+    wide: i64,
+}
+
+/// Takes the fewest signatures that are enough. Those that do not count are named.
+async fn choose(
+    chain: &dyn RegistryChain,
+    change: &RelayChange,
+    files: &[PathBuf],
+    ui: &mut dyn Ui,
+) -> anyhow::Result<Chosen> {
+    ensure!(files.len() <= MAX_SIGNATURE_FILES, "more than {MAX_SIGNATURE_FILES} signatures");
+    let network = chain.network_id().await?;
+    let hash = change.hash()?;
+    let (_, validators) = chain.validators().await?;
+    let mut present = BTreeMap::new();
+    for (position, validator) in validators.list().iter().enumerate() {
+        present.insert(validator.validator_id()?, (u16::try_from(position)?, validator));
+    }
+    let check = |file: &Path| -> anyhow::Result<RelaySignature> {
+        let signature = RelaySignature::from_boc(&read_small(file)?)?;
+        ensure!(signature.change == hash, "it is for another change");
+        let id = &signature.validator_id;
+        let (_, validator) = present
+            .get(id)
+            .with_context(|| format!("{} is not in the present set", hex::encode(id)))?;
+        ensure!(
+            validator.pq_key().is_some_and(|key| signature.is_right(network, key)),
+            "it is wrong under the present key of {}",
+            hex::encode(id)
+        );
+        Ok(signature)
+    };
+    let mut signed = BTreeMap::new();
+    for file in files {
+        match check(file) {
+            Ok(signature) => {
+                signed.insert(signature.validator_id.clone(), signature);
+            }
+            Err(error) => ui.show(&format!("not counted: {}: {error:#}", file.display())),
+        }
+    }
+    let (part, of) = if change.operator.is_some() { (2, 3) } else { (1, 2) };
+    let total = u128::from(validators.total_weight());
+    let needed = total
+        .checked_mul(part)
+        .and_then(|weight| weight.checked_div(of))
+        .and_then(|weight| weight.checked_add(1))
+        .context("the weight of the validator set overflows")?;
+
+    // The heaviest first, so that the message is short.
+    let mut order = present.iter().collect::<Vec<_>>();
+    order.sort_by_key(|(_, (position, validator))| (u64::MAX - validator.weight, *position));
+    let mut chosen = Chosen { signatures: BTreeMap::new(), narrow: 0, wide: 0 };
+    let mut weight = 0u128;
+    let mut absent = Vec::new();
+    for (id, (position, validator)) in order {
+        let Some(signature) = signed.remove(id) else {
+            absent.push(hex::encode(id));
+            continue;
+        };
+        if weight >= needed {
+            continue;
+        }
+        weight = weight.saturating_add(validator.weight.into());
+        chosen.signatures.insert(*position, signature);
+        if validator.pq_key().is_some_and(|key| key.algorithm_id == MLDSA44_ALGORITHM_ID) {
+            chosen.narrow = chosen.narrow.saturating_add(1);
+        } else {
+            chosen.wide = chosen.wide.saturating_add(1);
+        }
+    }
+    ensure!(
+        weight >= needed,
+        "not enough signatures, so nothing is sent. They have a weight of {weight} of {total}, and \
+         {needed} are needed. Missing are the signatures of {}",
+        absent.join(", ")
+    );
+    ui.show(&format!(
+        "signed:   {} signatures with a weight of {weight} of {total}; {needed} are needed",
+        chosen.signatures.len()
+    ));
+    Ok(chosen)
+}
+
+pub(super) async fn submit(
+    chain: &dyn RegistryChain,
+    submission: &Submission<'_>,
+    config: &Path,
+    ui: &mut dyn Ui,
+) -> anyhow::Result<Outcome> {
+    let change = &submission.change;
+    let registry = find_registry(chain).await?;
+    // Of the relay: also its operator's own change of the address waits for this one.
+    let journal = Journal::open(config, &change.adnl_id)?;
+    let forget = submission.forget_earlier;
+    if !super::settle_earlier(chain, &submission.wallet, forget, &journal, ui).await? {
+        return Ok(Outcome::Cancelled);
+    }
+    // The registry accepts no change from the future at all.
+    let (mut lines, row) = examine(chain, &registry, change, 0).await?;
+    if row == Some(row_after(change)) {
+        return Ok(Outcome::NothingToDo);
+    }
+    let chosen = choose(chain, change, submission.signatures, ui).await?;
+    if chain.open_election().await?.is_some() {
+        lines.push(ELECTION_WARNING.to_owned());
+    }
+    let entry = Entry {
+        registry: &registry,
+        wallet: &submission.wallet,
+        name: format!("relay change {}", hex::encode(change.hash()?)),
+        price: chain
+            .price(&registry, "get_min_relay_change_value", &[chosen.narrow, chosen.wide])
+            .await?,
+        body: &|query_id| relay_submission_body(query_id, change, &chosen.signatures),
+        missing: &|data| {
+            let row = relay_rows(data)?.remove(&change.adnl_id);
+            // Its operator may already have changed the address.
+            let written = row.is_some_and(|row| {
+                row.operator == change.operator && row.changed_at == change.created_at
+            });
+            Ok((!written).then(|| "another entry for this relay".to_owned()))
+        },
+    };
+    entry.write(chain, &lines, submission.yes, &journal, ui).await
+}

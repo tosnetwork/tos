@@ -54,6 +54,16 @@
   ],
   "test_only_includes": [
     {
+      "file": "tosctl/src/executor/src/blockchain_config.rs",
+      "target": "crypto/smartcont/gen-zerostate.fif",
+      "reason": "cfg(test) module of tos_executor, which the tests of commands use through the contract sandbox; its own tests are not run by the package"
+    },
+    {
+      "file": "tosctl/src/executor/src/tests/test_storage_fees.rs",
+      "target": "crypto/block/storage-fee-vectors.tsv",
+      "reason": "cfg(test) module of tos_executor; its tests are not run by the package"
+    },
+    {
       "file": "tosctl/src/block/src/tests/test_storage_fees.rs",
       "target": "crypto/block/storage-fee-vectors.tsv",
       "reason": "cfg(test) module of chain_block (config_params.rs); its tests are not run by the package"

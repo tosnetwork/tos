@@ -1098,6 +1098,8 @@ dependencies = [
  "tl_api",
  "tokio",
  "tos-native-mnemonic",
+ "tos_sandbox",
+ "tos_vm",
  "tracing",
  "wallet-pq-signer",
  "zeroize",

@@ -95,6 +95,17 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::registry_cmd::tests::nothing_is_signed_before_the_operator_agrees"
     "commands::nodectl::registry_cmd::tests::of_two_runs_at_once_one_pays"
     "commands::nodectl::registry_cmd::tests::only_the_named_operator_writes_the_row_of_a_pool"
+    "commands::nodectl::registry_cmd::tests::relays::a_message_that_is_too_long_is_not_sent"
+    "commands::nodectl::registry_cmd::tests::relays::a_relay_is_added_moved_and_removed"
+    "commands::nodectl::registry_cmd::tests::relays::a_seventeenth_relay_waits_for_a_removal"
+    "commands::nodectl::registry_cmd::tests::relays::an_unknown_submission_holds_back_every_message_for_that_relay"
+    "commands::nodectl::registry_cmd::tests::relays::only_a_change_the_registry_would_accept_is_signed_or_sent"
+    "commands::nodectl::registry_cmd::tests::relays::only_as_many_signatures_as_needed_are_sent"
+    "commands::nodectl::registry_cmd::tests::relays::only_its_operator_moves_a_relay"
+    "commands::nodectl::registry_cmd::tests::relays::signatures_are_counted_before_anything_is_sent"
+    "commands::nodectl::registry_cmd::tests::relays::signatures_stay_good_through_an_election"
+    "commands::nodectl::registry_cmd::tests::relays::the_content_is_shown_before_the_node_signs"
+    "commands::nodectl::registry_cmd::tests::relays::the_least_weight_is_that_of_the_contract"
     "commands::nodectl::registry_cmd::tests::the_address_is_changed_with_one_message"
   ] ++ lib.optionals shielded [
     # The shield store persists state, pointers, locks and the journal under the same

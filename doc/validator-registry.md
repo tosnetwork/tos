@@ -138,8 +138,41 @@ always be removed, because that takes no other row.
 **What is signed** has the same domain as a vote for a configuration proposal. The two are
 kept apart by the first byte of the cell: a proposal starts with `f3`, a relay change with
 `52`, and each contract refuses the other. The node sees a hash only and cannot tell them
-apart. **So never sign a hash that somebody gives you**: look at the file, and compute the
-hash from it.
+apart. **So never sign a hash that somebody gives you.** Sign a relay change only with
+`tosctl registry relay sign`, which shows what is in the file.
+
+### Changing the list
+
+| Command | Who | What it does |
+| --- | --- | --- |
+| `tosctl registry relay list` | anybody | Shows the relays |
+| `tosctl registry relay propose --adnl <id> --operator <account> --address <a.b.c.d:port>`, or `--adnl <id> --remove` | who wants the change | Writes the file. Sends nothing |
+| `tosctl registry relay sign <file> --node <name>` | a validator | Shows the content, what the list says now and how long the file is good. Asks, lets the node sign, checks the signature and writes it into a file. Uses no wallet |
+| `tosctl registry relay submit <file> <signature files> --wallet <name>` | who wants the change | Checks and counts the signatures, sends one message and reads the result back |
+| `tosctl registry set-address --node <name> --relay <id> --address <a.b.c.d:port>` | the operator of the relay | Changes the address with the wallet of that node |
+
+All sign the same file, because the time at which it was written is part of it. People send
+the files to each other; the tool does not. Both kinds of file are public.
+
+`sign` refuses a file for another registry, one that has expired, one from more than five
+minutes in the future, one that the list has overtaken, and one with any content it does not
+know. It always asks. The node signs for the validator set it knows; when that is not the set
+of the chain, which happens at a change of the set, the command asks the node again and never
+writes a signature that does not fit.
+
+`submit` names each signature that does not count, and says why: it is for another change, its
+validator is not in the present set, or it is wrong under the present key. When the weight is
+not enough it sends nothing and names the validators whose signature is missing. Otherwise it
+takes only as many as are needed, the heaviest first. A message can carry some 13 to 25
+signatures, depending on the suites and the wallet; a longer one is not sent.
+
+When the validator set changes while the message is on its way, the registry refuses it with
+9, 109, 111 or 112. Repeat the command: it counts by the new set. A validator that has left does
+not count, and one with a new key has to sign again.
+
+For the messages of `submit` and `set-address --relay` the rules under
+[Changing one's own address](#changing-ones-own-address) hold: never twice, one at a time for
+each relay, and an earlier one whose result is unknown is looked for first.
 
 ## Registering
 

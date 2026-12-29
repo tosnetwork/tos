@@ -879,6 +879,7 @@ See [the validator registry](../../../doc/validator-registry.md#changing-ones-ow
 | Flag | Short form | Description |
 |------|------------|-------------|
 | `--node <NAME>` | `-n` | Node whose binding names the wallet and the pool |
+| `--relay <ID>` | | Change the address of this relay instead, by its ADNL id. The wallet must be its operator |
 | `--address <IP:PORT>` | | Public IPv4 address and QUIC port |
 | `--clear` | | Remove the address instead |
 | `--yes` | | Do not ask before sending |
@@ -886,6 +887,20 @@ See [the validator registry](../../../doc/validator-registry.md#changing-ones-ow
 
 ```bash
 tosctl registry set-address --node node0 --address 203.0.113.7:31303
+```
+
+#### `registry relay`
+
+The list of relays, which the validators decide on. One person writes a change into a file,
+the validators sign the file without a wallet, and anybody submits it with the signatures. See
+[changing the list](../../../doc/validator-registry.md#changing-the-list).
+
+```bash
+tosctl registry relay list
+tosctl registry relay propose --adnl <ID> --operator -1:<ID> --address 203.0.113.9:31303
+tosctl registry relay propose --adnl <ID> --remove
+tosctl registry relay sign relay-change-1a2b3c4d.boc --node node0
+tosctl registry relay submit relay-change-1a2b3c4d.boc relay-change-1a2b3c4d-*.sig --wallet wallet0
 ```
 
 ---
