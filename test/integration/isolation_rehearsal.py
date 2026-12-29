@@ -2120,7 +2120,7 @@ class IsolationRehearsal(Rehearsal):
             grew = self.chain.best[-1] - before
             gone = self.leavers([*rest, "v4"], begun)
             goes_on = grew > 0 and time.time() - self.chain.grew[-1][-1] < 30
-            if not goes_on and not self.chain.watched(since, self.chain.asked[-1]):
+            if not goes_on and not self.chain.watched(since, time.time()):
                 goes_on = None
             row.red(
                 "with four of six the chain goes on and nobody returns",
