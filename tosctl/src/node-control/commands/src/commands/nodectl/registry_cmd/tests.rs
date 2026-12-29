@@ -119,7 +119,7 @@ impl FakeChain {
             next_validators: None,
             voter: None,
             votes: 0,
-            message_limit: 1,
+            message_limit: 65_535,
         }))
     }
 
@@ -303,7 +303,8 @@ impl RegistryChain for FakeChain {
         self.0.lock().unwrap().signed.push(payment.clone());
         // Lets another run take its turn between reading and sending.
         tokio::task::yield_now().await;
-        Ok(Signed { boc: vec![1], hash: external_hash(payment) })
+        // A real one has the envelope of the wallet around it.
+        Ok(Signed { boc: write_boc(&payment.body)?, hash: external_hash(payment) })
     }
     async fn send(&self, _signed: &Signed) -> anyhow::Result<()> {
         let mut state = self.0.lock().unwrap();
@@ -815,4 +816,16 @@ fn the_account_comes_from_the_configuration() {
     config.pools.insert("p".to_owned(), pool);
     let error = Account::from_config(&config, "n", wallet).unwrap_err().to_string();
     assert!(error.contains("not a single-nominator pool"), "{error}");
+}
+
+#[test]
+fn a_copy_of_the_lock_in_a_child_process_holds_nobody_out() {
+    let desk = Desk::new();
+    let journal = Journal::open(&desk.config, &id(POOL)).unwrap();
+    // A child has the same open file until it starts its own program.
+    let copy = journal.lock.try_clone().unwrap();
+    assert!(Journal::open(&desk.config, &id(POOL)).is_err());
+    drop(journal);
+    assert!(Journal::open(&desk.config, &id(POOL)).is_ok());
+    drop(copy);
 }

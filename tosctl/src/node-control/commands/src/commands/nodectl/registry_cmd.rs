@@ -4,7 +4,9 @@
 //!
 //! One run sends at most one message and never repeats it. What became of it is read from the
 //! chain; when that is not possible, the next run looks at the old message first, because it
-//! could still arrive and undo the new one. Two runs for one account exclude each other.
+//! could still arrive and undo the new one. Two runs for one row exclude each other. Other uses
+//! of the wallet that pays are not held back: when two messages of it take the same sequence
+//! number, one of them is not sent, and its run says so.
 mod live;
 mod relay;
 #[cfg(test)]

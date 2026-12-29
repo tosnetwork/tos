@@ -9,7 +9,9 @@ use super::{
     Entry, Journal, Outcome, RegistryChain, Ui, find_registry, live, read_registry, shown,
 };
 use anyhow::{Context, ensure};
-use chain_block::{MLDSA44_ALGORITHM_ID, MsgAddressInt};
+use chain_block::{
+    MLDSA44_ALGORITHM_ID, MLDSA65_ALGORITHM_ID, MLDSA87_ALGORITHM_ID, MsgAddressInt, write_boc,
+};
 use common::time_format::format_ts;
 use contracts::validator_registry::{
     MAX_RELAYS, RELAY_CHANGE_LIFETIME, RelayChange, RelayRow, RelaySignature, relay_rows,
@@ -371,7 +373,8 @@ struct Chosen {
     wide: i64,
 }
 
-/// Takes the fewest signatures that are enough. Those that do not count are named.
+/// Takes the signatures that are enough in the shortest message. Those that do not count are
+/// named.
 async fn choose(
     chain: &dyn RegistryChain,
     change: &RelayChange,
@@ -417,10 +420,11 @@ async fn choose(
         .and_then(|weight| weight.checked_add(1))
         .context("the weight of the validator set overflows")?;
 
-    // The heaviest first, so that the message is short.
+    // The heaviest first, for the names of the missing ones and for the choice in each suite.
     let mut order = present.iter().collect::<Vec<_>>();
     order.sort_by_key(|(_, (position, validator))| (u64::MAX - validator.weight, *position));
-    let mut chosen = Chosen { signatures: BTreeMap::new(), narrow: 0, wide: 0 };
+    let mut suites = [MLDSA44_ALGORITHM_ID, MLDSA65_ALGORITHM_ID, MLDSA87_ALGORITHM_ID]
+        .map(|algorithm| (algorithm, Suite { size: 0, sums: vec![0], signatures: Vec::new() }));
     let mut weight = 0u128;
     let mut absent = Vec::new();
     for (id, (position, validator)) in order {
@@ -428,28 +432,90 @@ async fn choose(
             absent.push(hex::encode(id));
             continue;
         };
-        if weight >= needed {
-            continue;
-        }
         weight = weight.saturating_add(validator.weight.into());
-        chosen.signatures.insert(*position, signature);
-        if validator.pq_key().is_some_and(|key| key.algorithm_id == MLDSA44_ALGORITHM_ID) {
-            chosen.narrow = chosen.narrow.saturating_add(1);
-        } else {
-            chosen.wide = chosen.wide.saturating_add(1);
+        for (algorithm, suite) in &mut suites {
+            if validator.pq_key().is_some_and(|key| key.algorithm_id == *algorithm) {
+                suite.add(change, *position, validator.weight, signature.clone())?;
+            }
         }
     }
-    ensure!(
-        weight >= needed,
-        "not enough signatures, so nothing is sent. They have a weight of {weight} of {total}, and \
-         {needed} are needed. Missing are the signatures of {}",
-        absent.join(", ")
-    );
+    let [(_, narrow), (_, middle), (_, wide)] = suites;
+    let counts = shortest([&narrow, &middle, &wide], needed).with_context(|| {
+        format!(
+            "not enough signatures, so nothing is sent. They have a weight of {weight} of \
+             {total}, and {needed} are needed. Missing are the signatures of {}",
+            absent.join(", ")
+        )
+    })?;
+    let chosen = Chosen {
+        narrow: i64::try_from(counts[0])?,
+        wide: i64::try_from(counts[1].saturating_add(counts[2]))?,
+        signatures: [narrow, middle, wide]
+            .into_iter()
+            .zip(counts)
+            .flat_map(|(suite, count)| suite.signatures.into_iter().take(count))
+            .collect(),
+    };
     ui.show(&format!(
-        "signed:   {} signatures with a weight of {weight} of {total}; {needed} are needed",
+        "signed:   weight {weight} of {total}, and {needed} are needed; {} signatures are sent",
         chosen.signatures.len()
     ));
     Ok(chosen)
+}
+
+/// The signatures of one suite, the heaviest first. All have the same size.
+struct Suite {
+    /// What one of them adds to the message.
+    size: usize,
+    /// The weight of the first ones together, for every number of them from none to all.
+    sums: Vec<u128>,
+    signatures: Vec<(u16, RelaySignature)>,
+}
+
+impl Suite {
+    fn add(
+        &mut self,
+        change: &RelayChange,
+        position: u16,
+        weight: u64,
+        signature: RelaySignature,
+    ) -> anyhow::Result<()> {
+        if self.signatures.is_empty() {
+            let size = |signatures: &BTreeMap<_, _>| -> anyhow::Result<usize> {
+                Ok(write_boc(&relay_submission_body(0, change, signatures)?)?.len())
+            };
+            let one = BTreeMap::from([(position, signature.clone())]);
+            self.size = size(&one)?.saturating_sub(size(&BTreeMap::new())?);
+        }
+        let sum = self.sums.last().copied().unwrap_or_default();
+        self.sums.push(sum.saturating_add(weight.into()));
+        self.signatures.push((position, signature));
+        Ok(())
+    }
+}
+
+/// How many signatures of each suite make the shortest message with enough weight. In one suite
+/// the heaviest are always the best, so only their numbers have to be tried.
+fn shortest([first, second, third]: [&Suite; 3], needed: u128) -> Option<[usize; 3]> {
+    let mut best = None;
+    for (a, sum_a) in first.sums.iter().enumerate() {
+        for (b, sum_b) in second.sums.iter().enumerate() {
+            let rest = needed.saturating_sub(sum_a.saturating_add(*sum_b));
+            let c = third.sums.partition_point(|sum| *sum < rest);
+            if c == third.sums.len() {
+                continue;
+            }
+            let size = [(a, first), (b, second), (c, third)]
+                .iter()
+                .fold(0usize, |size, (count, suite)| {
+                    size.saturating_add(count.saturating_mul(suite.size))
+                });
+            if best.is_none_or(|(least, _)| size < least) {
+                best = Some((size, [a, b, c]));
+            }
+        }
+    }
+    best.map(|(_, counts)| counts)
 }
 
 pub(super) async fn submit(

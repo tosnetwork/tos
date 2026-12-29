@@ -163,8 +163,9 @@ writes a signature that does not fit.
 `submit` names each signature that does not count, and says why: it is for another change, its
 validator is not in the present set, or it is wrong under the present key. When the weight is
 not enough it sends nothing and names the validators whose signature is missing. Otherwise it
-takes only as many as are needed, the heaviest first. A message can carry some 13 to 25
-signatures, depending on the suites and the wallet; a longer one is not sent.
+takes those that are enough in the shortest message, which need not be the fewest: two short
+signatures can take less room than one long one. A message can carry some 13 to 25 signatures,
+depending on the suites and the wallet; a longer one is not sent.
 
 When the validator set changes while the message is on its way, the registry refuses it with
 9, 109, 111 or 112. Repeat the command: it counts by the new set. A validator that has left does
@@ -172,7 +173,10 @@ not count, and one with a new key has to sign again.
 
 For the messages of `submit` and `set-address --relay` the rules under
 [Changing one's own address](#changing-ones-own-address) hold: never twice, one at a time for
-each relay, and an earlier one whose result is unknown is looked for first.
+each relay, and an earlier one whose result is unknown is looked for first. The lock is one for
+each row. It does not hold back other uses of the wallet that pays, for example a stake or a
+change of another relay: if two messages take the same sequence number, only one of them is
+sent, and the command that lost says `not sent`.
 
 ## Registering
 

@@ -80,6 +80,7 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::native_registry_cmd::tests::action_authority_sign_and_verify_run_through_the_commands"
     "commands::nodectl::native_registry_cmd::tests::custody_authorization_sign_and_verify_run_through_the_commands"
     # The lock that lets one message to the validator registry go out at a time is a file.
+    "commands::nodectl::registry_cmd::tests::a_copy_of_the_lock_in_a_child_process_holds_nobody_out"
     "commands::nodectl::registry_cmd::tests::a_history_that_is_gone_needs_a_person"
     "commands::nodectl::registry_cmd::tests::a_message_between_the_wallet_and_the_registry_is_waited_for"
     "commands::nodectl::registry_cmd::tests::a_refusal_is_told_apart_from_a_message_that_was_not_sent"
@@ -96,6 +97,7 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::registry_cmd::tests::of_two_runs_at_once_one_pays"
     "commands::nodectl::registry_cmd::tests::only_the_named_operator_writes_the_row_of_a_pool"
     "commands::nodectl::registry_cmd::tests::relays::a_message_that_is_too_long_is_not_sent"
+    "commands::nodectl::registry_cmd::tests::relays::a_quorum_that_fits_is_found_among_mixed_suites"
     "commands::nodectl::registry_cmd::tests::relays::a_relay_is_added_moved_and_removed"
     "commands::nodectl::registry_cmd::tests::relays::a_seventeenth_relay_waits_for_a_removal"
     "commands::nodectl::registry_cmd::tests::relays::an_unknown_submission_holds_back_every_message_for_that_relay"

@@ -493,7 +493,8 @@ async fn signatures_are_counted_before_anything_is_sent() {
 
 #[tokio::test]
 async fn only_as_many_signatures_as_needed_are_sent() {
-    // An addition needs 41 of 60, a removal 31.
+    // An addition needs 41 of 60, a removal 31. The two heaviest and any third are enough too, but
+    // two of the short ones make a shorter message.
     let mut voters = four();
     for (voter, weight) in voters.iter_mut().zip([10, 10, 21, 19]) {
         voter.weight = weight;
@@ -503,11 +504,11 @@ async fn only_as_many_signatures_as_needed_are_sent() {
     let change = addition(&chain, RELAY).await;
     let signatures = desk.signed_by(&chain, &change, &voters).await;
     assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
-    assert_eq!(positions(&chain), [0, 2, 3]);
-    // The price of the contract for one narrow and two wide signatures, and a fifth more.
+    assert_eq!(positions(&chain), [0, 1, 2]);
+    // The price of the contract for two narrow and one wide signatures, and a fifth more.
     let price = {
         let state = chain.0.lock().unwrap();
-        price(state.contract.as_ref().unwrap(), "get_min_relay_change_value", &[1, 2])
+        price(state.contract.as_ref().unwrap(), "get_min_relay_change_value", &[2, 1])
     };
     assert_eq!(chain.signed()[0].value, attached_value(price).unwrap());
     an_hour_later(&chain);
@@ -515,6 +516,32 @@ async fn only_as_many_signatures_as_needed_are_sent() {
     let signatures = desk.signed_by(&chain, &change, &voters[1..3]).await;
     assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
     assert_eq!(positions(&chain), [1, 2]);
+
+    // In one suite the heaviest go first: 15 of 21 are needed.
+    let voters = [(1, 1), (2, 5), (3, 5), (4, 10)]
+        .map(|(id, weight)| voter(id, MLDSA44_ALGORITHM_ID, weight));
+    let chain = network(&voters);
+    let change = addition(&chain, RELAY + 1).await;
+    let signatures = desk.signed_by(&chain, &change, &voters).await;
+    assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
+    assert_eq!(positions(&chain), [1, 3]);
+}
+
+/// The fewest signatures would be fourteen long ones, which no message can carry.
+#[tokio::test]
+async fn a_quorum_that_fits_is_found_among_mixed_suites() {
+    let mut voters = (1..=14).map(|id| voter(id, MLDSA87_ALGORITHM_ID, 100)).collect::<Vec<_>>();
+    voters.extend((15..=21).map(|id| voter(id, MLDSA44_ALGORITHM_ID, 99)));
+    let chain = network(&voters);
+    let mut desk = Desk::new();
+    let change = addition(&chain, RELAY).await;
+    let signatures = desk.signed_by(&chain, &change, &voters).await;
+    let error = desk.submit(&chain, &change, &signatures[..14]).await.unwrap_err().to_string();
+    assert!(error.contains("takes at most 65535"), "{error}");
+    assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
+    // 1396 of 2093 are needed. With all seven short ones, eight long ones are enough.
+    let expected = (0..8).chain(14..21).collect::<Vec<u16>>();
+    assert_eq!(positions(&chain), expected);
 }
 
 /// Exactly two thirds are not enough to add, and exactly half is not enough to remove.
@@ -571,15 +598,19 @@ async fn signatures_stay_good_through_an_election() {
 #[tokio::test]
 async fn a_message_that_is_too_long_is_not_sent() {
     let voters = four();
-    let chain = network(&voters).with(|state| state.message_limit = 0);
+    let chain = network(&voters);
     let mut desk = Desk::new();
     let change = addition(&chain, RELAY).await;
     let signatures = desk.signed_by(&chain, &change, &voters).await;
+    chain.change(|state| state.message_limit = 0);
+    assert!(desk.submit(&chain, &change, &signatures).await.is_err());
+    let length = write_boc(&chain.signed()[0].body).unwrap().len();
+    chain.change(|state| state.message_limit = length - 1);
     let error = desk.submit(&chain, &change, &signatures).await.unwrap_err().to_string();
-    assert!(error.contains("1 bytes, and this network takes at most 0"), "{error}");
+    assert!(error.contains(&format!("{length} bytes, and this network takes")), "{error}");
     assert_eq!(chain.sent(), 0);
     // Nothing was written down either, and a message of just the limit goes out.
-    chain.change(|state| state.message_limit = 1);
+    chain.change(|state| state.message_limit = length);
     assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
 }
 
