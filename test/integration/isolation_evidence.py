@@ -4,6 +4,7 @@ Nothing here needs a node, a right or a package, so test_isolation_evidence.py r
 What was not seen is never good: a counter, a log or a state with a hole in it decides nothing.
 """
 
+import asyncio
 import hashlib
 import json
 import math
@@ -15,7 +16,7 @@ import stat
 import struct
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
@@ -47,16 +48,24 @@ class Stopped(Exception):
     """The run must not go on."""
 
 
-class NoRoom(Stopped):
-    """The disk is too full to go on. That says nothing about the nodes."""
+class NoEvidence(Stopped):
+    """The run cannot go on, and why says nothing about the isolation."""
+
+
+class NoRoom(NoEvidence):
+    """The disk is too full to go on."""
+
+
+class NoArchives(NoEvidence):
+    """There is nothing to make the load with."""
 
 
 def outcome(verdicts: Collection[str], stopped: Exception | None) -> str:
     """Of the whole run. What was a failure before the room ended stays one."""
-    no_room = isinstance(stopped, NoRoom)
-    if "FAIL" in verdicts or (stopped is not None and not no_room):
+    no_evidence = isinstance(stopped, NoEvidence)
+    if "FAIL" in verdicts or (stopped is not None and not no_evidence):
         return "FAIL"
-    if no_room or not verdicts or "NOT DECIDED" in verdicts:
+    if no_evidence or not verdicts or "NOT DECIDED" in verdicts:
         return "NOT DECIDED"
     return "PASS"
 
@@ -80,8 +89,8 @@ class Row:
         # Why no red control is possible, if none is.
         self.no_red: str = NO_RED.get(name, "")
         self.finished: bool = False
-        # It did not end, or did not begin, only because the disk was too full.
-        self.no_room: bool = False
+        # It did not end, or did not begin, only because the run had no evidence to go on with.
+        self.no_evidence: bool = False
         self.checks: list[Check] = []
 
     def check(self, what: str, measured: object, limit: str, good: bool | None):
@@ -110,7 +119,7 @@ class Row:
         if any(check.good is False for check in self.checks):
             return "FAIL"
         if not self.finished:
-            return "NOT DECIDED" if self.no_room else "FAIL"
+            return "NOT DECIDED" if self.no_evidence else "FAIL"
         controls = [check for check in self.checks if check.red]
         if (
             len(controls) == len(self.checks)
@@ -954,6 +963,22 @@ def whole_archives(names: Iterable[str], after: int, blocks: int) -> list[int]:
     found = (re.fullmatch(r"archive\.(\d+)\.pack", name) for name in names)
     starts = sorted(int(match[1]) for match in found if match)
     return [a for a, b in pairwise(starts) if a > after and b - a == blocks]
+
+
+async def until_enough(
+    made: Callable[[], Collection[int]],
+    more: Callable[[], Awaitable[object]],
+    wanted: int,
+    seconds: float,
+):
+    """Does more until so many archives are made, whether or not the chain goes on without them."""
+    try:
+        async with asyncio.timeout(seconds):
+            while len(made()) < wanted:
+                await more()
+    except TimeoutError as error:
+        found = f"{len(made())} of {wanted} archives after {seconds:g} s"
+        raise NoArchives(f"{found}: there is no load without them") from error
 
 
 def block_ids(data: bytes) -> list[str]:

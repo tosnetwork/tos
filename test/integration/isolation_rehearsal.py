@@ -14,9 +14,9 @@ all of it, the processes included, is gone when the driver ends or is killed. On
 directory stays.
 
 Each row of the result compares what was measured with a limit and is PASS, FAIL or NOT DECIDED.
-A row that was not reached is a FAIL. If the run was stopped for lack of space, it is NOT DECIDED,
-and so is the run, unless something had failed before. The exit status is 0 only if every row is PASS and the red
-controls were run too.
+A row that was not reached is a FAIL. If the run was stopped for lack of space, or of archives to
+make a load with, it is NOT DECIDED, and so is the run, unless something had failed before. The exit
+status is 0 only if every row is PASS and the red controls were run too.
 
 It needs the bindings that `test/tostester/generate_tl.py` makes, and PYTHONPATH has to name the
 root of the sources.
@@ -69,6 +69,8 @@ from isolation_evidence import (
     Growing,
     Lacking,
     Look,
+    NoArchives,
+    NoEvidence,
     NoRoom,
     Pair,
     Progress,
@@ -103,6 +105,7 @@ from isolation_evidence import (
     signature_loss,
     space_needed,
     tally,
+    until_enough,
     whole_archives,
 )
 from pq_mixed_election_rehearsal import (
@@ -180,6 +183,8 @@ OTHER_THREE = ("v2", "v3", "v4")
 ASKED = {"masterchain": 5, "shard": 13, "blocks": 5}
 ARCHIVE = 100
 ARCHIVES = 10
+# The isolation takes ten minutes, and ten archives of a chain that goes on less than that.
+FILLING = 1200
 SLICE = 2**21
 
 # Of run E. How long a validator stands, so that it misses blocks and has half a minute to get them.
@@ -1955,28 +1960,34 @@ class IsolationRehearsal(Rehearsal):
         after = self.chain.best[-1]
         since = await self.set_isolation(True, *self.seats)
 
-        async def fill():
-            while len(self.whole_archives("p", after)) < ARCHIVES:
-                with suppress(Exception):
-                    await self.send_round(True, 30)
-                await asyncio.sleep(0.1)
+        def made() -> list[int]:
+            return self.whole_archives("p", after)
 
-        filling = asyncio.create_task(fill())
+        async def fill():
+            with suppress(Exception):
+                await self.send_round(True, 30)
+            await asyncio.sleep(0.1)
+
+        filling = asyncio.create_task(until_enough(made, fill, ARCHIVES, FILLING))
         try:
             times = await self.isolated(self.seats, since, SETTLE + 300)
             await filling
         finally:
             filling.cancel()
+            await asyncio.gather(filling, return_exceptions=True)
         for seat_name, (left, _) in times.items():
             row.within(f"{seat_name}, from auto to leaving", left - since, SETTLE - 5, SETTLE + 60)
-        self.full = self.whole_archives("p", after)[:ARCHIVES]
+        self.full = made()[:ARCHIVES]
 
         async def stored():
             chains = ((name, chain) for name in ("v1", "p") for chain in (-1, 0))
             paths = [self.archive_of(*of, n) for of in chains for n in self.full]
             return True if all(path.exists() for path in paths) else None
 
-        await eventually("v1 and the public node have the archives", stored, 300)
+        try:
+            await eventually("v1 and the public node have the archives", stored, 300)
+        except AssertionError as error:
+            raise NoArchives(str(error)) from error
         sizes = [self.archive_of("v1", 0, n).stat().st_size for n in self.full]
         # If they were smaller the load would not fill the uplink, whatever the validator did.
         good = True if min(sizes) >= SLICE else None
@@ -2794,7 +2805,7 @@ class IsolationRehearsal(Rehearsal):
         crashed = [w for w in self.watchers if w.done()]
         if not crashed and (task.done() or not self.stopped.done()):
             return await task
-        if self.stopped.done() and isinstance(self.stopped.result(), NoRoom):
+        if self.stopped.done() and isinstance(self.stopped.result(), NoEvidence):
             for broken in self.so_far:
                 broken()
         task.cancel()
@@ -2849,7 +2860,7 @@ class IsolationRehearsal(Rehearsal):
         why = f"{type(cause).__name__}: {cause}" if cause else ""
         rows = list(self.rows_by_name.values())
         for row in rows:
-            row.no_room = isinstance(cause, NoRoom)
+            row.no_evidence = isinstance(cause, NoEvidence)
         verdicts = {row.name: row.verdict(self.with_red) for row in rows}
         lines = [f"run {self.kind}, red controls {'on' if self.with_red else 'OFF'}"]
         for row in rows:

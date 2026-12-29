@@ -4,6 +4,7 @@
 Needs no node, no right and no package.
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -336,7 +337,7 @@ class NoRoomOnTheDisk(unittest.TestCase):
     @staticmethod
     def row(good: bool | None, finished: bool) -> evidence.Row:
         row = evidence.Row("A5", "")
-        row.finished, row.no_room = finished, True
+        row.finished, row.no_evidence = finished, True
         row.check("what", 0, "0", good)
         return row
 
@@ -347,12 +348,12 @@ class NoRoomOnTheDisk(unittest.TestCase):
         # One that had ended before keeps its verdict, and one that never began has none.
         self.assertEqual(self.row(True, True).verdict(with_red=False), "PASS")
         never = evidence.Row("A6", "")
-        never.no_room = True
+        never.no_evidence = True
         self.assertEqual(never.verdict(with_red=True), "NOT DECIDED")
 
     def test_a_row_that_did_not_end_for_another_reason(self):
         row = self.row(True, False)
-        row.no_room = False
+        row.no_evidence = False
         self.assertEqual(row.verdict(with_red=False), "FAIL")
 
     def test_the_run(self):
@@ -856,6 +857,34 @@ class Archives(unittest.TestCase):
         self.assertEqual(whole, [146, 246, 346])
         self.assertEqual(evidence.whole_archives(names, 146, 100), [246, 346])
         self.assertEqual(evidence.whole_archives([], 0, 100), [])
+
+    def test_a_chain_that_goes_on_without_new_packages_ends_the_wait(self):
+        height = 300
+
+        async def more():
+            nonlocal height
+            height += 1
+            await asyncio.sleep(0)
+
+        def made() -> list[int]:
+            names = [f"archive.{n:05}.pack" for n in (0, 100, 200)]
+            return evidence.whole_archives(names, -1, 100)
+
+        async def run(wanted: int, seconds: float, more: Any):
+            # Without a limit of its own this would hang and not fail.
+            await asyncio.wait_for(evidence.until_enough(made, more, wanted, seconds), 10)
+
+        with self.assertRaises(evidence.NoArchives) as caught:
+            asyncio.run(run(10, 0.2, more))
+        self.assertGreater(height, 310)
+        self.assertIn("2 of 10 archives", str(caught.exception))
+        # Also if what makes them never comes back.
+        with self.assertRaises(evidence.NoArchives):
+            asyncio.run(run(10, 0.2, asyncio.Event().wait))
+        # That is no verdict, and never a good one.
+        for verdicts, wanted in ((["PASS"], "NOT DECIDED"), (["PASS", "FAIL"], "FAIL")):
+            self.assertEqual(evidence.outcome(verdicts, caught.exception), wanted)
+        asyncio.run(run(2, 0.2, more))
 
     @staticmethod
     def packed(*contents: bytes) -> tuple[bytes, list[str]]:
