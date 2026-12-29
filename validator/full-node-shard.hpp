@@ -153,10 +153,6 @@ class FullNodeShardImpl : public FullNodeShard {
   }
 
  private:
-  bool use_new_download() const {
-    return false;
-  }
-
   ShardIdFull shard_;
 
   PublicKeyHash local_id_;

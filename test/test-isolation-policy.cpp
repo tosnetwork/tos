@@ -66,6 +66,7 @@ struct Net {
       add_member(i, {kCurrent});
     }
     in.option = true;
+    in.follows_every_shard = true;
     in.current_set_until = kChainStart + 1000000;
     PublicKeyHash relay{number(500)};
     in.relays[relay] = 0;
@@ -187,6 +188,7 @@ const std::vector<Case> kCases = {
     {"public forwarding", Condition::no_public_duty, [](Net &net) { net.in.public_forwarding = true; }},
     {"external nodes", Condition::no_public_duty, [](Net &net) { net.in.external_masterchain_nodes = true; }},
     {"archive", Condition::no_public_duty, [](Net &net) { net.in.keeps_long_history = true; }},
+    {"some shards only", Condition::every_shard, [](Net &net) { net.in.follows_every_shard = false; }},
     {"no parameter 46", Condition::registry, [](Net &net) { net.table.status = RegistryTable::Status::unset; }},
     {"parameter 35", Condition::registry, [](Net &net) { net.table.alternate_set = true; }},
     {"catching up", Condition::registry, [](Net &net) { net.table.dial_only = true; }},

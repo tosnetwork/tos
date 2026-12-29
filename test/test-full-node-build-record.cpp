@@ -567,6 +567,8 @@ class HoldingFullNode final : public FullNode {
   }
   void internal_member_seen(PublicKeyHash) override {
   }
+  void internal_overlay_not_ready() override {
+  }
   void shard_actor_gone(td::uint64) override {
   }
   void set_validator_telemetry_filename(std::string) override {

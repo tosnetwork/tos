@@ -2775,6 +2775,7 @@ void ValidatorEngine::start_full_node() {
   full_node_options.config_ = config_.full_node_config;
   full_node_options.isolation_.keeps_long_history_ =
       validator_options_->archive_ttl() > tos::validator::fullnode::IsolationOptions::kUsualArchiveTtl;
+  full_node_options.isolation_.follows_every_shard_ = !not_all_shards_;
   full_node_options.isolation_.get_path_records_ = [quic = quic_.get()](auto local, auto peers, auto promise) {
     td::actor::send_closure(quic, &tos::quic::QuicSender::get_path_records, local, std::move(peers),
                             std::move(promise));
