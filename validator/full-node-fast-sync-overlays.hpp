@@ -58,6 +58,8 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
   }
   void receive_broadcast(PublicKeyHash src, td::BufferSlice query);
   void receive_query(adnl::AdnlNodeIdShort src, td::BufferSlice query, td::Promise<adnl::AdnlQueryAnswer> promise);
+  // The overlay has dropped a message of somebody whom it does not admit.
+  void message_not_admitted();
   // Asked by the overlay about a broadcast of a sender that is no validator,
   // before it delivers it or passes it on.
   void check_broadcast(PublicKeyHash src, td::BufferSlice query, td::Promise<td::Unit> promise);

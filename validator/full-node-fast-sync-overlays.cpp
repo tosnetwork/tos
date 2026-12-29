@@ -239,6 +239,10 @@ void FullNodeFastSyncOverlay::receive_query(adnl::AdnlNodeIdShort src, td::Buffe
   query_handler_.receive_query(src, std::move(query), std::move(promise));
 }
 
+void FullNodeFastSyncOverlay::message_not_admitted() {
+  td::actor::send_closure(full_node_, &FullNode::internal_message_not_admitted);
+}
+
 void FullNodeFastSyncOverlay::check_broadcast(PublicKeyHash src, td::BufferSlice broadcast,
                                               td::Promise<td::Unit> promise) {
   if (src == local_id_.pubkey_hash()) {
@@ -497,6 +501,9 @@ void FullNodeFastSyncOverlay::init() {
    public:
     void receive_message(adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id, td::BufferSlice data) override {
     }
+    void message_not_admitted(adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id) override {
+      td::actor::send_closure(node_, &FullNodeFastSyncOverlay::message_not_admitted);
+    }
     void receive_query_ex(adnl::AdnlNodeIdShort src, overlay::OverlayIdShort overlay_id, td::BufferSlice data,
                           td::Promise<adnl::AdnlQueryAnswer> promise) override {
       td::actor::send_closure(node_, &FullNodeFastSyncOverlay::receive_query, src, std::move(data), std::move(promise));
@@ -547,6 +554,8 @@ void FullNodeFastSyncOverlay::init() {
   options.send_twostep_broadcast_ = send_twostep_broadcasts_;
   options.enable_plumtree_broadcast_ = enable_plumtree_broadcast_;
   options.is_original_sender_ = is_original_sender;
+  // Validators are members without a certificate. Their messages carry the blocks and stay as they are.
+  options.attach_member_certificate_ = !is_original_sender;
   options.max_unchecked_fec_broadcasts_per_peer_ = kMaxUncheckedUserMessagesPerPeer;
   set_fast_sync_broadcast_policy(options, receive_broadcasts_);
   td::actor::send_closure(overlays_, &overlay::Overlays::create_semiprivate_overlay, local_id_,

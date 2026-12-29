@@ -144,6 +144,7 @@ class FullNodeImpl : public FullNode {
   void receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) override;
   void internal_member_seen(PublicKeyHash member) override;
   void internal_overlay_not_ready() override;
+  void internal_message_not_admitted() override;
   // Every approved relay with the seconds since it was last seen in the
   // internal masterchain overlay, or nothing if it never was. That it was seen
   // means that it runs, that its member certificate is valid and that it
@@ -306,7 +307,7 @@ class FullNodeImpl : public FullNode {
 
   FullNodeFastSyncOverlays fast_sync_overlays_;
 
-  static constexpr std::size_t kExternalMessageMetricFamilies = 2;
+  static constexpr std::size_t kExternalMessageMetricFamilies = 3;
   // Approved relays only.
   std::map<PublicKeyHash, double> relays_seen_at_;
   ExternalMessageDedup external_messages_;

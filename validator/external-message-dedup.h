@@ -182,6 +182,10 @@ struct ExternalMessageStats {
   static constexpr std::size_t kRefusals = 6;
 
   td::uint64 from_relays = 0;
+  // Messages of any kind that an internal overlay dropped unread, because the
+  // sender was no validator and showed no valid certificate. If a relay's
+  // certificate is not accepted, its user messages are among them.
+  td::uint64 not_admitted = 0;
   std::array<td::uint64, kRefusals> refused{};
 
   void refuse(Refusal reason) {

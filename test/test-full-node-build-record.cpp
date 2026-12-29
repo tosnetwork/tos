@@ -565,6 +565,8 @@ class HoldingFullNode final : public FullNode {
   }
   void receive_fast_sync_external(PublicKeyHash, td::BufferSlice) override {
   }
+  void internal_message_not_admitted() override {
+  }
   void internal_member_seen(PublicKeyHash) override {
   }
   void internal_overlay_not_ready() override {

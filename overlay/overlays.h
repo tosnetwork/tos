@@ -314,6 +314,12 @@ struct OverlayOptions {
 
   std::string name_ = "";
   bool announce_self_ = true;
+  // A message of this node carries its member certificate, as a query always does. Without it a message
+  // is lost whenever the receiver has not heard of the certificate yet: after a change of the root keys,
+  // after a restart, or when this node is new. The certificate has to fit into `peer_mtu_envelope()`
+  // together with the other framing. One signed with Ed25519 takes about 130 bytes. One signed with
+  // ML-DSA would take several thousand and would need a larger envelope first.
+  bool attach_member_certificate_ = false;
   bool probe_node_capabilities_ = true;  // Fast-sync and storage use overlay.ping.
   bool frequent_dht_lookup_ = false;
   td::uint32 local_overlay_member_flags_ = 0;
@@ -390,6 +396,10 @@ class Overlays : public td::actor::Actor, public metrics::AsyncCollector {
       // promise. Concrete overlay implementations that do not support
       // queries should follow the same contract.
       promise.set_error(td::Status::Error("overlay Callback subclass does not handle queries"));
+    }
+    // A message was dropped before it was read: its sender is not a member of
+    // the overlay, or is not known as one.
+    virtual void message_not_admitted(adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id) {
     }
     // A query whose answer may carry delivery metadata for the transport. A
     // callback that only answers with plain data keeps the default: its

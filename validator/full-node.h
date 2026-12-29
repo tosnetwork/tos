@@ -166,6 +166,8 @@ class FullNode : public td::actor::Actor, public metrics::AsyncCollector {
   virtual void internal_member_seen(PublicKeyHash member) = 0;
   // An internal overlay was given a user message before it was ready, and has not sent it.
   virtual void internal_overlay_not_ready() = 0;
+  // An internal overlay has dropped a message whose sender showed no valid certificate and is no validator.
+  virtual void internal_message_not_admitted() = 0;
   // The shard actor of this number has stopped, and its public overlay is deleted.
   virtual void shard_actor_gone(td::uint64 number) = 0;
   // A whole broadcast in an internal overlay whose sender is no validator. The
