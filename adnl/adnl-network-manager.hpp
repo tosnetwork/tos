@@ -21,6 +21,7 @@
 
 #include <map>
 
+#include "common/numbered-setting.h"
 #include "td/actor/PromiseFuture.h"
 #include "td/actor/actor.h"
 #include "td/net/TcpListener.h"
@@ -89,10 +90,19 @@ class AdnlNetworkManagerImpl : public AdnlNetworkManager {
     }
   };
   struct UdpSocketDesc {
-    UdpSocketDesc(td::uint16 port, td::actor::ActorOwn<td::UdpServer> server) : port(port), server(std::move(server)) {
+    explicit UdpSocketDesc(td::uint16 port) : port(port) {
     }
     td::uint16 port;
+    // Empty unless the port is open.
     td::actor::ActorOwn<td::UdpServer> server;
+    // Tells the packets of this server from those an earlier one left in the mailbox. Zero while the
+    // port is not open.
+    td::uint64 instance{0};
+    // The last server was told to stop and has not reported yet that its socket is closed.
+    bool closing{false};
+    td::uint32 failed_attempts{0};
+    td::Timestamp retry_at;
+    td::Timestamp log_failure_at;
     size_t in_desc{std::numeric_limits<size_t>::max()};
     bool allow_proxy{false};
   };
@@ -106,9 +116,13 @@ class AdnlNetworkManagerImpl : public AdnlNetworkManager {
     callback_ = std::move(callback);
   }
 
+  void set_enabled(td::uint64 generation, bool enabled, td::Promise<td::Unit> done) override;
+  void get_port_status(td::Promise<std::vector<PortStatus>> promise) override;
+
   void alarm() override;
   void start_up() override {
-    alarm_timestamp() = td::Timestamp::in(60.0);
+    register_proxies_at_ = td::Timestamp::in(60.0);
+    alarm_timestamp() = register_proxies_at_;
   }
 
   void add_in_addr(InDesc desc, size_t socket_idx) {
@@ -144,12 +158,25 @@ class AdnlNetworkManagerImpl : public AdnlNetworkManager {
   }
 
   size_t add_listening_udp_port(td::uint16 port);
-  void receive_udp_message(td::UdpMessage message, size_t idx);
+  void receive_udp_message(td::UdpMessage message, size_t idx, td::uint64 instance);
   void proxy_register(OutDesc &desc);
 
  private:
   bool suppress_packet(bool inbound);
   void finish_packet_suppression();
+
+  td::Status open_socket(size_t idx);
+  void close_socket(size_t idx);
+  void on_udp_socket_closed(size_t idx);
+  // Opens a port that has been closed or could not be opened. A failure schedules the next attempt.
+  void reopen_socket(size_t idx);
+  // Moves every port towards the state in force and reports once all are there.
+  void update_sockets();
+
+  NumberedSetting<bool> enabled_{true};
+  GenerationWaiters enabled_waiters_;
+  td::uint64 last_instance_ = 0;
+  td::Timestamp register_proxies_at_;
 
   std::unique_ptr<Callback> callback_;
 
