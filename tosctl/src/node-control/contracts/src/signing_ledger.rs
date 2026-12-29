@@ -510,10 +510,31 @@ impl SigningLedger {
         Ok(next)
     }
 
+    /// Whether this ledger knows that a request never executed and never will: by the
+    /// mark in its record, or by a proof kept for its hash when the request was looked at
+    /// without its signature. Both say the same; a request can have either or both.
+    fn is_expired(&self, request_hash: &str, proven_expired: bool) -> bool {
+        proven_expired
+            || self.contents.expired.iter().any(|entry| entry.request_hash == request_hash)
+    }
+
+    /// Whether a record explains a use of the wallet: the nonce it was signed for, and,
+    /// for a pause, a lock or a migration, the end of its epoch. This is the only thing
+    /// the accounting asks about a record.
+    ///
+    /// It does when the request was signed with this ledger and is not known to have
+    /// stayed unexecuted. A request that was signed here and whose result nobody saw may
+    /// have executed, so it counts. A request the wallet refused has used no nonce; it
+    /// can still execute until its deadline, and after that it is proven expired, so no
+    /// record says "refused" and none needs to.
+    fn explains_use(&self, record: &SignedRecord) -> bool {
+        record.signed_here() && !self.is_expired(&record.request_hash, record.proven_expired)
+    }
+
     /// How far this ledger answers for the use of one key. A file that has no mark for
-    /// the key is read by what it holds: its newest request of that key that was signed
-    /// with it was signed for the wallet's nonce at that time. A ledger without such a request answers for
-    /// nothing, however many states it has seen.
+    /// the key is read by what it holds: its newest request of that key that explains a
+    /// use was signed for the wallet's nonce at that time. A ledger without such a
+    /// request answers for nothing, however many states it has seen.
     fn mark(&self, role: SlotRole) -> Option<Mark> {
         let stored = match role {
             SlotRole::Daily => self.contents.accounted.daily,
@@ -523,7 +544,7 @@ impl SigningLedger {
             self.contents
                 .records
                 .iter()
-                .filter(|record| record.slot.role == role && record.signed_here())
+                .filter(|record| record.slot.role == role && self.explains_use(record))
                 .map(|record| Mark { epoch: record.slot.epoch, nonce: record.slot.nonce })
                 .max()
         })
@@ -537,7 +558,7 @@ impl SigningLedger {
             .contents
             .records
             .iter()
-            .filter(|record| record.signed_here() && !record.proven_expired)
+            .filter(|record| self.explains_use(record))
             .filter(|record| record.slot.epoch == epoch && record.slot.role == role)
             .map(|record| record.slot.nonce)
             .filter(|nonce| (from..to).contains(nonce))
@@ -555,7 +576,7 @@ impl SigningLedger {
     /// nonce in between needs a request in this ledger, and every epoch step needs one of
     /// those three. A request that was signed here counts whether or not this machine
     /// ever saw its result. One that was proven expired did not execute and does not
-    /// count. Neither does a request that came here in a signed file, through `submit`:
+    /// count, wherever the proof is kept. Neither does a request that came here in a signed file, through `submit`:
     /// whoever holds a key can make such a file.
     ///
     /// That place is not the newest state the ledger has seen: `observe` takes over what
@@ -594,7 +615,7 @@ impl SigningLedger {
                 .contents
                 .records
                 .iter()
-                .filter(|record| record.signed_here() && !record.proven_expired)
+                .filter(|record| self.explains_use(record))
                 .filter(|record| {
                     record.order.is_control()
                         && record.slot.role == SlotRole::Rescue
@@ -703,7 +724,9 @@ impl SigningLedger {
             .records
             .iter()
             .filter(|record| {
-                record.slot.role == SlotRole::Daily && fate(record, latest) == Fate::Open
+                record.slot.role == SlotRole::Daily
+                    && fate(record, latest) == Fate::Open
+                    && !self.is_expired(&record.request_hash, record.proven_expired)
             })
             .map(|record| record.operation.as_str())
             .collect()

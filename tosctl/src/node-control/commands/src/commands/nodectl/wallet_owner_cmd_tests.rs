@@ -4633,6 +4633,87 @@ async fn a_change_of_the_wallet_taken_in_by_submit_explains_nothing_at_sign() {
     }
 }
 
+/// A request that this ledger signed, that expired unused, and whose expiry was proven by
+/// a look without the signed file, explains nothing: when another machine then uses the
+/// same nonce, `sign` asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_proven_expired_by_a_look_explains_no_later_use() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.share_the_signing_ledger();
+    setup.world().advance(60);
+    setup.prepare("deposit-1", deposit(5)).await.unwrap();
+    setup.sign("deposit-1").await.unwrap();
+    // It is never sent. After its deadline, a look with the request file and the signing
+    // machine's ledger proves the expiry.
+    setup.world().advance(DEFAULT_VALIDITY_SECONDS);
+    let look =
+        SubmitCmd { files: setup.files("shared"), ..setup.given("deposit-1", Look::Request, true) };
+    let outcome = setup.submit_as(&look).await.unwrap();
+    assert_eq!(outcome.result, OrderResult::Expired, "{outcome:?}");
+    let ledger = setup.ledger_json("offline");
+    assert_eq!(ledger["expired"].as_array().unwrap().len(), 1, "{ledger}");
+    let record = ledger["records"].as_array().unwrap().last().unwrap();
+    assert_eq!(record["operation"], "deposit-1");
+    assert!(record.get("proven_expired").is_none_or(|flag| flag == false), "{record}");
+    // Another machine signs for the same nonce with a copy of the ledger, and the wallet
+    // executes that request. This ledger never hears of it.
+    let at = setup.path("offline-ledger.json");
+    std::fs::copy(&at, setup.path("copy.json")).unwrap();
+    setup.prepare("deposit-2", deposit(5)).await.unwrap();
+    setup.sign("deposit-2").await.unwrap();
+    assert_result(&setup.submit("deposit-2").await, OrderResult::Confirmed, "received 5.0");
+    std::fs::copy(setup.path("copy.json"), &at).unwrap();
+
+    setup.world().advance(60);
+    setup.prepare("deposit-3", deposit(5)).await.unwrap();
+    let error = setup.refused("deposit-3").await;
+    assert!(error.contains("were not signed with this ledger"), "{error}");
+    assert!(error.contains("--adopt-chain-state"), "{error}");
+    setup.sign_adopting("deposit-3").await.unwrap();
+    let ledger = setup.ledger_json("offline");
+    let gap = &ledger["adoptions"][0]["gaps"][0]["nonces"];
+    assert_eq!(gap["unsigned"], 1, "{ledger}");
+    assert_eq!(gap["to"].as_u64().unwrap() - gap["from"].as_u64().unwrap(), 1, "{ledger}");
+    assert_result(&setup.submit("deposit-3").await, OrderResult::Confirmed, "received 5.0");
+}
+
+/// The same for a pause: one that this ledger signed and that expired unused does not
+/// explain the end of the epoch when another machine's pause ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_wallet_proven_expired_by_a_look_explains_no_later_use() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    setup.share_the_signing_ledger();
+    setup.world().advance(60);
+    setup.prepare("pause-1", OrderArgs::Pause).await.unwrap();
+    setup.sign("pause-1").await.unwrap();
+    setup.world().advance(DEFAULT_VALIDITY_SECONDS);
+    let look =
+        SubmitCmd { files: setup.files("shared"), ..setup.given("pause-1", Look::Request, true) };
+    let outcome = setup.submit_as(&look).await.unwrap();
+    assert_eq!(outcome.result, OrderResult::Expired, "{outcome:?}");
+    let ledger = setup.ledger_json("offline");
+    assert_eq!(ledger["expired"].as_array().unwrap().len(), 1, "{ledger}");
+    // A pause that the rescue key signed outside this ledger ends the epoch.
+    setup.forced("pause-9", &OwnerOrder::Pause, PaymentRole::Rescue).await;
+    assert_eq!(setup.submit("pause-9").await.result, OrderResult::Confirmed);
+
+    let friend = setup.friend();
+    setup.world().advance(60);
+    let cmd =
+        PrepareCmd { rescue: true, ..setup.prepare_cmd("pay-1", "pay-1", transfer(&friend, 3)) };
+    prepare(&cmd, setup.clock()).await.unwrap();
+    std::fs::copy(setup.path("online-identity.json"), setup.path("offline-identity.json")).unwrap();
+    let error = setup.refused("pay-1").await;
+    assert!(error.contains("the wallet went from epoch 0 to epoch 1"), "{error}");
+    assert!(error.contains("--adopt-chain-state"), "{error}");
+    setup.sign_adopting("pay-1").await.unwrap();
+    let ledger = setup.ledger_json("offline");
+    assert_eq!(ledger["adoptions"][0]["gaps"][0]["epochs"]["unsigned"], 1, "{ledger}");
+    assert_result(&setup.submit("pay-1").await, OrderResult::Confirmed, "received 3.0");
+}
+
 /// A look at the outcome answers for nothing and keeps the wallet's state only where it
 /// may write: with the signed file. Without it the ledger stays as it was.
 #[tokio::test(flavor = "multi_thread")]

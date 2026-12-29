@@ -1150,6 +1150,177 @@ fn a_decision_names_the_keys_it_was_made_for() {
     assert_eq!(file["adoptions"][1]["roles"][0]["role"], "rescue", "{text}");
 }
 
+/// Where a record came from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Origin {
+    SignedHere,
+    Adopted,
+    Relayed,
+}
+
+/// What the ledger knows about a request that stayed unexecuted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Expiry {
+    Unknown,
+    InTheRecord,
+    InTheList,
+}
+
+/// What the wallet did at the place the request was signed for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ran {
+    /// It executed this request; afterwards the same key was used once more elsewhere.
+    ThisThenAnother,
+    /// It executed a request that this ledger does not hold.
+    Another,
+    /// Nothing yet.
+    Nothing,
+}
+
+/// A ledger that answers from `start`, with one record at the place `start` shows, in
+/// every state a record can be in. The file is written as the commands leave it and then
+/// set to the case, so that no combination depends on a way to reach it.
+fn ledger_with(
+    at: &Scratch,
+    start: &WalletObservation,
+    signed: &SignedRecord,
+    origin: Origin,
+    expiry: Expiry,
+    marks: bool,
+) -> SigningLedger {
+    let mut ledger = new_ledger(&at.path);
+    begin(&mut ledger, start);
+    ledger.record(signed.clone()).unwrap();
+    drop(ledger);
+    let mut file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&at.path).unwrap()).unwrap();
+    let stored = &mut file["records"][0];
+    match origin {
+        Origin::SignedHere => {}
+        Origin::Adopted => stored["adopted"] = true.into(),
+        Origin::Relayed => stored["relayed"] = true.into(),
+    }
+    match expiry {
+        Expiry::Unknown => {}
+        Expiry::InTheRecord => stored["proven_expired"] = true.into(),
+        Expiry::InTheList => {
+            let proof = WalletObservation {
+                seqno: start.seqno + 1,
+                account_utime: signed.deadline,
+                ..start.clone()
+            };
+            file["expired"] = serde_json::json!([{
+                "request_hash": signed.request_hash,
+                "operation": signed.operation,
+                "slot": signed.slot,
+                "deadline": signed.deadline,
+                "proven_by": proof,
+            }]);
+        }
+    }
+    if !marks {
+        file.as_object_mut().unwrap().remove("accounted").unwrap();
+    }
+    std::fs::write(&at.path, serde_json::to_vec(&file).unwrap()).unwrap();
+    SigningLedger::open(&at.path, &wallet(), false).unwrap()
+}
+
+/// Only a request that was signed with this ledger and is not known to have stayed
+/// unexecuted explains a use of the wallet. Every other record at the same place leaves
+/// the use unexplained, for a payment's nonce and for the end of an epoch alike.
+#[test]
+fn only_a_request_signed_here_and_not_expired_explains_a_use() {
+    use Expiry::{InTheList, InTheRecord, Unknown};
+    use Origin::{Adopted, Relayed, SignedHere};
+    let start = state(10, 1_000, (3, 1));
+    let mut cases = 0;
+    for control in [false, true] {
+        for origin in [SignedHere, Adopted, Relayed] {
+            for expiry in [Unknown, InTheRecord, InTheList] {
+                for ran in [Ran::ThisThenAnother, Ran::Another, Ran::Nothing] {
+                    // A request that is proven expired did not execute.
+                    if expiry != Unknown && ran == Ran::ThisThenAnother {
+                        continue;
+                    }
+                    cases += 1;
+                    let case = format!("control={control} {origin:?} {expiry:?} {ran:?}");
+                    let signed = if control {
+                        record("pause-1", OwnerOrder::Pause, start.slot(SlotRole::Rescue), 2_000)
+                    } else {
+                        record("pay-1", pay(1), start.slot(SlotRole::Daily), 2_000)
+                    };
+                    let at = scratch();
+                    let mut ledger = ledger_with(&at, &start, &signed, origin, expiry, true);
+                    // How often the wallet was used at and after that place.
+                    let uses: u64 = match ran {
+                        Ran::ThisThenAnother => 2,
+                        Ran::Another => 1,
+                        Ran::Nothing => 0,
+                    };
+                    let now = if control {
+                        match uses {
+                            0 => state(12, 2_100, (3, 1)),
+                            epochs => later(12, 2_100, epochs, (0, 0)),
+                        }
+                    } else {
+                        state(12, 2_100, (3 + uses, 1))
+                    };
+                    // A request that this ledger signed and does not know to be expired
+                    // is taken to be the one the wallet executed. The ledger sees states,
+                    // not requests: it cannot tell another request at the same place from
+                    // its own, and that is the one combination it lets pass.
+                    let explained = u64::from(origin == SignedHere && expiry == Unknown);
+                    let unsigned = uses.saturating_sub(explained);
+                    let expected = match (unsigned, control) {
+                        (0, _) => vec![],
+                        (_, true) => vec![Gap::Epochs { from: 0, to: uses, unsigned }],
+                        (_, false) => vec![Gap::Nonces {
+                            epoch: 0,
+                            role: SlotRole::Daily,
+                            from: 3,
+                            to: 3 + uses,
+                            unsigned,
+                        }],
+                    };
+                    assert_eq!(ledger.unaccounted(&now, &BOTH), expected, "{case}");
+                    let result = ledger.observe_accounted(&now, &BOTH);
+                    if expected.is_empty() {
+                        result.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                    } else {
+                        assert_refused(result, "--adopt-chain-state");
+                    }
+                }
+            }
+        }
+    }
+    // Both kinds, three origins, and every pair of expiry and execution but an expired
+    // request that executed.
+    assert_eq!(cases, 2 * 3 * 7);
+
+    // A file without marks starts from a record only if that record explains a use.
+    for control in [false, true] {
+        for origin in [SignedHere, Adopted, Relayed] {
+            for expiry in [Unknown, InTheRecord, InTheList] {
+                let (role, order) = if control {
+                    (SlotRole::Rescue, OwnerOrder::Pause)
+                } else {
+                    (SlotRole::Daily, pay(1))
+                };
+                let signed = record("one", order, start.slot(role), 2_000);
+                let at = scratch();
+                let ledger = ledger_with(&at, &start, &signed, origin, expiry, false);
+                let gaps = ledger.unaccounted(&start, &[role]);
+                let history = Gap::History { epoch: 0, primary_nonce: 3, rescue_nonce: 1 };
+                if origin == SignedHere && expiry == Unknown {
+                    assert!(gaps.is_empty(), "{origin:?} {expiry:?}: {gaps:?}");
+                } else {
+                    assert_eq!(gaps, [history], "{origin:?} {expiry:?}");
+                }
+            }
+        }
+    }
+}
+
 /// A ledger answers for a key only from the first signing run that held it.
 #[test]
 fn a_key_that_comes_later_is_asked_about_the_whole_history() {
@@ -1283,5 +1454,15 @@ fn the_daily_requests_that_can_still_execute_are_named() {
     // Only the daily key's request, and only while it can execute.
     assert_eq!(ledger.open_daily(), ["pay-1"]);
     ledger.observe(&state(11, 1_100, (1, 0))).unwrap();
+    assert!(ledger.open_daily().is_empty());
+
+    // A request whose expiry was proven by a look without its signature cannot execute,
+    // although the newest state this ledger took over does not show it.
+    let at = scratch();
+    let signed = record("pay-1", pay(1), start.slot(SlotRole::Daily), 2_000);
+    let ledger = ledger_with(&at, &start, &signed, Origin::SignedHere, Expiry::Unknown, true);
+    assert_eq!(ledger.open_daily(), ["pay-1"]);
+    let at = scratch();
+    let ledger = ledger_with(&at, &start, &signed, Origin::SignedHere, Expiry::InTheList, true);
     assert!(ledger.open_daily().is_empty());
 }

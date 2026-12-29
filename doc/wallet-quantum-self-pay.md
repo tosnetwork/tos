@@ -616,6 +616,13 @@ wallet state it has seen. The ledger refuses:
 A missing ledger is an error, because an empty one would forget these facts. Do not use
 `self-pay-send` for a wallet with a ledger: the ledger does not see its payments.
 
+The ledger is a file that the tool trusts. It is not sealed: the tool checks its format and
+its wallet, and cannot notice an entry or a mark that was changed or removed by hand, or an
+older copy put in its place. Whoever can write the file can make `sign` skip a question.
+What protects it is where it lives: on the signing machine, which is offline, readable and
+writable by your user only, and in your backups of that machine. Never edit it. If you
+doubt it, treat it as lost and follow the steps below.
+
 These rules hold within one ledger. A second signing machine, a replacement machine or an
 old copy of the ledger does not know what the first machine signed. If the daily key signs a
 payment on one machine and the rescue key signs the same payment on another, both can be
@@ -682,6 +689,10 @@ by not typing the words moves nothing. In particular:
   whether `submit` sent it or found it executed, with or without `--no-broadcast`. Anybody
   who holds a key can make such a file. Only a request that `sign` recorded in this ledger,
   or your typed decision, explains a use of the wallet.
+- A request that `sign` recorded and that is known to have expired unused explains nothing
+  either. It does not matter how the ledger learned it: from a state it took over, or from
+  a look with `submit --no-broadcast --request`. If the nonce that such a request left free
+  is used later, somebody else signed for it, and `sign` asks.
 - So the ledger of the online machine has seen every state and answers for none: every
   request in it came in a signed file. Put in the place of the signing machine's ledger, it
   makes `sign` ask about the whole history. Do not use it there.
@@ -690,7 +701,8 @@ by not typing the words moves nothing. In particular:
   in the ledger as one that came in a file. `sign` asks once; this is the first case above,
   and you adopt.
 - A ledger written before this check existed answers for each key from the newest request
-  of that key that was signed with it, not from the newest state it has seen. For a key
+  of that key that was signed with it and is not known to have expired, not from the newest
+  state it has seen. For a key
   without such a request, `sign` asks once.
 - A key that comes into a machine's vault later is asked about the wallet's whole history
   at its first `sign`, because this ledger never answered for it.
