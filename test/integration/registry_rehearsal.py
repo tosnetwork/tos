@@ -350,18 +350,6 @@ class Rehearsal:
 
     # The list of relays, on which the validators decide.
 
-    async def import_relay_operator(self):
-        """`set-address --relay` finds the wallet by the name of a node, so it gets a binding that
-        belongs to no node."""
-        await self.import_operator("relay-operator", self.relay_operator)
-        document = json.loads(self.config.read_text())
-        document["bindings"]["relays"] = {
-            "wallet": "relay-operator",
-            "enable": False,
-            "status": "idle",
-        }
-        self.write_config(document)
-
     async def propose(self, relay, address):
         """A file that gives the relay this address, or removes it if there is none."""
         self.changes += 1
@@ -388,10 +376,10 @@ class Rehearsal:
             fails=fails,
         )
 
-    async def set_relay_address(self, relay, address, node="relays", fails=None):
-        """By its operator alone, unless another node is named."""
+    async def set_relay_address(self, relay, address, wallet="relay-operator", fails=None):
+        """By its operator alone, unless another wallet is named."""
         return await self.command(
-            *("registry", "set-address", "--node", node, "--relay", relay),
+            *("registry", "set-address", "--wallet", wallet, "--relay", relay),
             *("--address", address, "--yes"),
             fails=fails,
         )
@@ -674,7 +662,7 @@ class Rehearsal:
         assert f"relay={RELAY}" in (await self.show_registry()).lower()
 
         await self.set_relay_address(
-            RELAY, "127.0.0.1:10", node="node-1", fails="may not write this row"
+            RELAY, "127.0.0.1:10", wallet="operator-1", fails="may not write this row"
         )
         assert "Done" in await self.set_relay_address(RELAY, "127.0.0.1:10")
         await listed("check 7, its operator moves it", {RELAY: ("127.0.0.1:10", True)})
@@ -974,7 +962,7 @@ class Rehearsal:
                 await self.import_operator(f"operator-{seat + 1}", wallet)
                 self.bind(seat, f"operator-{seat + 1}")
             await self.import_operator("successor", self.successor)
-            await self.import_relay_operator()
+            await self.import_operator("relay-operator", self.relay_operator)
 
             await self.check_registration()
             first = await self.begin_relays()

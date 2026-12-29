@@ -1247,5 +1247,42 @@ class TheWayInWithoutARelay(unittest.TestCase):
         self.assertEqual(self.judge(never), [None] * 3)
 
 
+class HowLong(unittest.TestCase):
+    def test_only_what_was_missing_at_the_limit_is_too_late(self):
+        for came, missing, wanted in (
+            (105, None, 5),
+            (160, 100, 60),
+            (161, 160, 61),
+            (161, 159, None),
+            (161, None, None),
+            (None, 160, math.inf),
+            (None, 159, None),
+            (None, None, None),
+        ):
+            with self.subTest(came=came, missing=missing):
+                self.assertEqual(evidence.how_long(100, 60, came, missing), wanted)
+
+    def test_the_slowest_of_several(self):
+        for took, wanted in (
+            ([1, 2], 2),
+            ([1, None], None),
+            ([math.inf, None], math.inf),
+            ([61, None, 1], 61),
+            ([], None),
+        ):
+            with self.subTest(took):
+                self.assertEqual(evidence.slowest(took, 60), wanted)
+
+    def test_one_that_is_not_there_decides(self):
+        for found, wanted in (
+            ([True, True], True),
+            ([True, None], None),
+            ([False, None], False),
+            ([], None),
+        ):
+            with self.subTest(found):
+                self.assertIs(evidence.all_there(found), wanted)
+
+
 if __name__ == "__main__":
     unittest.main()

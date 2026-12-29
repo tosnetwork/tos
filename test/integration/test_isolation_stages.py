@@ -253,7 +253,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
             async def stage(driver: Any = driver, row: evidence.Row = row):
                 _ = await driver.returns_in_time(
-                    *(row, ["v1", "v2"], now, lambda: 120, "{}, back", lambda at: at - now),
+                    *(row, ["v1", "v2"], now, lambda: 120, "{}, back", lambda: now),
                     *(5, 63, lambda reason: reason.startswith("relay"), "relay"),
                 )
 
@@ -412,6 +412,19 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("never", lambda _: old, True, "FAIL"),
             ("cannot use it", lambda _: self.answer_with(("10.77.0.9", 7), False), True, "FAIL"),
             ("does not answer", lambda _: None, True, "NOT DECIDED"),
+            ("wrong, then no answer", lambda past: old if past < 2 else None, True, "NOT DECIDED"),
+            (
+                "wrong, no answer, and right too late",
+                lambda past: old if past < 2 else right if past >= 70 else None,
+                True,
+                "NOT DECIDED",
+            ),
+            (
+                "no answer, and wrong too late",
+                lambda past: old if past >= 70 else None,
+                True,
+                "FAIL",
+            ),
             ("it is still there", lambda _: right, False, "FAIL"),
             ("it is gone", lambda _: self.answer_with(None), False, "PASS"),
         ]
@@ -455,6 +468,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         packets: Callable[[str, bool], int | None] = lambda *_: 1,
         back: float | None = None,
         new_list: float | None = 5,
+        whole: bool = True,
     ) -> tuple[str, evidence.Row, list[str]]:
         """Row A13 or A14 with two validators. `packets` says what one of them sent to the relay,
         before and after the change of the registry. v2 goes back `back` seconds after the start,
@@ -470,7 +484,8 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 return at if clock.now >= at else None
 
         returned = None if back is None else (begun + back, "relay: not seen")
-        driver: Any = self.driver("a", {"v1": Validator(), "v2": Validator(back=returned)})
+        nodes = {"v1": Validator(), "v2": Validator(back=returned, log_complete=whole)}
+        driver: Any = self.driver("a", nodes)
         driver.with_red, driver.relays = True, ["r1", "r2"]
         driver.listed = {"r1": "one", "r2": "old"}
         row = driver.rows_by_name[name] = evidence.Row(name, "")
@@ -557,6 +572,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("nobody sent before", {"packets": lambda *_: 0}, "FAIL"),
             ("no readings", {"packets": lambda *_: None}, "NOT DECIDED"),
             ("no new list of addresses", {"packets": only_before, "new_list": None}, "FAIL"),
+            ("it came too late", {"packets": only_before, "new_list": 61}, "FAIL"),
             ("one returns", {"packets": only_before, "back": 100}, "FAIL"),
         ]
         for name, case, wanted in cases:
@@ -564,6 +580,32 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 verdict, row, done = await self.relay_stage("A14", **case)
                 self.assertEqual(verdict, wanted, row.checks)
                 self.assertEqual(done, ["r1 is at None", "messages"])
+
+    async def test_a_new_list_that_only_a_cut_log_does_not_show(self):
+        """Both logs lack the line, and one of them is cut."""
+        clock = Clock()
+        begun = clock.now
+        for logs, lines, wanted in (
+            ((False, False), (None, None), None),
+            ((True, False), (None, None), False),
+            ((True, False), (5, None), None),
+            ((False, False), (5, 5), True),
+            ((True, True), (5, None), False),
+        ):
+            nodes: dict[str, Any] = {}
+            for name, whole, line in zip(("v1", "v2"), logs, lines, strict=True):
+                nodes[name] = Node(log_complete=whole)
+                nodes[name].limited = lambda _, at=line and begun + line: at
+            driver = self.driver("a", nodes)
+            row = evidence.Row("A14", "")
+            clock.now = begun
+            with (
+                self.subTest(logs=logs, lines=lines),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
+            ):
+                _ = await driver.check_new_lists(row, "lists", ["v1", "v2"], begun, begun)
+                self.assertEqual([check.good for check in row.checks], [wanted])
 
     async def a8_public_nodes(
         self,
@@ -651,30 +693,111 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 verdict, row = await self.a8_public_nodes(**case)
                 self.assertEqual(verdict, wanted, row.checks)
 
-    async def test_addresses_are_looked_up_until_all_are_there_or_the_time_is_over(self):
+    async def test_addresses_are_looked_up_until_all_are_there_or_it_is_too_late(self):
         there, gone = {"v1": True, "v2": True}, {"v1": True, "v2": False}
-        cases: list[tuple[list[dict[str, bool]], float, dict[str, bool]]] = [
-            ([gone, there, gone], 120, there),
-            ([gone] * 20, 120, gone),
-            ([there], 0, {}),
+        unknown = {"v1": True, "v2": None}
+        # Each look takes ten seconds.
+        cases: list[tuple[str, list[dict[str, Any]], float, bool | None]] = [
+            ("at last", [gone, there, gone], 120, True),
+            ("not once", [gone] * 30, 120, False),
+            ("no look at the end", [gone, *[unknown] * 30], 120, None),
+            ("there after a hole", [gone, *[unknown] * 12, there], 120, None),
+            ("there too late", [*[gone] * 13, there], 120, False),
+            ("only one look", [gone], 0, False),
         ]
-        for answers, limit, wanted in cases:
+        for name, answers, limit, wanted in cases:
             clock = Clock()
             begun, left = clock.now, iter(answers)
 
-            async def look(_: object, clock: Clock = clock, left: Any = left) -> dict[str, bool]:
+            async def look(_: object, clock: Clock = clock, left: Any = left) -> dict[str, Any]:
                 await clock.sleep(10)
                 return next(left)
 
             driver: Any = self.driver("a", {"v1": Node(), "v2": Node()})
+            row = evidence.Row("A8", "")
             with (
-                self.subTest(limit=limit, wanted=wanted),
+                self.subTest(name),
                 mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
                 mock.patch.object(driver, "in_dht", look),
             ):
-                found = await driver.found_again(["v1", "v2"], begun + limit)
-                self.assertEqual(found, wanted)
-                self.assertLessEqual(clock.now, begun + limit + 10)
+                await driver.check_addresses(row, "found", ["v1", "v2"], begun, limit)
+                self.assertEqual([check.good for check in row.checks], [wanted])
+                self.assertLessEqual(clock.now, begun + limit + rehearsal.SINGLE + 20)
+
+    async def test_that_nobody_came_back_says_only_a_whole_log(self):
+        for whole, wanted in ((True, False), (False, None)):
+            clock = Clock()
+            begun = clock.now
+            back = (begun + 55, "relay: none")
+            nodes = {"v1": Node(back=back), "v2": Node(log_complete=whole)}
+            driver = self.driver("a", nodes)
+            row = evidence.Row("A8", "")
+            with (
+                self.subTest(whole),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
+            ):
+                backs = await driver.returns_in_time(
+                    *(row, ["v1", "v2"], begun, lambda: 120, "{}, back", lambda: begun),
+                    *(50, 63, lambda reason: reason.startswith("relay"), "relay"),
+                )
+                self.assertIs(driver.returned_all(backs), wanted)
+            self.assertEqual([check.good for check in row.checks], [True, wanted, wanted])
+
+    async def test_a_stage_ends_without_a_verdict_if_nobody_could_see_the_isolation(self):
+        for whole, state, wanted in (
+            (True, "isolated", AssertionError),
+            (False, "isolated", evidence.NoEvidence),
+            (True, None, evidence.NoEvidence),
+            (False, "public", AssertionError),
+        ):
+            clock = Clock()
+            node: Any = Node(log_complete=whole)
+            node.limited = lambda _: None
+            node.state = lambda state=state: state
+            node.states = [(0, state, "limited", frozenset())]
+            driver = self.driver("a", {"v1": node})
+            with (
+                self.subTest(whole=whole, state=state),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
+                self.assertRaises(wanted),
+            ):
+                _ = await driver.isolated(["v1"], clock.now, 100)
+
+    async def test_a_block_of_which_the_chain_could_not_be_asked(self):
+        """A validator made one block after 10 s. The chain has it or another one, or says
+        nothing."""
+        for answer, whole, in_time, none in (
+            (b"mine", True, True, False),
+            (b"other", True, False, True),
+            (None, True, None, None),
+            (b"other", False, None, None),
+        ):
+            clock = Clock()
+            begun = clock.now
+            node: Any = Node()
+            node.collated = [(begun + 10, -1, 0, 5, b"mine")]
+            node.read_logs = lambda: None
+            node.sessions = mock.Mock(complete=whole)
+            ask = mock.AsyncMock(return_value=mock.Mock(root_hash=answer))
+            if answer is None:
+                ask.side_effect = ConnectionError
+            client = mock.Mock(lookup_block=ask)
+            node.node = mock.Mock(toslib_client=mock.AsyncMock(return_value=client))
+            driver: Any = self.driver("a", {"v1": node})
+            driver.chain.best[-1] = 100
+            driver.reader = lambda *_: "v1"
+            with (
+                self.subTest(answer=answer, whole=whole),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
+            ):
+                made = await driver.own_block("v1", begun, 60)
+                took = driver.block_after("v1", made, begun, 60)
+                self.assertIs(evidence.in_time(took, 60), in_time)
+                self.assertIs(driver.no_block("v1", made), none)
 
     async def test_the_control_without_a_relay(self):
         """What became of the messages, how many the public node did not take, and whether the
@@ -894,22 +1017,39 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.end(driver, "B0", stage(), 0.2), wanted)
 
     async def test_blocks_that_came_too_late_for_one_chain(self):
-        for took, wanted in ((1, "NOT DECIDED"), (31, "FAIL")):
+        # When it was seen behind, and when level; the shards are never known.
+        for behind, took, wanted in (
+            (None, 1, "NOT DECIDED"),
+            (30.5, 31, "FAIL"),
+            (2, 31, "NOT DECIDED"),
+            (30.5, None, "FAIL"),
+            (2, None, "NOT DECIDED"),
+        ):
             since = time.time() - 40
+            looks = iter([(behind, False), (took, True)])
+            seen: list[bool | None] = []
+
+            def look(
+                looks: Any = looks, since: float = since, seen: list[bool | None] = seen
+            ) -> evidence.Progress:
+                at, good = next(looks, (None, None))
+                seen.append(None if at is None else good)
+                return evidence.Progress(since + (at or 0), 100, 0)
+
             driver = self.driver("b", {"v4": Node()})
             row = driver.rows_by_name["B2"] = evidence.Row("B2", "")
-            cast(Any, driver.machines["v4"]).fresh_progress = lambda at=since + took: (
-                evidence.Progress(at, 100, 0)
-            )
+            cast(Any, driver.machines["v4"]).fresh_progress = look
             with (
-                self.subTest(took),
+                self.subTest(behind=behind, took=took),
                 mock.patch.object(driver, "running_others", lambda _: []),
                 mock.patch.object(
-                    rehearsal, "level_with", lambda *_: {"masterchain": True, "shards": None}
+                    rehearsal,
+                    "level_with",
+                    lambda *_, seen=seen: {"masterchain": seen[-1], "shards": None},
                 ),
             ):
                 stage = cast(Awaitable[None], driver.check_level(row, "level", "v4", since, 30))
-                self.assertEqual(await self.end(driver, "B2", stage, 0.2), wanted)
+                self.assertEqual(await self.end(driver, "B2", stage, 0.8), wanted)
 
     async def test_what_cannot_be_judged_any_more_is_said_and_is_no_failure(self):
         row = evidence.Row("E1", "")

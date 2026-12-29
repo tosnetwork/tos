@@ -88,6 +88,43 @@ class Check:
     red: bool
 
 
+def seconds(time: float | None) -> str:
+    if time is None:
+        return "not measured"
+    return "not in time" if math.isinf(time) else f"{time:.1f} s"
+
+
+def how_long(since: float, limit: float, came: float | None, missing: float | None) -> float | None:
+    """How long something took that was waited for. `came` is when it was seen first, and `missing`
+    the last moment at which it is certain that it had not come yet. It was too late only if it was
+    missing at the limit: infinite if it never came. If nobody could look then, it is not known,
+    also if it was seen later: it may have come in between."""
+    if came is not None and came - since <= limit:
+        return came - since
+    if missing is None or missing - since < limit:
+        return None
+    return math.inf if came is None else came - since
+
+
+def slowest(took: Iterable[float | None], limit: float) -> float | None:
+    """Of several: one that was too late decides, and otherwise one that is not known."""
+    times = list(took)
+    worst = max((time for time in times if time is not None), default=None)
+    if worst is not None and worst > limit:
+        return worst
+    return None if None in times else worst
+
+
+def in_time(took: float | None, limit: float) -> bool | None:
+    return None if took is None else took <= limit
+
+
+def all_there(found: Iterable[bool | None]) -> bool | None:
+    """One that is not there decides, and otherwise one that is not known."""
+    answers = list(found)
+    return False if False in answers else None if None in answers or not answers else True
+
+
 class Row:
     """One row of the plan."""
 
@@ -114,12 +151,12 @@ class Row:
         self.check(what, measured, "reported, without a limit", True)
 
     def at_most(self, what: str, measured: float | None, limit: float):
-        shown = "not measured" if measured is None else f"{measured:.1f} s"
+        shown = seconds(measured)
         good = None if measured is None else measured <= limit
         self.check(what, shown, f"at most {limit} s", good)
 
     def within(self, what: str, measured: float | None, low: float, high: float):
-        shown = "not measured" if measured is None else f"{measured:.1f} s"
+        shown = seconds(measured)
         good = None if measured is None else low <= measured <= high
         self.check(what, shown, f"{low} to {high} s", good)
 
