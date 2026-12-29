@@ -353,8 +353,8 @@ TEST(Overlay, ChangesOfMembersLeaveNothingBehind) {
     overlay = std::make_unique<OverlayImpl>(
         td::actor::ActorId<keyring::Keyring>{}, adnl.get(), td::actor::ActorId<adnl::AdnlSenderEx>{},
         td::actor::ActorId<OverlayManager>{}, td::actor::ActorId<dht::Dht>{}, own.compute_short_id(), std::move(full),
-        OverlayType::Semiprivate, members,
-        std::make_unique<Overlays::Callback>(), rules_of(members), "changing-members-test", std::move(options));
+        OverlayType::Semiprivate, members, std::make_unique<Overlays::Callback>(), rules_of(members),
+        "changing-members-test", std::move(options));
     overlay->update_semiprivate_authorized_nodes({id_of(relays[0]), id_of(relays[1])}, {});
     use(members, relays);
     const auto at_first = Access::kept(*overlay);
