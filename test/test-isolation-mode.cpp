@@ -1045,7 +1045,8 @@ TEST(IsolationMode, ReturnsWhenParameter46IsRemoved) {
   net.remove_registry();
   net.run(2);
   ASSERT_EQ("public", net.state());
-  ASSERT_EQ("registry waiting", net.unmet());
+  // The relays are gone with the registry.
+  ASSERT_EQ("registry relay waiting", net.unmet());
   ASSERT_EQ(overlays, net.overlays());
   ASSERT_EQ(2u, net.transport.size());
   ASSERT_TRUE(!net.transport[1].only);
