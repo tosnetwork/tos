@@ -21,7 +21,9 @@
 #include "auto/tl/tos_api_json.h"
 #include "block/validator-session-members.h"
 #include "common/delay.h"
+#include "td/actor/coro_utils.h"
 #include "td/utils/JsonBuilder.h"
+#include "td/utils/Random.h"
 #include "td/utils/port/Stat.h"
 #include "td/utils/port/path.h"
 #include "tl/tl_json.h"
@@ -351,6 +353,103 @@ void FullNodeFastSyncOverlay::start_up() {
   try_init();
 }
 
+void FullNodeFastSyncOverlay::with_route(td::Promise<DownloadRoute *> promise) {
+  if (sources_.empty()) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "no member of the internal network answers"));
+    return;
+  }
+  promise.set_value(&route_);
+}
+
+void FullNodeFastSyncOverlay::get_sources(td::Promise<std::vector<InternalSource>> promise) {
+  std::vector<InternalSource> sources;
+  for (const auto &[id, last_answer] : sources_) {
+    sources.push_back({id, last_answer});
+  }
+  promise.set_value(std::move(sources));
+}
+
+void FullNodeFastSyncOverlay::set_local_ids(std::set<adnl::AdnlNodeIdShort> local_ids) {
+  local_ids_ = std::move(local_ids);
+  remove_former_sources();
+}
+
+bool FullNodeFastSyncOverlay::may_be_source(adnl::AdnlNodeIdShort id) const {
+  return std::binary_search(current_validators_adnl_.begin(), current_validators_adnl_.end(), id) &&
+         !local_ids_.contains(id);
+}
+
+void FullNodeFastSyncOverlay::alarm() {
+  if (ping_at_ && ping_at_.is_in_past()) {
+    ping_members();
+    ping_at_ = td::Timestamp::in(td::Random::fast(1.0, 2.0));
+  }
+  alarm_timestamp() = ping_at_;
+}
+
+void FullNodeFastSyncOverlay::ping_members() {
+  // The members are in order. Not at random: how long ago each one answered is
+  // to say something about it, not about its luck.
+  const auto &members = current_validators_adnl_;
+  auto next = std::upper_bound(members.begin(), members.end(), last_pinged_);
+  size_t pinged = 0;
+  for (size_t i = 0; i < members.size() && pinged < kPingMembers; i++, next++) {
+    if (next == members.end()) {
+      next = members.begin();
+    }
+    if (may_be_source(*next)) {
+      last_pinged_ = *next;
+      ping(*next);
+      pinged++;
+    }
+  }
+}
+
+void FullNodeFastSyncOverlay::ping(adnl::AdnlNodeIdShort id) {
+  auto P = [SelfId = actor_id(this), id, asked_at = td::Timestamp::now()](td::Result<td::BufferSlice> R) {
+    td::actor::send_closure(SelfId, &FullNodeFastSyncOverlay::got_pong, id, asked_at, std::move(R));
+  };
+  td::actor::send_closure(overlays_, &overlay::Overlays::send_query, id, local_id_, overlay_id_, "ping_member",
+                          td::PromiseCreator::lambda(std::move(P)), td::Timestamp::in(kPingTimeout),
+                          create_serialize_tl_object<tos_api::tosNode_getCapabilities>(),
+                          adnl::Adnl::huge_packet_max_size());
+}
+
+void FullNodeFastSyncOverlay::got_pong(adnl::AdnlNodeIdShort id, td::Timestamp asked_at,
+                                       td::Result<td::BufferSlice> answer) {
+  // An answer that says nothing is as good as none. And while it was asked, it
+  // may have ceased to be a member, or become a local identity.
+  auto capabilities = answer.is_ok() ? fetch_tl_object<tos_api::tosNode_capabilities>(answer.move_as_ok(), true)
+                                     : answer.move_as_error();
+  if (capabilities.is_error() || !may_be_source(id)) {
+    remove_source(id);
+    return;
+  }
+  // The answer may have waited here for long. Two answers may come in any order.
+  auto &last_answer = sources_.emplace(id, asked_at).first->second;
+  last_answer = std::max(last_answer, asked_at);
+  source_count_->store(sources_.size(), std::memory_order_relaxed);
+  route_.neighbour_answered(id, td::Timestamp::now().at() - asked_at.at(), *capabilities.ok());
+}
+
+void FullNodeFastSyncOverlay::remove_source(adnl::AdnlNodeIdShort id) {
+  sources_.erase(id);
+  source_count_->store(sources_.size(), std::memory_order_relaxed);
+  route_.remove_neighbour(id);
+}
+
+void FullNodeFastSyncOverlay::remove_former_sources() {
+  std::vector<adnl::AdnlNodeIdShort> former;
+  for (const auto &[id, _] : sources_) {
+    if (!may_be_source(id)) {
+      former.push_back(id);
+    }
+  }
+  for (auto id : former) {
+    remove_source(id);
+  }
+}
+
 void FullNodeFastSyncOverlay::try_init() {
   // Sometimes adnl id is added to validator engine later (or not at all)
   td::actor::send_closure(
@@ -427,6 +526,9 @@ void FullNodeFastSyncOverlay::init() {
                           std::make_unique<Callback>(actor_id(this), current_validators_adnl_), rules, std::move(scope),
                           options);
   query_handler_.start();
+  route_.start_with_neighbours_of_owner(overlay_id_, [this](adnl::AdnlNodeIdShort id) { ping(id); });
+  ping_at_ = td::Timestamp::now();
+  alarm_timestamp().relax(ping_at_);
 
   inited_ = true;
   if (shard_.is_masterchain()) {
@@ -466,6 +568,7 @@ void FullNodeFastSyncOverlay::set_validators(std::vector<PublicKeyHash> root_pub
   root_public_keys_ = std::move(root_public_keys);
   current_validators_adnl_ = std::move(current_validators_adnl);
   max_user_message_size_ = max_user_message_size;
+  remove_former_sources();
   if (inited_) {
     td::actor::send_closure(overlays_, &overlay::Overlays::delete_numbered_overlay, local_id_, overlay_id_,
                             overlay_owner_number_);
@@ -541,6 +644,56 @@ bool FullNodeFastSyncOverlays::is_validator(PublicKeyHash key) const {
                             adnl::AdnlNodeIdShort{key});
 }
 
+td::actor::ActorId<FullNodeFastSyncOverlay> FullNodeFastSyncOverlays::choose_download_overlay(ShardIdFull shard) {
+  for (auto &[_, overlays] : id_to_overlays_) {
+    ShardIdFull cur_shard = shard;
+    while (!overlays.overlays_.contains(cur_shard) && cur_shard.pfx_len() != 0) {
+      cur_shard = shard_parent(cur_shard);
+    }
+    auto count = overlays.source_counts_.find(cur_shard);
+    if (count != overlays.source_counts_.end() && count->second->load(std::memory_order_relaxed) > 0) {
+      return overlays.overlays_.at(cur_shard).get();
+    }
+  }
+  return {};
+}
+
+namespace {
+
+td::actor::Task<std::map<ShardIdFull, std::vector<InternalSource>>> collect_sources(
+    std::vector<std::pair<ShardIdFull, td::actor::ActorId<FullNodeFastSyncOverlay>>> overlays) {
+  std::map<ShardIdFull, std::vector<InternalSource>> result;
+  for (auto &[shard, overlay] : overlays) {
+    result[shard] = co_await td::actor::ask(overlay, &FullNodeFastSyncOverlay::get_sources);
+  }
+  co_return result;
+}
+
+}  // namespace
+
+void FullNodeFastSyncOverlays::get_sources(adnl::AdnlNodeIdShort local_id,
+                                           td::Promise<std::map<ShardIdFull, std::vector<InternalSource>>> promise) {
+  std::vector<std::pair<ShardIdFull, td::actor::ActorId<FullNodeFastSyncOverlay>>> overlays;
+  if (auto it = id_to_overlays_.find(local_id); it != id_to_overlays_.end()) {
+    for (auto &[shard, overlay] : it->second.overlays_) {
+      overlays.emplace_back(shard, overlay.get());
+    }
+  }
+  connect(std::move(promise), collect_sources(std::move(overlays)));
+}
+
+void FullNodeFastSyncOverlays::set_local_ids(std::set<adnl::AdnlNodeIdShort> local_ids) {
+  if (local_ids == local_ids_) {
+    return;
+  }
+  local_ids_ = std::move(local_ids);
+  for (auto &[_, overlays] : id_to_overlays_) {
+    for (auto &[shard, overlay] : overlays.overlays_) {
+      td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_local_ids, local_ids_);
+    }
+  }
+}
+
 td::actor::ActorId<FullNodeFastSyncOverlay> FullNodeFastSyncOverlays::get_masterchain_overlay_for(
     adnl::AdnlNodeIdShort adnl_id) {
   auto it = id_to_overlays_.find(adnl_id);
@@ -561,7 +714,9 @@ void FullNodeFastSyncOverlays::update_overlays(
     const td::actor::ActorId<overlay::Overlays> &overlays,
     const td::actor::ActorId<ValidatorManagerInterface> &validator_manager,
     const td::actor::ActorId<FullNode> &full_node, const std::shared_ptr<FullNodeRateLimiter> &limiter,
-    const std::shared_ptr<RefusalAnswerBudget> &refusal_answers) {
+    const std::shared_ptr<RefusalAnswerBudget> &refusal_answers,
+    const ArchiveBudget<adnl::AdnlNodeIdShort> &archive_budget) {
+  set_local_ids(my_adnl_ids);
   monitoring_shards.insert(ShardIdFull{masterchainId});
   std::set<ShardIdFull> all_shards;
   all_shards.insert(ShardIdFull{masterchainId});
@@ -582,6 +737,7 @@ void FullNodeFastSyncOverlays::update_overlays(
         if (all_shards.count(it2->first)) {
           ++it2;
         } else {
+          overlays_info.source_counts_.erase(it2->first);
           it2 = overlays_info.overlays_.erase(it2);
         }
       }
@@ -682,11 +838,14 @@ void FullNodeFastSyncOverlays::update_overlays(
                                     : monitoring_shards.contains(shard);
       auto &overlay = overlays_info.overlays_[shard];
       if (overlay.empty()) {
+        auto &source_count = overlays_info.source_counts_[shard];
+        source_count = std::make_shared<std::atomic<size_t>>(0);
         overlay = td::actor::create_actor<FullNodeFastSyncOverlay>(
             PSTRING() << "FastSyncOv" << shard.to_str(), local_id, shard, zero_state_file_hash, root_public_keys_,
             current_validators_adnl_, overlays_info.current_certificate_, receive_broadcasts, send_twostep_broadcasts,
             enable_plumtree_broadcast, broadcast_speed_multiplier, keyring, adnl, overlays, validator_manager,
-            full_node, max_user_message_size_, ++last_actor_number_, limiter, refusal_answers);
+            full_node, max_user_message_size_, ++last_actor_number_, limiter, refusal_answers, local_ids_,
+            archive_budget, source_count);
       } else {
         td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_params, receive_broadcasts,
                                 send_twostep_broadcasts, enable_plumtree_broadcast);

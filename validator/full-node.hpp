@@ -127,6 +127,10 @@ class FullNodeImpl : public FullNode {
                                     block::ImportedMsgQueueLimits limits, td::Timestamp timeout,
                                     td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise);
 
+  // The members that answer in the own overlays of a local identity.
+  void get_internal_sources(adnl::AdnlNodeIdShort local_id,
+                            td::Promise<std::map<ShardIdFull, std::vector<InternalSource>>> promise);
+
   void got_key_block_config(td::Ref<ConfigHolder> config, BlockSeqno key_block_seqno);
   void new_key_block(BlockHandle handle);
 
@@ -237,6 +241,13 @@ class FullNodeImpl : public FullNode {
   td::Promise<td::Unit> leave_done_;
   void finish_leaving();
   bool has_validator_registry_ = false;
+
+  // Each download takes one way for all of its time, chosen anew for every
+  // download: through the public overlay, or, if the shard asked for has none,
+  // through an own one. An empty answer is the public one.
+  td::actor::ActorId<FullNodeShard> get_public_shard(ShardIdFull shard, bool historical = false);
+  td::actor::ActorId<FullNodeFastSyncOverlay> choose_own_overlay(ShardIdFull shard, bool no_public_overlay);
+  std::set<adnl::AdnlNodeIdShort> local_adnl_ids() const;
   int wc_monitor_min_split_ = 0;
 
   td::actor::ActorId<keyring::Keyring> keyring_;
