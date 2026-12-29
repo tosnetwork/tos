@@ -44,7 +44,8 @@ const TEST_RUNTIME: &str = r#"#[tokio::test(flavor = "multi_thread", worker_thre
 
 /// `source` as the check below reads it: without comments and whitespace, with character
 /// literals dropped and every string literal emptied except the name of the runtime flavor.
-/// With each remaining byte comes the line it stood on.
+/// One space stays where it keeps two names apart. With each remaining byte comes the line
+/// it stood on.
 fn bare_code(source: &str) -> (String, Vec<usize>) {
     let chars: Vec<char> = source.chars().collect();
     let is = |at: usize, c: char| chars.get(at) == Some(&c);
@@ -59,17 +60,25 @@ fn bare_code(source: &str) -> (String, Vec<usize>) {
         })
         .collect();
     let (mut code, mut lines) = (String::new(), Vec::new());
-    let mut keep = |text: &str, from: usize| {
+    // `apart`: something was left out since the last kept character.
+    let mut keep = |text: &str, from: usize, apart: bool| {
+        let line = line_at.get(from).copied().unwrap_or_default();
+        let name = |c: char| c.is_alphanumeric() || c == '_';
+        if apart && code.ends_with(name) && text.starts_with(name) {
+            code.push(' ');
+            lines.push(line);
+        }
         for c in text.chars() {
             code.push(if c.is_ascii() { c } else { '?' });
-            lines.push(line_at.get(from).copied().unwrap_or_default());
+            lines.push(line);
         }
     };
-    let mut at = 0;
+    let (mut at, mut apart) = (0, false);
     while let Some(&c) = chars.get(at) {
         // A raw string starts with `r`, or `br`, then any number of `#`, then the quote.
         let hashes = chars.iter().skip(at + 1).take_while(|c| **c == '#').count();
         let prefix = at == 0 || !named(at - 1) || (is(at - 1, 'b') && (at == 1 || !named(at - 2)));
+        let mut kept = false;
         if c == '/' && is(at + 1, '/') {
             while chars.get(at).is_some_and(|c| *c != '\n') {
                 at += 1;
@@ -99,7 +108,8 @@ fn bare_code(source: &str) -> (String, Vec<usize>) {
             }
             let text: String = chars.iter().take(at).skip(start + 1).collect();
             at += 1;
-            keep(if text == "multi_thread" { "\"multi_thread\"" } else { "\"\"" }, start);
+            keep(if text == "multi_thread" { "\"multi_thread\"" } else { "\"\"" }, start, apart);
+            kept = true;
         } else if c == 'r' && prefix && is(at + 1 + hashes, '"') {
             let start = at;
             at += hashes + 2;
@@ -107,7 +117,8 @@ fn bare_code(source: &str) -> (String, Vec<usize>) {
                 at += 1;
             }
             at += hashes + 1;
-            keep("\"\"", start);
+            keep("\"\"", start, apart);
+            kept = true;
         } else if c == '\'' && is(at + 1, '\\') {
             // An escaped character literal: the escaped character itself may be a quote.
             at += 3;
@@ -119,36 +130,82 @@ fn bare_code(source: &str) -> (String, Vec<usize>) {
             at += 3;
         } else {
             if !c.is_whitespace() {
-                keep(c.encode_utf8(&mut [0; 4]), at);
+                keep(c.encode_utf8(&mut [0; 4]), at, apart);
+                kept = true;
             }
             at += 1;
         }
+        apart = !kept;
     }
     (code, lines)
 }
 
-/// What in `source` starts a runtime in another way than `TEST_RUNTIME`, with its line: an
-/// attribute whose path ends in `tokio::test` and whose arguments differ or are missing, in
-/// any layout, and any use of the runtime module or its types, also through an import or an
-/// alias. Not caught: a macro or a helper defined in another file that starts a runtime of
-/// its own; the check reads this file only.
+/// What may follow the name `tokio` in this file: the test attribute in its one form, and the
+/// parts of the library that the tests use. None of them starts a runtime.
+const TOKIO_USES: [&str; 5] = [
+    "tokio::test(flavor=\"multi_thread\",worker_threads=2)]",
+    "tokio::io::",
+    "tokio::net::",
+    "tokio::spawn(",
+    "tokio::time::",
+];
+
+/// The attributes that an asynchronous function may carry besides the test attribute.
+const OTHER_ATTRIBUTES: [&str; 4] = ["#[allow(", "#[expect(", "#[cfg(", "#[ignore"];
+
+/// What in `source` could start a runtime in another way than `TEST_RUNTIME`, with its line.
+/// The name `tokio` may only begin one of `TOKIO_USES`, so the library cannot be imported
+/// whole, renamed, or reached for its other test and runtime forms; the names of the runtime
+/// types may not occur; and an asynchronous function may carry no attribute that could be
+/// another test macro. Still passing: a runtime started by a helper or a macro defined in
+/// another file, and the library re-exported under another crate name. The check reads this
+/// file only.
 fn other_runtimes(source: &str) -> Vec<String> {
     let (code, lines) = bare_code(source);
     let line = |at: usize| lines.get(at).copied().unwrap_or_default();
+    let name = |c: char| c.is_alphanumeric() || c == '_';
     let mut found = Vec::new();
-    let attributes: Vec<usize> = code.match_indices("tokio::test").map(|(at, _)| at).collect();
-    if attributes.is_empty() {
-        found.push("no asynchronous test is left to check".to_owned());
-    }
-    for at in attributes {
-        let rest = code.get(at..).unwrap_or_default();
-        if !rest.starts_with("tokio::test(flavor=\"multi_thread\",worker_threads=2)]") {
-            found.push(format!("line {}: a test attribute with other arguments", line(at)));
+    let mut tests = 0_usize;
+    for (at, _) in code.match_indices("tokio") {
+        let (before, rest) = code.split_at(at);
+        if before.ends_with(name) || rest.strip_prefix("tokio").is_some_and(|c| c.starts_with(name))
+        {
+            continue;
+        }
+        match TOKIO_USES.iter().position(|allowed| rest.starts_with(allowed)) {
+            Some(0) => tests += 1,
+            Some(_) => {}
+            None => found.push(format!("line {}: a use of tokio that is not listed", line(at))),
         }
     }
-    for name in ["tokio::main", "runtime::", "Runtime", "new_multi_thread", "new_current_thread"] {
-        for (at, _) in code.match_indices(name) {
-            found.push(format!("line {}: {name}", line(at)));
+    if tests == 0 {
+        found.push("no asynchronous test is left to check".to_owned());
+    }
+    for banned in ["Runtime", "new_multi_thread", "new_current_thread"] {
+        for (at, _) in code.match_indices(banned) {
+            found.push(format!("line {}: {banned}", line(at)));
+        }
+    }
+    let test = format!("#[{}", TOKIO_USES[0]);
+    for (at, _) in code.match_indices("async fn ") {
+        // Every attribute of the function, from the nearest one outwards, behind its
+        // visibility.
+        let mut before = code.get(..at).unwrap_or_default().trim_end();
+        if let Some(open) = before.rfind("pub(").filter(|_| before.ends_with(')')) {
+            let scope = before.get(open + 4..before.len() - 1).unwrap_or_default();
+            before =
+                if scope.contains(')') { before } else { before.get(..open).unwrap_or(before) };
+        }
+        before = before.strip_suffix("pub").unwrap_or(before).trim_end();
+        while before.ends_with(']') {
+            let Some(open) = before.rfind("#[") else { break };
+            let attribute = before.get(open..).unwrap_or_default();
+            if attribute != test
+                && !OTHER_ATTRIBUTES.iter().any(|other| attribute.starts_with(other))
+            {
+                found.push(format!("line {}: an attribute that is not listed", line(open)));
+            }
+            before = before.get(..open).unwrap_or_default().trim_end();
         }
     }
     found
@@ -158,18 +215,28 @@ fn other_runtimes(source: &str) -> Vec<String> {
 fn every_test_runtime_has_a_fixed_number_of_workers() {
     // The check tells the forms apart. Layout, comments and text in strings do not matter.
     let spread = "#[ tokio::test(\n    flavor = \"multi_thread\", // a comment\n    \
-                  worker_threads = 2\n)]";
+                  worker_threads = 2\n)]\npub(super) async fn spread() {}";
     let text = "/* #[tokio::test] */ let note = \"#[tokio::test] Runtime\"; let quote = '\"';";
-    for accepted in [TEST_RUNTIME.to_owned(), format!("{text}\n{spread}\n{text}")] {
+    let uses = "use tokio::io::AsyncReadExt;\n#[allow(dead_code)]\nasync fn serve() {\n    \
+                tokio::spawn(async {});\n    tokio_util::sync::CancellationToken::new();\n}";
+    for accepted in [TEST_RUNTIME.to_owned(), format!("{text}\n{spread}\n{uses}\n{text}")] {
         assert_eq!(other_runtimes(&accepted), Vec::<String>::new(), "{accepted}");
     }
     for (refused, line) in [
-        ("\n#[tokio::test(flavor = \"multi_thread\")]", "line 2: a test attribute"),
-        ("#[\n    tokio::test(flavor = \"multi_thread\")\n]", "line 2: a test attribute"),
-        ("#[tokio::test]", "line 1: a test attribute"),
-        ("use tokio::test as check;\n#[check]", "line 1: a test attribute"),
-        ("use tokio::runtime::Runtime as Rt;\nRt::new()", "line 1: runtime::"),
-        ("use tokio::{runtime as rt};\n\nrt::Builder::new_multi_thread()", "line 3: new_multi"),
+        ("\n#[tokio::test(flavor = \"multi_thread\")]", "line 2: a use of tokio"),
+        ("#[\n    tokio::test(flavor = \"multi_thread\")\n]", "line 2: a use of tokio"),
+        ("#[tokio::test]", "line 1: a use of tokio"),
+        ("#[tokio::main]", "line 1: a use of tokio"),
+        ("use tokio::test as check;", "line 1: a use of tokio"),
+        ("use tokio::{test as check};", "line 1: a use of tokio"),
+        ("use tokio as t;", "line 1: a use of tokio"),
+        ("use tokio::*;", "line 1: a use of tokio"),
+        ("use tokio;", "line 1: a use of tokio"),
+        ("use tokio::runtime as rt;", "line 1: a use of tokio"),
+        ("use other::Runtime as Rt;", "line 1: Runtime"),
+        ("\n\nrt::Builder::new_multi_thread()", "line 3: new_multi_thread"),
+        ("#[check(flavor = \"multi_thread\")]\nasync fn a() {}", "line 1: an attribute"),
+        ("#[t::test]\n#[allow(unused)]\npub(crate) async fn a() {}", "line 1: an attribute"),
     ] {
         let found = other_runtimes(&format!("{refused}\n{TEST_RUNTIME}"));
         assert!(found.iter().any(|fault| fault.starts_with(line)), "{refused}: {found:?}");
