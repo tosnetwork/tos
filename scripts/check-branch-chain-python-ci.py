@@ -67,6 +67,7 @@ REQUIRED_NATIVE_TARGETS = {
     "test-block-accepter",
     "test-rldp2-refusal-lifetime",
     "test-overlay-instances",
+    "test-relay-externals",
 }
 
 # The deterministic production-actor cases for a skip timeout that expires while finality
@@ -1232,6 +1233,16 @@ def main() -> int:
         is not None
         and re.search(r"(?m)^tos_test\(test-overlay-instances\)$", cmake) is not None,
         "numbered overlay creation and deletion CTest is absent",
+    )
+    require(
+        re.search(
+            r"(?m)^        run: ctest --test-dir build --output-on-failure --no-tests=error "
+            r"-R '\^test-relay-externals\$'$",
+            text,
+        )
+        is not None
+        and re.search(r"(?m)^tos_test\(test-relay-externals\)$", cmake) is not None,
+        "the CTest for user messages in the internal overlays is absent",
     )
     for registration, what in REFUSAL_AND_RETIREMENT_REGISTRATIONS:
         require(re.search(registration, cmake) is not None, f"{what} is absent from CMakeLists.txt")

@@ -387,6 +387,9 @@ class OverlayImpl : public Overlay {
     return opts_.nodes_to_send_;
   }
 
+  td::uint32 max_unchecked_fec_broadcasts_per_peer() const {
+    return opts_.max_unchecked_fec_broadcasts_per_peer_;
+  }
   td::uint32 propagate_broadcast_to() const {
     return opts_.propagate_broadcast_to_;
   }

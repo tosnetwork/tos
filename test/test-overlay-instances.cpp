@@ -392,14 +392,15 @@ class Fixture {
       internal_.push_back(td::actor::create_actor<FullNodeFastSyncOverlay>(
           "internal", id(node), ShardIdFull{masterchainId}, kZeroStateFileHash, transport_keys(), ids_,
           OverlayMemberCertificate{}, false, false, true, 1.0, keyring_.get(), adnl_.get(), manager_.get(),
-          validator_manager_.get(), td::actor::ActorId<FullNode>{}, owner));
+          validator_manager_.get(), td::actor::ActorId<FullNode>{}, 65535, owner));
     });
     settle();
     return creates().size() - 1;
   }
   void recreate_internal_overlay(std::size_t index) {
     scheduler_.run_in_context([&] {
-      td::actor::send_closure(internal_.at(index), &FullNodeFastSyncOverlay::set_validators, transport_keys(), ids_);
+      td::actor::send_closure(internal_.at(index), &FullNodeFastSyncOverlay::set_validators, transport_keys(), ids_,
+                              65535);
     });
     settle();
   }

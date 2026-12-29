@@ -664,7 +664,9 @@ class Harness {
         CHECK(values.emplace(name, static_cast<td::uint64>(metric.samples.at(0).value)).second);
       }
     }
-    CHECK(values.size() == ni::kMetricResults + ni::kMetricFamilies - 1 + ni::kSendResultCount + 1);
+    // The last two terms are the counters of user messages.
+    CHECK(values.size() == ni::kMetricResults + ni::kMetricFamilies - 1 + ni::kSendResultCount + 1 +
+                               ExternalMessageStats::kRefusals + 1);
     return values;
   }
   td::uint64 sent_count(const std::string &result) {
