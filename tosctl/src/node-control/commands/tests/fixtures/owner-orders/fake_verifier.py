@@ -49,7 +49,9 @@ def main():
         refuse("the material is for another block")
     account = world["accounts"].get(request["account"])
     if account is None:
-        refuse("the account does not exist")
+        # As the real verifier answers for an address that has no account in the block:
+        # proven absence, without state, balance or status.
+        account = {"absent": True}
     if "--save-material" in options:
         os.mkdir(options["--save-material"], 0o700)
         kept = dict(world, accounts={request["account"]: account})
@@ -76,6 +78,15 @@ def main():
             shard_block=dict(ids, workchain=0) if basechain else ids,
         ),
     }
+    if account.get("absent"):
+        answer["account"] = {
+            "address": request["account"],
+            "exists": False,
+            "gen_utime": answer["account"]["gen_utime"],
+            "shard_block": answer["account"]["shard_block"],
+            "last_trans_lt": 0,
+            "last_trans_hash": "00" * 32,
+        }
     if request["mode"] == "live":
         answer["live"] = {
             "now": world["now"],

@@ -64,6 +64,8 @@ struct World {
     /// How much older the wallet's shard block is than the masterchain block.
     shard_age: u32,
     zerostate: ([u8; 32], [u8; 32]),
+    /// Accounts that no internal message reaches: what is sent to them is lost.
+    unreachable: HashSet<String>,
 }
 
 fn config_cell(chain: &Blockchain, index: u32) -> Cell {
@@ -112,6 +114,7 @@ impl World {
             hidden: HashSet::new(),
             zerostate: ([0x11; 32], [0x22; 32]),
             shard_age: 0,
+            unreachable: HashSet::new(),
         }
     }
 
@@ -144,7 +147,11 @@ impl World {
             let cell = transaction.serialize().unwrap();
             let hash = *cell.repr_hash().as_array();
             past.push(Stored { lt: transaction.logical_time(), hash, cell });
-            queue.extend(out.into_iter().filter(|message| message.is_internal()));
+            let lost = &self.unreachable;
+            queue.extend(out.into_iter().filter(|message| {
+                message.is_internal()
+                    && !message.dst().is_some_and(|to| lost.contains(&to.to_string()))
+            }));
         }
         accepted
     }
@@ -170,7 +177,9 @@ impl World {
             let state = self.chain.get_account(&address.parse().unwrap()).unwrap();
             if !matches!(
                 state.status(),
-                AccountStatus::AccStateActive | AccountStatus::AccStateUninit
+                AccountStatus::AccStateActive
+                    | AccountStatus::AccStateUninit
+                    | AccountStatus::AccStateFrozen
             ) {
                 continue;
             }
@@ -468,6 +477,7 @@ impl Setup {
             request: self.path(operation),
             output: self.path(&format!("{operation}.signed")),
             new_ledger: !config.ledger.exists(),
+            recipient_identity: None,
         };
         sign(&cmd, self.clock(), vault, |_| Ok(())).await
     }
@@ -652,6 +662,7 @@ impl Setup {
             request: self.path(request),
             output: self.path(output),
             new_ledger: false,
+            recipient_identity: None,
         }
     }
 
@@ -751,7 +762,7 @@ fn migration(successor: &Path, policy: u8) -> OwnerOrder {
 }
 
 fn transfer(to: &MsgAddressInt, tos: u64) -> OrderArgs {
-    OrderArgs::Transfer { to: to.to_string(), amount_nanotos: tos * TOS }
+    OrderArgs::Transfer { to: Some(to.to_string()), to_identity: None, amount_nanotos: tos * TOS }
 }
 
 #[track_caller]
@@ -1379,7 +1390,7 @@ async fn money_network_and_wallet_state_are_checked_before_signing() {
     let error = setup.prepare("deploy-2", deploy(10)).await.unwrap_err().to_string();
     assert!(error.contains("already deployed"), "{error}");
     let error = setup.prepare("pay", transfer(&account(0, [0x31; 32]), 1)).await.unwrap_err();
-    assert!(error.to_string().contains("would come back"), "{error}");
+    assert!(error.to_string().contains("is paid by --to-identity"), "{error}");
     let error = setup.prepare("same", change_operator(OPERATOR)).await.unwrap_err().to_string();
     assert!(error.contains("already has this operator"), "{error}");
 
@@ -1882,6 +1893,7 @@ async fn every_command_refuses_a_remote_vault_first() {
             request: nowhere.clone(),
             output: nowhere.clone(),
             new_ledger: false,
+            recipient_identity: None,
         }),
         OwnerAction::Submit(SubmitCmd {
             files,
@@ -3806,4 +3818,920 @@ async fn an_observation_does_not_judge_by_a_state_behind_the_ledger() {
     for look in [Look::Request, Look::Signed] {
         assert_eq!(setup.observe("pay-1", look).await.result, OrderResult::Confirmed);
     }
+}
+
+/// A wallet to pay: its birth identity, the address that follows from it, and its public
+/// identity file.
+struct Payee {
+    birth: wallet_self_pay::Birth,
+    recipient: RecipientBirth,
+    address: MsgAddressInt,
+    file: PathBuf,
+}
+
+/// The fields a result line has only for a payment that is settled by its credit.
+const CREDIT_FIELDS: [&str; 5] = [
+    "settlement",
+    "sent_nanotos",
+    "storage_charged_nanotos",
+    "recipient_executed",
+    "recipient_status",
+];
+
+fn pay_identity(file: &Path, nanotos: u64) -> OrderArgs {
+    OrderArgs::Transfer { to: None, to_identity: Some(file.to_owned()), amount_nanotos: nanotos }
+}
+
+/// A number of a result line.
+fn nanotos(outcome: &Outcome, field: &str) -> u128 {
+    line(outcome)[field]
+        .as_str()
+        .unwrap_or_else(|| panic!("{field} in {outcome:?}"))
+        .parse()
+        .unwrap()
+}
+
+impl Setup {
+    /// Another wallet of this network, with its public identity file in the format that
+    /// `wallet create` writes. Nobody holds its keys; it only receives.
+    fn payee(&self, name: &str, profile: Profile, seed: u8) -> Payee {
+        let birth = wallet_self_pay::Birth {
+            profile,
+            global_id: GLOBAL_ID,
+            namespace: NAMESPACE,
+            wallet_id: u32::from(seed),
+            primary_key: vec![seed; profile.primary_key_bytes()],
+            rescue_key: [seed; 32],
+        };
+        let recipient = RecipientBirth::of(&birth);
+        let address = recipient.address().unwrap();
+        let file = self.path(name);
+        let identity = serde_json::json!({
+            "schema": format!("tos-quantum-self-pay-identity-v{}", profile.state_version()),
+            "name": name,
+            "address": address.to_string(),
+            "global_id": GLOBAL_ID,
+            "namespace": hex::encode(NAMESPACE),
+            "wallet_id": birth.wallet_id,
+            "primary_key": recipient.primary_key,
+            "rescue_key": recipient.rescue_key,
+        });
+        std::fs::write(&file, serde_json::to_vec_pretty(&identity).unwrap()).unwrap();
+        Payee { birth, recipient, address, file }
+    }
+
+    fn edit_file(&self, file: &Path, change: impl FnOnce(&mut serde_json::Value)) {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        change(&mut value);
+        std::fs::write(file, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    }
+
+    fn request_file(&self, operation: &str) -> serde_json::Value {
+        let text = std::fs::read(self.path(operation).join(REQUEST_FILE)).unwrap();
+        serde_json::from_slice(&text).unwrap()
+    }
+
+    fn status(&self, address: &MsgAddressInt) -> AccountStatus {
+        let world = self.world();
+        world.chain.get_account(address).map_or(AccountStatus::AccStateNonexist, Account::status)
+    }
+
+    /// Put an account in the place of the one that a first payment created, as no
+    /// transaction of this test could, and make it the proven state.
+    fn replace(&self, address: &MsgAddressInt, account: impl FnOnce(&Account, u32) -> Account) {
+        let mut world = self.world();
+        let old = world.chain.get_account(address).unwrap().clone();
+        let new = account(&old, world.chain.now());
+        world.chain.set_account(address.clone(), new);
+        world.advance(60);
+    }
+
+    /// An uninitialized account without money that owes storage fees.
+    fn owe(&self, address: &MsgAddressInt, debt: u64) {
+        self.world().fund(address, TOS);
+        self.replace(address, |old, _| {
+            let mut account = old.clone();
+            account.set_balance(CurrencyCollection::with_coins(0));
+            account.set_due_payment(Some(debt.into()));
+            account
+        });
+    }
+
+    fn freeze(&self, address: &MsgAddressInt) {
+        self.replace(address, |old, now| {
+            let balance = old.balance().cloned().unwrap_or_default();
+            Account::frozen(address.clone(), balance, 0, now, None, [0x77; 32].into())
+        });
+    }
+
+    async fn sign_with(&self, operation: &str, reference: Option<&Path>) -> anyhow::Result<()> {
+        let cmd = SignCmd {
+            recipient_identity: reference.map(Path::to_owned),
+            ..self.sign_cmd(operation, &format!("{operation}.signed"))
+        };
+        sign(&cmd, self.clock(), &self.vault_url, |_| Ok(())).await
+    }
+
+    /// What `sign` puts on the screen for a prepared transfer: the order as it was
+    /// rebuilt, and the lines about the recipient.
+    async fn shown(&self, operation: &str, reference: Option<&Path>) -> anyhow::Result<String> {
+        let trusted = Trusted::load(&self.files("offline"), self.clock()).unwrap();
+        let request: RequestFile = read_json(&self.path(operation).join(REQUEST_FILE)).unwrap();
+        let at = ReadPolicy::Historical((&request.checkpoint).into());
+        let wallet = trusted
+            .offline(self.path(operation).join(WALLET_PROOF))
+            .unwrap()
+            .read_funded_account_with_config(&self.wallet, &CONFIG_PARAMS_WITH_POLICY, &at)
+            .await
+            .unwrap();
+        let deadline = request.terms.deadline;
+        let evaluated =
+            trusted.evaluate(operation, &request.order, false, deadline, &wallet, None)?;
+        let cmd = SignCmd {
+            recipient_identity: reference.map(Path::to_owned),
+            ..self.sign_cmd(operation, "unused.signed")
+        };
+        let now = seconds(&self.clock()).unwrap();
+        let screen = screen(&trusted, operation, &evaluated, &wallet, "hash", now);
+        Ok(format!("{screen}{}", recipient_lines(&cmd, &request, &evaluated)?))
+    }
+
+    /// Prepare and sign a payment to an identity, with the trusted file on the signing
+    /// machine, and send it.
+    async fn pay(&self, operation: &str, payee: &Payee, nanotos: u64) -> Outcome {
+        self.world().advance(60);
+        self.prepare(operation, pay_identity(&payee.file, nanotos)).await.unwrap();
+        self.sign_with(operation, Some(&payee.file)).await.unwrap();
+        self.submit(operation).await
+    }
+}
+
+/// The result line of a payment that is settled by its credit has exactly these fields
+/// besides the ones every line has.
+#[track_caller]
+fn assert_credit_only(outcome: &Outcome, status: &str, executed: bool) {
+    let line = line(outcome);
+    assert_eq!(line["settlement"], "credit-only", "{line}");
+    assert_eq!(line["order"], "transfer", "{line}");
+    assert_eq!(line["recipient_status"], status, "{line}");
+    assert_eq!(line["recipient_executed"], executed, "{line}");
+    for field in
+        ["requested_nanotos", "sent_nanotos", "credited_nanotos", "storage_charged_nanotos"]
+    {
+        assert!(line[field].as_str().is_some_and(|text| text.parse::<u128>().is_ok()), "{line}");
+    }
+    assert!(line.get("pool_paid_nanotos").is_none() && line.get("arrived_nanotos").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_without_an_account_is_paid_by_its_identity_and_settled_by_its_credit() {
+    a_wallet_without_an_account_is_paid_with(Profile::MlDsa87, Profile::MlDsa65).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_without_an_account_is_paid_by_its_identity_and_settled_by_its_credit_mldsa65() {
+    a_wallet_without_an_account_is_paid_with(Profile::MlDsa65, Profile::MlDsa87).await;
+}
+
+async fn a_wallet_without_an_account_is_paid_with(payer: Profile, theirs: Profile) {
+    let setup = Setup::new(payer).await;
+    // The recipient's file is one that the enrollment itself wrote, for a wallet of the
+    // other version on this network, with keys in a vault of its own.
+    let file = setup.path("their-identity.json");
+    let vault = format!(
+        "file://{}?master_key={}",
+        setup.path("their-vault.json").display(),
+        "ef".repeat(32)
+    );
+    let network = (GLOBAL_ID, NAMESPACE);
+    enroll_fixture(&vault, &file, theirs, network, Vec::new()).await.unwrap();
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let address: MsgAddressInt = written["address"].as_str().unwrap().parse().unwrap();
+    assert_ne!(address, setup.wallet);
+    assert_eq!(setup.status(&address), AccountStatus::AccStateNonexist);
+
+    setup.world().advance(60);
+    setup.prepare("first", pay_identity(&file, 5 * TOS)).await.unwrap();
+    // The request carries the six items of the birth identity and no address.
+    let request = setup.request_file("first");
+    let carried = &request["order"]["transfer_to_identity"];
+    assert_eq!(carried["amount_nanotos"], 5 * TOS);
+    let mut items: Vec<_> = carried["recipient"].as_object().unwrap().keys().cloned().collect();
+    items.sort();
+    assert_eq!(
+        items,
+        ["global_id", "namespace", "primary_key", "rescue_key", "version", "wallet_id"]
+    );
+    assert_eq!(carried["recipient"]["version"], theirs.state_version());
+    assert_eq!(carried["recipient"]["primary_key"], written["primary_key"]);
+    assert!(!request.to_string().contains(&address.to_string()), "a typed address travels");
+    assert_eq!(request["recipient_reported"], "not_active");
+
+    // The screen: the computed address, the birth keys, and what the owner must know.
+    let daily = hex::decode(written["primary_key"].as_str().unwrap()).unwrap();
+    let text = setup.shown("first", None).await.unwrap();
+    for shown in [
+        "transfer to a wallet named by its birth identity (workchain 0)".to_owned(),
+        format!("           recipient  {address}"),
+        format!("recipient birth daily key (SHA-256)  {}", key_fingerprint(&daily)),
+        format!("recipient birth rescue key  {}", written["rescue_key"].as_str().unwrap()),
+        "these are the keys the address was created from; after a key change the wallet obeys \
+         other keys"
+            .to_owned(),
+        "not bounceable: this payment will not come back".to_owned(),
+        format!("to {address}, mode 3, not bounceable"),
+        "the online machine reports the recipient as not active yet (not verified on this \
+         machine)"
+            .to_owned(),
+        "no trusted recipient file was given: compare the address with a reference you \
+         obtained yourself"
+            .to_owned(),
+    ] {
+        assert!(text.contains(&shown), "{shown} is missing in {text}");
+    }
+    assert!(!text.contains("recipient matches the trusted file"), "{text}");
+    if payer == Profile::MlDsa87 {
+        keep_sample("screen-to-identity-without-reference.txt", &text);
+    }
+    // With the recipient's file on the signing machine the comparison is made for the owner.
+    let reference = setup.path("trusted-recipient.json");
+    std::fs::copy(&file, &reference).unwrap();
+    let text = setup.shown("first", Some(&reference)).await.unwrap();
+    let matched = format!("recipient matches the trusted file {}", reference.display());
+    assert!(text.contains(&matched), "{text}");
+    assert!(!text.contains("no trusted recipient file"), "{text}");
+    if payer == Profile::MlDsa87 {
+        keep_sample("screen-to-identity-with-reference.txt", &text);
+    }
+
+    setup.sign_with("first", Some(&reference)).await.unwrap();
+    let outcome = setup.submit("first").await;
+    assert_result(&outcome, OrderResult::Confirmed, "not active yet and executed nothing");
+    assert_credit_only(&outcome, "uninit", false);
+    let paid = u128::from(5 * TOS);
+    assert_eq!(nanotos(&outcome, "requested_nanotos"), paid);
+    assert_eq!(nanotos(&outcome, "sent_nanotos"), paid);
+    assert_eq!(nanotos(&outcome, "credited_nanotos"), paid);
+    assert_eq!(nanotos(&outcome, "storage_charged_nanotos"), 0);
+    assert_eq!(setup.world().balance(&address), paid);
+    assert_eq!(setup.status(&address), AccountStatus::AccStateUninit);
+    // The message really was not bounceable, and nothing came back.
+    let message = signed_message(&setup, "first.signed");
+    assert!(message.ext_in_header().is_some());
+    if payer == Profile::MlDsa87 {
+        keep_line("credit-only-confirmed-no-account", &outcome);
+    }
+    // Both kinds of look read the same result, with the same fields.
+    let seen = look_both_ways(&setup, "first").await;
+    let mut sent = line(&outcome);
+    let mut looked = line(&seen);
+    for line in [&mut sent, &mut looked] {
+        line.as_object_mut().unwrap().remove("message_hash");
+    }
+    assert_eq!(sent, looked);
+
+    // The same wallet again: now it has an account that is not initialized.
+    setup.world().advance(86_400);
+    setup.prepare("second", pay_identity(&file, 2 * TOS)).await.unwrap();
+    assert_eq!(setup.request_file("second")["recipient_reported"], "not_active");
+    setup.sign_with("second", Some(&reference)).await.unwrap();
+    let outcome = setup.submit("second").await;
+    assert_result(&outcome, OrderResult::Confirmed, "was credited 2.000000000 TOS");
+    assert_credit_only(&outcome, "uninit", false);
+    // A day of storage for an account without code, taken from the balance.
+    let storage = nanotos(&outcome, "storage_charged_nanotos");
+    assert!(storage > 0 && storage < u128::from(TOS / 1_000), "{outcome:?}");
+    assert_eq!(setup.world().balance(&address), paid + u128::from(2 * TOS) - storage);
+    if payer == Profile::MlDsa87 {
+        keep_line("credit-only-confirmed-uninitialized", &outcome);
+    }
+    look_both_ways(&setup, "second").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storage_debt_is_reported_apart_from_the_credit() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    let limit = {
+        let world = setup.world();
+        world.chain.config_params().gas_prices(false).unwrap().delete_due_limit
+    };
+    assert!(limit >= 4, "{limit}");
+
+    // A debt that the payment covers: the credit is whole, the debt is taken from it in
+    // the storage phase of the same transaction, and the recipient keeps the rest.
+    let payee = setup.payee("owing.json", Profile::MlDsa65, 0x51);
+    let debt = limit / 2;
+    setup.owe(&payee.address, debt);
+    let amount = debt * 4;
+    let outcome = setup.pay("covered", &payee, amount).await;
+    assert_result(&outcome, OrderResult::Confirmed, "storage charges took");
+    assert_credit_only(&outcome, "uninit", false);
+    assert_eq!(nanotos(&outcome, "sent_nanotos"), u128::from(amount));
+    assert_eq!(nanotos(&outcome, "credited_nanotos"), u128::from(amount));
+    let storage = nanotos(&outcome, "storage_charged_nanotos");
+    // The debt, and the fee for the minutes since the account last paid.
+    let fee = storage.checked_sub(u128::from(debt)).expect("the debt was collected");
+    assert!(fee < u128::from(TOS / 1_000), "{outcome:?}");
+    assert_eq!(setup.world().balance(&payee.address), u128::from(amount) - storage);
+    keep_line("credit-only-confirmed-storage-debt", &outcome);
+    look_both_ways(&setup, "covered").await;
+
+    // A debt above the payment: everything credited goes to the debt, and an account
+    // that is not initialized and holds nothing is deleted in the same transaction. An
+    // account that does not exist has no history to start from, so nothing is concluded.
+    let payee = setup.payee("deep.json", Profile::MlDsa65, 0x52);
+    setup.owe(&payee.address, debt);
+    let outcome = setup.pay("swallowed", &payee, debt / 2).await;
+    assert_result(&outcome, OrderResult::Unknown, "the recipient has no account now");
+    assert_eq!(setup.status(&payee.address), AccountStatus::AccStateNonexist);
+    keep_line("credit-only-unknown-all-taken-by-debt", &outcome);
+
+    // The same with a debt above the limit of the network.
+    let payee = setup.payee("gone.json", Profile::MlDsa65, 0x53);
+    setup.owe(&payee.address, limit.checked_mul(3).unwrap());
+    let outcome = setup.pay("deleted", &payee, limit / 2).await;
+    assert_result(&outcome, OrderResult::Unknown, "the recipient has no account now");
+    assert_eq!(setup.status(&payee.address), AccountStatus::AccStateNonexist);
+    for field in CREDIT_FIELDS {
+        assert!(line(&outcome).get(field).is_none(), "{field}: {outcome:?}");
+    }
+    keep_line("credit-only-unknown-account-deleted", &outcome);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_active_wallet_is_paid_by_its_identity_under_its_birth_keys() {
+    an_active_wallet_is_paid_with(Profile::MlDsa87, Profile::MlDsa65).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_active_wallet_is_paid_by_its_identity_under_its_birth_keys_mldsa65() {
+    an_active_wallet_is_paid_with(Profile::MlDsa65, Profile::MlDsa87).await;
+}
+
+async fn an_active_wallet_is_paid_with(payer: Profile, theirs: Profile) {
+    let setup = Setup::new(payer).await;
+    let payee = setup.payee("active.json", theirs, 0x61);
+    // The wallet is deployed with the code and data of its birth identity.
+    setup.world().fund(&payee.address, TOS);
+    let init = payee.birth.build().unwrap();
+    setup.replace(&payee.address, |_, now| {
+        let value = CurrencyCollection::with_coins(TOS);
+        Account::active(payee.address.clone(), value, 0, now, init.clone(), 0).unwrap()
+    });
+    // Its keys were replaced since: the file names other current keys, a candidate, a
+    // pool and a name. None of that is read.
+    let later = key_fingerprint(&vec![0x99; theirs.primary_key_bytes()]);
+    setup.edit_file(&payee.file, |file| {
+        file["name"] = "renamed".into();
+        file["pools"] = serde_json::json!([{"name": "x", "initial_operator": "not an address"}]);
+        file["current"] = serde_json::json!({
+            "primary_key": "99".repeat(theirs.primary_key_bytes()),
+            "rescue_key": "98".repeat(32),
+            "policy": 2,
+        });
+        file["candidate"] = serde_json::json!({"anything": [1, 2, 3]});
+    });
+
+    setup.world().advance(60);
+    setup.prepare("pay", pay_identity(&payee.file, 3 * TOS)).await.unwrap();
+    let request = setup.request_file("pay");
+    assert_eq!(request["recipient_reported"], "active");
+    let carried: RecipientBirth =
+        serde_json::from_value(request["order"]["transfer_to_identity"]["recipient"].clone())
+            .unwrap();
+    assert_eq!(carried, payee.recipient);
+    let text = setup.shown("pay", Some(&payee.file)).await.unwrap();
+    for shown in [
+        format!("           recipient  {}", payee.address),
+        format!(
+            "recipient birth daily key (SHA-256)  {}",
+            key_fingerprint(&payee.birth.primary_key)
+        ),
+        format!("recipient birth rescue key  {}", hex::encode(payee.birth.rescue_key)),
+        "after a key change the wallet obeys other keys".to_owned(),
+        "the online machine reports the recipient as active (not verified on this machine)"
+            .to_owned(),
+        "not bounceable: this payment will not come back".to_owned(),
+    ] {
+        assert!(text.contains(&shown), "{shown} is missing in {text}");
+    }
+    // Neither the current keys of the file nor its other sections reach the screen.
+    for hidden in [later.as_str(), &"98".repeat(32), "renamed", "not active yet"] {
+        assert!(!text.contains(hidden), "{hidden} is shown in {text}");
+    }
+    if payer == Profile::MlDsa87 {
+        keep_sample("screen-to-identity-active-recipient.txt", &text);
+    }
+
+    setup.sign_with("pay", Some(&payee.file)).await.unwrap();
+    let before = setup.world().balance(&payee.address);
+    let outcome = setup.submit("pay").await;
+    assert_result(&outcome, OrderResult::Confirmed, "the recipient is active");
+    let executed = line(&outcome)["recipient_executed"].as_bool().unwrap();
+    assert_credit_only(&outcome, "active", executed);
+    assert_eq!(nanotos(&outcome, "credited_nanotos"), u128::from(3 * TOS));
+    let gained = setup.world().balance(&payee.address) - before;
+    // The credit, less storage and the gas of the wallet's own code.
+    assert!(gained <= u128::from(3 * TOS) && gained > u128::from(3 * TOS - TOS / 10), "{gained}");
+    if payer == Profile::MlDsa87 {
+        keep_line("credit-only-confirmed-active", &outcome);
+    }
+    look_both_ways(&setup, "pay").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_recipient_is_refused_and_one_frozen_later_is_a_failed_payment() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    let payee = setup.payee("frozen.json", Profile::MlDsa65, 0x71);
+    setup.world().fund(&payee.address, TOS);
+    setup.world().advance(60);
+    // Prepared while the account is only uninitialized.
+    setup.prepare("early", pay_identity(&payee.file, 4 * TOS)).await.unwrap();
+    setup.sign_with("early", Some(&payee.file)).await.unwrap();
+
+    setup.freeze(&payee.address);
+    assert_eq!(setup.status(&payee.address), AccountStatus::AccStateFrozen);
+    let error = setup.not_prepared("late", pay_identity(&payee.file, 4 * TOS), false).await;
+    assert!(error.contains("the recipient's account is frozen"), "{error}");
+    assert!(!setup.path("late").exists());
+    keep_sample("refused-recipient-frozen.stderr", &error);
+
+    // The signed payment still executes: the money is credited to an account nobody can
+    // use as it is, and does not come back.
+    let wallet = setup.world().balance(&setup.wallet);
+    let outcome = setup.submit("early").await;
+    assert_result(&outcome, OrderResult::Failed, "the recipient's account is frozen");
+    assert!(outcome.detail.contains("does not come back"), "{outcome:?}");
+    assert_credit_only(&outcome, "frozen", false);
+    assert_eq!(nanotos(&outcome, "sent_nanotos"), u128::from(4 * TOS));
+    assert_eq!(nanotos(&outcome, "credited_nanotos"), u128::from(4 * TOS));
+    assert!(wallet - setup.world().balance(&setup.wallet) > u128::from(4 * TOS));
+    assert_eq!(setup.status(&payee.address), AccountStatus::AccStateFrozen);
+    keep_line("credit-only-failed-frozen", &outcome);
+    let seen = look_both_ways(&setup, "early").await;
+    assert_eq!(seen.result, OrderResult::Failed);
+    assert_credit_only(&seen, "frozen", false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_receipt_or_a_grown_balance_confirms_nothing() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    // The recipient's history cannot be read: unknown, and later the same file is read
+    // again and not sent again.
+    let payee = setup.payee("hidden.json", Profile::MlDsa65, 0x81);
+    setup.world().advance(60);
+    setup.prepare("hidden", pay_identity(&payee.file, 5 * TOS)).await.unwrap();
+    setup.sign_with("hidden", Some(&payee.file)).await.unwrap();
+    setup.world().hidden.insert(payee.address.to_string());
+    let outcome = setup.submit_for("hidden", 2).await.unwrap();
+    assert_result(&outcome, OrderResult::Unknown, "the transaction of the recipient is not found");
+    for field in CREDIT_FIELDS.iter().chain(&AMOUNT_FIELDS) {
+        assert!(line(&outcome).get(field).is_none(), "{field}: {outcome:?}");
+    }
+    keep_line("credit-only-unknown-receipt-missing", &outcome);
+    look_both_ways(&setup, "hidden").await;
+    setup.world().hidden.clear();
+    let sent = setup.sent();
+    let outcome = setup.submit("hidden").await;
+    assert_result(&outcome, OrderResult::Confirmed, "was credited 5.000000000 TOS");
+    assert_eq!(setup.sent(), sent);
+
+    // The wallet's message never arrives, and somebody else pays the recipient the very
+    // same amount. The balance grew and nothing came back: that is no receipt.
+    let payee = setup.payee("lost.json", Profile::MlDsa65, 0x82);
+    setup.world().advance(60);
+    setup.prepare("lost", pay_identity(&payee.file, 5 * TOS)).await.unwrap();
+    setup.sign_with("lost", Some(&payee.file)).await.unwrap();
+    setup.world().unreachable.insert(payee.address.to_string());
+    let outcome = setup.submit_for("lost", 2).await.unwrap();
+    assert_eq!(outcome.result, OrderResult::Unknown, "{outcome:?}");
+    setup.world().unreachable.clear();
+    setup.world().fund(&payee.address, 5 * TOS);
+    setup.world().advance(60);
+    assert_eq!(setup.world().balance(&payee.address), u128::from(5 * TOS));
+    for look in [Look::Signed, Look::Request] {
+        let outcome = setup.observe("lost", look).await;
+        assert_result(&outcome, OrderResult::Unknown, "the transaction of the recipient is not");
+        assert!(line(&outcome).get("settlement").is_none(), "{outcome:?}");
+    }
+    let outcome = setup.submit_for("lost", 2).await.unwrap();
+    assert_eq!(outcome.result, OrderResult::Unknown, "{outcome:?}");
+    keep_line("credit-only-unknown-balance-grew-without-receipt", &outcome);
+
+    // The wallet used the request and sent nothing: that much is proven, and is a failure.
+    let payee = setup.payee("poor.json", Profile::MlDsa65, 0x83);
+    setup.world().advance(60);
+    setup.prepare("poor", pay_identity(&payee.file, 900 * TOS)).await.unwrap();
+    setup.sign_with("poor", Some(&payee.file)).await.unwrap();
+    {
+        let mut world = setup.world();
+        let mut poor = world.chain.get_account(&setup.wallet).unwrap().clone();
+        poor.set_balance(CurrencyCollection::with_coins(5 * TOS));
+        world.chain.set_account(setup.wallet.clone(), poor);
+    }
+    let outcome = setup.submit("poor").await;
+    assert_result(&outcome, OrderResult::Failed, "skipped the transfer");
+    assert!(line(&outcome).get("settlement").is_none(), "{outcome:?}");
+    assert_eq!(setup.status(&payee.address), AccountStatus::AccStateNonexist);
+    keep_line("credit-only-failed-not-sent", &outcome);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_signing_machine_pays_only_the_wallet_it_computed_and_compared() {
+    the_signing_machine_pays_only_the_wallet_it_computed_with(Profile::MlDsa87).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_signing_machine_pays_only_the_wallet_it_computed_and_compared_mldsa65() {
+    the_signing_machine_pays_only_the_wallet_it_computed_with(Profile::MlDsa65).await;
+}
+
+async fn the_signing_machine_pays_only_the_wallet_it_computed_with(payer: Profile) {
+    let setup = Setup::new(payer).await;
+    let theirs = if payer == Profile::MlDsa87 { Profile::MlDsa65 } else { Profile::MlDsa87 };
+    let meant = setup.payee("meant.json", theirs, 0x21);
+    let other = setup.payee("other.json", theirs, 0x22);
+    assert_ne!(meant.address, other.address);
+
+    // 1. A request that is edited on its way: the signing machine rebuilds the request
+    // from the order it reads, so another recipient is another request.
+    setup.world().advance(60);
+    setup.prepare("pay", pay_identity(&meant.file, 5 * TOS)).await.unwrap();
+    let path = setup.path("pay").join(REQUEST_FILE);
+    let original = std::fs::read(&path).unwrap();
+    let whole = serde_json::to_value(&other.recipient).unwrap();
+    let field = |name: &'static str| {
+        let value = whole[name].clone();
+        move |r: &mut serde_json::Value| {
+            r["order"]["transfer_to_identity"]["recipient"][name] = value;
+        }
+    };
+    let cases: Vec<(&str, Box<dyn FnOnce(&mut serde_json::Value)>, &str)> = vec![
+        (
+            "the whole identity",
+            Box::new({
+                let whole = whole.clone();
+                move |r| r["order"]["transfer_to_identity"]["recipient"] = whole
+            }),
+            "not the one this order produces",
+        ),
+        ("wallet id", Box::new(field("wallet_id")), "not the one this order produces"),
+        ("daily key", Box::new(field("primary_key")), "not the one this order produces"),
+        ("rescue key", Box::new(field("rescue_key")), "not the one this order produces"),
+        (
+            "version",
+            Box::new(|r| {
+                r["order"]["transfer_to_identity"]["recipient"]["version"] = 1.into();
+            }),
+            "of the sizes of its wallet version",
+        ),
+        (
+            "network",
+            Box::new(|r| {
+                r["order"]["transfer_to_identity"]["recipient"]["global_id"] = 43.into();
+            }),
+            "another network",
+        ),
+        (
+            "amount",
+            Box::new(|r| {
+                r["order"]["transfer_to_identity"]["amount_nanotos"] = (6 * TOS).into();
+            }),
+            "not the one this order produces",
+        ),
+        (
+            "a typed address beside the identity",
+            Box::new({
+                let address = other.address.to_string();
+                move |r| r["order"]["transfer_to_identity"]["recipient"]["address"] = address.into()
+            }),
+            "cannot read",
+        ),
+        (
+            "a typed address instead",
+            Box::new({
+                let address = other.address.to_string();
+                move |r| {
+                    r["order"] = serde_json::json!({
+                        "transfer": {"recipient": address, "amount_nanotos": 5 * TOS}
+                    });
+                }
+            }),
+            "not the one this order produces",
+        ),
+        (
+            "no report of the recipient",
+            Box::new(|r| {
+                r.as_object_mut().unwrap().remove("recipient_reported");
+            }),
+            "does not say what the online machine saw",
+        ),
+        (
+            "an unknown report",
+            Box::new(|r| r["recipient_reported"] = "frozen".into()),
+            "cannot read",
+        ),
+    ];
+    for (name, edit, reason) in cases {
+        setup.edit_request("pay", edit);
+        let error = setup.refused("pay").await;
+        assert!(error.contains(reason), "{name}: {error}");
+        std::fs::write(&path, &original).unwrap();
+    }
+    // The report of the online machine is not signed. Changing it changes one line of
+    // the screen, which says that this machine did not verify it.
+    setup.edit_request("pay", |r| r["recipient_reported"] = "active".into());
+    let text = setup.shown("pay", None).await.unwrap();
+    assert!(text.contains("as active (not verified on this machine)"), "{text}");
+    std::fs::write(&path, &original).unwrap();
+
+    // 2. The online machine prepared the request with another wallet's whole identity
+    // file. Everything is consistent: the address belongs to that identity. With the
+    // trusted file the signing machine refuses.
+    setup.world().advance(60);
+    setup.prepare("swapped", pay_identity(&other.file, 5 * TOS)).await.unwrap();
+    let before = setup.records("offline");
+    let error = setup.sign_with("swapped", Some(&meant.file)).await.expect_err("it was signed");
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("the request pays another wallet than the trusted recipient file names"),
+        "{error}"
+    );
+    assert!(!setup.path("swapped.signed").exists());
+    assert_eq!(setup.records("offline"), before);
+    keep_sample("refused-another-wallet-than-the-trusted-file.stderr", &error);
+    // Without the trusted file the screen shows the other address, and says what to do.
+    let text = setup.shown("swapped", None).await.unwrap();
+    assert!(text.contains(&format!("           recipient  {}", other.address)), "{text}");
+    assert!(!text.contains(&meant.address.to_string()), "{text}");
+    assert!(
+        text.contains(
+            "no trusted recipient file was given: compare the address with a reference you \
+             obtained yourself"
+        ),
+        "{text}"
+    );
+    if payer == Profile::MlDsa87 {
+        keep_sample("screen-to-identity-swapped-without-reference.txt", &text);
+    }
+    // A trusted file that differs in one birth item names another wallet as well.
+    let near = setup.path("near.json");
+    std::fs::copy(&meant.file, &near).unwrap();
+    let moved = RecipientBirth { wallet_id: 0x23, ..meant.recipient.clone() };
+    let moved_address = moved.address().unwrap().to_string();
+    setup.edit_file(&near, |file| {
+        file["wallet_id"] = 0x23.into();
+        file["address"] = moved_address.into();
+    });
+    setup.prepare("exact", pay_identity(&meant.file, 5 * TOS)).await.unwrap();
+    let error = setup.sign_with("exact", Some(&near)).await.expect_err("it was signed");
+    assert!(format!("{error:#}").contains("another wallet than the trusted"), "{error:#}");
+    // A trusted file that contradicts itself is not a reference.
+    setup.edit_file(&near, |file| file["wallet_id"] = 0x24.into());
+    let error = setup.sign_with("exact", Some(&near)).await.expect_err("it was signed");
+    assert!(
+        format!("{error:#}").contains("does not give the address its birth identity produces"),
+        "{error:#}"
+    );
+    assert!(!setup.path("exact.signed").exists());
+    // The right file signs, and a signature that exists is given again only against it.
+    setup.sign_with("exact", Some(&meant.file)).await.unwrap();
+    std::fs::remove_file(setup.path("exact.signed")).unwrap();
+    let error = setup.sign_with("exact", Some(&other.file)).await.expect_err("it was written");
+    assert!(format!("{error:#}").contains("another wallet than the trusted"), "{error:#}");
+    assert!(!setup.path("exact.signed").exists());
+
+    // 3. The trusted file belongs to a payment to an identity only.
+    let friend = setup.friend();
+    setup.world().advance(60);
+    setup.prepare("typed", transfer(&friend, 1)).await.unwrap();
+    let error = setup.sign_with("typed", Some(&meant.file)).await.expect_err("it was signed");
+    assert!(
+        format!("{error:#}").contains("--recipient-identity belongs to a transfer made with"),
+        "{error:#}"
+    );
+    assert!(!setup.path("typed.signed").exists());
+    keep_sample("refused-recipient-identity-for-a-typed-transfer.stderr", &format!("{error:#}"));
+    setup.edit_request("typed", |r| r["recipient_reported"] = "active".into());
+    let error = setup.refused("typed").await;
+    assert!(error.contains("it is not a payment to an identity"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_file_is_read_for_its_birth_identity_only() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    let payee = setup.payee("payee.json", Profile::MlDsa65, 0x31);
+    let good = std::fs::read(&payee.file).unwrap();
+    let refused = async |name: &str, file: &Path| {
+        let error = setup.not_prepared(name, pay_identity(file, TOS), false).await;
+        assert!(!setup.path(name).exists(), "{name}");
+        error
+    };
+
+    // An address that the birth identity does not produce: a typed address is not taken.
+    let other = setup.payee("other.json", Profile::MlDsa65, 0x32);
+    setup.edit_file(&payee.file, |file| file["address"] = other.address.to_string().into());
+    let error = refused("wrong-address", &payee.file).await;
+    assert!(
+        error.contains("the identity file does not give the address its birth identity produces"),
+        "{error}"
+    );
+    keep_sample("refused-identity-file-address.stderr", &error);
+    std::fs::write(&payee.file, &good).unwrap();
+    for (name, edit) in [
+        ("wallet-id", (|file| file["wallet_id"] = 9.into()) as fn(&mut serde_json::Value)),
+        ("rescue-key", |file| file["rescue_key"] = "aa".repeat(32).into()),
+        ("format", |file| file["schema"] = "tos-quantum-self-pay-identity-v2".into()),
+    ] {
+        setup.edit_file(&payee.file, edit);
+        let error = refused(name, &payee.file).await;
+        assert!(
+            error.contains("does not give the address") || error.contains("is not the identity"),
+            "{name}: {error}"
+        );
+        std::fs::write(&payee.file, &good).unwrap();
+    }
+    // One spelling, known fields only, a known format.
+    for (name, edit, reason) in [
+        (
+            "uppercase",
+            (|file| file["rescue_key"] = "3A".repeat(32).into()) as fn(&mut serde_json::Value),
+            "is not the identity file of a wallet",
+        ),
+        ("unknown-field", |file| file["memo"] = "x".into(), "cannot read"),
+        ("unknown-format", |file| file["schema"] = "tos-wallet".into(), "unsupported"),
+    ] {
+        setup.edit_file(&payee.file, edit);
+        let error = refused(name, &payee.file).await;
+        assert!(error.contains(reason), "{name}: {error}");
+        std::fs::write(&payee.file, &good).unwrap();
+    }
+
+    // A wallet of another network, as the enrollment wrote its file. The address is the
+    // one its identity produces there; it is not a wallet of this network.
+    for (name, network) in
+        [("other-id", (GLOBAL_ID + 1, NAMESPACE)), ("other-namespace", (GLOBAL_ID, [0x43; 32]))]
+    {
+        let file = setup.path(&format!("{name}.json"));
+        let vault = format!(
+            "file://{}?master_key={}",
+            setup.path(&format!("{name}-vault.json")).display(),
+            "ef".repeat(32)
+        );
+        enroll_fixture(&vault, &file, Profile::MlDsa65, network, Vec::new()).await.unwrap();
+        let error = refused(name, &file).await;
+        assert!(error.contains("the identity file belongs to another network"), "{name}: {error}");
+        keep_sample("refused-identity-file-other-network.stderr", &error);
+    }
+
+    // The wallet's own identity file, and its own address typed.
+    let error = refused("self", &setup.path("identity.json")).await;
+    assert!(error.contains("the wallet cannot pay itself"), "{error}");
+    let error = setup.not_prepared("self-typed", transfer(&setup.wallet, 1), false).await;
+    assert!(error.contains("the wallet cannot pay itself"), "{error}");
+    keep_sample("refused-self-payment.stderr", &error);
+
+    // The two ways to name a recipient exclude each other.
+    let both = OrderArgs::Transfer {
+        to: Some(payee.address.to_string()),
+        to_identity: Some(payee.file.clone()),
+        amount_nanotos: TOS,
+    };
+    assert!(setup.not_prepared("both", both, false).await.contains("not both"));
+    let neither = OrderArgs::Transfer { to: None, to_identity: None, amount_nanotos: TOS };
+    assert!(setup.not_prepared("neither", neither, false).await.contains("name the recipient"));
+    // A typed address of a wallet that is not active yet is not paid, although its
+    // identity file would be.
+    let error = setup.not_prepared("typed", transfer(&payee.address, 1), false).await;
+    assert!(
+        error.contains(
+            "the recipient is not proven to be an active account; a wallet that is not active \
+             yet is paid by --to-identity"
+        ),
+        "{error}"
+    );
+    setup.world().advance(60);
+    setup.prepare("by-identity", pay_identity(&payee.file, TOS)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_recipient_is_an_active_account_of_workchain_0_or_the_masterchain() {
+    a_typed_recipient_is_an_active_account_with(Profile::MlDsa87).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_recipient_is_an_active_account_of_workchain_0_or_the_masterchain_mldsa65() {
+    a_typed_recipient_is_an_active_account_with(Profile::MlDsa65).await;
+}
+
+async fn a_typed_recipient_is_an_active_account_with(payer: Profile) {
+    let setup = Setup::new(payer).await;
+    let inactive = "the recipient is not proven to be an active account; a wallet that is not \
+                    active yet is paid by --to-identity";
+    // A masterchain account that takes payments: the code of the friend, at an address
+    // of the masterchain.
+    let master = account(-1, [0x3c; 32]);
+    let error = setup.not_prepared("absent", transfer(&master, 2), false).await;
+    assert!(error.contains(inactive), "{error}");
+    keep_sample("refused-typed-recipient-not-active.stderr", &error);
+    setup.world().fund(&master, TOS);
+    assert_eq!(setup.status(&master), AccountStatus::AccStateUninit);
+    setup.world().advance(60);
+    let error = setup.not_prepared("uninit", transfer(&master, 2), false).await;
+    assert!(error.contains(inactive), "{error}");
+    let friend = setup.friend();
+    let init = setup.world().chain.get_account(&friend).unwrap().state_init().unwrap().clone();
+    setup.replace(&master, |_, now| {
+        let value = CurrencyCollection::with_coins(TOS);
+        Account::active(master.clone(), value, 0, now, init.clone(), 0).unwrap()
+    });
+
+    setup.world().advance(60);
+    setup.prepare("master", transfer(&master, 2)).await.unwrap();
+    assert!(setup.request_file("master").get("recipient_reported").is_none());
+    let text = setup.shown("master", None).await.unwrap();
+    for shown in [
+        "transfer to the masterchain (workchain -1)".to_owned(),
+        format!("           recipient  {master}"),
+        format!("to {master}, mode 3, bounceable"),
+    ] {
+        assert!(text.contains(&shown), "{shown} is missing in {text}");
+    }
+    for absent in ["recipient birth", "not verified on this machine", "trusted recipient file"] {
+        assert!(!text.contains(absent), "{absent} is shown in {text}");
+    }
+    setup.sign("master").await.unwrap();
+    let before = setup.world().balance(&master);
+    let outcome = setup.submit("master").await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 2.000000000 TOS");
+    assert!(setup.world().balance(&master) > before + u128::from(2 * TOS - TOS / 10));
+    // An ordinary transfer keeps the result line it had.
+    for field in CREDIT_FIELDS {
+        assert!(line(&outcome).get(field).is_none(), "{field}: {outcome:?}");
+    }
+    assert_eq!(nanotos(&outcome, "credited_nanotos"), u128::from(2 * TOS));
+    if payer == Profile::MlDsa87 {
+        keep_line("confirmed-transfer-masterchain", &outcome);
+    }
+    look_both_ways(&setup, "master").await;
+
+    // Workchain 0 as before: an active account is paid, an uninitialized one is not.
+    let outcome = setup.run("friend", transfer(&friend, 1)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 1.000000000 TOS");
+    assert!(setup.shown("friend", None).await.unwrap().contains("transfer in workchain 0"));
+    let idle = account(0, [0x3d; 32]);
+    setup.world().fund(&idle, TOS);
+    let error = setup.not_prepared("idle", transfer(&idle, 1), false).await;
+    assert!(error.contains(inactive), "{error}");
+    // No other workchain, and no second spelling.
+    for text in [
+        format!("1:{}", "3c".repeat(32)),
+        format!("-1:{}", "3C".repeat(32)),
+        format!("-1:{}", "00".repeat(32)),
+    ] {
+        let order = OrderArgs::Transfer { to: Some(text), to_identity: None, amount_nanotos: TOS };
+        let error = setup.not_prepared("spelling", order, false).await;
+        assert!(error.contains("the recipient"), "{error}");
+        assert!(!setup.path("spelling").exists());
+    }
+}
+
+#[test]
+fn the_recipient_options_parse_as_documented() {
+    use clap::Parser;
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        owner: OwnerCmd,
+    }
+    let hex = "0b".repeat(32);
+    let head = "owner prepare --quantum-identity i --owner-config c --operation o --output d";
+    let parse = |tail: &str| {
+        Cli::try_parse_from(format!("{head} transfer {tail}").split_whitespace())
+            .map(|cli| cli.owner)
+    };
+    for tail in [
+        format!("--to 0:{hex} --amount-nanotos 5"),
+        format!("--to -1:{hex} --amount-nanotos 5"),
+        "--to-identity their.json --amount-nanotos 5".to_owned(),
+    ] {
+        assert!(parse(&tail).is_ok(), "{tail}");
+    }
+    for tail in [
+        "--amount-nanotos 5".to_owned(),
+        format!("--to 0:{hex} --to-identity their.json --amount-nanotos 5"),
+        "--to-identity their.json".to_owned(),
+        "--to-identity their.json --amount-nanotos 0".to_owned(),
+    ] {
+        assert!(parse(&tail).is_err(), "{tail}");
+    }
+    let sign = "owner sign --quantum-identity i --owner-config c --request d --output s";
+    for tail in ["", " --recipient-identity their.json"] {
+        let line = format!("{sign}{tail}");
+        assert!(Cli::try_parse_from(line.split_whitespace()).is_ok(), "{line}");
+    }
+    let line = format!("{sign} --recipient-identity");
+    assert!(Cli::try_parse_from(line.split_whitespace()).is_err());
 }

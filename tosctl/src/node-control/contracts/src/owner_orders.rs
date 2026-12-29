@@ -12,9 +12,9 @@
 
 use crate::nominator::{self, NOMINATOR_POOL_WORKCHAIN, NominatorWrapperImpl, opcodes};
 use crate::wallet_self_pay::{
-    self, Authority, Birth, Control, PaymentRole, Policy, key_fingerprint,
+    self, Authority, Birth, Control, PaymentRole, Policy, Profile, key_fingerprint,
 };
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use chain_block::{
     Account, AccountStatus, Cell, CurrencyCollection, Deserializable, InternalMessageHeader,
     Message, MsgAddressInt, OutAction, OutActions, Serializable, SliceData, StateInit, write_boc,
@@ -70,6 +70,13 @@ pub enum OwnerOrder {
         recipient: String,
         amount_nanotos: u64,
     },
+    /// Pay a wallet that is named by its birth identity instead of a typed address. The
+    /// address is computed from the identity wherever the order is rebuilt, and the
+    /// payment does not come back.
+    TransferToIdentity {
+        recipient: RecipientBirth,
+        amount_nanotos: u64,
+    },
     /// Switch the daily key off and keep both keys. A later migration switches a daily
     /// key on again.
     Pause,
@@ -90,7 +97,13 @@ impl OwnerOrder {
             Self::Deposit { .. } => "deposit into the pool",
             Self::Withdraw { .. } => "withdraw from the pool",
             Self::ChangeOperator { .. } => "change the pool's operator",
+            Self::Transfer { recipient, .. } if recipient.starts_with("-1:") => {
+                "transfer to the masterchain (workchain -1)"
+            }
             Self::Transfer { .. } => "transfer in workchain 0",
+            Self::TransferToIdentity { .. } => {
+                "transfer to a wallet named by its birth identity (workchain 0)"
+            }
             Self::Pause => "pause the daily key",
             Self::Lock => "LOCK the daily algorithm of this wallet, for good",
             Self::Migrate { .. } => "replace both keys of this wallet (migration)",
@@ -103,7 +116,11 @@ impl OwnerOrder {
             | Self::Deposit { pool, .. }
             | Self::Withdraw { pool, .. }
             | Self::ChangeOperator { pool, .. } => Some(pool),
-            Self::Transfer { .. } | Self::Pause | Self::Lock | Self::Migrate { .. } => None,
+            Self::Transfer { .. }
+            | Self::TransferToIdentity { .. }
+            | Self::Pause
+            | Self::Lock
+            | Self::Migrate { .. } => None,
         }
     }
 
@@ -112,6 +129,7 @@ impl OwnerOrder {
         match self {
             Self::DeployPool { .. }
             | Self::Transfer { .. }
+            | Self::TransferToIdentity { .. }
             | Self::Pause
             | Self::Lock
             | Self::Migrate { .. } => false,
@@ -127,7 +145,8 @@ impl OwnerOrder {
             | Self::Deposit { .. }
             | Self::Withdraw { .. }
             | Self::ChangeOperator { .. }
-            | Self::Transfer { .. } => false,
+            | Self::Transfer { .. }
+            | Self::TransferToIdentity { .. } => false,
         }
     }
 }
@@ -322,7 +341,8 @@ impl OwnerWallet {
             | OwnerOrder::Deposit { .. }
             | OwnerOrder::Withdraw { .. }
             | OwnerOrder::ChangeOperator { .. }
-            | OwnerOrder::Transfer { .. } => anyhow::bail!("this order sends a message"),
+            | OwnerOrder::Transfer { .. }
+            | OwnerOrder::TransferToIdentity { .. } => anyhow::bail!("this order sends a message"),
         };
         let request = wallet_self_pay::control(
             &self.birth,
@@ -472,9 +492,23 @@ impl OwnerWallet {
             }
             OwnerOrder::Transfer { recipient, amount_nanotos } => {
                 require_amount(*amount_nanotos)?;
-                let recipient = parse_account(recipient, 0, "the recipient")?;
+                let recipient = parse_recipient(recipient)?;
                 ensure!(recipient != self.address, "the wallet cannot pay itself");
                 self.message(order, recipient, *amount_nanotos, None, true)
+            }
+            OwnerOrder::TransferToIdentity { recipient, amount_nanotos } => {
+                require_amount(*amount_nanotos)?;
+                let birth = recipient.birth()?;
+                ensure!(
+                    birth.global_id == self.birth.global_id
+                        && birth.namespace == self.birth.namespace,
+                    "the recipient's birth identity belongs to another network"
+                );
+                // Never a typed address: the one this identity produces, computed here.
+                let recipient = wallet_self_pay::address(&birth.build()?)?;
+                ensure!(recipient != self.address, "the wallet cannot pay itself");
+                // The wallet may have no code yet, so nothing could send the value back.
+                self.message(order, recipient, *amount_nanotos, None, false)
             }
         }
     }
@@ -617,6 +651,7 @@ pub fn check_against_pool(order: &OwnerOrder, pool: &PoolState) -> anyhow::Resul
         OwnerOrder::DeployPool { .. }
         | OwnerOrder::Deposit { .. }
         | OwnerOrder::Transfer { .. }
+        | OwnerOrder::TransferToIdentity { .. }
         | OwnerOrder::Pause
         | OwnerOrder::Lock
         | OwnerOrder::Migrate { .. } => {}
@@ -652,6 +687,10 @@ pub fn describe(built: &BuiltOrder, wallet: &MsgAddressInt) -> Vec<(&'static str
             lines.push(("new operator", new_operator.clone()));
         }
         OwnerOrder::Transfer { .. } => lines.push(("recipient", built.destination.to_string())),
+        OwnerOrder::TransferToIdentity { recipient, .. } => {
+            lines.push(("recipient", built.destination.to_string()));
+            describe_recipient(&mut lines, recipient);
+        }
         OwnerOrder::Pause | OwnerOrder::Lock | OwnerOrder::Migrate { .. } => {}
     }
     lines.push((
@@ -676,6 +715,7 @@ fn pool_operation(order: &OwnerOrder) -> Option<u32> {
         OwnerOrder::DeployPool { .. }
         | OwnerOrder::Deposit { .. }
         | OwnerOrder::Transfer { .. }
+        | OwnerOrder::TransferToIdentity { .. }
         | OwnerOrder::Pause
         | OwnerOrder::Lock
         | OwnerOrder::Migrate { .. } => None,
@@ -761,10 +801,115 @@ pub fn new_deadline(proof_time: u32, validity: u32) -> anyhow::Result<u32> {
     proof_time.checked_add(validity).context("the deadline overflows")
 }
 
+/// The birth identity of a wallet that is paid: everything its address follows from, and
+/// nothing else. The keys are the ones the wallet was created with; the keys it obeys now
+/// may be others. Each value has one spelling, so that one recipient makes one order.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipientBirth {
+    /// The wallet version, which fixes the code and the daily algorithm: 1, 2 or 3.
+    pub version: u8,
+    pub global_id: i32,
+    /// 32 bytes in lowercase hex.
+    pub namespace: String,
+    pub wallet_id: u32,
+    /// The first daily key, in lowercase hex.
+    pub primary_key: String,
+    /// The first rescue key, 32 bytes in lowercase hex.
+    pub rescue_key: String,
+}
+
+impl RecipientBirth {
+    pub fn of(birth: &Birth) -> Self {
+        Self {
+            version: birth.profile.state_version(),
+            global_id: birth.global_id,
+            namespace: hex::encode(birth.namespace),
+            wallet_id: birth.wallet_id,
+            primary_key: hex::encode(&birth.primary_key),
+            rescue_key: hex::encode(birth.rescue_key),
+        }
+    }
+
+    /// The identity in the form the wallet code is built from. Sizes are checked before
+    /// anything is decoded.
+    pub fn birth(&self) -> anyhow::Result<Birth> {
+        let profile = [Profile::MlDsa44, Profile::MlDsa87, Profile::MlDsa65]
+            .into_iter()
+            .find(|profile| profile.state_version() == self.version)
+            .context("the recipient's wallet version is not 1, 2 or 3")?;
+        let lowercase =
+            |text: &str| text.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+        let key_digits = profile
+            .primary_key_bytes()
+            .checked_mul(2)
+            .context("the size of the recipient's daily key overflows")?;
+        ensure!(
+            self.namespace.len() == 64
+                && self.rescue_key.len() == 64
+                && self.primary_key.len() == key_digits
+                && lowercase(&self.namespace)
+                && lowercase(&self.rescue_key)
+                && lowercase(&self.primary_key),
+            "the recipient's namespace and birth keys must be in lowercase hex, of the sizes \
+             of its wallet version"
+        );
+        let mut namespace = [0; 32];
+        hex::decode_to_slice(&self.namespace, &mut namespace)?;
+        let mut rescue_key = [0; 32];
+        hex::decode_to_slice(&self.rescue_key, &mut rescue_key)?;
+        Ok(Birth {
+            profile,
+            global_id: self.global_id,
+            namespace,
+            wallet_id: self.wallet_id,
+            primary_key: hex::decode(&self.primary_key)?,
+            rescue_key,
+        })
+    }
+
+    /// The address this identity produces. It is the only address such a wallet can have.
+    pub fn address(&self) -> anyhow::Result<MsgAddressInt> {
+        let init = self.birth()?.build().context("the recipient's birth identity is not valid")?;
+        wallet_self_pay::address(&init)
+    }
+}
+
+/// A typed recipient: an account of workchain 0 or of the masterchain, in its one spelling.
+pub fn parse_recipient(text: &str) -> anyhow::Result<MsgAddressInt> {
+    match text.split_once(':') {
+        Some(("0", _)) => parse_account(text, 0, "the recipient"),
+        Some(("-1", _)) => parse_account(text, -1, "the recipient"),
+        Some(_) | None => bail!(
+            "the recipient must be written as 0:<64 lowercase hex digits> or -1:<64 lowercase \
+             hex digits>; no other workchain is paid"
+        ),
+    }
+}
+
+/// What the owner compares for a wallet that is paid by its birth identity.
+fn describe_recipient(lines: &mut Vec<(&'static str, String)>, recipient: &RecipientBirth) {
+    match recipient.birth() {
+        Ok(birth) => {
+            lines
+                .push(("recipient birth daily key (SHA-256)", key_fingerprint(&birth.primary_key)));
+            lines.push(("recipient birth rescue key", hex::encode(birth.rescue_key)));
+        }
+        // An order that was built has a readable identity; nothing is shown as if it were.
+        Err(_) => lines.push(("recipient birth keys", "not readable".to_owned())),
+    }
+    lines.push((
+        "NOTE",
+        "these are the keys the address was created from; after a key change the wallet obeys \
+         other keys"
+            .to_owned(),
+    ));
+    lines.push(("WARNING", "not bounceable: this payment will not come back".to_owned()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wallet_self_pay::Profile;
 
     fn account(id: u8) -> MsgAddressInt {
         MsgAddressInt::with_params(-1, [id; 32]).unwrap()
@@ -973,6 +1118,7 @@ mod tests {
             withdraw(u64::MAX, MAX_ATTACH),
             change(operator(), MIN_ATTACH),
             transfer(friend(), 1),
+            transfer(operator(), 1),
         ] {
             assert!(ours.build("one", &order).is_ok(), "{order:?}");
         }
@@ -987,7 +1133,7 @@ mod tests {
             change(pool_address.clone(), MIN_ATTACH),
             change(friend(), MIN_ATTACH),
             transfer(friend(), 0),
-            transfer(operator(), 1),
+            transfer(format!("1:{}", "0c".repeat(32)), 1),
             transfer(ours.address().to_string(), 1),
         ] {
             assert!(ours.build("one", &order).is_err(), "{order:?}");
@@ -1068,5 +1214,169 @@ mod tests {
         assert!(check_signing_time(13_600, 10_000, 9_999).is_err(), "3,601 s away");
         assert_eq!(new_deadline(10_000, 1_800).unwrap(), 11_800);
         assert!(new_deadline(u32::MAX, 1_800).is_err());
+    }
+
+    /// A wallet to pay, of each version, on the payer's network.
+    fn recipients() -> Vec<Birth> {
+        [Profile::MlDsa44, Profile::MlDsa87, Profile::MlDsa65]
+            .into_iter()
+            .map(|profile| Birth {
+                profile,
+                global_id: 42,
+                namespace: [0x42; 32],
+                wallet_id: 9,
+                primary_key: vec![7; profile.primary_key_bytes()],
+                rescue_key: [8; 32],
+            })
+            .collect()
+    }
+
+    fn to_identity(recipient: RecipientBirth) -> OwnerOrder {
+        OwnerOrder::TransferToIdentity { recipient, amount_nanotos: 5 }
+    }
+
+    #[test]
+    fn a_wallet_is_paid_at_the_address_its_birth_identity_produces() {
+        let ours = wallet(vec![]).unwrap();
+        for birth in recipients() {
+            let expected = wallet_self_pay::address(&birth.build().unwrap()).unwrap();
+            let recipient = RecipientBirth::of(&birth);
+            assert_eq!(recipient.address().unwrap(), expected);
+            let order = to_identity(recipient.clone());
+            let built = ours.build("one", &order).unwrap();
+            assert_eq!(built.destination, expected);
+            assert_eq!(built.destination.workchain_id(), 0);
+            let header = built.payment.int_header().unwrap();
+            assert_eq!(header.dst, expected);
+            // Nothing could send the value back from a wallet without code.
+            assert!(!header.bounce);
+            assert!(built.payment.state_init().is_none() && built.payment.body().is_none());
+            assert_eq!(built.value, 5);
+            assert!(order.title().contains("birth identity"));
+            // Each of the six items is part of the address.
+            let other_key = recipient.primary_key.replacen("07", "09", 1);
+            for changed in [
+                RecipientBirth { wallet_id: 10, ..recipient.clone() },
+                RecipientBirth { primary_key: other_key, ..recipient.clone() },
+                RecipientBirth { rescue_key: "09".repeat(32), ..recipient.clone() },
+            ] {
+                let moved = ours.build("one", &to_identity(changed)).unwrap().destination;
+                assert_ne!(moved, expected);
+            }
+            for version in (1..=3).filter(|version| *version != recipient.version) {
+                let changed = RecipientBirth { version, ..recipient.clone() };
+                // Another version has another code and, mostly, another key size.
+                assert!(
+                    ours.build("one", &to_identity(changed))
+                        .map_or(true, |built| { built.destination != expected })
+                );
+            }
+            // The network is part of the address too, and another network is not paid.
+            for changed in [
+                RecipientBirth { global_id: 43, ..recipient.clone() },
+                RecipientBirth { namespace: "43".repeat(32), ..recipient.clone() },
+            ] {
+                assert_ne!(changed.address().unwrap(), expected);
+                let refused = ours.build("one", &to_identity(changed)).err().unwrap();
+                assert!(refused.to_string().contains("another network"), "{refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_birth_identity_has_one_spelling_and_is_never_this_wallet() {
+        let ours = wallet(vec![]).unwrap();
+        let good = RecipientBirth::of(&recipients().remove(1));
+        assert!(ours.build("one", &to_identity(good.clone())).is_ok());
+        let refused = |recipient: RecipientBirth, amount_nanotos: u64| {
+            let order = OwnerOrder::TransferToIdentity { recipient, amount_nanotos };
+            format!("{:#}", ours.build("one", &order).err().expect("it was built"))
+        };
+        assert!(refused(good.clone(), 0).contains("greater than zero"));
+        assert!(refused(RecipientBirth::of(ours.birth()), 5).contains("cannot pay itself"));
+        for version in [0, 4, 255] {
+            let error = refused(RecipientBirth { version, ..good.clone() }, 5);
+            assert!(error.contains("not 1, 2 or 3"), "{error}");
+        }
+        for changed in [
+            RecipientBirth { namespace: "4A".repeat(32), ..good.clone() },
+            RecipientBirth { namespace: "42".repeat(31), ..good.clone() },
+            RecipientBirth { rescue_key: "0B".repeat(32), ..good.clone() },
+            RecipientBirth { rescue_key: "08".repeat(33), ..good.clone() },
+            RecipientBirth {
+                primary_key: good.primary_key.to_uppercase().replace('0', "A"),
+                ..good.clone()
+            },
+            RecipientBirth { primary_key: format!("{}07", good.primary_key), ..good.clone() },
+            RecipientBirth { primary_key: String::new(), ..good.clone() },
+        ] {
+            let error = refused(changed, 5);
+            assert!(error.contains("lowercase hex, of the sizes"), "{error}");
+        }
+        // Keys nobody can hold are no identity.
+        for changed in [
+            RecipientBirth { rescue_key: "00".repeat(32), ..good.clone() },
+            RecipientBirth { primary_key: "00".repeat(2592), ..good.clone() },
+            RecipientBirth { namespace: "00".repeat(32), ..good.clone() },
+        ] {
+            assert!(ours.build("one", &to_identity(changed)).is_err());
+        }
+        // The file format refuses a field it does not know, such as a typed address.
+        let mut text = serde_json::to_value(to_identity(good)).unwrap();
+        text["transfer_to_identity"]["recipient"]["address"] = "0:00".into();
+        assert!(serde_json::from_value::<OwnerOrder>(text).is_err());
+    }
+
+    #[test]
+    fn a_typed_recipient_is_in_workchain_0_or_the_masterchain_and_bounceable() {
+        let ours = wallet(vec![]).unwrap();
+        let pay = |recipient: String| OwnerOrder::Transfer { recipient, amount_nanotos: 5 };
+        for (workchain, title) in [(0, "in workchain 0"), (-1, "masterchain (workchain -1)")] {
+            let order = pay(format!("{workchain}:{}", "0c".repeat(32)));
+            let built = ours.build("one", &order).unwrap();
+            assert_eq!(built.destination.workchain_id(), workchain);
+            assert!(built.payment.int_header().unwrap().bounce);
+            assert!(order.title().contains(title), "{}", order.title());
+            let lines = describe(&built, ours.address());
+            assert!(lines.iter().any(|(name, text)| *name == "order" && text.contains(title)));
+            assert!(lines.iter().any(|(_, text)| text.ends_with(", bounceable")));
+        }
+        for text in [
+            format!("1:{}", "0c".repeat(32)),
+            format!("2:{}", "0c".repeat(32)),
+            format!("-2:{}", "0c".repeat(32)),
+            format!("-1:{}", "0C".repeat(32)),
+            format!("-1:{}", "00".repeat(32)),
+            format!("+0:{}", "0c".repeat(32)),
+            "0c".repeat(32),
+        ] {
+            assert!(ours.build("one", &pay(text.clone())).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_screen_of_a_payment_to_an_identity_names_the_birth_keys() {
+        let ours = wallet(vec![]).unwrap();
+        let birth = recipients().remove(2);
+        let built = ours.build("one", &to_identity(RecipientBirth::of(&birth))).unwrap();
+        let lines = describe(&built, ours.address());
+        let line = |name: &str| {
+            let found: Vec<_> = lines.iter().filter(|(label, _)| *label == name).collect();
+            assert_eq!(found.len(), 1, "{name}");
+            found[0].1.clone()
+        };
+        assert_eq!(line("recipient"), built.destination.to_string());
+        assert_eq!(
+            line("recipient birth daily key (SHA-256)"),
+            key_fingerprint(&birth.primary_key)
+        );
+        assert_eq!(line("recipient birth rescue key"), "08".repeat(32));
+        assert_eq!(
+            line("NOTE"),
+            "these are the keys the address was created from; after a key change the wallet \
+             obeys other keys"
+        );
+        assert_eq!(line("WARNING"), "not bounceable: this payment will not come back");
+        assert!(line("wallet sends").ends_with(", not bounceable"));
     }
 }
