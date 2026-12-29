@@ -236,10 +236,13 @@ fi
 # record locks and would not exclude the engine.
 #
 # Whether this process holds the lock is asked of the kernel, never of the
-# environment: /proc/locks must list a POSIX WRITE lock on the lock file's
-# device and inode, over the whole file, owned by this process. Anything else
-# re-executes through perl and takes the lock as if fresh. A second failure
-# to confirm it after taking it is refused rather than retried.
+# environment: under /proc/<pid>/fdinfo one of the open files of this process
+# must show a POSIX WRITE lock on the lock file's device and inode, over the
+# whole file, owned by this process. Anything else re-executes through perl
+# and takes the lock as if fresh. A second failure to confirm it after taking
+# it is refused rather than retried. /proc/locks does not serve for this: it
+# lists the locks of the whole host, and a reading can miss one that is held
+# while other processes take and release theirs.
 #
 # In the container this is a second line of defence. init.sh runs the import
 # before it initializes or execs the engine, once, guarded by the
@@ -254,17 +257,18 @@ holds_config_lock() {
     my ($path, $pid) = @ARGV;
     my @st = lstat($path) or exit 1;
     my $dev = $st[0];
-    # The kernel encoding of dev_t, as /proc/locks prints it (hex major:minor).
+    # The kernel encoding of dev_t, as it prints locks (hex major:minor).
     my $major = (($dev >> 8) & 0xfff) | (($dev >> 32) & ~0xfff);
     my $minor = ($dev & 0xff) | (($dev >> 12) & ~0xff);
     my $id = sprintf("%02x:%02x:%d", $major, $minor, $st[1]);
-    open(my $locks, "<", "/proc/locks") or exit 1;
-    while (my $line = <$locks>) {
-      my @f = split(" ", $line);
-      # "N: POSIX ADVISORY WRITE PID MAJ:MIN:INODE START END"; a blocked waiter
-      # is listed as "N: -> POSIX ..." and is not a holder.
-      next unless @f == 8 && $f[1] eq "POSIX" && $f[3] eq "WRITE";
-      exit 0 if $f[4] eq $pid && $f[5] eq $id && $f[6] eq "0" && $f[7] eq "EOF";
+    for my $file (glob("/proc/$pid/fdinfo/*")) {
+      open(my $info, "<", $file) or next;
+      while (my $line = <$info>) {
+        my @f = split(" ", $line);
+        # "lock: N: POSIX ADVISORY WRITE PID MAJ:MIN:INODE START END"
+        next unless @f == 9 && $f[0] eq "lock:" && $f[2] eq "POSIX" && $f[4] eq "WRITE";
+        exit 0 if $f[5] eq $pid && $f[6] eq $id && $f[7] eq "0" && $f[8] eq "EOF";
+      }
     }
     exit 1;
   ' -- "$CONFIG_LOCK" "$$"
@@ -274,7 +278,7 @@ if ! holds_config_lock; then
   attempt="${TOS_SNAPSHOT_LOCK_ATTEMPT:-0}"
   [[ "$attempt" =~ ^[0-9]+$ ]] || attempt=1
   ((attempt == 0)) ||
-    fail "this process does not hold the configuration lock $CONFIG_LOCK after taking it, as /proc/locks shows; refusing to import without it"
+    fail "this process does not hold the configuration lock $CONFIG_LOCK after taking it, as /proc shows (needs Linux 4.1 or newer and a readable /proc); refusing to import without it"
   [ ! -L "$CONFIG_LOCK" ] || fail "$CONFIG_LOCK is a symbolic link; import only into a new database"
   exec perl -MFcntl=O_RDWR,O_CREAT,O_NOFOLLOW,F_SETLK,F_WRLCK,F_SETFD,SEEK_SET -e '
     my ($lock, $script, @args) = @ARGV;
@@ -290,7 +294,7 @@ if ! holds_config_lock; then
         exit 1;
       };
     fcntl($fh, F_SETFD, 0) or do { print STDERR "[snapshot] refused: cannot keep $lock open: $!\n"; exit 1 };
-    # Only bounds the retry; whether the lock is held is checked in /proc/locks.
+    # Only bounds the retry; whether the lock is held is checked in /proc.
     $ENV{TOS_SNAPSHOT_LOCK_ATTEMPT} = 1;
     exec("bash", $script, @args) or do { print STDERR "[snapshot] refused: cannot continue: $!\n"; exit 1 };
   ' -- "$CONFIG_LOCK" "$0" "$@"
