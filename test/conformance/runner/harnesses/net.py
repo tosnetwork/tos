@@ -123,7 +123,7 @@ OP_REQUIRED: dict[str, frozenset[str]] = {
 OP_OPTIONAL: dict[str, frozenset[str]] = {
     "adnl_id": frozenset({"id", "text"}),
     "adnl_channel": frozenset({"datagram", "send"}),
-    "overlay_broadcast": frozenset({"broadcast", "inbound"}),
+    "overlay_broadcast": frozenset({"broadcast", "inbound", "checks", "max_unchecked_fec"}),
     "fec_decode": frozenset({"regenerate"}),
     "rldp2_receive": frozenset({"budget", "default_mtu", "requests"}),
 }
@@ -269,10 +269,26 @@ def inbound_messages(value: object, where: str) -> None:
     for i, raw in enumerate(t.array(value, where, 64)):
         at = f"{where}[{i}]"
         item = t.obj(raw, at)
-        t.keys(item, {"src", "dst", "message"}, {"src", "dst", "message"}, at)
+        required = {"src", "dst", "message"}
+        t.keys(item, required, required | {"at"}, at)
         ident(item["src"], f"{at}.src")
         t.integer(item["dst"], f"{at}.dst", 0, 7)
         hex_bytes(item["message"], f"{at}.message")
+        if "at" in item:
+            seconds_after(item["at"], f"{at}.at")
+
+
+def seconds_after(value: object, where: str) -> None:
+    t.integer(value, where, 0, 3600)
+
+
+def check_answers(value: object, where: str) -> None:
+    for i, raw in enumerate(t.array(value, where, 64)):
+        at = f"{where}[{i}]"
+        item = t.obj(raw, at)
+        t.keys(item, {"at", "accept"}, {"at", "accept"}, at)
+        seconds_after(item["at"], f"{at}.at")
+        boolean(item["accept"], f"{at}.accept")
 
 
 def text(value: object, where: str) -> None:
@@ -337,6 +353,8 @@ FIELD_CHECKS: dict[str, Callable[[object, str], None]] = {
     "mode": broadcast_mode,
     "broadcast": broadcast_spec,
     "inbound": inbound_messages,
+    "checks": check_answers,
+    "max_unchecked_fec": u32,
 }
 
 # Fields whose type depends on the op: the member certificate's node is an id (the overlay node record is
