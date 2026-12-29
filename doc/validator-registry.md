@@ -1,0 +1,257 @@
+# Validator registry
+
+`crypto/smartcont/validator-registry.fc` is a masterchain contract that stores one
+transport address (IPv4 address and QUIC port) for each account that stakes. A validator
+registers once and again only when it changes hosts: the key of a row is `validator_id`,
+the staking account, which stays the same while the ADNL id changes with every election.
+
+The contract is not deployed on any network yet. Every node reads the one that configuration
+parameter 46 names ([Reading](#reading)); while the parameter is absent, it reads nothing.
+
+## Messages and state
+
+```
+registry_data#01 salt:uint32 count:uint16 rows:(HashmapE 256 RegistryRow) = RegistryData;
+registry_row$_ ipv4:uint32 port:uint16 operator:bits256 = RegistryRow;    // key: validator_id
+register#52454731 query_id:uint64 validator_id:bits256 operator:bits256
+  ipv4:uint32 port:uint16 = InternalMsgBody;
+register_ok#52454732 query_id:uint64 = InternalMsgBody;
+```
+
+All accounts are on the masterchain, so only their 256-bit ids are stored. `ipv4` and
+`port` are both zero when a row names an operator but no address. The body must end after
+`port`. There are only internal messages, and the sender pays.
+
+| Get-method | Returns |
+| --- | --- |
+| `get_row(validator_id)` | `-1, ipv4, port, operator`; four zeros without a row |
+| `get_min_value(sweep)` | The least value of a registration at the current prices. Ask with `sweep = 0` to change a row, and with `sweep = -1` for a new row: the table can fill up before the message arrives. Holds for validator sets of up to 21 members |
+
+## Who can write a row
+
+The sender must be on the masterchain.
+
+| The row | Sender | `operator` in the message | Validator sets |
+| --- | --- | --- | --- |
+| does not exist | the staking account itself | any account | must be in parameter 34 or 36 |
+| exists | the staking account itself | any account | not checked |
+| exists | the operator the row names | itself | not checked |
+
+The table has 64 rows. When it is full, a new row first removes every row whose account is
+in none of the parameters 32, 34 and 36. Three sets of 21 validators leave at most 62 rows,
+so a new one always fits. With larger sets a new row can be refused with 114; the rows that
+exist can still be changed.
+
+The least values are for sets of up to 21 members, the cap at launch. The search for the
+account costs gas for every member, so above about 30 members a new row sent with the least
+value can run out of gas. Then nothing is written and nothing is returned. Send more than the
+least value for larger sets; the rest comes back.
+
+A row that was removed is opened again by the staking account
+only, so an operator that has been replaced does not come back.
+
+| Exit code | Meaning |
+| --- | --- |
+| 9 | The body is too short or too long |
+| 100 | Unknown operation |
+| 102 | Only one of the IPv4 address and the port is zero |
+| 103 | The contract data has another tag |
+| 105 | A validator set has another tag |
+| 110 | The sender may not write this row |
+| 113 | The staking account is not elected |
+| 114 | The table is full after the sweep |
+| 115 | The sender is not on the masterchain |
+| 116 | An operator named somebody else |
+| 120 | The value is below `get_min_value(0)` |
+| 121 | The table is full, and the value is below `get_min_value(-1)` |
+
+A refused message changes nothing. Its value comes back, less the fees, if the message has
+the bounce flag and enough is left to send it.
+
+## Registering
+
+`validator-registry-register.fif` writes the message:
+
+```
+fift -s validator-registry-register.fif <salt> <staking-account> <operator> <a.b.c.d:port|none> <query-id> [<filename-base>]
+```
+
+- `<filename-base>.body.boc` is the body, for a wallet that sends to the registry itself.
+- `<filename-base>.msg.boc` is the complete internal message. The owner of a
+  single-nominator pool passes it to `single-nominator-pool/send-raw-msg.fif` with mode 64
+  and sends the result to the pool. The rest of the value returns to the pool, not to the
+  owner's wallet.
+
+**First registration.** After the election (parameter 36 is set), the owner names the
+operator, with an address or with `none`. The operator then sets the address and changes it
+from then on. An account that is not elected cannot register in advance.
+
+**Another operator.** The row and the pool are changed by two independent transactions.
+
+1. The owner registers the new operator with the current address. The old one can no longer
+   change the address, but still stakes for the pool.
+2. After that is confirmed, the owner sends the pool's change of validator address.
+
+In the other order the old operator keeps the row until the second transaction.
+
+**Pools of several nominators** (`nominator-pool`) cannot send this message, so an account
+of that kind cannot register.
+
+## Amounts
+
+Measured at the genesis prices with 21 validators in each set, on the transaction executor
+(`test/pq-contracts/test_validator_registry.py`, which asserts upper limits a little above
+these numbers):
+
+| Message | Gas | Cost, TOS |
+| --- | --- | --- |
+| The operator changes a row, 1 row | 6,214 | 0.0036 |
+| The operator changes a row, 64 rows | 10,589 | 0.0058 |
+| New row beside 63 others, last member of parameter 36 | 45,385 | 0.0232 |
+| New row with a sweep, last member of parameter 36 | 365,210 | 0.1831 |
+
+The least value is 0.0305 TOS, and 0.2505 TOS for a new row in a full table. What is not
+used is returned. The contract never pays for gas from its own balance; it only pays its
+storage rent:
+
+| Rows | Rent of a year, TOS |
+| --- | --- |
+| 6 | 9.6 |
+| 21 | 21.0 |
+| 63 | 52.6 |
+
+### Paying the rent
+
+**Top up with a plain deposit before the balance runs out**: value with an empty body and
+without the bounce flag. Anyone can send it, and it also settles a debt. A registration
+does not top up the contract, and a message with the bounce flag does not pay overdue rent,
+whatever its value.
+
+The debt is checked when a message arrives, not when the balance runs out:
+
+| Debt | What a message that does not pay it does |
+| --- | --- |
+| up to 0.1 TOS | It is handled as usual |
+| above 0.1 TOS | It freezes the contract, and comes back if it has the bounce flag and enough value |
+| above 1 TOS, already frozen | It **deletes** the contract with all rows |
+
+A plain deposit that covers the debt keeps a contract that is not frozen yet, however late
+it is. A frozen one also needs its last code and data, as the StateInit of the plain deposit;
+then all rows are back. That deposit must also leave something for gas: exactly the debt
+clears it but leaves the contract frozen. With the bounce flag the same message would delete it once the debt
+is above 1 TOS. Since any message from anyone can do that, count on restoring only up to
+1 TOS of debt. With 21 rows that is about 16 days after the freeze becomes possible: with
+10 TOS, the contract can be frozen from about day 176 and deleted from about day 192.
+
+After a deletion the last state is refused, because it does not fit the address. Only the
+empty table can be deployed there again, and every owner has to authorize an operator again.
+
+## Address and deployment
+
+A reader does not trust the contract at an address because of its code alone: the same code
+can be deployed with rows already in it. It computes the address from the code hash, the
+code depth and the canonical initial data (tag 1, a salt, count 0, no rows), and takes no
+other contract. As the contract cannot replace its code, every row at that address was
+written by the rules above.
+
+`crypto/smartcont/validator-registry-vectors.json` holds the code hash and depth, the
+initial data and addresses of salt 0 and salt 1, the address of a state with a row in it
+that must be refused, and one encoded message. The build generates the same file in
+`crypto/smartcont/auto/`, and the contract tests compare the two. After a change to the
+contract, copy the generated file over the checked-in one; every address in it changes.
+
+```
+fift -s new-validator-registry.fif <salt> [<filename-base>]
+```
+
+writes the StateInit and the address. Anyone can deploy it, with the same result.
+
+- The first deployment has salt 0.
+- A replacement uses the next salt. Release the readers that know it, deploy it, change
+  the parameter, and let every owner register again.
+- **Never point the parameter back to an earlier registry.** It still lists operators that
+  have been replaced since. To go back, deploy the earlier code with a new salt.
+
+## Reading
+
+A node reads the registry from every masterchain state it applies and keeps the result as one
+snapshot. It uses nothing from it yet, and it never writes: it signs nothing, sends nothing and
+pays for nothing.
+
+The first condition that holds gives the status:
+
+| Status | Meaning |
+| --- | --- |
+| `too_many_members` | The header of a validator set names more than 21 validators |
+| `unset` | Parameter 46 is absent or zero |
+| `wrong_contract` | Parameter 46 is not the address of a deployment this node knows |
+| `not_active` | There is no such account, or it is not deployed or frozen |
+| `unreadable` | The code, the data or the row of a member cannot be read |
+| `ok` | The rows of the members were read |
+
+A node computes the addresses it accepts from the code hash, the code depth and the salts
+compiled into it, so parameter 46 alone cannot make it trust another contract. A replacement
+with a new salt needs a release that knows the salt first.
+
+Only the rows of the members of parameters 32, 34 and 36 are read. A row counts as registered
+when it holds a public IPv4 address and a port. The snapshot also says:
+
+- the block it was read at, and the value of parameter 46 there;
+- whether parameter 35 or 37 is present. Such a set replaces the members the rows were read
+  for, so the snapshot is not usable then;
+- whether the node is still catching up, from its start until it is first in sync, and again
+  when it has known of a key block for 60 seconds without applying it. The addresses may then
+  be old. A key block that is applied in time changes nothing, and a chain that stands still
+  is not this case.
+
+While no block comes, the snapshot is given out again every 30 seconds with the same block and
+the same time of reading.
+
+`--registry-allow-private` makes the node accept private addresses in rows. It is for test
+networks on one host or in one private network only.
+
+## Status of a node
+
+`show-registry` in `validator-engine-console` prints what the node has read and what it means
+for the node itself. It needs no right to change the node.
+
+```
+status=ok block=1234 dial_only=no
+contract=-1:2E234BC2454284B725A7CB54CA8CB0A42431EB113726CD05B268FD207B341DD3 balance=99000000000
+not_registered=5500000000000000000000000000000000000000000000000000000000000000
+validator=5500000000000000000000000000000000000000000000000000000000000000 operator=-1:6600000000000000000000000000000000000000000000000000000000000000
+registered=none configured=8.8.8.8:30303 reason=no_address
+```
+
+`reason` compares the row of the node's own staking account with the QUIC address at which
+others dial the node's transport identities in parameters 34 and 36. That is the address of
+`add-quic-addr` when one is configured, and otherwise the node's address with its port plus
+1000:
+
+| Reason | What to do |
+| --- | --- |
+| `none` | Nothing: it is registered as configured, or the account is in neither set |
+| `catching_up` | Wait: `dial_only=yes`, the state is an old one. It is shown and not judged |
+| `no_row` | The owner names an operator |
+| `ambiguous_config` | Correct the node's configuration: these identities must advertise exactly one address, the same for all, and a public one with a port. An address whose port plus 1000 is 65536 has none |
+| `no_address`, `mismatch` | The operator sets the address |
+| `alternate_set` | Wait: parameter 35 or 37 is present, so no node relies on the registry until it is gone |
+| another status | The registry itself is not usable, whether or not the account has a row. `unset`: this network has none |
+
+`not_registered` lists every member of the three sets without a usable address.
+
+Two metrics, without labels, accounts or addresses, tell the operator to act:
+
+| Metric | Value | What to do |
+| --- | --- | --- |
+| `registry_own_mismatch` | 1 if `reason` is anything but `none`; 0 while the node is catching up and while parameter 46 is absent | See the table above. A registration takes a few minutes, so alert after ten |
+| `registry_contract_balance` | Nanotos; absent unless the status is `ok` | Top it up below 25 TOS |
+
+## Limits
+
+- The rows are as safe as the wallets that write them. Those are Ed25519 wallets, which a
+  quantum computer could forge. Whoever controls one can change or clear the address of that
+  validator, but cannot sign for it: a connection still checks the identity of the peer.
+- A validator can register any address, and can change it in every block at its own expense.
+  Readers must apply only the latest state.
+- Addresses are public and stay in the chain's history after they are cleared.

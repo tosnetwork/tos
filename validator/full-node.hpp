@@ -210,9 +210,17 @@ class FullNodeImpl : public FullNode {
   td::actor::ActorId<ValidatorManagerInterface> validator_manager_;
   td::actor::ActorId<adnl::AdnlExtClient> client_;
 
+  // Catching up with the masterchain, block after block, from the block the
+  // node started with. The first sync is complete once a recent block is
+  // reached, or when no block has come for the initial delay.
+  td::actor::Task<> get_next_blocks_loop();
+  BlockHandle handle_;
+  td::Promise<td::Unit> sync_promise_;
+  td::Timestamp sync_completed_at_;
+
   std::string db_root_;
 
-  PublicKeyHash sign_cert_by_;
+  PublicKeyHash sign_cert_by_ = PublicKeyHash::zero();
   std::vector<PublicKeyHash> validator_transport_roots_;
   // The key block whose configuration the roots above, and everything else
   // got_key_block_config derives, were last taken from.
@@ -236,6 +244,9 @@ class FullNodeImpl : public FullNode {
   void got_build_record_neighbours(td::uint64 token, td::Result<BuildRecordNeighbours> answer,
                                    std::shared_ptr<void> question);
   void arm_build_record_timer();
+  td::Timestamp build_record_wakeup_at_;
+  // The one alarm of this actor, for the earlier of its two timers.
+  void arm_alarm();
   std::map<adnl::AdnlNodeIdShort, int> local_collator_nodes_;
 
   td::Promise<td::Unit> started_promise_;

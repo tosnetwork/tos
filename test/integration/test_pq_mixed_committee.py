@@ -23,6 +23,7 @@ from pq_mixed_election_rehearsal import (
     three_suite_witness_seats,
     verify_first_config_vote,
     verify_single_complaint_vote,
+    witness_frontier,
 )
 from pytosiq_core import HashMap, begin_cell
 
@@ -209,6 +210,72 @@ def certificate_boc(signers, weight):
     )
 
 
+def block_at(workchain, seqno):
+    return SimpleNamespace(
+        workchain=workchain,
+        shard=-(1 << 63),
+        seqno=seqno,
+        root_hash=seqno.to_bytes(32),
+        file_hash=bytes(32),
+    )
+
+
+@pytest.mark.parametrize(
+    ("head", "head_time", "shard", "shard_time", "chosen"),
+    [
+        pytest.param(108, 1003, 51, 1001, True, id="first-block-after-the-stop"),
+        pytest.param(108, 1003, 51, 1000, False, id="next-block-begun-before-the-stop"),
+        # The workchain had run ahead of the height that the masterchain knew.
+        pytest.param(108, 1003, 58, 1000, False, id="eighth-block-begun-before-the-stop"),
+        pytest.param(108, 1003, 50, 1001, False, id="workchain-has-not-advanced"),
+        pytest.param(107, 1003, 51, 1001, False, id="masterchain-below-the-target"),
+        pytest.param(108, 1000, 51, 1001, False, id="masterchain-begun-before-the-stop"),
+    ],
+)
+def test_witness_takes_only_blocks_begun_after_the_stop(head, head_time, shard, shard_time, chosen):
+    master, work = block_at(-1, head), block_at(0, shard)
+    times = {-1: head_time, 0: shard_time}
+
+    class Reader:
+        async def get_masterchain_info(self):
+            return SimpleNamespace(last=master)
+
+        async def get_shards(self, block):
+            assert block is master
+            return SimpleNamespace(shards=[work])
+
+        async def get_block_header(self, block):
+            return SimpleNamespace(gen_utime=times[block.workchain])
+
+    # The seats stopped at 1000.4: a block stamped 1000 may be from before that moment.
+    frontier = asyncio.run(witness_frontier(Reader(), 108, {(0, -(1 << 63)): 50}, 1000.4))
+    assert frontier == ((master, [work]) if chosen else None)
+
+
+def test_audit_names_the_signers_and_the_block_of_a_wrong_certificate():
+    signers = [
+        (bytes([i]) * 32, suite)
+        for i, suite in enumerate((MLDSA44, MLDSA87, MLDSA65, MLDSA44), start=1)
+    ]
+    members = [
+        {"controller_id_hex": identity.hex(), "algorithm_id": suite, "weight": 1}
+        for identity, suite in signers
+    ]
+    names = [identity.hex() for identity, _ in signers]
+    # The third seat signed without being expected, the fourth was expected and did not sign.
+    with pytest.raises(AssertionError) as failure:
+        audit_block_certificate(
+            certificate_boc(signers[:3], 3),
+            {"validators": members},
+            {names[0], names[1], names[3]},
+            block_at(0, 785),
+        )
+    text = str(failure.value)
+    assert f"block {rehearsal.block_identity(block_at(0, 785))}, slot 9" in text
+    assert f"expected {[names[0], names[1], names[3]]}, seen {names[:3]}" in text
+    assert f"unexpected {[names[2]]}, missing {[names[3]]}" in text
+
+
 def test_audit_accepts_certificate_at_exactly_two_thirds():
     signers = [
         (bytes([i]) * 32, suite) for i, suite in enumerate((MLDSA44, MLDSA87, MLDSA65), start=1)
@@ -221,6 +288,7 @@ def test_audit_accepts_certificate_at_exactly_two_thirds():
         certificate_boc(signers, 4),
         {"validators": members},
         {identity.hex() for identity, _ in signers},
+        block_at(-1, 32),
     )
     assert (audited["weight"], audited["total_weight"]) == (4, 6)
 
@@ -321,12 +389,12 @@ def test_audit_exact_archived_workchain_certificate(tmp_path, include_third_suit
     assert actual is not None and actual == certificate
     if include_third_suite:
         audited = audit_block_certificate(
-            actual, {"validators": members}, expected_signers, workchain=True
+            actual, {"validators": members}, expected_signers, block, workchain=True
         )
         assert audited["weight_by_suite"] == {MLDSA44: 1, MLDSA65: 1, MLDSA87: 1}
         assert (audited["weight"], audited["total_weight"]) == (3, 4)
     else:
         with pytest.raises(AssertionError, match="must contain all three suites"):
             audit_block_certificate(
-                actual, {"validators": members}, expected_signers, workchain=True
+                actual, {"validators": members}, expected_signers, block, workchain=True
             )

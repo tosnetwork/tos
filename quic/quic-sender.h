@@ -37,6 +37,8 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
                      td::uint64 max_answer_size) override;
   void get_conn_ip_str(adnl::AdnlNodeIdShort l_id, adnl::AdnlNodeIdShort p_id,
                        td::Promise<td::string> promise) override;
+  void get_known_peer_ip_str(adnl::AdnlNodeIdShort local_id, adnl::AdnlNodeIdShort peer_id,
+                             td::Promise<td::string> promise) override;
 
   // Options of the servers created from now on. The allowlist in force is kept.
   void set_quic_options(QuicServer::Options options);
@@ -76,6 +78,9 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
                         td::Promise<std::vector<PathRecord>> promise);
   void get_allowlist_status(td::Promise<std::vector<ServerAllowlistStatus>> promise);
   void add_id(adnl::AdnlNodeIdShort local_id) override;
+  // The addresses at which this sender dials a node with `addr_list`, the preferred one first: its
+  // QUIC addresses, or else its plain ones with a fixed port offset.
+  static std::vector<td::IPAddress> dialed_addresses(const adnl::AdnlAddressList& addr_list);
   void log_stats(std::string reason = "stats");
 
   struct Stats {

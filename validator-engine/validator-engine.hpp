@@ -331,6 +331,10 @@ class ValidatorEngine : public td::actor::Actor {
       tos::validator::ValidatorManagerOptions::default_max_open_archive_files();
   td::uint32 archive_shard_retries_ = tos::validator::ValidatorManagerOptions::default_archive_shard_retries();
   td::uint32 archive_prefetch_ = 0;
+  bool registry_allow_private_ = false;
+  // What the manager was last told about this node, to compare with the validator registry.
+  tos::validator::RegistryLocal registry_local_;
+  void update_registry_local();
   double archive_preload_period_ = 0.0;
   bool disable_rocksdb_stats_ = false;
   bool nonfinal_ls_queries_enabled_ = false;
@@ -440,6 +444,9 @@ class ValidatorEngine : public td::actor::Actor {
   }
   void set_archive_prefetch(td::uint32 value) {
     archive_prefetch_ = value;
+  }
+  void set_registry_allow_private(bool value) {
+    registry_allow_private_ = value;
   }
   void set_archive_preload_period(double value) {
     archive_preload_period_ = value;
@@ -862,6 +869,8 @@ class ValidatorEngine : public td::actor::Actor {
   void run_control_query(tos::tos_api::engine_validator_addPqConsensusKey &query, td::BufferSlice data,
                          tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
   void run_control_query(tos::tos_api::engine_validator_delPqConsensusKey &query, td::BufferSlice data,
+                         tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
+  void run_control_query(tos::tos_api::engine_validator_getAddressStatus &query, td::BufferSlice data,
                          tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
   void run_control_query(tos::tos_api::engine_validator_checkDhtServers &query, td::BufferSlice data,
                          tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);

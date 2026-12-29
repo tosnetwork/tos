@@ -877,6 +877,13 @@ target_include_directories(test-rate-limiter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 add_executable(test-config-transition test/test-td-main.cpp test/test-config-transition.cpp)
 target_link_libraries(test-config-transition PRIVATE tos_block tos_crypto tdutils)
 
+# Runs the compiled registry contract, so it needs the generated code.
+add_executable(test-registry-snapshot test/test-td-main.cpp test/test-registry-snapshot.cpp)
+target_include_directories(test-registry-snapshot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto ${CMAKE_CURRENT_BINARY_DIR}/crypto)
+target_link_libraries(test-registry-snapshot PRIVATE validator-registry quic adnl smc-envelope tos_block tos_crypto tdactor tdutils)
+add_dependencies(test-registry-snapshot gen_fif)
+
 add_executable(test-consensus-db-path test/test-td-main.cpp test/test-consensus-db-path.cpp)
 target_include_directories(test-consensus-db-path PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
@@ -1293,6 +1300,15 @@ target_include_directories(test-custom-overlay-addresses PRIVATE ${CMAKE_CURRENT
 target_link_libraries(test-custom-overlay-addresses PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-custom-overlay-addresses PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+# The download queries the production shard actor serves: what each asks of the
+# validator manager, its answer, and what admission refuses.
+add_executable(test-full-node-downloads test/test-td-main.cpp test/test-full-node-downloads.cpp)
+target_include_directories(test-full-node-downloads PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-full-node-downloads PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
+target_compile_definitions(test-full-node-downloads PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
 # The node's own build records in the production full node and its production
 # masterchain shard actor, over a stand-in overlay manager and the test's
@@ -2358,6 +2374,7 @@ tos_test(test-msg-envelope)
 tos_test(test-rate-limiter)
 tos_test(test-full-node-shard-admission)
 tos_test(test-config-transition)
+tos_test(test-registry-snapshot)
 tos_test(test-json-rpc-explorer)
 tos_test(test-json-rpc-parse)
 tos_test(test-json-rpc-contract)
@@ -2456,6 +2473,7 @@ tos_test(test-custom-overlay-addresses)
 tos_test(test-full-node-build-record-send)
 tos_test(test-node-build-record-receive)
 tos_test(test-full-node-build-record)
+tos_test(test-full-node-downloads)
 tos_test(test-rldp-http-tunnel)
 tos_test(test-http-listen-address)
 tos_test(test-reserved-tcp-port)
@@ -2668,8 +2686,12 @@ add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
   -p 9000 -d tmp-dir-test-quic-response-timeouts -f ResponseTimeout)
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
+add_test(NAME quic-sender-known-peer-address COMMAND test-quic-sender
+  -p 35000 -d tmp-dir-test-quic-known-peer-address -f KnownPeerAddress)
 add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
   -p 13000 -d tmp-dir-test-quic-dial-backoff -f DialBackoff)
+add_test(NAME quic-sender-dialed-addresses COMMAND test-quic-sender
+  -p 13500 -d tmp-dir-test-quic-dialed-addresses -f DialedAddresses)
 add_test(NAME quic-ip-allowlist COMMAND test-quic-sender
   -p 17000 -d tmp-dir-test-quic-ip-allowlist -f QuicIpAllowlist)
 # The admission limits hold for listed addresses too: the same cases again with an allowlist in force.
@@ -2705,12 +2727,14 @@ set_tests_properties(
   quic-half-open
   quic-retry-first
   quic-sender-basic
+  quic-sender-known-peer-address
   quic-sender-wrong-public-key
   quic-sender-default-mtu
   quic-sender-tls-key-mismatch
   quic-sender-response-timeouts
   quic-sender-restart
   quic-sender-dial-backoff
+  quic-sender-dialed-addresses
   quic-ip-allowlist
   quic-half-open-allowlist
   quic-retry-first-allowlist
@@ -2733,6 +2757,7 @@ set_tests_properties(
   test-full-node-build-record-send
   test-node-build-record-receive
   test-full-node-build-record
+  test-full-node-downloads
   test-rldp-http-tunnel
   PROPERTIES LABELS "network-safety")
 set_property(TEST test-adnl-ext-output-backpressure test-adnl-ext-refusal-close APPEND PROPERTY LABELS "network-safety")

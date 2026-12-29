@@ -1017,6 +1017,26 @@ class GetPqConsensusKeysQuery : public Query {
   }
 };
 
+/// What the validator registry says about the validators and about this node. Changes nothing.
+class ShowRegistryQuery : public Query {
+ public:
+  ShowRegistryQuery(td::actor::ActorId<ValidatorEngineConsole> console, Tokenizer tokenizer)
+      : Query(console, std::move(tokenizer)) {
+  }
+  td::Status run() override;
+  td::Status send() override;
+  td::Status receive(td::BufferSlice data) override;
+  static std::string get_name() {
+    return "show-registry";
+  }
+  static std::string get_help() {
+    return "show-registry\tshow the registered addresses of the validators as this node reads them, and its own";
+  }
+  std::string name() const override {
+    return get_name();
+  }
+};
+
 /// Hold one more consensus key while running, for a rotation without downtime.
 class AddPqConsensusKeyQuery : public Query {
  public:

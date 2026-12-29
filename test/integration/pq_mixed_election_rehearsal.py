@@ -432,7 +432,7 @@ def decode_block_certificate(
 
 
 def audit_block_certificate(
-    certificate: bytes, committee, expected_signers: set[str], *, workchain: bool = False
+    certificate: bytes, committee, expected_signers: set[str], block, *, workchain: bool = False
 ):
     """Inspect the exact certificate the validator verified before writing it to its package."""
     archived, signatures = decode_block_certificate(certificate)
@@ -447,7 +447,12 @@ def audit_block_certificate(
         seen.add(signer)
         by_suite[suite] = by_suite.get(suite, 0) + weights[signer]
     assert set(by_suite) == set(SUITE_NAMES), "certificate must contain all three suites"
-    assert seen == expected_signers, "certificate does not match the five witness seats"
+    assert seen == expected_signers, (
+        "certificate does not match the five witness seats: "
+        f"block {block_identity(block)}, slot {archived['slot']}, "
+        f"expected {sorted(expected_signers)}, seen {sorted(seen)}, "
+        f"unexpected {sorted(seen - expected_signers)}, missing {sorted(expected_signers - seen)}"
+    )
     total_weight = sum(weights.values())
     assert sum(by_suite.values()) == archived["weight"] >= quorum_threshold(total_weight)
     return {
@@ -548,6 +553,33 @@ async def current_head(client: ToslibClient):
     head = (await client.get_masterchain_info()).last
     assert head is not None
     return head
+
+
+async def witness_frontier(reader, target_height, initial_shards, stopped_at):
+    """Return the masterchain head and the workchain blocks begun after the seats were stopped.
+
+    Only the online seats can have signed these. Height alone does not show it.
+    The heights noted after the stop come from the masterchain, and a workchain may already be up
+    to eight blocks ahead of it, signed by the seats that are now offline. The generation time does
+    show it: a leader stamps a block with the start of its slot and does not send it before that
+    moment, so a stopped seat cannot have signed a block with a stamp later than the stop.
+    The stamp is in whole seconds, rounded down, which only delays the choice. All nodes and this
+    test use the clock of one host.
+    """
+
+    async def begun_after_stop(block):
+        return (await reader.get_block_header(block)).gen_utime > stopped_at
+
+    head = await current_head(reader)
+    if head.seqno < target_height or not await begun_after_stop(head):
+        return None
+    advanced = [
+        shard
+        for shard in (await reader.get_shards(head)).shards
+        if shard.seqno > initial_shards.get((shard.workchain, shard.shard), head.seqno)
+        and await begun_after_stop(shard)
+    ]
+    return (head, advanced) if advanced else None
 
 
 class Rehearsal:
@@ -1201,6 +1233,7 @@ class Rehearsal:
             for seat in stopped:
                 await self.nodes[seat].stop()
                 offline.append(seat)
+            stopped_at = time.time()
             start = await current_head(reader)
             before = start.seqno
             target_height = before + 8
@@ -1210,19 +1243,10 @@ class Rehearsal:
             }
             assert initial_shards, "expected workchain shards before the quorum witness"
 
-            async def at_witness_height():
-                head = await current_head(reader)
-                if head.seqno < target_height:
-                    return None
-                advanced = [
-                    shard
-                    for shard in (await reader.get_shards(head)).shards
-                    if shard.seqno > initial_shards.get((shard.workchain, shard.shard), head.seqno)
-                ]
-                return (head, advanced) if advanced else None
-
             block, advanced = await eventually(
-                "three-suite quorum masterchain and workchain advance", at_witness_height, 120
+                "three-suite quorum masterchain and workchain advance",
+                lambda: witness_frontier(reader, target_height, initial_shards, stopped_at),
+                120,
             )
             proof = await self.prove(reader, lite, label, [8, 28, 34, 49], block)
             proven = decode_validator_set(proven_config(proof, 34))
@@ -1245,10 +1269,15 @@ class Rehearsal:
                     if carrier is not None:
                         break
                 assert carrier is not None, f"finalized {chain} certificate was not stored"
-                checked = audit_block_certificate(
-                    carrier, proven, expected_signers, workchain=chain == "workchain"
-                )
+                # Store it first: a certificate that fails the audit is the evidence to look at.
                 (self.out / f"{label}-{chain}-certificate.boc").write_bytes(carrier)
+                checked = audit_block_certificate(
+                    carrier,
+                    proven,
+                    expected_signers,
+                    certified_block,
+                    workchain=chain == "workchain",
+                )
                 certificates[chain] = {"block": block_identity(certified_block), **checked}
             assert (
                 certificates["masterchain"]["session_id"] != certificates["workchain"]["session_id"]
@@ -1258,6 +1287,7 @@ class Rehearsal:
                     {
                         "online": sorted(live),
                         "stopped": stopped,
+                        "stopped_at": stopped_at,
                         "start": before,
                         "target": proof["target"],
                         "committee": proven,

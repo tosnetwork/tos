@@ -250,6 +250,7 @@ LONG_OPTIONS_WITHOUT_ARGUMENT="
   test-state-serializer-no-delay
   disable-state-serializer
   permanent-celldb
+  registry-allow-private
   skip-key-sync
   parallel-validation
   health-native-core-v2

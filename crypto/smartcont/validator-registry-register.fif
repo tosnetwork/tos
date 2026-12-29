@@ -1,0 +1,34 @@
+#!/usr/bin/fift -s
+"TosUtil.fif" include
+"validator-registry.fif" include
+
+{ ."usage: " @' $0 type ." <salt> <staking-account> <operator> <a.b.c.d:port|none> <query-id> [<filename-base>]" cr
+  ."Creates a registration for the validator registry with <salt>: the row of "
+  ."<staking-account> gets this address and may be changed by <operator> from then on." cr
+  ."Send it from the staking account, or from the operator the row names now; an operator can "
+  ."only name itself. Attach at least what the registry's get_min_value returns; the rest "
+  ."comes back." cr
+  ."Saves the body to <filename-base>.body.boc and the complete internal message to "
+  ."<filename-base>.msg.boc ('registration' by default). A single-nominator pool sends the "
+  ."complete message: give it to single-nominator-pool/send-raw-msg.fif with mode 64." cr 1 halt
+} : usage
+$# dup 5 < swap 6 > or ' usage if
+
+$1 parse-registry-salt =: salt
+$2 parse-masterchain-account =: staking-account
+$3 parse-masterchain-account =: operator
+$4 parse-ipv4-port =: port =: ipv4
+$5 parse-int =: query-id
+query-id 64 ufits not abort"the query id must be a 64-bit unsigned value"
+def? $6 { @' $6 } { "registration" } cond =: file-base
+
+salt registry-address 2constant registry-addr
+query-id staking-account operator ipv4 port registry-register-body =: body
+."Registry = " registry-addr .addr cr
+."Staking account = " Masterchain staking-account .addr cr
+."Operator = " Masterchain operator .addr cr
+."Address = " $4 type cr
+."Body hash: " body hashu 64x. cr
+body 2 boc+>B file-base +".body.boc" tuck B>file ."(Saved the message body to file " type .")" cr
+body registry-addr registry-register-message
+2 boc+>B file-base +".msg.boc" tuck B>file ."(Saved the internal message to file " type .")" cr

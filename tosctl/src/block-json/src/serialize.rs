@@ -1396,6 +1396,9 @@ pub fn serialize_known_config_param(
         ConfigParamEnum::ConfigParam45(ref c) => {
             return Ok(Some(serialize_precompiled_contracts_list(c)?));
         }
+        ConfigParamEnum::ConfigParam46(ref c) => {
+            serialize_uint256(&mut map, "contract_address", &c.contract_address);
+        }
         ConfigParamEnum::ConfigParam49(ref c) => {
             return Ok(Some(serde_json::json!({ "suites": c.suites })));
         }

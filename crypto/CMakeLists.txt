@@ -622,6 +622,28 @@ if (NOT CMAKE_CROSSCOMPILING OR USE_EMSCRIPTEN)
   add_dependencies(gen_fif gen_fif_smartcont_auto_native_registry_code)
   GenFif(DEST smartcont/auto/agent-account-code SOURCE smartcont/agent-account-code.fc NAME agent-account EXTRA_DEPS smartcont/auth-extension.fc)
   GenFif(DEST smartcont/auto/prediction-market-code SOURCE smartcont/prediction-market-code.fc NAME prediction-market)
+  GenFif(DEST smartcont/auto/validator-registry-code SOURCE smartcont/validator-registry.fc NAME validator-registry)
+  # The hashes and addresses of this build, compared by the contract tests with the
+  # checked-in smartcont/validator-registry-vectors.json.
+  set(VALIDATOR_REGISTRY_VECTORS "${SMARTCONT_AUTO_DIR}/validator-registry-vectors.json")
+  if (WIN32)
+    set(VALIDATOR_REGISTRY_LIB_DIR "fift/lib@smartcont@${CMAKE_CURRENT_BINARY_DIR}/smartcont")
+  else()
+    set(VALIDATOR_REGISTRY_LIB_DIR "fift/lib:smartcont:${CMAKE_CURRENT_BINARY_DIR}/smartcont")
+  endif()
+  add_custom_command(
+    COMMENT "Generate ${VALIDATOR_REGISTRY_VECTORS}"
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    COMMAND $<TARGET_FILE:fift> -I${VALIDATOR_REGISTRY_LIB_DIR} -s smartcont/gen-validator-registry-vectors.fif
+      ${VALIDATOR_REGISTRY_VECTORS}
+    MAIN_DEPENDENCY smartcont/gen-validator-registry-vectors.fif
+    DEPENDS fift ${SMARTCONT_AUTO_DIR}/validator-registry-code.fif smartcont/validator-registry.fif
+      fift/lib/Asm.fif fift/lib/TosUtil.fif
+    OUTPUT ${VALIDATOR_REGISTRY_VECTORS}
+  )
+  add_custom_target(gen_validator_registry_vectors DEPENDS ${VALIDATOR_REGISTRY_VECTORS})
+  add_dependencies(gen_validator_registry_vectors gen_fif_smartcont_auto_validator_registry_code)
+  add_dependencies(gen_fif gen_validator_registry_vectors)
   GenFif(DEST smartcont/auto/pow-testgiver-code SOURCE smartcont/pow-testgiver-code.fc NAME pow-testgiver)
 
   GenFif(DEST smartcont/auto/dns-manual-code SOURCE smartcont/dns-manual-code.fc NAME dns-manual

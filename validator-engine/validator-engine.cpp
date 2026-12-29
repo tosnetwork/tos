@@ -1499,6 +1499,7 @@ void ValidatorEngine::alarm() {
           });
       td::actor::send_closure(validator_manager_, &tos::validator::ValidatorManagerInterface::get_top_masterchain_state,
                               std::move(P));
+      update_registry_local();
     }
     if (state_.not_null()) {
       bool need_write = false;
@@ -1768,6 +1769,7 @@ td::Status ValidatorEngine::load_global_config() {
   validator_options_.write().set_max_open_archive_files(max_open_archive_files_);
   validator_options_.write().set_archive_shard_retries(archive_shard_retries_);
   validator_options_.write().set_archive_prefetch(archive_prefetch_);
+  validator_options_.write().set_registry_allow_private(registry_allow_private_);
   validator_options_.write().set_archive_preload_period(archive_preload_period_);
   validator_options_.write().set_disable_rocksdb_stats(disable_rocksdb_stats_);
   validator_options_.write().set_nonfinal_ls_queries_enabled(nonfinal_ls_queries_enabled_);
@@ -5227,6 +5229,46 @@ void ValidatorEngine::finish_del_pq_consensus_key(tos::ConsensusKeyId key_id, td
   promise.set_value(tos::create_serialize_tl_object<tos::tos_api::engine_validator_success>());
 }
 
+void ValidatorEngine::update_registry_local() {
+  tos::validator::RegistryLocal local;
+  if (config_.pq_consensus) {
+    local.validator_id = config_.pq_consensus->validator_id;
+  }
+  for (const auto &[id, cat] : config_.adnl_ids) {
+    auto &addresses = local.quic_addresses[tos::adnl::AdnlNodeIdShort{id}];
+    // The list this identity announces, as add_adnl() hands it over.
+    if (auto it = addr_lists_.find(cat); it != addr_lists_.end()) {
+      addresses = tos::quic::QuicSender::dialed_addresses(it->second);
+    }
+  }
+  if (!(local == registry_local_)) {
+    registry_local_ = local;
+    td::actor::send_closure(validator_manager_, &tos::validator::ValidatorManagerInterface::set_registry_local,
+                            std::move(local));
+  }
+}
+
+void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_getAddressStatus &query, td::BufferSlice data,
+                                        tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
+  if (!(perm & ValidatorEnginePermissions::vep_default)) {
+    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::error, "not authorized")));
+    return;
+  }
+  if (validator_manager_.empty()) {
+    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
+    return;
+  }
+  td::actor::send_closure(
+      validator_manager_, &tos::validator::ValidatorManagerInterface::get_registry_report,
+      [promise = std::move(promise)](td::Result<tos::validator::RegistryReport> R) mutable {
+        if (R.is_error()) {
+          promise.set_value(create_control_query_error(R.move_as_error()));
+          return;
+        }
+        promise.set_value(tos::serialize_tl_object(tos::validator::create_address_status(R.ok()), true));
+      });
+}
+
 void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_checkDhtServers &query, td::BufferSlice data,
                                         tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
   if (!(perm & ValidatorEnginePermissions::vep_default)) {
@@ -7031,6 +7073,13 @@ int main(int argc, char *argv[]) {
         auto window = static_cast<td::uint32>(v);
         acts.push_back([&x, window]() { td::actor::send_closure(x, &ValidatorEngine::set_archive_prefetch, window); });
         return td::Status::OK();
+      });
+  p.add_option(
+      '\0', "registry-allow-private",
+      "count private and other reserved addresses in the validator registry as registered; "
+      "for local networks only",
+      [&]() {
+        acts.push_back([&x]() { td::actor::send_closure(x, &ValidatorEngine::set_registry_allow_private, true); });
       });
   p.add_checked_option(
       '\0', "archive-preload-period", "open archive slices for the past X second on startup (default: 0)",

@@ -692,6 +692,8 @@ class Config {
   }
   bool all_mandatory_params_defined(int* bad_idx_ptr = nullptr) const;
   td::Result<tos::StdSmcAddress> get_dns_root_addr() const;
+  // The masterchain account id of the validator registry; empty when it is absent or zero.
+  td::Result<td::optional<tos::StdSmcAddress>> get_validator_registry_address() const;
   bool set_block_id_ext(const tos::BlockIdExt& block_id_ext);
   td::Result<std::vector<tos::StdSmcAddress>> get_special_smartcontracts(bool without_config = false) const;
   bool is_special_smartcontract(const tos::StdSmcAddress& addr) const;
