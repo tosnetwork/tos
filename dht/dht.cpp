@@ -38,18 +38,21 @@ namespace dht {
 td::actor::ActorOwn<DhtMember> DhtMember::create(adnl::AdnlNodeIdShort id, std::string db_root,
                                                  td::actor::ActorId<keyring::Keyring> keyring,
                                                  td::actor::ActorId<adnl::Adnl> adnl, td::int32 network_id,
-                                                 td::uint32 k, td::uint32 a, bool client_only) {
-  return td::actor::create_actor<DhtMemberImpl>("dht", id, db_root, keyring, adnl, network_id, k, a, client_only);
+                                                 td::uint32 k, td::uint32 a, bool client_only,
+                                                 NumberedSetting<bool> enabled) {
+  return td::actor::create_actor<DhtMemberImpl>("dht", id, db_root, keyring, adnl, network_id, k, a, client_only,
+                                                std::move(enabled));
 }
 
 td::Result<td::actor::ActorOwn<Dht>> Dht::create(adnl::AdnlNodeIdShort id, std::string db_root,
                                                  std::shared_ptr<DhtGlobalConfig> conf,
                                                  td::actor::ActorId<keyring::Keyring> keyring,
-                                                 td::actor::ActorId<adnl::Adnl> adnl) {
+                                                 td::actor::ActorId<adnl::Adnl> adnl, NumberedSetting<bool> enabled) {
   CHECK(conf->get_k() > 0);
   CHECK(conf->get_a() > 0);
 
-  auto D = DhtMember::create(id, db_root, keyring, adnl, conf->get_network_id(), conf->get_k(), conf->get_a());
+  auto D = DhtMember::create(id, db_root, keyring, adnl, conf->get_network_id(), conf->get_k(), conf->get_a(), false,
+                             std::move(enabled));
   auto &nodes = conf->nodes();
 
   for (auto &node : nodes.list()) {
@@ -62,11 +65,13 @@ td::Result<td::actor::ActorOwn<Dht>> Dht::create(adnl::AdnlNodeIdShort id, std::
 td::Result<td::actor::ActorOwn<Dht>> Dht::create_client(adnl::AdnlNodeIdShort id, std::string db_root,
                                                         std::shared_ptr<DhtGlobalConfig> conf,
                                                         td::actor::ActorId<keyring::Keyring> keyring,
-                                                        td::actor::ActorId<adnl::Adnl> adnl) {
+                                                        td::actor::ActorId<adnl::Adnl> adnl,
+                                                        NumberedSetting<bool> enabled) {
   CHECK(conf->get_k() > 0);
   CHECK(conf->get_a() > 0);
 
-  auto D = DhtMember::create(id, db_root, keyring, adnl, conf->get_network_id(), conf->get_k(), conf->get_a(), true);
+  auto D = DhtMember::create(id, db_root, keyring, adnl, conf->get_network_id(), conf->get_k(), conf->get_a(), true,
+                             std::move(enabled));
   auto &nodes = conf->nodes();
 
   for (auto &node : nodes.list()) {
@@ -92,7 +97,9 @@ void DhtMemberImpl::start_up() {
     td::actor::send_closure(adnl_, &adnl::Adnl::subscribe, id_, adnl::Adnl::int_to_bytestring(it),
                             std::make_unique<Callback>(actor_id(this), id_));
   }
-  alarm_timestamp() = td::Timestamp::in(1.0);
+  if (enabled_.value()) {
+    alarm_timestamp() = td::Timestamp::in(1.0);
+  }
 
   if (!db_root_.empty()) {
     std::shared_ptr<td::KeyValue> kv = std::make_shared<td::RocksDb>(
@@ -118,6 +125,16 @@ void DhtMemberImpl::start_up() {
     }
     db_ = DbType{std::move(kv)};
   }
+}
+
+void DhtMemberImpl::set_enabled(td::uint64 generation, bool enabled, td::Promise<td::Unit> done) {
+  bool was_enabled = enabled_.value();
+  TRY_STATUS_PROMISE(done, enabled_.request(generation, enabled).move_as_status());
+  if (enabled != was_enabled) {
+    LOG(WARNING) << this << ": DHT is turned " << (enabled ? "on" : "off");
+    alarm_timestamp() = enabled ? td::Timestamp::now() : td::Timestamp::never();
+  }
+  done.set_value(td::Unit());
 }
 
 void DhtMemberImpl::tear_down() {
@@ -354,6 +371,10 @@ void DhtMemberImpl::process_query(adnl::AdnlNodeIdShort src, tos_api::dht_reques
 
 void DhtMemberImpl::receive_query(adnl::AdnlNodeIdShort src, td::BufferSlice data,
                                   td::Promise<td::BufferSlice> promise) {
+  if (!enabled_.value()) {
+    promise.set_error(disabled_error());
+    return;
+  }
   if (client_only_) {
     // Empty `return;` dropped the
     // promise — caller waits on its own timeout. Set explicit error
@@ -430,6 +451,9 @@ void DhtMemberImpl::receive_ping(DhtKeyId key, DhtNode result) {
 }
 
 void DhtMemberImpl::receive_message(adnl::AdnlNodeIdShort src, td::BufferSlice data) {
+  if (!enabled_.value()) {
+    return;
+  }
   auto F = fetch_tl_object<tos_api::dht_requestReversePingCont>(data, true);
   if (F.is_ok()) {
     auto S = [&]() -> td::Status {
@@ -454,6 +478,10 @@ void DhtMemberImpl::receive_message(adnl::AdnlNodeIdShort src, td::BufferSlice d
 }
 
 void DhtMemberImpl::set_value(DhtValue value, td::Promise<td::Unit> promise) {
+  if (!enabled_.value()) {
+    promise.set_error(disabled_error());
+    return;
+  }
   auto S = value.check();
   if (S.is_error()) {
     promise.set_error(std::move(S));
@@ -466,6 +494,10 @@ void DhtMemberImpl::set_value(DhtValue value, td::Promise<td::Unit> promise) {
 }
 
 void DhtMemberImpl::get_value_in(DhtKeyId key, td::Promise<DhtValue> result) {
+  if (!enabled_.value()) {
+    result.set_error(disabled_error());
+    return;
+  }
   auto P = td::PromiseCreator::lambda([key, promise = std::move(result), SelfId = actor_id(this), print_id = print_id(),
                                        adnl = adnl_, list = get_nearest_nodes(key, k_ * 2), k = k_, a = a_,
                                        network_id = network_id_, id = id_,
@@ -481,6 +513,10 @@ void DhtMemberImpl::get_value_in(DhtKeyId key, td::Promise<DhtValue> result) {
 }
 
 void DhtMemberImpl::get_value_many(DhtKey key, std::function<void(DhtValue)> callback, td::Promise<td::Unit> promise) {
+  if (!enabled_.value()) {
+    promise.set_error(disabled_error());
+    return;
+  }
   DhtKeyId key_id = key.compute_key_id();
   auto P = td::PromiseCreator::lambda(
       [key = key_id, callback = std::move(callback), promise = std::move(promise), SelfId = actor_id(this),
@@ -496,6 +532,10 @@ void DhtMemberImpl::get_value_many(DhtKey key, std::function<void(DhtValue)> cal
 }
 
 void DhtMemberImpl::register_reverse_connection(adnl::AdnlNodeIdFull client, td::Promise<td::Unit> promise) {
+  if (!enabled_.value()) {
+    promise.set_error(disabled_error());
+    return;
+  }
   auto client_short = client.compute_short_id();
   td::uint32 ttl = (td::uint32)td::Clocks::system() + 300;
   our_reverse_connections_.insert(client_short);
@@ -523,6 +563,10 @@ void DhtMemberImpl::register_reverse_connection(adnl::AdnlNodeIdFull client, td:
 
 void DhtMemberImpl::request_reverse_ping(adnl::AdnlNode target, adnl::AdnlNodeIdShort client,
                                          td::Promise<td::Unit> promise) {
+  if (!enabled_.value()) {
+    promise.set_error(disabled_error());
+    return;
+  }
   auto pubkey_hash = target.compute_short_id().pubkey_hash();
   td::BufferSlice to_sign = serialize_tl_object(target.tl(), true);
   td::actor::send_closure(keyring_, &keyring::Keyring::sign_message, pubkey_hash, std::move(to_sign),
@@ -537,6 +581,11 @@ void DhtMemberImpl::request_reverse_ping(adnl::AdnlNode target, adnl::AdnlNodeId
 
 void DhtMemberImpl::request_reverse_ping_cont(adnl::AdnlNode target, td::BufferSlice signature,
                                               adnl::AdnlNodeIdShort client, td::Promise<td::Unit> promise) {
+  // Checked again: it may have been turned off while the request was being signed.
+  if (!enabled_.value()) {
+    promise.set_error(disabled_error());
+    return;
+  }
   auto it = reverse_connections_.find(client);
   if (it != reverse_connections_.end() && !it->second.ttl_.is_in_past()) {
     td::actor::send_closure(adnl_, &adnl::Adnl::send_message, id_, it->second.dht_node_,

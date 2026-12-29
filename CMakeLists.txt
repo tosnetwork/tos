@@ -738,6 +738,8 @@ add_executable(bench-adnl-quic-message test/net/bench-adnl-quic-message.cpp)
 target_link_libraries(bench-adnl-quic-message adnl dht tl_api quic ${JEMALLOC_LIBRARIES})
 add_executable(test-quic-sender test/net/test-quic-sender.cpp)
 target_link_libraries(test-quic-sender adnl dht tl_api quic)
+add_executable(test-transport-isolation test/test-td-main.cpp test/test-transport-isolation.cpp)
+target_link_libraries(test-transport-isolation transport-isolation keyring tl_api)
 add_executable(test-quic-endpoints test/test-td-main.cpp test/test-quic-endpoints.cpp)
 target_link_libraries(test-quic-endpoints quic dht adnl tl_api)
 add_executable(test-quorum test/test-quorum.cpp)
@@ -1953,6 +1955,7 @@ tos_test(test-adnl-peer-pair-cap)
 tos_test(test-adnl-peer-pair-hardening)
 tos_test(test-adnl-network-manager)
 tos_test(test-quic-endpoints)
+tos_test(test-transport-isolation)
 tos_test(test-dht)
 tos_test(test-rldp2)
 tos_test(test-rldp2-connection-cap)
@@ -2760,6 +2763,7 @@ set_tests_properties(
   test-adnl-peer-pair-hardening
   test-adnl-network-manager
   test-quic-endpoints
+  test-transport-isolation
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
   test-overlay-instances

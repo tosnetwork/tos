@@ -338,16 +338,29 @@ class SearchTest {
     });
     run();
   }
+  // Returns once everything asked for so far has been done. An actor handles its messages in the order
+  // they come. So after the first question the table has asked the DHT all it wanted to, after the second
+  // the DHT has answered, and after the third the table has passed the answers on.
   void run() {
-    auto until = td::Timestamp::in(0.05);
-    while (!until.is_in_past()) {
-      scheduler_.run(0.01);
-    }
+    wait_for(table_);
+    wait_for(dht_);
+    wait_for(table_);
   }
 
   std::shared_ptr<test::ScriptedDht::State> dht = std::make_shared<test::ScriptedDht::State>();
 
  private:
+  template <class T>
+  void wait_for(const td::actor::ActorOwn<T> &actor) {
+    auto done = std::make_shared<PublishedValue<td::Unit>>();
+    scheduler_.run_in_context([&] { td::actor::send_lambda(actor, [done] { done->set(td::Unit()); }); });
+    auto deadline = td::Timestamp::in(10.0);
+    while (!done->has_value()) {
+      ASSERT_TRUE(!deadline.is_in_past());
+      scheduler_.run(0.01);
+    }
+  }
+
   std::string db_root_ = "tmp-dir-test-quic-endpoints";
   td::actor::Scheduler scheduler_;
   td::actor::ActorOwn<keyring::Keyring> keyring_;
