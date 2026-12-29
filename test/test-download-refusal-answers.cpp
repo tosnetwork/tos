@@ -1895,8 +1895,21 @@ class QuicOverlays : public FakeOverlays {
 };
 
 // The ports of two nodes. Each ADNL port and its QUIC port, 1000 above, is
-// held against other processes by a bound TCP socket on the same number.
+// held against other test processes by a bound TCP socket on the same number,
+// as the QUIC tests do. A port whose UDP side is in use is skipped.
 constexpr int k_quic_port_offset = 1000;
+
+bool udp_port_is_free(td::uint16 port) {
+  int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  require(fd >= 0, "cannot open a socket to probe a port");
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_ANY);
+  address.sin_port = htons(port);
+  bool free = ::bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0;
+  ::close(fd);
+  return free;
+}
 
 struct ReservedQuicPorts {
   int first = 0;
@@ -1911,7 +1924,8 @@ struct ReservedQuicPorts {
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         address.sin_port = htons(static_cast<td::uint16>(p));
-        if (::bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0) {
+        if (::bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0 ||
+            !udp_port_is_free(static_cast<td::uint16>(p))) {
           ::close(fd);
           break;
         }

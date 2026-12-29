@@ -2072,7 +2072,7 @@ TEST(QuicSender, EmptyMessage) {
   });
 }
 
-TEST(QuicSender, ResponseSizeLimit) {
+TEST(QuicSender, ResponseSizeLimitIsNotATimeout) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     auto a = co_await t.create_node("lim-a", next_port());
     auto b = co_await t.create_node("lim-b", next_port());
