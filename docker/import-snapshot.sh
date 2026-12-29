@@ -278,7 +278,7 @@ if ! holds_config_lock; then
   attempt="${TOS_SNAPSHOT_LOCK_ATTEMPT:-0}"
   [[ "$attempt" =~ ^[0-9]+$ ]] || attempt=1
   ((attempt == 0)) ||
-    fail "this process does not hold the configuration lock $CONFIG_LOCK after taking it, as /proc shows; refusing to import without it"
+    fail "this process does not hold the configuration lock $CONFIG_LOCK after taking it, as /proc shows (needs Linux 4.1 or newer and a readable /proc); refusing to import without it"
   [ ! -L "$CONFIG_LOCK" ] || fail "$CONFIG_LOCK is a symbolic link; import only into a new database"
   exec perl -MFcntl=O_RDWR,O_CREAT,O_NOFOLLOW,F_SETLK,F_WRLCK,F_SETFD,SEEK_SET -e '
     my ($lock, $script, @args) = @ARGV;

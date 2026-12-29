@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import os
+import select
 import shutil
 import socket
 import stat
@@ -1016,6 +1017,8 @@ class ImportSnapshotTest(unittest.TestCase):
         )
         try:
             assert other.stdout is not None
+            ready, _, _ = select.select([other.stdout], [], [], 30)
+            self.assertTrue(ready, "the other process did not start")
             self.assertEqual(other.stdout.readline().strip(), "ready")
             # Stops right after the lock, so that many runs take little time.
             for _ in range(300):
