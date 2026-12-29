@@ -474,20 +474,21 @@ condition is met when there is no line `unmet=relay` any more. Otherwise the lin
 One relay that meets both conditions is enough, so have at least two, on different hosts. When the
 last one has not been seen for 60 seconds, or its overlay is deleted, the validator returns to the
 public network by itself, and its log says `Isolation: back to the public network, relay: ...`. It
-goes on validating there. Once a relay is seen again, the ten
-minutes of `waiting` start anew. The six hours do not apply.
+goes on validating there. Once a relay is seen again, the ten minutes of `waiting` start anew. The
+six hours do not apply.
 
-To take a relay out of service, first add another one. Then use
-`del-fast-sync-overlay-client <relay id>` on the validators and `del-custom-overlay <name>`, and
-add the overlay again without it. `--public-relay` changes only with a restart.
+To change the relays of a running validator, first add a custom overlay with another name and the
+new list, and then delete the old one with `del-custom-overlay <name>`. The other way round the
+validator has no relay in between and returns to the public network. A relay keeps its address in
+both. `del-fast-sync-overlay-client <relay id>` ends the membership of a relay that goes, and
+`--public-relay` changes only with a restart.
 
 ## Release note (for the release that adds the registry)
 
 > Update `validator-engine-console` and `tosctl` together with the node. The entries of a custom
 > overlay (`engine.validator.customOverlayNode`) have two new fields, `quic_ip` and `quic_port`. A
 > console or a `tosctl` without them can neither add nor show the custom overlays of a node that has
-> them, nor the other way round.
-> A `custom-overlays.json` without the fields is read as before.
+> them, nor the other way round. A `custom-overlays.json` without the fields is read as before.
 >
 > Configuration parameter 46 names the validator registry. Vote it in only when **every** validator
 > runs this release or a later one. An older node finds no meaning for 46 and refuses the whole
