@@ -738,6 +738,8 @@ add_executable(bench-adnl-quic-message test/net/bench-adnl-quic-message.cpp)
 target_link_libraries(bench-adnl-quic-message adnl dht tl_api quic ${JEMALLOC_LIBRARIES})
 add_executable(test-quic-sender test/net/test-quic-sender.cpp)
 target_link_libraries(test-quic-sender adnl dht tl_api quic)
+add_executable(test-quic-endpoints test/test-td-main.cpp test/test-quic-endpoints.cpp)
+target_link_libraries(test-quic-endpoints quic dht adnl tl_api)
 add_executable(test-quorum test/test-quorum.cpp)
 target_link_libraries(test-quorum tos_block tdutils)
 add_executable(test-quorum-portable test/test-quorum.cpp)
@@ -1926,6 +1928,7 @@ tos_test(test-adnl)
 tos_test(test-adnl-peer-pair-cap)
 tos_test(test-adnl-peer-pair-hardening)
 tos_test(test-adnl-network-manager)
+tos_test(test-quic-endpoints)
 tos_test(test-dht)
 tos_test(test-rldp2)
 tos_test(test-rldp2-connection-cap)
@@ -2686,6 +2689,8 @@ add_test(NAME quic-retry-first-allowlist COMMAND test-quic-sender
   -p 23000 -d tmp-dir-test-quic-retry-first-allowlist --with-allowlist -f QuicRetryFirst)
 add_test(NAME quic-source-share-allowlist COMMAND test-quic-sender
   -p 25000 -d tmp-dir-test-quic-source-share-allowlist --with-allowlist -f QuicSourceShare)
+add_test(NAME quic-dial COMMAND test-quic-sender
+  -p 27000 -d tmp-dir-test-quic-dial -f Test_QuicDial_)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
 set_tests_properties(
   quic-test-ports
@@ -2718,9 +2723,11 @@ set_tests_properties(
   quic-half-open-allowlist
   quic-retry-first-allowlist
   quic-source-share-allowlist
+  quic-dial
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
   test-adnl-network-manager
+  test-quic-endpoints
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
   test-http-server-limits

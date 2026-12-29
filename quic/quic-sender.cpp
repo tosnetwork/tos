@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -713,6 +714,16 @@ void QuicSender::start_up() {
   update_alarm();
 }
 
+void QuicSender::tear_down() {
+  // A dial attempt waits for a promise in its connection, which it holds itself. Without an answer the
+  // two would keep each other, and the server they refer to, forever.
+  for (auto &[_, connection] : std::exchange(by_cid_, {})) {
+    if (connection->dial_attempt) {
+      connection->dial_attempt.set_error(td::Status::Error(ErrorCode::cancelled, "the sender has stopped"));
+    }
+  }
+}
+
 void QuicSender::alarm() {
   std::vector<td::Promise<td::Unit>> expired;
   auto now = td::Timestamp::now();
@@ -978,53 +989,111 @@ td::Promise<td::Unit> QuicSender::take_waiter(Waiter &waiter) {
 }
 
 td::actor::Task<td::Unit> QuicSender::init_connection(AdnlPath path, std::shared_ptr<Connection> connection) {
-  auto result = co_await init_connection_inner(path, connection).wrap();
+  auto result = co_await dial_round(path, connection).wrap();
   if (result.is_error()) {
-    // failed before any quic connection has been created
-    if (result.error().code() == kQuicDialRefused) {
-      // Every message to such a peer ends here for as long as the allowlist stands.
-      LOG(DEBUG) << "Failed to init connection: " << path << " " << result.error();
-    } else {
-      LOG(WARNING) << "Failed to init connection: " << path << " " << result.error();
-    }
-    CHECK(outbound_.erase(path) == 1);
-    finish_connection_init(connection, result.move_as_error());
+    on_dial_round_failed(path, connection, result.move_as_error());
   }
-  // wait for on_connected
   co_return td::Unit{};
 }
 
-td::actor::Task<td::Unit> QuicSender::init_connection_inner(AdnlPath path, std::shared_ptr<Connection> conn) {
-  auto node = co_await ask(adnl_, &adnl::Adnl::get_peer_node, path.first, path.second).trace("get_peer_node");
+void QuicSender::on_dial_round_failed(AdnlPath path, const std::shared_ptr<Connection> &connection, td::Status status) {
+  if (auto it = outbound_.find(path); it != outbound_.end() && it->second == connection) {
+    outbound_.erase(it);
+  }
+  // Only a dial that closed on its own is held against the peer (handshake timeout, peer close or
+  // identity mismatch). A dial starts at most once per window, so this logs at most once per path and
+  // window. One the allowlist may have cut short, since it changed after the dial started, does not count.
+  if (connection->peer_failed_under == server_options_.ip_allowlist.generation()) {
+    auto delay = dial_backoff_.on_failure(path, status, td::Time::now());
+    if (delay > 0.0) {
+      LOG(INFO) << "Outbound dial " << path << " failed: " << status << "; next dial in " << delay << "s";
+    }
+  } else if (status.code() == kQuicDialRefused) {
+    // Every message to such a peer ends here for as long as its addresses stay out of reach.
+    LOG(DEBUG) << "Failed to init connection: " << path << " " << status;
+  } else {
+    LOG(WARNING) << "Failed to init connection: " << path << " " << status;
+  }
+  finish_connection_init(connection, std::move(status));
+}
 
-  auto peer_addr = co_await get_ip_address(node);
-  auto peer_host = peer_addr.get_ip_host();
-  auto peer_port = peer_addr.get_port();
-
-  auto local_key_iter = local_keys_.find(path.first);
-  if (local_key_iter == local_keys_.end()) {
+td::actor::Task<td::Unit> QuicSender::dial_round(AdnlPath path, std::shared_ptr<Connection> conn) {
+  if (!local_keys_.contains(path.first)) {
     co_return td::Status::Error("no local key for source ADNL ID");
   }
-
-  auto client_key = td::Ed25519::PrivateKey(local_key_iter->second.as_octet_string());
-
-  auto server_iter = servers_by_id_.find(path.first);
-  if (server_iter == servers_by_id_.end()) {
+  if (!servers_by_id_.contains(path.first)) {
     co_return td::Status::Error("no QuicServer for local id");
   }
 
-  auto server = server_iter->second;
+  auto known = co_await ask(adnl_, &adnl::AdnlPeerTable::get_quic_endpoints, path.second);
+  std::vector<td::IPAddress> tried;
+  auto last_error = td::Status::Error(kQuicDialRefused, kNoConfiguredEndpoint);
+  auto try_address = [&](td::IPAddress address) -> td::actor::Task<bool> {
+    if (std::find(tried.begin(), tried.end(), address) != tried.end()) {
+      co_return false;
+    }
+    tried.push_back(address);
+    auto result = co_await dial_address(path, conn, address).wrap();
+    if (result.is_ok()) {
+      co_return true;
+    }
+    LOG(DEBUG) << "Dial of " << path << " at " << address << " failed: " << result.error();
+    last_error = result.move_as_error();
+    co_return false;
+  };
+
+  // A search may take long, so the stated addresses do not wait for one.
+  for (const auto &address : stated_addresses(known)) {
+    if (co_await try_address(address)) {
+      co_return td::Unit{};
+    }
+  }
+  if (!known.search_allowed) {
+    co_return std::move(last_error);
+  }
+  // What this node knows of the peer otherwise. A peer with no address at all is looked up in the DHT.
+  auto node = co_await ask(adnl_, &adnl::Adnl::get_peer_node, path.first, path.second).wrap();
+  auto address = node.is_ok() ? get_ip_address(node.ok()) : td::Result<td::IPAddress>(node.move_as_error());
+  if (address.is_ok()) {
+    if (co_await try_address(address.ok())) {
+      co_return td::Unit{};
+    }
+  }
+  if (tried.empty()) {
+    co_return address.move_as_error();
+  }
+
+  // Every address known here is dead, so the peer may have moved. Its new address is dialled within this
+  // round, before the failure counts.
+  node = co_await ask(adnl_, &adnl::AdnlPeerTable::search_quic_peer, path.second).wrap();
+  if (node.is_ok()) {
+    address = get_ip_address(node.ok());
+    if (address.is_ok()) {
+      if (co_await try_address(address.ok())) {
+        co_return td::Unit{};
+      }
+    }
+  }
+  co_return std::move(last_error);
+}
+
+td::actor::Task<td::Unit> QuicSender::dial_address(AdnlPath path, std::shared_ptr<Connection> conn,
+                                                   td::IPAddress address) {
+  auto client_key = td::Ed25519::PrivateKey(local_keys_.at(path.first).as_octet_string());
+  auto server = servers_by_id_.at(path.first);
+  auto host = address.get_ip_host();
   auto sni = ServerIdentity::sni(path.second);
   conn->allowlist_generation = server_options_.ip_allowlist.generation();
-  auto connection_id =
-      co_await ask(server, &QuicServer::connect, peer_host, peer_port, std::move(client_key), td::Slice("tos"),
-                   td::Slice(sni))
-          .trace("connect");
+  auto connection_id = co_await ask(server, &QuicServer::connect, host, address.get_port(), std::move(client_key),
+                                    td::Slice("tos"), td::Slice(sni))
+                           .trace("connect");
+  auto [finished, promise] = td::actor::StartedTask<td::Unit>::make_bridge();
+  conn->dial_attempt = std::move(promise);
   conn->cid = connection_id;
-  conn->path = path;
   conn->server = server;
   CHECK(by_cid_.emplace(connection_id, conn).second);
-  co_return td::Unit{};
+  // The server ends every handshake within 5 seconds, one way or the other.
+  co_return co_await std::move(finished);
 }
 
 void QuicSender::finish_connection_init(const std::shared_ptr<Connection> &connection, td::Result<td::Unit> result) {
@@ -1103,6 +1172,9 @@ void QuicSender::on_connected(td::actor::ActorId<QuicServer> server, QuicConnect
   // A completed handshake in either direction proves the peer reachable.
   dial_backoff_.on_success(connection->path);
   finish_connection_init(connection, td::Unit{});
+  if (connection->dial_attempt) {
+    connection->dial_attempt.set_value(td::Unit());
+  }
 }
 
 void QuicSender::on_stream_complete(QuicConnectionId cid, QuicStreamID stream_id, td::Result<td::BufferSlice> r_data,
@@ -1183,6 +1255,16 @@ void QuicSender::on_closed(QuicConnectionId cid) {
   auto path = connection->path;
 
   by_cid_.erase(it);
+  if (connection->is_outbound && !connection->is_ready) {
+    // One address of a running dial round. The round goes on, and so do the callers that wait for it.
+    connection->peer_failed_under = connection->allowlist_generation;
+    auto status = std::exchange(connection->init_error, std::nullopt).value_or(td::Status::Error("connection closed"));
+    if (connection->dial_attempt) {
+      connection->dial_attempt.set_error(std::move(status));
+    }
+    return;
+  }
+
   // Only erase from outbound_/inbound_ if cid matches (avoid race with newer connection)
   if (auto out_it = outbound_.find(path); out_it != outbound_.end() && out_it->second->cid == cid) {
     outbound_.erase(out_it);
@@ -1190,22 +1272,8 @@ void QuicSender::on_closed(QuicConnectionId cid) {
   if (auto in_it = inbound_.find(path); in_it != inbound_.end() && in_it->second->cid == cid) {
     inbound_.erase(in_it);
   }
-
-  auto status = std::move(connection->init_error).value_or(td::Status::Error("connection closed"));
-  // An outbound connection that closes before it became ready is a failed dial
-  // (handshake timeout, peer close or identity mismatch mid-handshake). A ready
-  // connection closing later is not. A dial starts at most once per window, so
-  // this logs at most once per path and window. A dial the allowlist may have cut
-  // short, since it changed after the dial started, does not count.
-  if (connection->is_outbound && !connection->is_ready &&
-      connection->allowlist_generation == server_options_.ip_allowlist.generation()) {
-    auto delay = dial_backoff_.on_failure(path, status, td::Time::now());
-    if (delay > 0.0) {
-      LOG(INFO) << "Outbound dial " << path << " closed before its handshake completed: " << status << "; next dial in "
-                << delay << "s";
-    }
-  }
-  finish_connection_init(connection, std::move(status));
+  finish_connection_init(connection,
+                         std::move(connection->init_error).value_or(td::Status::Error("connection closed")));
 }
 
 void QuicSender::on_request(std::shared_ptr<Connection> connection, QuicStreamID stream_id, tos_api::quic_query &query,

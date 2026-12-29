@@ -1,0 +1,104 @@
+/*
+    This file is part of TOS Blockchain Library.
+
+    TOS Blockchain Library is free software: you can redistribute it and/or modify
+    it under the terms of the GNU Lesser General Public License as published by
+    the Free Software Foundation, either version 2 of the License, or
+    (at your option) any later version.
+
+    TOS Blockchain Library is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU Lesser General Public License for more details.
+
+    You should have received a copy of the GNU Lesser General Public License
+    along with TOS Blockchain Library.  If not, see <http://www.gnu.org/licenses/>.
+
+    Copyright 2025-2026 TOS Blockchain Teams
+*/
+#pragma once
+
+#include <map>
+#include <optional>
+
+#include "common/numbered-setting.h"
+#include "td/utils/Time.h"
+#include "td/utils/port/IPAddress.h"
+
+#include "adnl-node-id.hpp"
+
+namespace tos {
+
+namespace adnl {
+
+// Who states where a peer listens for QUIC.
+enum class QuicEndpointSource {
+  registry,  // the on-chain validator registry
+  custom,    // the configuration of a custom network
+};
+
+struct QuicEndpoint {
+  td::IPAddress address;
+  // Rises whenever the address or the port of an entry changes. No two addresses ever share a version.
+  td::uint64 version = 0;
+};
+
+// What one source says about one peer.
+struct QuicEndpointEntry {
+  QuicEndpoint current;
+  // The address `current` replaced, for as long as the peer may not have moved yet.
+  std::optional<QuicEndpoint> previous;
+  td::Timestamp previous_until;
+
+  // `previous`, unless its time is over.
+  std::optional<QuicEndpoint> live_previous() const {
+    return previous_until.is_in_past() ? std::nullopt : previous;
+  }
+};
+
+// Everything known about where one peer listens, apart from what a search finds.
+struct QuicEndpoints {
+  std::optional<QuicEndpointEntry> registry;
+  std::optional<QuicEndpointEntry> custom;
+  // Whether static nodes, addresses learnt from the peer and the DHT may be used too.
+  bool search_allowed = true;
+
+  // The replaced address that is still worth a dial. Of two, the one replaced last.
+  std::optional<QuicEndpoint> previous() const;
+};
+
+// The stated QUIC addresses of peers. Each source replaces its whole table at once, and each has its
+// own generations, see NumberedSetting. An address here tells where to dial, never who belongs to a
+// network.
+class QuicEndpointTable {
+ public:
+  // Three validator sets of 21, and a generous number of custom peers. A larger table is refused.
+  static constexpr size_t MAX_REGISTRY_ENTRIES = 63;
+  static constexpr size_t MAX_CUSTOM_ENTRIES = 1024;
+  // A peer registers a new address before it moves there.
+  static constexpr double PREVIOUS_ADDRESS_LIFETIME = 600.0;
+
+  using Addresses = std::map<AdnlNodeIdShort, td::IPAddress>;
+
+  // An error leaves the table as it was.
+  td::Status set(QuicEndpointSource source, td::uint64 generation, Addresses all);
+
+  QuicEndpoints get(AdnlNodeIdShort peer) const;
+
+ private:
+  struct Source {
+    NumberedSetting<Addresses> stated;
+    std::map<AdnlNodeIdShort, QuicEndpointEntry> entries;
+
+    std::optional<QuicEndpointEntry> get(AdnlNodeIdShort peer) const;
+  };
+  Source registry_;
+  Source custom_;
+  // One counter for both sources and all peers, so an entry that comes back later, or one that takes
+  // over from the other source, never reuses a version.
+  td::uint64 last_version_ = 0;
+};
+
+}  // namespace adnl
+
+}  // namespace tos

@@ -16,6 +16,7 @@
 #include "td/utils/Timer.h"
 #include "td/utils/memory-tracker.h"
 
+#include "quic-dial-plan.h"
 #include "quic-server.h"
 
 namespace tos::quic {
@@ -113,8 +114,12 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     adnl::AdnlNodeIdShort local_id;
     QuicConnectionId cid{};
     AdnlPath path{};
-    // The allowlist in force when the dial started.
+    // The allowlist in force when the running dial attempt started.
     td::uint64 allowlist_generation = 0;
+    // Answered when the running dial attempt has completed its handshake or closed.
+    td::Promise<td::Unit> dial_attempt{};
+    // The allowlist in force when an attempt last failed for a reason that counts against the peer.
+    std::optional<td::uint64> peer_failed_under{};
     td::actor::ActorId<QuicServer> server;
     // Live callers only; overflow evicts the oldest.
     static constexpr size_t MAX_WAITERS = 1024;
@@ -157,6 +162,7 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   td::Timestamp next_dial_backoff_gc_;
 
   void start_up() override;
+  void tear_down() override;
   void alarm() override;
   td::actor::Task<> log_memory_diagnostics();
 
@@ -177,8 +183,12 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
                                                                      td::Timestamp timeout = {});
   td::Promise<td::Unit> take_waiter(Waiter& waiter);
   void update_alarm();
+  // Dials the peer's addresses one after the other until one completes its handshake. One such round is
+  // independent of the callers that wait for it: they may come and go, and it counts as one failure.
   td::actor::Task<td::Unit> init_connection(AdnlPath path, std::shared_ptr<Connection> connection);
-  td::actor::Task<td::Unit> init_connection_inner(AdnlPath path, std::shared_ptr<Connection> conn);
+  void on_dial_round_failed(AdnlPath path, const std::shared_ptr<Connection>& connection, td::Status status);
+  td::actor::Task<td::Unit> dial_round(AdnlPath path, std::shared_ptr<Connection> conn);
+  td::actor::Task<td::Unit> dial_address(AdnlPath path, std::shared_ptr<Connection> conn, td::IPAddress address);
   void finish_connection_init(const std::shared_ptr<Connection>& connection, td::Result<td::Unit> result);
 
   td::Result<td::Unit> on_connected_inner(td::actor::ActorId<QuicServer> server, QuicConnectionId cid,

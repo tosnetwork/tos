@@ -1245,8 +1245,12 @@ bool QuicServer::flush_pending() {
 
   auto pending = td::Span<td::UdpSocketFd::OutboundMessage>(egress_messages_.data() + pending_batch_sent_,
                                                             pending_batch_count_ - pending_batch_sent_);
-  if (options_.block_outgoing_batch_for_test && options_.block_outgoing_batch_for_test(pending)) {
-    return false;
+  if (options_.limit_outgoing_batch_for_test) {
+    auto limit = options_.limit_outgoing_batch_for_test(pending);
+    if (limit == 0 && !pending.empty()) {
+      return false;
+    }
+    pending.truncate(limit);
   }
   size_t sent_count = 0;
   auto status = fd_.send_messages(pending, sent_count);
