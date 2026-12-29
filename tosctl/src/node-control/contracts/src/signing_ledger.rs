@@ -177,7 +177,24 @@ struct LedgerFile {
     wallet: LedgerWallet,
     latest: Option<WalletObservation>,
     records: Vec<SignedRecord>,
+    /// Requests this machine prepared and has not seen signed. A file without this list
+    /// is a ledger that prepared nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prepared: Vec<Prepared>,
 }
+
+/// A request that was prepared here under a name. It is no signature: it takes no slot
+/// and blocks no other request. It only says which name the owner was shown for it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Prepared {
+    operation: String,
+    request_hash: String,
+    deadline: u32,
+}
+
+/// More prepared requests than this are not kept; the oldest go first.
+const MAX_PREPARED: usize = 1024;
 
 fn canonical_hash(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
@@ -258,6 +275,7 @@ impl SigningLedger {
                     wallet: wallet.clone(),
                     latest: None,
                     records: Vec::new(),
+                    prepared: Vec::new(),
                 };
                 let ledger = Self { path, contents, _lock: lock };
                 ledger.store(&ledger.contents)?;
@@ -390,6 +408,61 @@ impl SigningLedger {
         record.proven_expired = fate == Fate::Expired;
         record.adopted = true;
         self.append(record)
+    }
+
+    /// Remember under which name a request was prepared on this machine. A second
+    /// preparation of the name replaces the first; requests whose deadline the proven
+    /// state has passed can never be signed and are dropped.
+    pub fn note_prepared(
+        &mut self,
+        operation: &str,
+        request_hash: &str,
+        deadline: u32,
+    ) -> anyhow::Result<()> {
+        check_name(operation, "the operation id")?;
+        ensure!(canonical_hash(request_hash), "a request hash is 64 lowercase hex digits");
+        let now = self.contents.latest.as_ref().map_or(0, |state| state.account_utime);
+        let mut next = self.contents.clone();
+        next.prepared.retain(|entry| entry.operation != operation && entry.deadline > now);
+        let excess = next.prepared.len().saturating_add(1).saturating_sub(MAX_PREPARED);
+        next.prepared.drain(..excess);
+        next.prepared.push(Prepared {
+            operation: operation.to_owned(),
+            request_hash: request_hash.to_owned(),
+            deadline,
+        });
+        self.store(&next)?;
+        self.contents = next;
+        Ok(())
+    }
+
+    /// Refuse a signed request that this machine prepared, and only under other names.
+    /// A request that was prepared elsewhere has no entry here and passes.
+    pub fn require_prepared_name(&self, operation: &str, request_hash: &str) -> anyhow::Result<()> {
+        let mut names = self
+            .contents
+            .prepared
+            .iter()
+            .filter(|entry| entry.request_hash == request_hash)
+            .map(|entry| entry.operation.as_str())
+            .peekable();
+        let Some(first) = names.peek().copied() else { return Ok(()) };
+        ensure!(
+            names.any(|name| name == operation),
+            "this request was prepared on this machine as the operation {first}; a signed file \
+             that gives it another name is not accepted"
+        );
+        Ok(())
+    }
+
+    /// Whether the operation names another request in this ledger that was not proven
+    /// expired: the business went on under that request.
+    pub fn continued_elsewhere(&self, operation: &str, request_hash: &str) -> bool {
+        self.contents.records.iter().any(|record| {
+            record.operation == operation
+                && record.request_hash != request_hash
+                && !record.proven_expired
+        })
     }
 
     /// Keep the wallet as it was proven before a recorded control operation is sent. The

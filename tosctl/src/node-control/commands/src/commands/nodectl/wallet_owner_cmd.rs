@@ -74,6 +74,19 @@ const CONFIG_PARAMS: [u32; 6] = [8, 18, 19, 21, 24, 25];
 /// an order of the rescue key must not depend on its presence or content.
 const CONFIG_PARAMS_WITH_POLICY: [u32; 7] = [8, 18, 19, 21, 24, 25, 48];
 const EXPIRED: &str = "the deadline passed and the wallet never used the request; prepare it again";
+
+/// What to say about a request that expired unused.
+fn expired_detail(ledger: &SigningLedger, record: &SignedRecord) -> String {
+    if ledger.continued_elsewhere(&record.operation, &record.request_hash) {
+        format!(
+            "the deadline passed and the wallet never used this request. The operation {} went \
+             on with another request; submit that signed file to read its result",
+            record.operation
+        )
+    } else {
+        EXPIRED.to_owned()
+    }
+}
 const HISTORY_LIMIT: u32 = 256;
 /// What the owner types to start a ledger. It is not a possible operation id.
 const NEW_LEDGER_ANSWER: &str = "new ledger";
@@ -402,14 +415,31 @@ fn place(error: &serde_json::Error) -> String {
     format!("unexpected content at line {} column {}", error.line(), error.column())
 }
 
+/// A message for the terminal: nothing in it moves the cursor or hides text.
+fn plain(text: &str) -> String {
+    text.chars()
+        .flat_map(|character| {
+            let keep = matches!(character, '\'' | '"');
+            let escaped: Vec<char> = character.escape_debug().collect();
+            if keep { vec![character] } else { escaped }
+        })
+        .collect()
+}
+
 /// These orders take keys from a vault in a local file only. The URL holds the vault's
-/// password, so no message repeats any part of it.
+/// password, so no message repeats any part of the URL itself. A refusal of the vault's
+/// directory names that directory, its mode and its owner, and no secret.
 fn require_file_vault(url: &str) -> anyhow::Result<()> {
-    let paths = SecretVaultBuilder::file_persistence_paths(url).map_err(|_| {
-        anyhow::anyhow!(
-            "VAULT_URL is not a valid vault address, or the vault's directory or one above \
-                 it can be written by other users"
-        )
+    let paths = SecretVaultBuilder::file_persistence_paths(url).map_err(|error| {
+        if error.downcast_ref::<secrets_vault::errors::error::VaultError>().is_some() {
+            // The parser's message can quote a part of the URL.
+            anyhow::anyhow!("VAULT_URL is not a valid vault address")
+        } else {
+            anyhow::anyhow!(
+                "the place of the vault that VAULT_URL names is not accepted: {}",
+                plain(&format!("{error:#}"))
+            )
+        }
     })?;
     ensure!(
         paths.is_some(),
@@ -1051,6 +1081,8 @@ async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
         },
         request_boc: STANDARD.encode(write_boc(&evaluated.request)?),
     };
+    // Before the request leaves: the name it was prepared under stays with it here.
+    ledger.note_prepared(&cmd.operation, &hash_text(&evaluated.request), deadline)?;
     let mut file = File::create_new(bundle.path().join(REQUEST_FILE))?;
     file.write_all(&serde_json::to_vec_pretty(&request)?)?;
     file.sync_all()?;
@@ -1058,6 +1090,12 @@ async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
     std::fs::rename(bundle.path(), &output).context("cannot place the request directory")?;
     File::open(parent)?.sync_all()?;
     println!("request {}", output.display());
+    if let Built::Order(built) = &evaluated.built
+        && let Some(pool) = &built.pool
+    {
+        // Computed from the identity file, for a look at the pool before signing.
+        println!("pool {} {}", pool.name, pool.address);
+    }
     println!("request_hash {}", hash_text(&evaluated.request));
     println!("deadline {deadline}");
     Ok(())
@@ -1547,12 +1585,15 @@ async fn submit(
     };
     // The ledger is asked first. It refuses a file that gives a known payment another name,
     // and it knows a request that expired, whose nonce another request may have used.
-    let known = trusted
-        .ledger(false)?
-        .stored(&record.request_hash, &record.operation, &record.order)?
-        .is_some_and(|stored| stored.proven_expired);
-    if known {
-        return Ok(outcome(OrderResult::Expired, EXPIRED.to_owned()));
+    {
+        let ledger = trusted.ledger(false)?;
+        let stored = ledger.stored(&record.request_hash, &record.operation, &record.order)?;
+        if stored.is_some_and(|stored| stored.proven_expired) {
+            return Ok(outcome(OrderResult::Expired, expired_detail(&ledger, &record)));
+        }
+        // The name the owner was shown when the request was prepared here is the name it
+        // is recorded and reported under.
+        ledger.require_prepared_name(&record.operation, &record.request_hash)?;
     }
     let started = Instant::now();
     let limit = Duration::from_secs(cmd.wait_seconds);
@@ -1666,10 +1707,11 @@ async fn step(
             let mut ledger = trusted.ledger(false)?;
             ledger.adopt(record.clone(), &state)?;
             ledger.observe(&state)?;
+            let detail = expired_detail(&ledger, record);
             drop(ledger);
             // It never executed: the authority it would have installed is no candidate.
             trusted.drop_candidate(&record.request_hash)?;
-            Ok(Some((OrderResult::Expired, EXPIRED.to_owned())))
+            Ok(Some((OrderResult::Expired, detail)))
         }
         Fate::Used | Fate::Superseded => {
             // Before a result is given: a file with another name for it is refused from now

@@ -375,6 +375,80 @@ fn the_state_before_a_control_operation_is_kept_once() {
 }
 
 #[test]
+fn a_prepared_request_binds_its_name_and_blocks_nothing() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let now = state(100, 1_000, (0, 0));
+    ledger.observe(&now).unwrap();
+    let (one, two) = ("11".repeat(32), "22".repeat(32));
+    assert_refused(ledger.note_prepared("pay 1", &one, 2_000), "the operation id");
+    assert_refused(ledger.note_prepared("pay-1", "AB", 2_000), "64 lowercase hex digits");
+    ledger.note_prepared("pay-1", &one, 2_000).unwrap();
+    // A request without an entry was prepared elsewhere, and passes under any name.
+    ledger.require_prepared_name("anything", &two).unwrap();
+    ledger.require_prepared_name("pay-1", &one).unwrap();
+    assert_refused(
+        ledger.require_prepared_name("pay-9", &one),
+        "prepared on this machine as the operation pay-1",
+    );
+    // Prepared twice under two names, as two orders of the same content are: both hold.
+    ledger.note_prepared("pay-2", &one, 2_000).unwrap();
+    ledger.require_prepared_name("pay-2", &one).unwrap();
+    ledger.require_prepared_name("pay-1", &one).unwrap();
+    assert_refused(ledger.require_prepared_name("pay-9", &one), "prepared on this machine");
+    // It is no signature: the slot and the names are free.
+    let slot = now.slot(SlotRole::Daily);
+    ledger.admit("pay-1", &pay(1), &slot).unwrap();
+    ledger.admit("pay-3", &pay(1), &slot).unwrap();
+    ledger.record(record("pay-3", pay(1), slot, 2_000)).unwrap();
+    // A second preparation of a name replaces the first.
+    ledger.note_prepared("pay-1", &two, 2_500).unwrap();
+    ledger.require_prepared_name("pay-1", &two).unwrap();
+    assert_refused(ledger.require_prepared_name("pay-1", &one), "as the operation pay-2");
+    drop(ledger);
+    // The entries are on disk, and a proven state past their deadline lets them go.
+    let mut ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    assert_refused(ledger.require_prepared_name("pay-9", &two), "as the operation pay-1");
+    ledger.observe(&state(101, 2_200, (0, 0))).unwrap();
+    ledger.note_prepared("pay-4", &"44".repeat(32), 4_000).unwrap();
+    ledger.require_prepared_name("pay-9", &one).unwrap();
+    assert_refused(ledger.require_prepared_name("pay-9", &two), "as the operation pay-1");
+    drop(ledger);
+
+    // A ledger without the list, as it was written before, opens and says nothing.
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&at.path).unwrap()).unwrap();
+    assert!(file.as_object_mut().unwrap().remove("prepared").is_some());
+    std::fs::write(&at.path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    ledger.require_prepared_name("pay-9", &two).unwrap();
+    // And a ledger that prepared nothing is written without it.
+    let fresh = scratch();
+    drop(new_ledger(&fresh.path));
+    let text = std::fs::read_to_string(&fresh.path).unwrap();
+    assert!(!text.contains("prepared"), "{text}");
+}
+
+#[test]
+fn an_operation_that_went_on_with_another_request_is_known() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let now = state(100, 1_000, (0, 0));
+    ledger.observe(&now).unwrap();
+    let slot = now.slot(SlotRole::Daily);
+    let first = record("one", pay(1), slot.clone(), 2_000);
+    ledger.record(first.clone()).unwrap();
+    assert!(!ledger.continued_elsewhere("one", &first.request_hash));
+    ledger.observe(&state(101, 2_000, (0, 0))).unwrap();
+    assert!(!ledger.continued_elsewhere("one", &first.request_hash));
+    let second = record("one", pay(1), slot, 4_000);
+    ledger.record(second.clone()).unwrap();
+    assert!(ledger.continued_elsewhere("one", &first.request_hash));
+    assert!(!ledger.continued_elsewhere("one", &second.request_hash));
+    assert!(!ledger.continued_elsewhere("two", &first.request_hash));
+}
+
+#[test]
 fn a_record_that_cannot_be_stored_is_not_accepted() {
     let at = scratch();
     let mut ledger = new_ledger(&at.path);

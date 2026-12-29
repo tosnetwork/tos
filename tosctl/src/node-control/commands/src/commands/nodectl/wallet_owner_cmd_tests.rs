@@ -483,6 +483,30 @@ impl Setup {
         (cmd.mnemonic_backup_file, cmd.output)
     }
 
+    /// Make the online ledger forget what it prepared, as on a machine that only submits
+    /// what another one prepared.
+    fn forget_prepared(&self) {
+        let path = self.path("online-ledger.json");
+        let mut ledger: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        ledger.as_object_mut().unwrap().remove("prepared");
+        std::fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+    }
+
+    fn prepared(&self) -> Vec<(String, String)> {
+        let text = std::fs::read(self.path("online-ledger.json")).unwrap();
+        let ledger: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        let entries = ledger.get("prepared").and_then(|list| list.as_array()).cloned();
+        entries
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| {
+                let text = |field: &str| entry[field].as_str().unwrap().to_owned();
+                (text("operation"), text("request_hash"))
+            })
+            .collect()
+    }
+
     /// The wallet's stored fields, straight from the chain.
     fn stored(&self) -> WalletState {
         let world = self.world();
@@ -1988,6 +2012,8 @@ async fn the_first_name_submitted_for_a_payment_binds() {
             OrderResult::Unknown | OrderResult::Failed | OrderResult::Already => {}
         }
         let first = format!("first-{operation}");
+        // The request was prepared on another machine; this one has no name for it yet.
+        setup.forget_prepared();
         rename_signed(&setup, operation, &first);
         let outcome = setup.submit_for(&first, 1).await.unwrap();
         assert_eq!(outcome.result, expected, "{outcome:?}");
@@ -2024,6 +2050,7 @@ async fn a_payment_sent_elsewhere_is_not_taken_under_the_name_of_another() {
     };
 
     // Its signed file under the name of the first payment: two payments, one name.
+    setup.forget_prepared();
     rename_signed(&setup, "pay-2", "pay-1");
     let error = format!("{:#}", setup.submit_for("pay-1", 1).await.unwrap_err());
     assert!(error.contains("the operation pay-1 already names another request"), "{error}");
@@ -2926,4 +2953,104 @@ async fn new_keys_are_made_only_in_the_vault_that_holds_the_rescue_key() {
     // The right vault.
     new_keys(&cmd, &setup.vault_url).await.unwrap();
     assert!(cmd.mnemonic_backup_file.exists() && cmd.output.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_keeps_the_name_it_was_prepared_under() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    setup.world().advance(60);
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    setup.sign("pay-1").await.unwrap();
+    let request: RequestFile = read_json(&setup.path("pay-1").join(REQUEST_FILE)).unwrap();
+    let bytes = STANDARD.decode(&request.request_boc).unwrap();
+    let hash = hash_text(&read_single_root_boc(bytes).unwrap());
+    assert!(setup.prepared().contains(&("pay-1".to_owned(), hash.clone())));
+
+    // The signed file, never submitted, with another name written into it. The signature
+    // does not contain the name; the machine that prepared the request knows it.
+    rename_signed(&setup, "pay-1", "other");
+    let (records, sent) = (setup.records("online"), setup.world().broadcasts.len());
+    let error = format!("{:#}", setup.submit_for("other", 1).await.unwrap_err());
+    assert!(error.contains("prepared on this machine as the operation pay-1"), "{error}");
+    assert_eq!(setup.records("online"), records);
+    assert_eq!(setup.world().broadcasts.len(), sent);
+    assert_result(&setup.submit("pay-1").await, OrderResult::Confirmed, "received 5.0");
+
+    // A prepared request is no signature: it takes no slot and no name. The same
+    // business is prepared again, another one beside it, and each name is kept once.
+    setup.world().advance(60);
+    for output in ["a-1", "a-2"] {
+        let cmd = setup.prepare_cmd("pay-a", output, transfer(&friend, 6));
+        prepare(&cmd, setup.clock()).await.unwrap();
+        setup.world().advance(60);
+    }
+    setup.prepare("pay-b", transfer(&friend, 7)).await.unwrap();
+    let names: Vec<String> = setup.prepared().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names.iter().filter(|name| *name == "pay-a").count(), 1, "{names:?}");
+    assert!(names.contains(&"pay-b".to_owned()), "{names:?}");
+    setup.sign("pay-b").await.unwrap();
+    assert_result(&setup.submit("pay-b").await, OrderResult::Confirmed, "received 7.0");
+
+    // A ledger written before prepared requests were kept is read as it is.
+    setup.forget_prepared();
+    assert!(setup.prepared().is_empty());
+    let outcome = setup.run("pay-c", transfer(&friend, 8)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 8.0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_request_points_to_the_request_that_replaced_it() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let friend = setup.friend();
+    setup.world().advance(60);
+    setup.world().lose_broadcasts = true;
+    setup.prepare("pay-1", transfer(&friend, 5)).await.unwrap();
+    setup.sign("pay-1").await.unwrap();
+    setup.submit_for("pay-1", 1).await.unwrap();
+    setup.world().advance(2 * DEFAULT_VALIDITY_SECONDS);
+    let outcome = setup.submit_for("pay-1", 1).await.unwrap();
+    assert_result(&outcome, OrderResult::Expired, "prepare it again");
+    std::fs::rename(setup.path("pay-1.signed"), setup.path("old.signed")).unwrap();
+
+    // The business is prepared again under its name, and executed.
+    setup.world().lose_broadcasts = false;
+    setup.world().advance(60);
+    let cmd = setup.prepare_cmd("pay-1", "pay-1-again", transfer(&friend, 5));
+    prepare(&cmd, setup.clock()).await.unwrap();
+    let cmd = setup.sign_cmd("pay-1-again", "pay-1.signed");
+    sign(&cmd, setup.clock(), &setup.vault_url, |_| Ok(())).await.unwrap();
+    assert_result(&setup.submit("pay-1").await, OrderResult::Confirmed, "received 5.0");
+
+    // The expired file does not tell the owner to prepare the payment once more.
+    let outcome = setup.submit_for("old", 1).await.unwrap();
+    assert_eq!(outcome.result, OrderResult::Expired, "{outcome:?}");
+    assert!(outcome.detail.contains("went on with another request"), "{outcome:?}");
+    assert!(!outcome.detail.contains("prepare it again"), "{outcome:?}");
+}
+
+#[test]
+fn a_refused_vault_directory_is_named() {
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let open = dir.path().join("open\u{202e}\u{1b}[2J");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+    std::fs::create_dir(open.join("vault")).unwrap();
+    let url = format!("file://{}/vault/v.json?master_key={}", open.display(), "ab".repeat(32));
+    let error = format!("{:#}", require_file_vault(&url).unwrap_err());
+    // The directory, its mode and its owner; no part of the password; nothing that a
+    // terminal would act on.
+    assert!(error.contains("mode 0777") && error.contains("owner uid"), "{error}");
+    assert!(error.contains("chmod go-w"), "{error}");
+    assert!(!error.contains("abab"), "{error}");
+    assert!(!error.contains('\u{1b}') && !error.contains('\u{202e}'), "{error:?}");
+    assert!(error.contains("\\u{202e}"), "{error}");
+    // A malformed address is not quoted: it can hold the password.
+    let error = format!("{:#}", require_file_vault("file:///tmp/v.json?abab").unwrap_err());
+    assert!(error.contains("not a valid vault address") && !error.contains("abab"), "{error}");
 }
