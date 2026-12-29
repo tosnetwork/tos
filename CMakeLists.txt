@@ -2672,11 +2672,20 @@ add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
 add_test(NAME quic-sender-known-peer-address COMMAND test-quic-sender
-  -p 17000 -d tmp-dir-test-quic-known-peer-address -f KnownPeerAddress)
+  -p 35000 -d tmp-dir-test-quic-known-peer-address -f KnownPeerAddress)
 add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
   -p 13000 -d tmp-dir-test-quic-dial-backoff -f DialBackoff)
 add_test(NAME quic-sender-dialed-addresses COMMAND test-quic-sender
   -p 13500 -d tmp-dir-test-quic-dialed-addresses -f DialedAddresses)
+add_test(NAME quic-ip-allowlist COMMAND test-quic-sender
+  -p 17000 -d tmp-dir-test-quic-ip-allowlist -f QuicIpAllowlist)
+# The admission limits hold for listed addresses too: the same cases again with an allowlist in force.
+add_test(NAME quic-half-open-allowlist COMMAND test-quic-sender
+  -p 19000 -d tmp-dir-test-quic-half-open-allowlist --with-allowlist -f QuicHalfOpen)
+add_test(NAME quic-retry-first-allowlist COMMAND test-quic-sender
+  -p 23000 -d tmp-dir-test-quic-retry-first-allowlist --with-allowlist -f QuicRetryFirst)
+add_test(NAME quic-source-share-allowlist COMMAND test-quic-sender
+  -p 25000 -d tmp-dir-test-quic-source-share-allowlist --with-allowlist -f QuicSourceShare)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
 set_tests_properties(
   quic-test-ports
@@ -2705,6 +2714,10 @@ set_tests_properties(
   quic-sender-restart
   quic-sender-dial-backoff
   quic-sender-dialed-addresses
+  quic-ip-allowlist
+  quic-half-open-allowlist
+  quic-retry-first-allowlist
+  quic-source-share-allowlist
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
   test-adnl-network-manager

@@ -3,9 +3,11 @@
 #include <list>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "adnl/adnl-peer-table.h"
 #include "adnl/adnl-sender-ex.h"
+#include "common/numbered-setting.h"
 #include "keyring/keyring.h"
 #include "metrics/metrics-collectors.h"
 #include "td/actor/coro_task.h"
@@ -37,7 +39,19 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   void get_known_peer_ip_str(adnl::AdnlNodeIdShort local_id, adnl::AdnlNodeIdShort peer_id,
                              td::Promise<td::string> promise) override;
 
+  // Options of the servers created from now on. The allowlist in force is kept.
   void set_quic_options(QuicServer::Options options);
+  // Applies the allowlist to every QUIC server, existing or created later, see
+  // QuicServer::set_ip_allowlist. `done` is answered once every server has confirmed it; repeating the
+  // request asks those that have not again. Dials the allowlist refuses, or cuts short, are not failures
+  // of the peer and arm no backoff; one that is not enabled also ends every backoff.
+  void set_ip_allowlist(td::uint64 generation, QuicIpAllowlist allowlist, td::Promise<td::Unit> done);
+  struct ServerAllowlistStatus {
+    int port;
+    // The last allowlist generation this server has confirmed.
+    td::uint64 confirmed_generation;
+  };
+  void get_allowlist_status(td::Promise<std::vector<ServerAllowlistStatus>> promise);
   void add_id(adnl::AdnlNodeIdShort local_id) override;
   // The addresses at which this sender dials a node with `addr_list`, the preferred one first: its
   // QUIC addresses, or else its plain ones with a fixed port offset.
@@ -99,6 +113,8 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     adnl::AdnlNodeIdShort local_id;
     QuicConnectionId cid{};
     AdnlPath path{};
+    // The allowlist in force when the dial started.
+    td::uint64 allowlist_generation = 0;
     td::actor::ActorId<QuicServer> server;
     // Live callers only; overflow evicts the oldest.
     static constexpr size_t MAX_WAITERS = 1024;
@@ -124,7 +140,12 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   td::KHeap<td::Timestamp> waiter_timeouts_;
   td::Timestamp next_memory_diagnostics_;
 
-  std::map<int, td::actor::ActorOwn<QuicServer>> servers_by_port_;
+  struct Server {
+    td::actor::ActorOwn<QuicServer> actor;
+    td::uint64 confirmed_allowlist;
+  };
+  std::map<int, Server> servers_by_port_;
+  GenerationWaiters allowlist_waiters_;
   std::map<adnl::AdnlNodeIdShort, td::actor::ActorId<QuicServer>> servers_by_id_;
   std::map<adnl::AdnlNodeIdShort, td::Ed25519::PrivateKey> local_keys_;
 
@@ -147,6 +168,9 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
                                                    std::string name, td::Timestamp timeout, td::BufferSlice data,
                                                    std::optional<td::uint64> limit);
   td::actor::Task<> add_local_id_coro(adnl::AdnlNodeIdShort local_id);
+
+  void on_allowlist_confirmed(int port, td::uint64 generation);
+  void finish_allowlist_if_confirmed();
 
   std::shared_ptr<Connection> get_or_create_connection(AdnlPath path);
   td::actor::Task<std::shared_ptr<Connection>> wait_connection_ready(std::shared_ptr<Connection> connection,

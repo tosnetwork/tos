@@ -759,6 +759,13 @@ ngtcp2_conn_info QuicConnectionPImpl::get_conn_info() const {
   return info;
 }
 
+td::Result<td::IPAddress> QuicConnectionPImpl::get_current_remote_address() const {
+  const ngtcp2_path* path = ngtcp2_conn_get_path(conn());
+  td::IPAddress address;
+  TRY_STATUS(address.init_sockaddr(reinterpret_cast<sockaddr*>(path->remote.addr), path->remote.addrlen));
+  return address;
+}
+
 td::Result<QuicConnectionPImpl::InitialCidState> QuicConnectionPImpl::take_initial_cid_state() {
   LOG_CHECK(!local_cid_callbacks_enabled_) << "Initial CID state already taken";
 
