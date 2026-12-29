@@ -746,7 +746,9 @@ impl Entry<'_> {
         let limit = chain.message_limit().await?;
         ensure!(
             signed.boc.len() <= limit,
-            "the message has {} bytes, and this network takes at most {limit}; nothing is sent",
+            "the message has {} bytes, and this network takes at most {limit}; nothing is sent. For \
+             a change of the relays, collect more signatures: of validators with more weight, or \
+             with the shorter ones of ML-DSA-44",
             signed.boc.len()
         );
         let mut attempt = Attempt {

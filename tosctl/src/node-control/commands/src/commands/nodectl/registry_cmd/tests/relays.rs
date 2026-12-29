@@ -608,6 +608,7 @@ async fn a_message_that_is_too_long_is_not_sent() {
     chain.change(|state| state.message_limit = length - 1);
     let error = desk.submit(&chain, &change, &signatures).await.unwrap_err().to_string();
     assert!(error.contains(&format!("{length} bytes, and this network takes")), "{error}");
+    assert!(error.contains("collect more signatures"), "{error}");
     assert_eq!(chain.sent(), 0);
     // Nothing was written down either, and a message of just the limit goes out.
     chain.change(|state| state.message_limit = length);
