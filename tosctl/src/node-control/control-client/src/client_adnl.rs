@@ -586,6 +586,7 @@ impl ToFromTL for GetAddressStatusRqRs {
 #[cfg(test)]
 mod address_status_tests {
     use super::*;
+    use tl_api::IntoBoxed;
 
     fn decode(ip: i32, port: i32) -> anyhow::Result<Option<SocketAddrV4>> {
         let status = tl_api::tos::engine::validator::addressstatus::AddressStatus {
