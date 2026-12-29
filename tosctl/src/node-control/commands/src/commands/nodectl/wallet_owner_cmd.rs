@@ -5,10 +5,17 @@
 //! (offline) checks the proofs, rebuilds the request from its own files, shows it, and
 //! signs. `submit` (online) sends the signed bytes and reads the result at the account the
 //! order was meant for.
+//!
+//! A pause, a lock and a migration to new keys go the same way and are signed by the
+//! rescue key. The identity file names the wallet's initial authority, which fixes the
+//! address, and its current one. The authority of a signed pause or migration is kept as
+//! a candidate beside the current one, and takes its place only when a proof shows it
+//! installed.
 
 use super::wallet_self_pay_cmd::{
-    bind_submission_pin, check_auth_policy, check_chain, fixed_hex, payment_fee_reserve,
-    payment_state, primary_role, read_identity, require_payment_balance, role_id, unused_output,
+    AuthorityRecord, CandidateRecord, Identity, SUCCESSOR_SCHEMA, Successor, bind_submission_pin,
+    check_auth_policy, check_chain, create_successor, fixed_hex, key_id, payment_fee_reserve,
+    primary_role, read_identity, replace_identity, require_payment_balance, unused_output,
 };
 use anyhow::{Context, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -22,19 +29,25 @@ use contracts::{
     MasterchainCheckpoint,
     agent_account_auth::read_byte_chain,
     owner_order_receipts::{
-        TargetStep, Verdict, WalletStep, follow_step, target_step, wallet_step,
+        ControlClaim, ProvenAfter, TargetStep, Verdict, WalletStep, control_verdict, follow_step,
+        target_step, wallet_step,
     },
     owner_orders::{
-        BuiltOrder, DEFAULT_CHANGE_ATTACH, DEFAULT_VALIDITY_SECONDS, DEFAULT_WITHDRAW_ATTACH,
-        OwnerOrder, OwnerWallet, PoolState, RequestTerms, check_against_pool, check_name,
-        check_signing_time, describe, new_deadline, pool_state, require_same_request, tos,
+        BuiltControl, BuiltOrder, DEFAULT_CHANGE_ATTACH, DEFAULT_VALIDITY_SECONDS,
+        DEFAULT_WITHDRAW_ATTACH, OwnerOrder, OwnerWallet, PoolState, ProvenBefore, RequestTerms,
+        WalletStanding, check_against_pool, check_name, check_signing_time, describe,
+        describe_control, new_deadline, pool_state, require_same_request, tos,
     },
     proven_getters::{LocalClock, ProvenAccountState, ProvenGetterProvider, ReadPolicy},
     proven_transactions::ProvenTransaction,
     signing_ledger::{Fate, LedgerWallet, SignedRecord, SigningLedger, WalletObservation, fate},
-    wallet_self_pay::{self, PaymentRole, Profile, WalletState},
+    wallet_self_pay::{
+        self, Authority, Control, PaymentRole, Policy, Profile, WalletState, key_fingerprint,
+    },
 };
-use secrets_vault::{private_file::write_private_atomic, vault_builder::SecretVaultBuilder};
+use secrets_vault::{
+    private_file::write_private_atomic, vault::SecretVault, vault_builder::SecretVaultBuilder,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::File,
@@ -61,9 +74,25 @@ const CONFIG_PARAMS: [u32; 6] = [8, 18, 19, 21, 24, 25];
 /// an order of the rescue key must not depend on its presence or content.
 const CONFIG_PARAMS_WITH_POLICY: [u32; 7] = [8, 18, 19, 21, 24, 25, 48];
 const EXPIRED: &str = "the deadline passed and the wallet never used the request; prepare it again";
+
+/// What to say about a request that expired unused.
+fn expired_detail(ledger: &SigningLedger, record: &SignedRecord) -> String {
+    if ledger.continued_elsewhere(&record.operation, &record.request_hash) {
+        format!(
+            "the deadline passed and the wallet never used this request. The operation {} went \
+             on with another request; submit that signed file to read its result",
+            record.operation
+        )
+    } else {
+        EXPIRED.to_owned()
+    }
+}
 const HISTORY_LIMIT: u32 = 256;
 /// What the owner types to start a ledger. It is not a possible operation id.
 const NEW_LEDGER_ANSWER: &str = "new ledger";
+/// What the owner types, besides the operation id, before a lock is signed. It is not a
+/// possible operation id either.
+const LOCK_ANSWER: &str = "lock for good";
 const NEW_LEDGER_WARNING: &str = "\
 This machine has no record of what was signed for this wallet. If its orders were signed on
 another machine, or with a ledger that is lost, stop and copy the current ledger to this
@@ -87,6 +116,21 @@ enum OwnerAction {
     Sign(SignCmd),
     /// Online: send a signed order and read its result at the target account
     Submit(SubmitCmd),
+    /// Offline: make the two keys that a migration will install
+    NewKeys(NewKeysCmd),
+}
+
+#[derive(Clone, clap::Args)]
+struct NewKeysCmd {
+    /// The wallet's identity file.
+    #[arg(long)]
+    quantum_identity: PathBuf,
+    /// New private file for the 24 words of the new keys. Keep it offline.
+    #[arg(long)]
+    mnemonic_backup_file: PathBuf,
+    /// New public file with the two new public keys, for `prepare ... migrate`.
+    #[arg(long)]
+    output: PathBuf,
 }
 
 #[derive(Clone, clap::Args)]
@@ -113,7 +157,8 @@ struct PrepareCmd {
     /// Seconds the signature stays valid after the proven state.
     #[arg(long, default_value_t = DEFAULT_VALIDITY_SECONDS)]
     valid_for: u32,
-    /// Ask for the rescue key's signature instead of the daily key's.
+    /// Ask for the rescue key's signature instead of the daily key's. A pause, a lock and
+    /// a migration always take the rescue key.
     #[arg(long)]
     rescue: bool,
     /// Start a signing ledger. Only when no earlier signature of this wallet, made on any
@@ -195,26 +240,53 @@ enum OrderArgs {
         #[arg(long, value_parser = clap::value_parser!(u64).range(AMOUNT))]
         amount_nanotos: u64,
     },
+    /// Switch the daily key off and keep both keys; a later migration undoes it
+    Pause,
+    /// Disable the daily algorithm of this wallet for good; nothing undoes it
+    Lock,
+    /// Replace the daily key and the rescue key at the same address
+    Migrate {
+        /// The public file written by `new-keys`.
+        #[arg(long)]
+        successor: PathBuf,
+        /// 1: the new daily key signs payments. 2: only the new rescue key signs.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+        policy: u8,
+    },
 }
 
-impl From<&OrderArgs> for OwnerOrder {
-    fn from(args: &OrderArgs) -> Self {
-        match args.clone() {
-            OrderArgs::DeployPool { pool, amount_nanotos } => {
-                Self::DeployPool { pool, amount_nanotos }
-            }
-            OrderArgs::Deposit { pool, amount_nanotos } => Self::Deposit { pool, amount_nanotos },
-            OrderArgs::Withdraw { pool, amount_nanotos, attach_nanotos } => {
-                Self::Withdraw { pool, amount_nanotos, attach_nanotos }
-            }
-            OrderArgs::ChangeOperator { pool, new_operator, attach_nanotos } => {
-                Self::ChangeOperator { pool, new_operator, attach_nanotos }
-            }
-            OrderArgs::Transfer { to, amount_nanotos } => {
-                Self::Transfer { recipient: to, amount_nanotos }
+/// The order that the arguments name for the wallet at `address`.
+fn order_of(args: &OrderArgs, address: &MsgAddressInt) -> anyhow::Result<OwnerOrder> {
+    Ok(match args.clone() {
+        OrderArgs::DeployPool { pool, amount_nanotos } => {
+            OwnerOrder::DeployPool { pool, amount_nanotos }
+        }
+        OrderArgs::Deposit { pool, amount_nanotos } => OwnerOrder::Deposit { pool, amount_nanotos },
+        OrderArgs::Withdraw { pool, amount_nanotos, attach_nanotos } => {
+            OwnerOrder::Withdraw { pool, amount_nanotos, attach_nanotos }
+        }
+        OrderArgs::ChangeOperator { pool, new_operator, attach_nanotos } => {
+            OwnerOrder::ChangeOperator { pool, new_operator, attach_nanotos }
+        }
+        OrderArgs::Transfer { to, amount_nanotos } => {
+            OwnerOrder::Transfer { recipient: to, amount_nanotos }
+        }
+        OrderArgs::Pause => OwnerOrder::Pause,
+        OrderArgs::Lock => OwnerOrder::Lock,
+        OrderArgs::Migrate { successor, policy } => {
+            let successor: Successor = read_json(&successor)?;
+            ensure!(successor.schema == SUCCESSOR_SCHEMA, "unsupported format of the new keys");
+            ensure!(
+                successor.address == address.to_string(),
+                "the file of new keys was made for another wallet"
+            );
+            OwnerOrder::Migrate {
+                primary_key: successor.primary_key,
+                rescue_key: successor.rescue_key,
+                policy,
             }
         }
-    }
+    })
 }
 
 /// What one machine trusts, provisioned by the owner. Nothing in it comes from a request.
@@ -343,14 +415,31 @@ fn place(error: &serde_json::Error) -> String {
     format!("unexpected content at line {} column {}", error.line(), error.column())
 }
 
+/// A message for the terminal: nothing in it moves the cursor or hides text.
+fn plain(text: &str) -> String {
+    text.chars()
+        .flat_map(|character| {
+            let keep = matches!(character, '\'' | '"');
+            let escaped: Vec<char> = character.escape_debug().collect();
+            if keep { vec![character] } else { escaped }
+        })
+        .collect()
+}
+
 /// These orders take keys from a vault in a local file only. The URL holds the vault's
-/// password, so no message repeats any part of it.
+/// password, so no message repeats any part of the URL itself. A refusal of the vault's
+/// directory names that directory, its mode and its owner, and no secret.
 fn require_file_vault(url: &str) -> anyhow::Result<()> {
-    let paths = SecretVaultBuilder::file_persistence_paths(url).map_err(|_| {
-        anyhow::anyhow!(
-            "VAULT_URL is not a valid vault address, or the vault's directory or one above \
-                 it can be written by other users"
-        )
+    let paths = SecretVaultBuilder::file_persistence_paths(url).map_err(|error| {
+        if error.downcast_ref::<secrets_vault::errors::error::VaultError>().is_some() {
+            // The parser's message can quote a part of the URL.
+            anyhow::anyhow!("VAULT_URL is not a valid vault address")
+        } else {
+            anyhow::anyhow!(
+                "the place of the vault that VAULT_URL names is not accepted: {}",
+                plain(&format!("{error:#}"))
+            )
+        }
     })?;
     ensure!(
         paths.is_some(),
@@ -381,18 +470,50 @@ fn seconds(clock: &LocalClock) -> anyhow::Result<u64> {
     Ok(now)
 }
 
+/// The authority of a signed pause or migration, until proofs decide about it.
+struct Candidate {
+    record: CandidateRecord,
+    authority: Authority,
+}
+
+/// The wallet's account as one proof showed it.
+struct Installed {
+    active: bool,
+    standing: WalletStanding,
+}
+
 /// The owner's own files, checked against each other.
 struct Trusted {
     wallet: OwnerWallet,
     config: OwnerConfig,
     clock: LocalClock,
+    /// The identity file. This machine rewrites it when the wallet's authority changes.
+    identity_path: PathBuf,
+    identity: Identity,
+    /// The authority the wallet obeys, as far as this machine has seen it proven. The
+    /// address comes from the initial authority, the signing keys from this one.
+    current: Authority,
+    candidate: Option<Candidate>,
+}
+
+fn authority_record(authority: &Authority) -> AuthorityRecord {
+    AuthorityRecord {
+        primary_key: hex::encode(&authority.primary_key),
+        rescue_key: hex::encode(authority.rescue_key),
+        policy: authority.policy as u8,
+    }
+}
+
+/// One hash in its one spelling.
+fn canonical_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl Trusted {
     fn load(files: &TrustedFiles, clock: LocalClock) -> anyhow::Result<Self> {
         let config: OwnerConfig = read_json(&files.owner_config)?;
         ensure!(config.schema == CONFIG_SCHEMA, "unsupported owner configuration format");
-        let identity = read_identity(&files.quantum_identity).map_err(|error| {
+        let mut identity = read_identity(&files.quantum_identity).map_err(|error| {
             match error.downcast_ref::<serde_json::Error>() {
                 Some(error) => anyhow::anyhow!("cannot read the identity file: {}", place(error)),
                 None => error,
@@ -404,12 +525,165 @@ impl Trusted {
                 && birth.namespace == fixed_hex(&config.namespace, "namespace")?,
             "the identity file and the owner configuration name different networks"
         );
-        let wallet = OwnerWallet::new(birth, identity.pools)?;
+        let wallet = OwnerWallet::new(birth, std::mem::take(&mut identity.pools))?;
+        identity.pools = wallet.pools().to_vec();
+        // The address follows from the initial authority alone, whatever the current one is.
         ensure!(
             wallet.address().to_string() == identity.address,
             "the identity file names another wallet"
         );
-        Ok(Self { wallet, config, clock })
+        let read = |record: &AuthorityRecord, what: &str| {
+            wallet
+                .authority(&record.primary_key, &record.rescue_key, record.policy)
+                .with_context(|| format!("the {what} authority of the identity file is not valid"))
+        };
+        let current = match &identity.current {
+            Some(record) => read(record, "current")?,
+            None => wallet.birth().authority(),
+        };
+        let candidate = match &identity.candidate {
+            Some(record) => {
+                check_name(&record.operation, "the candidate's operation id")?;
+                ensure!(
+                    canonical_hash(&record.request_hash),
+                    "the candidate's request hash must be 64 lowercase hex digits"
+                );
+                let authority = read(&record.authority, "candidate")?;
+                Some(Candidate { record: record.clone(), authority })
+            }
+            None => None,
+        };
+        let identity_path = files.quantum_identity.clone();
+        Ok(Self { wallet, config, clock, identity_path, identity, current, candidate })
+    }
+
+    /// Write the current authority and the candidate into the identity file.
+    fn store_identity(&mut self) -> anyhow::Result<()> {
+        let initial = self.current == self.wallet.birth().authority();
+        self.identity.current = (!initial).then(|| authority_record(&self.current));
+        self.identity.candidate = self.candidate.as_ref().map(|candidate| candidate.record.clone());
+        replace_identity(&self.identity_path, &self.identity)
+            .context("cannot store the identity file")
+    }
+
+    /// Keep the authority that a request will install, before the request is signed or
+    /// sent. The caller has made sure that no other request of the rescue key can still
+    /// execute, so an earlier candidate is dead and gives way.
+    fn keep_candidate(
+        &mut self,
+        operation: &str,
+        request_hash: &str,
+        epoch: u64,
+        authority: &Authority,
+    ) -> anyhow::Result<()> {
+        let record = CandidateRecord {
+            operation: operation.to_owned(),
+            request_hash: request_hash.to_owned(),
+            epoch,
+            authority: authority_record(authority),
+        };
+        if self.candidate.as_ref().is_some_and(|candidate| candidate.record == record) {
+            return Ok(());
+        }
+        self.candidate = Some(Candidate { record, authority: authority.clone() });
+        self.store_identity()
+    }
+
+    /// Forget the candidate of this request: it was decided, one way or the other.
+    fn drop_candidate(&mut self, request_hash: &str) -> anyhow::Result<()> {
+        if self.candidate.as_ref().is_some_and(|c| c.record.request_hash == request_hash) {
+            self.candidate = None;
+            self.store_identity()?;
+        }
+        Ok(())
+    }
+
+    /// Make `authority` the current one, after the result of this request confirmed it.
+    fn install(&mut self, request_hash: &str, authority: &Authority) -> anyhow::Result<()> {
+        if self.candidate.as_ref().is_some_and(|c| c.record.request_hash == request_hash) {
+            self.candidate = None;
+        } else if self.current == *authority {
+            return Ok(());
+        }
+        self.current = authority.clone();
+        self.store_identity()
+    }
+
+    /// Bring the identity file in line with the proven wallet, and refuse a wallet that
+    /// obeys keys this file does not know.
+    ///
+    /// A candidate's request executes in its own epoch or never. Once a proof shows the
+    /// wallet in a later epoch the candidate is decided: it becomes the current authority
+    /// when the wallet holds exactly that authority, and is dropped otherwise. A later
+    /// epoch alone never promotes it, because a refused migration also ends the epoch.
+    /// Until then the current authority and the keys of both stay as they are.
+    ///
+    /// Only a state that is not older than the newest one the ledger has seen decides
+    /// about a candidate: an old proof shows a wallet that may have changed since.
+    fn settle(
+        &mut self,
+        ledger: &SigningLedger,
+        state: &ProvenAccountState,
+        proven: &WalletStanding,
+    ) -> anyhow::Result<()> {
+        let newest =
+            ledger.latest().is_none_or(|latest| state.evidence().checkpoint.seqno >= latest.seqno);
+        if !newest {
+            ensure!(
+                proven.authority == self.current,
+                "this proof is older than the newest state this machine has seen, and shows \
+                 the wallet with other keys than the current ones of this identity file. An \
+                 old proof decides nothing; prepare a new request"
+            );
+            return Ok(());
+        }
+        let decided = self
+            .candidate
+            .as_ref()
+            .filter(|candidate| proven.epoch > candidate.record.epoch)
+            .map(|candidate| (candidate.record.operation.clone(), candidate.authority.clone()));
+        if let Some((operation, authority)) = decided {
+            if proven.authority == authority {
+                self.current = authority;
+                self.candidate = None;
+                self.store_identity()?;
+                eprintln!(
+                    "The wallet holds the authority of the operation {operation}. The identity \
+                     file names it as the current one from now on."
+                );
+            } else if proven.authority == self.current {
+                // Whatever happened to the request, the wallet obeys the current keys now
+                // and the request belongs to an epoch that is over.
+                self.candidate = None;
+                self.store_identity()?;
+                eprintln!(
+                    "The wallet is in a later epoch and holds the current authority of this \
+                     identity file, not that of the operation {operation}, whose request \
+                     cannot execute any more. The identity file drops that candidate. No key \
+                     was removed."
+                );
+            } else {
+                // Neither: this file cannot tell whether the candidate was installed and
+                // replaced, or never installed. Nothing is dropped.
+                bail!(
+                    "the wallet obeys keys that are neither the current ones of this identity \
+                     file nor those of the operation {operation} recorded in it. Its authority \
+                     was changed again by another request, before or after that operation. \
+                     Nothing is signed or sent here, and nothing was removed: all keys in the \
+                     vault, the current authority and the recorded candidate stay as they are. \
+                     To go on you need the identity file of the machine that made the later \
+                     change, which names the wallet's present keys, and the words of those keys"
+                );
+            }
+        }
+        ensure!(
+            proven.authority == self.current,
+            "the wallet obeys other keys than the current ones of this identity file. Its keys \
+             were replaced without this file: nothing is signed or sent for it here, and \
+             nothing was removed. To go on you need the identity file that names the wallet's \
+             present keys, and the words of those keys"
+        );
+        Ok(())
     }
 
     fn ledger(&self, create: bool) -> anyhow::Result<SigningLedger> {
@@ -458,14 +732,22 @@ impl Trusted {
         Ok(ProvenGetterProvider::new(&config)?.with_clock(self.clock.clone()))
     }
 
-    /// The wallet's proven state as the ledger keeps it.
-    fn observation(&self, state: &ProvenAccountState) -> anyhow::Result<WalletObservation> {
-        let evidence = state.evidence();
-        let birth_authority =
-            self.wallet.init().data().context("birth state has no data")?.reference(0)?;
-        let (active, authority, epoch, primary_nonce, rescue_nonce) = match state.account().status()
-        {
-            AccountStatus::AccStateUninit => (false, birth_authority, 0, 0, 0),
+    /// Read the wallet's own fields from its proven account. A wallet that is not deployed
+    /// yet has the initial authority and no history.
+    fn installed(&self, state: &ProvenAccountState) -> anyhow::Result<Installed> {
+        let birth = self.wallet.birth();
+        match state.account().status() {
+            AccountStatus::AccStateUninit => Ok(Installed {
+                active: false,
+                standing: WalletStanding {
+                    authority: birth.authority(),
+                    retired: 0,
+                    epoch: 0,
+                    primary_nonce: 0,
+                    rescue_nonce: 0,
+                    seqno: 0,
+                },
+            }),
             AccountStatus::AccStateActive => {
                 ensure!(
                     state.account().get_code() == self.wallet.init().code().cloned(),
@@ -473,22 +755,56 @@ impl Trusted {
                 );
                 let data = state.account().get_data().context("wallet data is missing")?;
                 let stored = WalletState::read(data)?;
-                (true, stored.authority, stored.epoch, stored.primary_nonce, stored.rescue_nonce)
+                ensure!(
+                    stored.version == birth.profile.state_version(),
+                    "unexpected self-pay wallet state version"
+                );
+                ensure!(
+                    stored.wallet_id == birth.wallet_id,
+                    "the installed wallet ID differs from the enrolled identity"
+                );
+                let authority = Authority::read(birth.profile, &stored.authority)?;
+                ensure!(
+                    authority.global_id == birth.global_id
+                        && authority.namespace == birth.namespace,
+                    "the installed authority does not match the wallet domain"
+                );
+                Ok(Installed {
+                    active: true,
+                    standing: WalletStanding {
+                        authority,
+                        retired: stored.retired,
+                        epoch: stored.epoch,
+                        primary_nonce: stored.primary_nonce,
+                        rescue_nonce: stored.rescue_nonce,
+                        seqno: stored.seqno,
+                    },
+                })
             }
             AccountStatus::AccStateFrozen | AccountStatus::AccStateNonexist => {
                 bail!("the wallet is absent or frozen")
             }
-        };
+        }
+    }
+
+    /// The wallet's proven state as the ledger keeps it.
+    fn observation(
+        &self,
+        state: &ProvenAccountState,
+        installed: &Installed,
+    ) -> anyhow::Result<WalletObservation> {
+        let evidence = state.evidence();
+        let standing = &installed.standing;
         Ok(WalletObservation {
             seqno: evidence.checkpoint.seqno,
             root_hash: evidence.checkpoint.root_hash.clone(),
             file_hash: evidence.checkpoint.file_hash.clone(),
             account_utime: evidence.account.gen_utime,
-            active,
-            authority_hash: hex::encode(authority.repr_hash().as_array()),
-            epoch,
-            primary_nonce,
-            rescue_nonce,
+            active: installed.active,
+            authority_hash: hex::encode(standing.authority.hash()?),
+            epoch: standing.epoch,
+            primary_nonce: standing.primary_nonce,
+            rescue_nonce: standing.rescue_nonce,
         })
     }
 
@@ -506,23 +822,37 @@ impl Trusted {
         let birth = self.wallet.birth();
         let role = payment_role(rescue);
         check_chain(wallet, birth, role)?;
+        let installed = self.installed(wallet)?;
+        let standing = &installed.standing;
+        // The wallet works by its current authority; `settle` has compared the two.
+        ensure!(
+            standing.authority == self.current,
+            "the wallet obeys other keys than the current ones of this identity file"
+        );
+        let locked = standing.retired & birth.profile.retired_bit() != 0;
         match role {
-            PaymentRole::Primary => check_auth_policy(wallet, birth, deadline)?,
+            PaymentRole::Primary => {
+                check_auth_policy(wallet, birth, deadline)?;
+                ensure!(
+                    standing.authority.policy == Policy::Ready,
+                    "the daily key of this wallet is paused; only the rescue key signs (--rescue)"
+                );
+                ensure!(
+                    !locked,
+                    "the daily algorithm of this wallet is locked; only the rescue key signs \
+                     (--rescue)"
+                );
+            }
             PaymentRole::Rescue => {}
         }
-        let state = self.observation(wallet)?;
-        if state.active {
-            // The keys must still be the enrolled ones; an owner whose keys were replaced
-            // has a new authority, which this identity file does not describe.
-            let authority =
-                self.wallet.init().data().context("birth state has no data")?.reference(0)?;
-            payment_state(
-                wallet.account().get_data().context("wallet data is missing")?,
-                birth,
-                &authority,
-                role,
+        if let OwnerOrder::Migrate { policy: 1, .. } = order {
+            // The contract installs a daily key only under the network's AUTH policy. Without
+            // it the migration fails after the request is used up.
+            check_auth_policy(wallet, birth, deadline).context(
+                "a migration to policy 1 needs the network's AUTH policy (ConfigParam 48)",
             )?;
         }
+        let state = self.observation(wallet, &installed)?;
         let slot = state.slot(role.into());
         let terms = Terms {
             rescue,
@@ -531,6 +861,20 @@ impl Trusted {
             nonce: slot.nonce,
             deadline,
         };
+        let balance: u128 =
+            wallet.evidence().account.balance.parse().context("invalid proven wallet balance")?;
+        let install = (!installed.active).then(|| self.wallet.init());
+        if order.is_control() {
+            let (built, request, after) =
+                self.wallet.control(operation, order, &terms.parse()?, standing)?;
+            let (signer, _) = signing_keys(birth.profile, role)?;
+            let signature = u64::try_from(signer.signature_bytes())?;
+            let reserve =
+                payment_fee_reserve(wallet, deadline, &request, install, None, signature)?;
+            require_payment_balance(balance, 0, reserve)?;
+            let built = Built::Control { built, before: standing.clone(), after };
+            return Ok(Evaluated { built, request, terms, state, balance, pool: None });
+        }
         let (built, request) = self.wallet.request(operation, order, &terms.parse()?)?;
         let pool = if order.needs_deployed_pool() {
             let pool = pool.context("this order needs a proof of the pool")?;
@@ -541,25 +885,47 @@ impl Trusted {
         } else {
             None
         };
-        let balance: u128 =
-            wallet.evidence().account.balance.parse().context("invalid proven wallet balance")?;
         let (signer, _) = signing_keys(birth.profile, role)?;
         let reserve = payment_fee_reserve(
             wallet,
             deadline,
             &request,
-            (!state.active).then(|| self.wallet.init()),
-            &built.payment,
-            &built.destination,
+            install,
+            Some((&built.payment, &built.destination)),
             u64::try_from(signer.signature_bytes())?,
         )?;
         require_payment_balance(balance, built.value, reserve)?;
-        Ok(Evaluated { built, request, terms, state, balance, pool })
+        Ok(Evaluated { built: Built::Order(Box::new(built)), request, terms, state, balance, pool })
+    }
+
+    /// The vault record and the public key of the current key of `role`.
+    fn signing_key(&self, role: PaymentRole) -> anyhow::Result<(Role, Purpose, &[u8], &[u8])> {
+        let birth = self.wallet.birth();
+        let (signer, purpose) = signing_keys(birth.profile, role)?;
+        Ok(match role {
+            PaymentRole::Primary => {
+                (signer, purpose, self.current.primary_key.as_slice(), birth.primary_key.as_slice())
+            }
+            PaymentRole::Rescue => {
+                (signer, purpose, self.current.rescue_key.as_slice(), birth.rescue_key.as_slice())
+            }
+        })
     }
 }
 
+/// An order as it was rebuilt: a message of the wallet, or an operation on the wallet.
+enum Built {
+    Order(Box<BuiltOrder>),
+    Control {
+        built: BuiltControl,
+        /// The wallet as it was proven, and as the operation leaves it.
+        before: WalletStanding,
+        after: WalletStanding,
+    },
+}
+
 struct Evaluated {
-    built: BuiltOrder,
+    built: Built,
     request: Cell,
     terms: Terms,
     state: WalletObservation,
@@ -618,14 +984,37 @@ impl OwnerCmd {
                 );
                 Ok(())
             }
+            OwnerAction::NewKeys(cmd) => {
+                let url = url.context("VAULT_URL is not set")?;
+                new_keys(cmd, &url).await
+            }
         }
     }
 }
 
+async fn new_keys(cmd: &NewKeysCmd, vault_url: &str) -> anyhow::Result<()> {
+    require_file_vault(vault_url)?;
+    let successor =
+        create_successor(&cmd.quantum_identity, &cmd.mnemonic_backup_file, &cmd.output, vault_url)
+            .await?;
+    let daily = hex::decode(&successor.primary_key).context("invalid new daily key")?;
+    println!("wallet {}", successor.address);
+    println!("new daily key (SHA-256) {}", key_fingerprint(&daily));
+    println!("new rescue key {}", successor.rescue_key);
+    println!("new keys {}", cmd.output.display());
+    Ok(())
+}
+
 async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
-    let trusted = Trusted::load(&cmd.files, clock)?;
-    let order = OwnerOrder::from(&cmd.order);
-    let planned = trusted.wallet.build(&cmd.operation, &order)?;
+    let mut trusted = Trusted::load(&cmd.files, clock)?;
+    let order = order_of(&cmd.order, trusted.wallet.address())?;
+    check_name(&cmd.operation, "the operation id")?;
+    // The contract takes an operation on the wallet itself from the rescue key only.
+    let rescue = cmd.rescue || order.is_control();
+    let planned = match order.is_control() {
+        true => None,
+        false => Some(trusted.wallet.build(&cmd.operation, &order)?),
+    };
     let output = unused_output(&cmd.output)?;
     if cmd.new_ledger {
         // Nothing is signed here, so this machine is only told what it does not know.
@@ -642,7 +1031,7 @@ async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
     let at = ReadPolicy::Historical(checkpoint.clone());
     let parent = output.parent().context("the output names no directory")?;
     // The rescue key works without the AUTH policy; its proof is added when there is one.
-    let params: &[u32] = if cmd.rescue
+    let params: &[u32] = if rescue
         && trusted
             .online()?
             .read_funded_account_with_config(address, &CONFIG_PARAMS_WITH_POLICY, &at)
@@ -659,20 +1048,25 @@ async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
         .saving_material_to(bundle.path().join(WALLET_PROOF))
         .read_funded_account_with_config(address, params, &at)
         .await?;
-    let pool = if order.needs_deployed_pool() {
-        let provider = trusted.online()?.saving_material_to(bundle.path().join(POOL_PROOF));
-        let pool = provider.read_account(&planned.destination, &at).await;
-        Some(pool.context("cannot prove that the pool is deployed")?)
-    } else {
-        None
+    let pool = match &planned {
+        Some(planned) if order.needs_deployed_pool() => {
+            let provider = trusted.online()?.saving_material_to(bundle.path().join(POOL_PROOF));
+            let pool = provider.read_account(&planned.destination, &at).await;
+            Some(pool.context("cannot prove that the pool is deployed")?)
+        }
+        Some(_) | None => None,
     };
-    check_destination(&trusted, &order, &planned, &at).await?;
+    if let Some(planned) = &planned {
+        check_destination(&trusted, &order, planned, &at).await?;
+    }
 
     let deadline = new_deadline(proof_time(&wallet), cmd.valid_for)?;
+    let proven = trusted.installed(&wallet)?;
+    trusted.settle(&ledger, &wallet, &proven.standing)?;
     let evaluated =
-        trusted.evaluate(&cmd.operation, &order, cmd.rescue, deadline, &wallet, pool.as_ref())?;
+        trusted.evaluate(&cmd.operation, &order, rescue, deadline, &wallet, pool.as_ref())?;
     ledger.observe(&evaluated.state)?;
-    let slot = evaluated.state.slot(payment_role(cmd.rescue).into());
+    let slot = evaluated.state.slot(payment_role(rescue).into());
     ledger.admit(&cmd.operation, &order, &slot)?;
 
     let request = RequestFile {
@@ -687,6 +1081,8 @@ async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
         },
         request_boc: STANDARD.encode(write_boc(&evaluated.request)?),
     };
+    // Before the request leaves: the name it was prepared under stays with it here.
+    ledger.note_prepared(&cmd.operation, &hash_text(&evaluated.request), deadline)?;
     let mut file = File::create_new(bundle.path().join(REQUEST_FILE))?;
     file.write_all(&serde_json::to_vec_pretty(&request)?)?;
     file.sync_all()?;
@@ -694,6 +1090,12 @@ async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
     std::fs::rename(bundle.path(), &output).context("cannot place the request directory")?;
     File::open(parent)?.sync_all()?;
     println!("request {}", output.display());
+    if let Built::Order(built) = &evaluated.built
+        && let Some(pool) = &built.pool
+    {
+        // Computed from the identity file, for a look at the pool before signing.
+        println!("pool {} {}", pool.name, pool.address);
+    }
     println!("request_hash {}", hash_text(&evaluated.request));
     println!("deadline {deadline}");
     Ok(())
@@ -719,7 +1121,10 @@ async fn check_destination(
         }
         OwnerOrder::Deposit { .. }
         | OwnerOrder::Withdraw { .. }
-        | OwnerOrder::ChangeOperator { .. } => {}
+        | OwnerOrder::ChangeOperator { .. }
+        | OwnerOrder::Pause
+        | OwnerOrder::Lock
+        | OwnerOrder::Migrate { .. } => {}
     }
     Ok(())
 }
@@ -742,7 +1147,7 @@ async fn sign(
     vault_url: &str,
     mut confirm: impl FnMut(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let trusted = Trusted::load(&cmd.files, clock)?;
+    let mut trusted = Trusted::load(&cmd.files, clock)?;
     ensure!(
         trusted.config.online.is_none(),
         "this owner configuration has an 'online' section; sign on the offline machine"
@@ -787,6 +1192,8 @@ async fn sign(
     } else {
         None
     };
+    let proven = trusted.installed(&wallet)?;
+    trusted.settle(&ledger, &wallet, &proven.standing)?;
     let evaluated = trusted.evaluate(
         &request.operation,
         &request.order,
@@ -817,28 +1224,55 @@ async fn sign(
     let time = proof_time(&wallet);
     let now = seconds(&trusted.clock)?;
     check_signing_time(request.terms.deadline, time, now)?;
+    let store = SecretVaultBuilder::from_url(vault_url).await.map_err(|_| {
+        anyhow::anyhow!("cannot open the vault: wrong password, damaged file, or in use")
+    })?;
+    if let Built::Control { built: BuiltControl { successor: Some(successor), .. }, .. } =
+        &evaluated.built
+    {
+        // Before anybody is asked: keys that nobody on this machine can sign with are not
+        // installed.
+        prove_possession(&trusted, &store, successor).await?;
+    }
     print!("{}", screen(&trusted, &request.operation, &evaluated, &wallet, &request_hash, now));
+    if request.order == OwnerOrder::Lock {
+        println!("Type '{LOCK_ANSWER}' to go on with the lock, or anything else to stop.");
+        confirm(LOCK_ANSWER)?;
+    }
     println!("Type the operation id to sign, or anything else to stop.");
     confirm(&request.operation)?;
     // The person may have taken a while.
     check_signing_time(request.terms.deadline, time, seconds(&trusted.clock)?)?;
 
-    let birth = trusted.wallet.birth();
-    let (signer_role, purpose) = signing_keys(birth.profile, role)?;
-    let key = match role {
-        PaymentRole::Primary => birth.primary_key.as_slice(),
-        PaymentRole::Rescue => birth.rescue_key.as_slice(),
+    let profile = trusted.wallet.birth().profile;
+    let (signer_role, purpose, key) = {
+        let (signer_role, purpose, key, _) = trusted.signing_key(role)?;
+        (signer_role, purpose, key.to_vec())
     };
-    let store = SecretVaultBuilder::from_url(vault_url).await.map_err(|_| {
-        anyhow::anyhow!("cannot open the vault: wrong password, damaged file, or in use")
-    })?;
-    let signature = {
-        let id = role_id(&trusted.wallet.address().to_string(), signer_role);
-        let mut signer = vault::load_bound(&store, &id, signer_role, key).await?;
-        signer.sign_bound(signer_role, key, purpose, evaluated.request.repr_hash().as_array())?
+    let mut signer = {
+        let (_, _, _, initial) = trusted.signing_key(role)?;
+        let id = key_id(&trusted.wallet.address().to_string(), signer_role, &key, initial);
+        vault::load_bound(&store, &id, signer_role, &key).await.map_err(|_| {
+            anyhow::anyhow!(
+                "this machine's vault does not hold the wallet's current {} key",
+                if request.terms.rescue { "rescue" } else { "daily" }
+            )
+        })?
     };
+    if let Built::Control { after, .. } = &evaluated.built
+        && after.authority != trusted.current
+    {
+        // The key that signs is at hand, and the ledger admitted this request, so no
+        // earlier one of the rescue key can still execute. The new authority is on disk
+        // before a signature for it exists.
+        let epoch = request.terms.epoch;
+        trusted.keep_candidate(&request.operation, &request_hash, epoch, &after.authority)?;
+    }
+    let signature =
+        signer.sign_bound(signer_role, &key, purpose, evaluated.request.repr_hash().as_array())?;
+    drop(signer);
     let message = wallet_self_pay::external(
-        birth.profile,
+        profile,
         role,
         trusted.wallet.address().clone(),
         evaluated.request,
@@ -855,6 +1289,7 @@ async fn sign(
         message_boc: message_boc.clone(),
         proven_expired: false,
         adopted: false,
+        before: None,
     })?;
     write_private_atomic(
         &output,
@@ -862,6 +1297,53 @@ async fn sign(
     )?;
     println!("signed {}", output.display());
     println!("message_hash {}", hash_text(&message));
+    Ok(())
+}
+
+/// Have each of the two new keys sign a statement that names the wallet and the whole
+/// authority to be installed. The signer checks its own public key against the expected
+/// one when it is loaded, and verifies every signature with that public key before it
+/// returns it: a signature that comes back is a verified proof that this machine holds
+/// the private key of exactly the key the migration installs. A mistyped key of either
+/// role has no private key here, and stops the migration before anything is signed.
+async fn prove_possession(
+    trusted: &Trusted,
+    store: &SecretVault,
+    successor: &Authority,
+) -> anyhow::Result<()> {
+    let birth = trusted.wallet.birth();
+    let address = trusted.wallet.address();
+    for (role, name, key, initial) in [
+        (
+            PaymentRole::Primary,
+            "daily",
+            successor.primary_key.as_slice(),
+            birth.primary_key.as_slice(),
+        ),
+        (
+            PaymentRole::Rescue,
+            "rescue",
+            successor.rescue_key.as_slice(),
+            birth.rescue_key.as_slice(),
+        ),
+    ] {
+        let (signer_role, purpose) = signing_keys(birth.profile, role)?;
+        let statement = wallet_self_pay::possession_statement(birth, address, role, successor)?;
+        let id = key_id(&address.to_string(), signer_role, key, initial);
+        let mut signer = vault::load_bound(store, &id, signer_role, key).await.map_err(|_| {
+            anyhow::anyhow!(
+                "this machine's vault has no private key for the new {name} key. A key that \
+                 cannot sign is not installed; nothing was signed"
+            )
+        })?;
+        signer.sign_bound(signer_role, key, purpose, statement.repr_hash().as_array()).map_err(
+            |_| {
+                anyhow::anyhow!(
+                    "the new {name} key did not make a valid signature; nothing was signed"
+                )
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -888,7 +1370,12 @@ fn screen(
     let terms = &evaluated.terms;
     let birth = trusted.wallet.birth();
     let mut lines = vec![("operation", operation.to_owned())];
-    lines.extend(describe(&evaluated.built, trusted.wallet.address()));
+    match &evaluated.built {
+        Built::Order(built) => lines.extend(describe(built, trusted.wallet.address())),
+        Built::Control { built, before, after } => {
+            lines.extend(describe_control(built, before, after));
+        }
+    }
     lines.push(("wallet", trusted.wallet.address().to_string()));
     lines.push(("network", format!("{} {}", birth.global_id, hex::encode(birth.namespace))));
     lines.push(("key", if terms.rescue { "rescue" } else { "daily" }.to_owned()));
@@ -921,22 +1408,23 @@ fn screen(
     if !evaluated.state.active {
         lines.push(("first use", "this order also activates the wallet".to_owned()));
     }
-    match &evaluated.pool {
-        Some(pool) => {
+    match (&evaluated.pool, &evaluated.built) {
+        (Some(pool), Built::Order(built)) => {
             lines.push(("pool balance then", tos(pool.balance)));
             lines.push(("pool operator then", pool.operator.to_string()));
-            if let OwnerOrder::Withdraw { amount_nanotos, .. } = &evaluated.built.order {
+            if let OwnerOrder::Withdraw { amount_nanotos, .. } = &built.order {
                 lines.push(("pool can pay", tos(pool.available())));
                 if u128::from(*amount_nanotos) > pool.available() {
                     lines.push(("NOTE", "the pool will pay less than requested".to_owned()));
                 }
             }
         }
-        None => {
-            if evaluated.built.pool.is_some() {
+        (None, Built::Order(built)) => {
+            if built.pool.is_some() {
                 lines.push(("pool state", "not proven; expected before a deployment".to_owned()));
             }
         }
+        (Some(_) | None, Built::Control { .. }) => {}
     }
     lines.push(("request hash", request_hash.to_owned()));
     let mut text = String::from("\n");
@@ -994,6 +1482,8 @@ fn utc(seconds: u64) -> String {
 enum OrderResult {
     Confirmed,
     Failed,
+    /// The wallet was where the order leads before the request ran.
+    Already,
     /// The deadline passed and the request was never used.
     Expired,
     /// The evidence does not decide it. Run `submit` again with the same file.
@@ -1008,9 +1498,15 @@ struct Outcome {
     detail: String,
 }
 
+/// What a signed file orders, rebuilt without a look at the chain.
+enum Signed {
+    Order(Box<BuiltOrder>),
+    Control(BuiltControl),
+}
+
 /// A signed order as this machine built it again.
 struct Rebuilt {
-    built: BuiltOrder,
+    built: Signed,
     request: Cell,
     message: Cell,
     /// The message as it is sent.
@@ -1022,7 +1518,14 @@ struct Rebuilt {
 fn check_signed(trusted: &Trusted, signed: &SignedFile) -> anyhow::Result<Rebuilt> {
     ensure!(signed.schema == SIGNED_SCHEMA, "unsupported signed order format");
     let terms = signed.terms.parse()?;
-    let (built, request) = trusted.wallet.request(&signed.operation, &signed.order, &terms)?;
+    let (built, request) = if signed.order.is_control() {
+        let (built, request) =
+            trusted.wallet.control_request(&signed.operation, &signed.order, &terms)?;
+        (Signed::Control(built), request)
+    } else {
+        let (built, request) = trusted.wallet.request(&signed.operation, &signed.order, &terms)?;
+        (Signed::Order(Box::new(built)), request)
+    };
     let bytes = STANDARD.decode(&signed.message_boc).context("invalid message encoding")?;
     let root = read_single_root_boc(&bytes)?;
     let message = Message::construct_from_cell(root)?;
@@ -1053,7 +1556,7 @@ async fn submit(
     rpc: &ClientJsonRpc,
     pause: Duration,
 ) -> anyhow::Result<Outcome> {
-    let trusted = Trusted::load(&cmd.files, clock)?;
+    let mut trusted = Trusted::load(&cmd.files, clock)?;
     let signed: SignedFile = read_json(&cmd.signed)?;
     let rebuilt = check_signed(&trusted, &signed)?;
     let provider = trusted.online()?;
@@ -1072,6 +1575,7 @@ async fn submit(
         message_boc: signed.message_boc.clone(),
         proven_expired: false,
         adopted: false,
+        before: None,
     };
     let outcome = |result, detail| Outcome {
         operation: signed.operation.clone(),
@@ -1081,19 +1585,22 @@ async fn submit(
     };
     // The ledger is asked first. It refuses a file that gives a known payment another name,
     // and it knows a request that expired, whose nonce another request may have used.
-    let known = trusted
-        .ledger(false)?
-        .stored(&record.request_hash, &record.operation, &record.order)?
-        .is_some_and(|stored| stored.proven_expired);
-    if known {
-        return Ok(outcome(OrderResult::Expired, EXPIRED.to_owned()));
+    {
+        let ledger = trusted.ledger(false)?;
+        let stored = ledger.stored(&record.request_hash, &record.operation, &record.order)?;
+        if stored.is_some_and(|stored| stored.proven_expired) {
+            return Ok(outcome(OrderResult::Expired, expired_detail(&ledger, &record)));
+        }
+        // The name the owner was shown when the request was prepared here is the name it
+        // is recorded and reported under.
+        ledger.require_prepared_name(&record.operation, &record.request_hash)?;
     }
     let started = Instant::now();
     let limit = Duration::from_secs(cmd.wait_seconds);
     let mut sent = false;
     loop {
         let mut reason = "the wallet has not used the request yet".to_owned();
-        match step(&trusted, &provider, rpc, &pin, &rebuilt, &record, &mut sent).await {
+        match step(&mut trusted, &provider, rpc, &pin, &rebuilt, &record, &mut sent).await {
             Ok(Some((result, detail))) => return Ok(outcome(result, detail)),
             Ok(None) => {}
             // Before anything was sent an error means that this file must not be sent.
@@ -1129,10 +1636,47 @@ fn network_pin(
     Ok(pin)
 }
 
+/// What a signed control operation claims, in terms of the authorities this identity
+/// file knows: the one it was signed for and the one it leads to.
+struct Claimed {
+    before: [u8; 32],
+    after: Authority,
+}
+
+fn claimed(trusted: &Trusted, control: &BuiltControl, terms: &Terms) -> anyhow::Result<Claimed> {
+    let before = fixed_hex(&terms.authority_hash, "authority hash")?;
+    let after = match (&control.control, &control.successor) {
+        (Control::Migrate(_), Some(successor)) => successor.clone(),
+        (Control::Migrate(_), None) => bail!("a migration names its new authority"),
+        (Control::Pause | Control::Lock, _) => {
+            // The request names its authority by hash only. This file knows that authority
+            // as the current one, as the one a pause of it leads to, or as a candidate.
+            let known = [Some(&trusted.current), trusted.candidate.as_ref().map(|c| &c.authority)];
+            let mut found = None;
+            for authority in known.into_iter().flatten() {
+                for policy in [Policy::Ready, Policy::RescueOnly] {
+                    let authority = authority.with_policy(policy);
+                    if authority.hash()? == before {
+                        found = Some(authority);
+                    }
+                }
+            }
+            let authority = found.context(
+                "this identity file does not know the authority this request was signed for",
+            )?;
+            match control.control {
+                Control::Pause => authority.with_policy(Policy::RescueOnly),
+                Control::Lock | Control::Migrate(_) => authority,
+            }
+        }
+    };
+    Ok(Claimed { before, after })
+}
+
 /// One look at the chain: send the message while the wallet's nonce is free, or read the
 /// result once it is used. `None` means that nothing is decided yet.
 async fn step(
-    trusted: &Trusted,
+    trusted: &mut Trusted,
     provider: &ProvenGetterProvider,
     rpc: &ClientJsonRpc,
     pin: &RelayNetworkDomainPin,
@@ -1140,9 +1684,21 @@ async fn step(
     record: &SignedRecord,
     sent: &mut bool,
 ) -> anyhow::Result<Option<(OrderResult, String)>> {
-    let address = trusted.wallet.address();
-    let wallet = provider.read_funded_account_with_config(address, &[], &ReadPolicy::Live).await?;
-    let state = trusted.observation(&wallet)?;
+    let address = trusted.wallet.address().clone();
+    let wallet = provider.read_funded_account_with_config(&address, &[], &ReadPolicy::Live).await?;
+    let installed = trusted.installed(&wallet)?;
+    let state = trusted.observation(&wallet, &installed)?;
+    let terms = Terms {
+        rescue: record.slot.role == PaymentRole::Rescue.into(),
+        authority_hash: record.slot.authority_hash.clone(),
+        epoch: record.slot.epoch,
+        nonce: record.slot.nonce,
+        deadline: record.deadline,
+    };
+    let claim = match &rebuilt.built {
+        Signed::Control(control) => Some((control, claimed(trusted, control, &terms)?)),
+        Signed::Order(_) => None,
+    };
     match fate(record, &state) {
         Fate::Expired => {
             // Lets the ledger release the operation for a new request. A request that is
@@ -1151,17 +1707,88 @@ async fn step(
             let mut ledger = trusted.ledger(false)?;
             ledger.adopt(record.clone(), &state)?;
             ledger.observe(&state)?;
-            Ok(Some((OrderResult::Expired, EXPIRED.to_owned())))
+            let detail = expired_detail(&ledger, record);
+            drop(ledger);
+            // It never executed: the authority it would have installed is no candidate.
+            trusted.drop_candidate(&record.request_hash)?;
+            Ok(Some((OrderResult::Expired, detail)))
         }
         Fate::Used | Fate::Superseded => {
             // Before a result is given: a file with another name for it is refused from now
             // on, and so is this file when its name belongs to another payment.
-            trusted.ledger(false)?.adopt(record.clone(), &state)?;
+            let mut ledger = trusted.ledger(false)?;
+            ledger.adopt(record.clone(), &state)?;
+            let before = ledger
+                .stored(&record.request_hash, &record.operation, &record.order)?
+                .and_then(|stored| stored.before.clone());
+            drop(ledger);
             *sent = true;
-            let (result, detail) = match receipts(trusted, provider, rpc, rebuilt, &wallet).await? {
-                Verdict::Confirmed(detail) => (OrderResult::Confirmed, detail),
-                Verdict::Failed(detail) => (OrderResult::Failed, detail),
-                Verdict::Unknown(detail) => (OrderResult::Unknown, detail),
+            let verdict = match (&rebuilt.built, &claim) {
+                (Signed::Order(built), _) => {
+                    receipts(trusted, provider, rpc, built, &rebuilt.request, &wallet).await?
+                }
+                (Signed::Control(control), Some((_, claimed))) => {
+                    let transaction = ProvenTransaction::find_request_rpc(
+                        &wallet,
+                        &rebuilt.request,
+                        HISTORY_LIMIT,
+                        LOOKUP_TIMEOUT,
+                        rpc,
+                    )
+                    .await
+                    .context("the transaction of the wallet is not found")?;
+                    let standing = &installed.standing;
+                    let after = ProvenAfter {
+                        state_hash: fixed_hex(&wallet.evidence().account.state_hash, "state hash")?,
+                        authority: standing.authority.hash()?,
+                        retired: standing.retired,
+                        epoch: standing.epoch,
+                        primary_nonce: standing.primary_nonce,
+                        rescue_nonce: standing.rescue_nonce,
+                        seqno: standing.seqno,
+                    };
+                    let claim = ControlClaim {
+                        control: &control.control,
+                        lock_bit: trusted.wallet.birth().profile.retired_bit(),
+                        authority_before: claimed.before,
+                        authority_after: claimed.after.hash()?,
+                        epoch: record.slot.epoch,
+                    };
+                    control_verdict(&claim, before.as_ref(), transaction.transaction(), &after)?
+                }
+                (Signed::Control(_), None) => bail!("a control operation has its claim"),
+            };
+            let (result, detail) = match verdict {
+                Verdict::Confirmed(detail) => {
+                    if let Some((_, claimed)) = &claim {
+                        // Every criterion held for the proven state: the new authority is
+                        // the current one from here on.
+                        trusted.install(&record.request_hash, &claimed.after)?;
+                    }
+                    (OrderResult::Confirmed, detail)
+                }
+                Verdict::Failed(detail) => {
+                    // The wallet kept its authority, so this file keeps its current one.
+                    trusted.drop_candidate(&record.request_hash)?;
+                    (OrderResult::Failed, detail)
+                }
+                Verdict::Already(detail) => {
+                    trusted.drop_candidate(&record.request_hash)?;
+                    (OrderResult::Already, detail)
+                }
+                Verdict::Unknown(detail) => {
+                    if let Some((_, claimed)) = &claim
+                        && trusted.candidate.is_none()
+                        && claimed.after != trusted.current
+                    {
+                        // Somebody else sent it. The authority is kept beside the current
+                        // one until a proof decides.
+                        let epoch = record.slot.epoch;
+                        let hash = &record.request_hash;
+                        trusted.keep_candidate(&record.operation, hash, epoch, &claimed.after)?;
+                    }
+                    (OrderResult::Unknown, detail)
+                }
             };
             Ok(Some((result, detail)))
         }
@@ -1172,12 +1799,34 @@ async fn step(
             let now = seconds(&trusted.clock)?;
             let mut ledger = trusted.ledger(false)?;
             ledger.observe(&state)?;
+            // Nothing is sent to a wallet that obeys keys this file does not know.
+            trusted.settle(&ledger, &wallet, &installed.standing)?;
             match ledger.admitted(&record.request_hash, &record.operation, &record.order)? {
                 Some(stored) => ensure!(
                     stored.message_boc == record.message_boc,
                     "this request was sent with another signature; send that signed file"
                 ),
-                None => ledger.record(record.clone())?,
+                None => ledger.admit(&record.operation, &record.order, &record.slot)?,
+            }
+            if let Some((_, claimed)) = &claim
+                && claimed.after != trusted.current
+            {
+                // On disk before the request is recorded or sent.
+                let epoch = record.slot.epoch;
+                let hash = &record.request_hash;
+                trusted.keep_candidate(&record.operation, hash, epoch, &claimed.after)?;
+            }
+            if ledger.stored(&record.request_hash, &record.operation, &record.order)?.is_none() {
+                ledger.record(record.clone())?;
+            }
+            if claim.is_some() {
+                // The result is judged against the wallet as it is proven now.
+                let before = ProvenBefore {
+                    state_hash: wallet.evidence().account.state_hash.clone(),
+                    seqno: installed.standing.seqno,
+                    retired: installed.standing.retired,
+                };
+                ledger.keep_before(&record.request_hash, before)?;
             }
             drop(ledger);
             if now < u64::from(record.deadline) {
@@ -1197,10 +1846,10 @@ async fn receipts(
     trusted: &Trusted,
     provider: &ProvenGetterProvider,
     rpc: &ClientJsonRpc,
-    rebuilt: &Rebuilt,
+    built: &BuiltOrder,
+    request: &Cell,
     wallet: &ProvenAccountState,
 ) -> anyhow::Result<Verdict> {
-    let built = &rebuilt.built;
     let find = async |state: &ProvenAccountState, message: &Cell, what: &str| {
         ProvenTransaction::find_inbound_rpc(state, message, HISTORY_LIMIT, LOOKUP_TIMEOUT, rpc)
             .await
@@ -1209,15 +1858,10 @@ async fn receipts(
     let read = async |account: &MsgAddressInt| {
         provider.read_funded_account_with_config(account, &[], &ReadPolicy::Live).await
     };
-    let transaction = ProvenTransaction::find_request_rpc(
-        wallet,
-        &rebuilt.request,
-        HISTORY_LIMIT,
-        LOOKUP_TIMEOUT,
-        rpc,
-    )
-    .await
-    .context("the transaction of the wallet is not found")?;
+    let transaction =
+        ProvenTransaction::find_request_rpc(wallet, request, HISTORY_LIMIT, LOOKUP_TIMEOUT, rpc)
+            .await
+            .context("the transaction of the wallet is not found")?;
     let sent = match wallet_step(built, transaction.transaction())? {
         WalletStep::Sent(cell) => cell,
         WalletStep::NotSent(reason) => return Ok(Verdict::Failed(reason)),

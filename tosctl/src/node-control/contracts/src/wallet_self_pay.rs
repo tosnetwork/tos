@@ -1,7 +1,7 @@
 // Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
 //! Wire encoding for the basechain Quantum self-pay wallet profiles.
 
-use crate::agent_account_auth::byte_chain;
+use crate::agent_account_auth::{byte_chain, read_byte_chain};
 use anyhow::ensure;
 use chain_block::{
     BuilderData, Cell, CellType, ExternalInboundMessageHeader, IBitstring, Message, MsgAddressExt,
@@ -44,6 +44,15 @@ impl Profile {
         matches!(self, Self::MlDsa87 | Self::MlDsa65)
     }
 
+    /// The bit of the wallet's disabled algorithms that a lock sets for its daily key.
+    pub fn retired_bit(self) -> u16 {
+        1 << self.suite()
+    }
+
+    pub fn primary_key_bytes(self) -> usize {
+        self.key_and_signature_bytes().0
+    }
+
     fn key_and_signature_bytes(self) -> (usize, usize) {
         chain_block::consensus_suite_lengths(u16::from(self.suite()))
             .expect("wallet profile uses a supported ML-DSA suite")
@@ -84,17 +93,49 @@ pub struct Birth {
     pub rescue_key: [u8; 32],
 }
 
-impl Birth {
-    pub fn build(&self) -> anyhow::Result<StateInit> {
-        let code = self.profile.code()?;
+/// Whether the daily key of an authority is in use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Policy {
+    /// Policy 1: the daily key signs payments, the rescue key signs everything.
+    Ready = 1,
+    /// Policy 2: only the rescue key signs.
+    RescueOnly = 2,
+}
+
+impl Policy {
+    pub fn from_number(number: u8) -> anyhow::Result<Self> {
+        match number {
+            1 => Ok(Self::Ready),
+            2 => Ok(Self::RescueOnly),
+            0 | 3.. => anyhow::bail!("the policy of an authority is 1 or 2"),
+        }
+    }
+}
+
+/// The keys a wallet obeys. The wallet stores exactly this, and every signed request
+/// names its hash.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Authority {
+    pub profile: Profile,
+    pub global_id: i32,
+    pub namespace: [u8; 32],
+    pub primary_key: Vec<u8>,
+    pub rescue_key: [u8; 32],
+    pub policy: Policy,
+}
+
+impl Authority {
+    /// The stored form. The contract checks only the length of the daily key when it
+    /// installs an authority, so an empty key of either role is refused here.
+    pub fn cell(&self) -> anyhow::Result<Cell> {
         ensure!(self.namespace != [0; 32], "an explicit AUTH namespace is required");
-        let (key_bytes, _) = self.profile.key_and_signature_bytes();
         ensure!(
-            self.primary_key.len() == key_bytes && self.primary_key.iter().any(|byte| *byte != 0),
+            self.primary_key.len() == self.profile.primary_key_bytes()
+                && self.primary_key.iter().any(|byte| *byte != 0),
             "invalid PRIMARY key for the Quantum self-pay profile"
         );
         ensure!(self.rescue_key != [0; 32], "empty SLH-DSA recovery key");
-
         let mut authority = BuilderData::new();
         authority.append_u8(self.profile.state_version())?;
         authority.append_u32(self.global_id as u32)?;
@@ -102,7 +143,72 @@ impl Birth {
         authority.append_u8(self.profile.suite())?;
         authority.checked_append_reference(byte_chain(&self.primary_key)?)?;
         authority.append_raw(&self.rescue_key, 256)?;
-        authority.append_u8(1)?; // READY.
+        authority.append_u8(self.policy as u8)?;
+        authority.into_cell()
+    }
+
+    pub fn hash(&self) -> anyhow::Result<[u8; 32]> {
+        Ok(*self.cell()?.repr_hash().as_array())
+    }
+
+    /// Read an authority a wallet of `profile` has installed. Anything that [`Self::cell`]
+    /// would not write is refused.
+    pub fn read(profile: Profile, cell: &Cell) -> anyhow::Result<Self> {
+        ensure!(
+            cell.cell_type() == CellType::Ordinary && cell.level() == 0,
+            "the installed authority is not an ordinary cell"
+        );
+        let mut fields = SliceData::load_cell(cell.clone())?;
+        ensure!(
+            fields.get_next_byte()? == profile.state_version(),
+            "the installed authority has another version"
+        );
+        let global_id = fields.get_next_i32()?;
+        let namespace = fields.get_next_u256()?;
+        ensure!(
+            fields.get_next_byte()? == profile.suite(),
+            "the installed authority names another daily algorithm"
+        );
+        let primary_key =
+            read_byte_chain(&fields.checked_drain_reference()?, profile.primary_key_bytes())?;
+        let rescue_key = fields.get_next_u256()?;
+        let policy = Policy::from_number(fields.get_next_byte()?)?;
+        ensure!(fields.is_empty_cell(), "unexpected fields in the installed authority");
+        let authority = Self { profile, global_id, namespace, primary_key, rescue_key, policy };
+        ensure!(
+            authority.cell()?.repr_hash() == cell.repr_hash(),
+            "the installed authority is not in its canonical form"
+        );
+        Ok(authority)
+    }
+
+    pub fn with_policy(&self, policy: Policy) -> Self {
+        Self { policy, ..self.clone() }
+    }
+}
+
+/// A short name of a public key, for a person to compare.
+pub fn key_fingerprint(key: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(key))
+}
+
+impl Birth {
+    /// The authority the wallet is created with. It fixes the address.
+    pub fn authority(&self) -> Authority {
+        Authority {
+            profile: self.profile,
+            global_id: self.global_id,
+            namespace: self.namespace,
+            primary_key: self.primary_key.clone(),
+            rescue_key: self.rescue_key,
+            policy: Policy::Ready,
+        }
+    }
+
+    pub fn build(&self) -> anyhow::Result<StateInit> {
+        let code = self.profile.code()?;
+        let authority = self.authority().cell()?;
         let mut data = BuilderData::new();
         data.append_u8(self.profile.state_version())?;
         data.append_u32(0)?; // seqno
@@ -111,7 +217,7 @@ impl Birth {
         data.append_u64(0)?; // authority epoch
         data.append_u64(0)?; // primary nonce
         data.append_u64(0)?; // rescue nonce
-        data.checked_append_reference(authority.into_cell()?)?;
+        data.checked_append_reference(authority)?;
         Ok(StateInit::with_code_and_data(code, data.into_cell()?))
     }
 }
@@ -121,10 +227,11 @@ pub fn address(init: &StateInit) -> anyhow::Result<MsgAddressInt> {
     Ok(MsgAddressInt::with_params(0, cell.repr_hash())?)
 }
 
-/// The stored fields of an active wallet. Its message counter is not part of a signed
-/// request and is not returned.
+/// The stored fields of an active wallet. Its message counter `seqno` is not part of a
+/// signed request.
 pub struct WalletState {
     pub version: u8,
+    pub seqno: u32,
     pub wallet_id: u32,
     pub retired: u16,
     pub epoch: u64,
@@ -137,9 +244,9 @@ impl WalletState {
     pub fn read(data: Cell) -> anyhow::Result<Self> {
         let mut state = SliceData::load_cell(data)?;
         let version = state.get_next_byte()?;
-        let _seqno = state.get_next_u32()?;
         let state_fields = Self {
             version,
+            seqno: state.get_next_u32()?,
             wallet_id: state.get_next_u32()?,
             retired: state.get_next_u16()?,
             epoch: state.get_next_u64()?,
@@ -159,6 +266,18 @@ pub enum PaymentRole {
     Rescue = 2,
 }
 
+/// An operation on the wallet itself. The contract takes all three from the rescue key
+/// only, whatever the policy of the installed authority is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Control {
+    /// `configure`: keep both keys and set policy 2.
+    Pause,
+    /// `lock`: disable the daily algorithm of this wallet version for good.
+    Lock,
+    /// `migrate`: install this authority at the same address.
+    Migrate(Cell),
+}
+
 /// Build the exact request to hash and sign under the selected payment role.
 pub fn execute(
     birth: &Birth,
@@ -170,10 +289,86 @@ pub fn execute(
     deadline: u32,
     actions: Cell,
 ) -> anyhow::Result<Cell> {
-    ensure!(wallet.workchain_id() == 0, "Quantum self-pay requires basechain");
     let mut payload = BuilderData::new();
     payload.append_u32(0x45584543)?;
     payload.checked_append_reference(actions)?;
+    request(birth, role, wallet, authority_hash, epoch, nonce, deadline, 0, payload.into_cell()?)
+}
+
+/// Build the exact request of a control operation. The wallet takes one from the rescue
+/// role only; the role is part of the request and of the signature domain.
+#[allow(clippy::too_many_arguments)]
+pub fn control(
+    birth: &Birth,
+    role: PaymentRole,
+    wallet: &MsgAddressInt,
+    authority_hash: &[u8; 32],
+    epoch: u64,
+    nonce: u64,
+    deadline: u32,
+    control: &Control,
+) -> anyhow::Result<Cell> {
+    let mut payload = BuilderData::new();
+    let kind = match control {
+        Control::Pause => {
+            payload.append_u32(0x434f4e46)?;
+            payload.append_bits(2, 2)?; // the only mode of this wallet
+            1
+        }
+        Control::Lock => {
+            payload.append_u32(0x4c4f434b)?;
+            payload.append_u8(birth.profile.suite())?;
+            3
+        }
+        Control::Migrate(successor) => {
+            payload.append_u32(0x4d494752)?;
+            payload.checked_append_reference(successor.clone())?;
+            4
+        }
+    };
+    request(birth, role, wallet, authority_hash, epoch, nonce, deadline, kind, payload.into_cell()?)
+}
+
+/// What a holder of a new key signs to show that the key works, before a migration
+/// installs it. The statement names the wallet and the whole authority to be installed,
+/// so a signature made for one set of keys says nothing about another. It is signed in
+/// the wallet's own signature domain of that key; the wallet takes no request that does
+/// not begin with its request magic, so it can never be used as one.
+pub fn possession_statement(
+    birth: &Birth,
+    wallet: &MsgAddressInt,
+    role: PaymentRole,
+    successor: &Authority,
+) -> anyhow::Result<Cell> {
+    ensure!(
+        successor.profile == birth.profile
+            && successor.global_id == birth.global_id
+            && successor.namespace == birth.namespace,
+        "the new authority is for another wallet version or network"
+    );
+    let mut statement = BuilderData::new();
+    statement.append_u32(u32::from_be_bytes(*b"QPOS"))?;
+    statement.append_u32(birth.global_id as u32)?;
+    statement.append_raw(&birth.namespace, 256)?;
+    wallet.write_to(&mut statement)?;
+    statement.append_u8(role as u8)?;
+    statement.append_raw(&successor.hash()?, 256)?;
+    statement.into_cell()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request(
+    birth: &Birth,
+    role: PaymentRole,
+    wallet: &MsgAddressInt,
+    authority_hash: &[u8; 32],
+    epoch: u64,
+    nonce: u64,
+    deadline: u32,
+    kind: u8,
+    payload: Cell,
+) -> anyhow::Result<Cell> {
+    ensure!(wallet.workchain_id() == 0, "Quantum self-pay requires basechain");
     let mut request = BuilderData::new();
     request.append_u32(u32::from_be_bytes([
         b'Q',
@@ -189,8 +384,8 @@ pub fn execute(
     request.append_u64(epoch)?;
     request.append_u64(nonce)?;
     request.append_u32(deadline)?;
-    request.append_u8(0)?; // execute
-    request.checked_append_reference(payload.into_cell()?)?;
+    request.append_u8(kind)?;
+    request.checked_append_reference(payload)?;
     request.into_cell()
 }
 

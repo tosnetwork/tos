@@ -58,6 +58,17 @@ intended chain's signed global ID (ConfigParam 19), AUTH namespace
 (ConfigParam 48), independently verified zerostate, and lite-server
 configuration before creating an address.
 
+The AUTH namespace is the field `network_tag` of ConfigParam 48: the 32 bytes
+that follow the one-byte constructor tag of that parameter's cell, written as
+64 hex digits. The lite client prints the parameter with its fields:
+
+```sh
+./lite-client/lite-client -C global.config.json -c "getconfig 48"
+```
+
+Take the digits after `network_tag:x`. Read the global ID in the same way with
+`getconfig 19`.
+
 ```sh
 "$wallet_tosctl" wallet create --name my-quantum-wallet --type quantum --algorithm mldsa44 \
   --quantum-global-id "$GLOBAL_ID" --quantum-namespace "$AUTH_NAMESPACE_HEX" \
@@ -75,12 +86,34 @@ identity with it, including the public keys and the network and subwallet IDs
 that reproduce the same address. Protect the backup from other users and
 processes. The command saves it to a new private file.
 
-To rebuild the encrypted vault records, use the original identity and words
+To rebuild the encrypted vault records, use the identity file and the words
 with the same wallet command and the configuration for the replacement vault.
 
 ```sh
 "$wallet_tosctl" wallet self-pay-restore --quantum-identity wallet-identity.json \
   --mnemonic-backup-file wallet-words.txt
+```
+
+The command checks the address from the wallet's first keys in the identity
+file, and takes the words when they derive the first keys, the keys of the
+file's `current` section, or those of a change recorded in its `candidate`
+section (see [the identity file after a change](#the-identity-file-after-a-change)).
+After a migration, use the new words with the identity file that names the new
+keys. The first words are refused with such a file: they derive keys that the
+wallet no longer obeys. Words that fit none of the three are refused. The
+command compares with the identity file and not with the chain; `prepare` and
+`sign` check the keys the wallet really has, by proof, before every signature. A restore
+never replaces or removes a record that is already in the vault.
+
+`wallet create` and `self-pay-restore` store both keys unless `--only daily`
+or `--only rescue` is given. With it the vault receives that one key; the
+other exists in the 24 words alone until it is restored somewhere. Use this
+to keep the daily key and the rescue key on different machines:
+
+```sh
+# On the daily signing machine.
+"$wallet_tosctl" wallet self-pay-restore --quantum-identity wallet-identity.json \
+  --mnemonic-backup-file wallet-words.txt --only daily
 ```
 
 Send funds to the printed basechain address and leave a balance for fees.
@@ -124,7 +157,20 @@ key remains installed.
 
 To submit immediately, add `--broadcast --network-pin network-pin.json` when
 building the payment. Use a new output filename and a network pin that matches
-the trusted zerostate. The command saves the exact BOC before submitting and
+the trusted zerostate. The pin is a JSON file with these five fields; the two
+hashes are those of the zerostate anchor, in hex:
+
+```json
+{
+  "network_id": "tos:<your name for the network>",
+  "global_id": 0,
+  "zero_state_root_hash": "sha256:<64 hex digits>",
+  "zero_state_file_hash": "sha256:<64 hex digits>",
+  "workchain_id": 0
+}
+```
+
+ The command saves the exact BOC before submitting and
 prints the message hash. Verify the finalized transfer by that hash before
 preparing another payment. The signed payment expires 120 seconds after the
 proven checkpoint. Keep the live proof verifier's maximum age below that
@@ -148,6 +194,10 @@ operator and replace the pool's code. Use a separate wallet for this purpose. Do
 everyday bills with it, do not install it on a phone, and keep its daily key only on a
 signing machine that has no network and an encrypted disk. Keep the 24 words on paper.
 
+A new owner wallet needs no step of its own to become active. Send it funds; its first
+owner order carries the wallet's code and deploys it. Do not use `self-pay-send` to
+activate it: that payment is unknown to the signing ledger.
+
 `wallet owner` splits an order into three commands:
 
 | Command | Machine | What it does |
@@ -157,7 +207,9 @@ signing machine that has no network and an encrypted disk. Keep the 24 words on 
 | `submit` | online | Sends exactly the signed bytes and reads the result at the target account |
 
 The orders are `deploy-pool` (with the first deposit), `deposit`, `withdraw`,
-`change-operator` and `transfer` (to an active account in workchain 0).
+`change-operator` and `transfer` (to an active account in workchain 0). Three more
+operations change the wallet itself: `pause`, `lock` and `migrate`. They go the same way;
+see [Pause, lock and new keys](#pause-lock-and-new-keys).
 
 ### Files to provision
 
@@ -198,11 +250,18 @@ The signing machine's file must not have the `online` section; `sign` refuses it
 The daily key comes from the vault that `VAULT_URL` names. These commands accept only a
 vault in a local file (`file://`) and refuse a remote one. The directories that hold the vault
 and the ledger, and those above them, must not be writable by other users or by a group; use
-`chmod go-w` where needed.
+`chmod go-w` where needed. Each of these directories must also belong to root or to the user
+who runs the command. A refusal names the directory, its mode and its owner.
+
+This rules out some places to run the signing machine's commands. Inside an unprivileged
+user namespace, and in containers set up that way, the directories above the working
+directory appear to belong to an unmapped user, and the check refuses them. Run `sign`
+and `new-keys` as an ordinary user on the machine itself.
 
 `submit` also needs the general `tosctl` configuration on the online machine:
 `tosctl-config.json` in the current directory, or the file named by `--config` or
-`CONFIG_PATH`. `tosctl config generate` writes one. Its `chain_rpc` section must name an
+`CONFIG_PATH`. `tosctl config generate` writes one, with a placeholder address in its
+`chain_rpc` section. Replace the placeholder: the section must name an
 endpoint of the same network that serves the transaction history of the wallet, the pool
 and the recipients of transfers:
 
@@ -218,6 +277,7 @@ signed order cannot be sent and its result cannot be read.
 
 ```sh
 # Online. The first use on a machine needs --new-ledger once, here and at sign.
+# Here it prints a warning; at sign it asks for the words "new ledger".
 "$wallet_tosctl" wallet owner prepare --quantum-identity wallet-identity.json \
   --owner-config owner-online.json --operation 2027-01-deposit-1 --output request-1 \
   deposit --pool main --amount-nanotos 250000000000000
@@ -250,6 +310,17 @@ stays with it there. `submit` also refuses a signed file whose name already belo
 another request that may have executed. Each machine has its own ledger; one ledger cannot
 check a name that only the other one has recorded.
 
+`prepare` prints the path of the request, then for an order to a pool a line
+`pool <name> <address>` with the address it computed, then `request_hash`. Look at that
+address in a block explorer before you carry the request to the signing machine. `sign`
+shows the same address again, computed on the signing machine.
+
+`prepare` also notes in its ledger under which name it prepared the request. `submit` on
+that machine refuses a signed file that gives the request another name. Such a note is not a
+signature: it takes no nonce, it does not stop another request, and preparing the name again
+replaces it. A request that was prepared on another machine has no note and is treated as
+before.
+
 `sign` prints every value it is about to sign: the order, the destination, the amounts, the
 key, the nonce, the deadline and the age of the state. Compare them with what you intended,
 then type the operation name. No option skips this step. `--new-ledger` asks one more
@@ -269,13 +340,17 @@ attached code, another currency or a trailing byte is refused.
 
 ### Results
 
-`submit` prints one JSON line. Only `confirmed` ends with exit status 0.
+`submit` prints one JSON line on standard output: the result. Only `confirmed` ends with
+exit status 0. Standard error carries the rest: when the message is sent for the first time,
+the answer of the endpoint, and after every result other than `confirmed` a line that the
+command failed, with the reason. A script reads the result from standard output alone.
 
 | Result | Meaning | What to do |
 | --- | --- | --- |
 | `confirmed` | The target account shows the effect | Nothing |
 | `failed` | The wallet used the request, and the target shows that the order did not happen | Read `detail`; give a new order under a new name |
-| `expired` | The deadline passed and the wallet never used the request | Prepare it again under the same name |
+| `already` | The wallet was in the state the operation leads to before the request ran (`pause`, `lock`, `migrate` only) | Nothing; the request changed only the epoch |
+| `expired` | The deadline passed and the wallet never used the request | Prepare it again under the same name, unless `detail` says that the operation went on with another request; then submit that request's signed file |
 | `unknown` | The evidence does not decide it | Run `submit` again with the same signed file |
 
 `submit` finds the wallet's transaction by the signed request, also when somebody sent a
@@ -313,7 +388,8 @@ executed. So use one signing machine for both keys of a wallet. When you must ch
    passed, which is at most 3,600 seconds after it was made. Then check on the chain what
    was executed. Only then start a ledger with `--new-ledger`.
 
-`sign --new-ledger` shows this warning and asks you to type `new ledger`. If the first order
+`prepare --new-ledger` only prints this warning, because it signs nothing.
+`sign --new-ledger` shows the warning and asks you to type `new ledger`. If the first order
 is refused before it is signed, repeat the same command. Once a ledger holds a signed order,
 `--new-ledger` is refused.
 
@@ -324,12 +400,174 @@ here; v1 wallets are refused. The wallet contract does not read the network's AU
 (ConfigParam 48) for this key, so a missing or different policy is shown and does not stop
 the order. The daily key requires a matching policy.
 
+### Pause, lock and new keys
+
+Three operations change who may sign for the wallet. The address and the pools stay the
+same in all of them. The wallet takes each of them from the rescue key only, so `prepare`
+asks for the rescue key's signature with or without `--rescue`, and `sign` must run on the
+machine whose vault holds the rescue key.
+
+| Operation | What it does | Can it be undone | Choose it when |
+| --- | --- | --- | --- |
+| `pause` | Switches the daily key off. Both keys stay as they are; only the rescue key signs | Yes, by `migrate --policy 1` | The daily key may be exposed and you need time, or the signing machine is out of your hands for a while |
+| `migrate` | Replaces the daily key and the rescue key by two new ones | Only by another `migrate`, signed by the new rescue key | A key is lost, exposed or old, or you want to switch a paused daily key on again |
+| `lock` | Disables the daily algorithm of this wallet for good. No daily key will work again, also not after a migration | No | The algorithm of the daily key itself is broken. Not when one key is exposed: use `pause` or `migrate` for that |
+
+Every one of them moves the wallet to a new epoch. All requests signed before it that the
+wallet has not executed are void from then on; sign them again if you still want them.
+
+```sh
+# Offline, once per migration: 24 new words, both new keys in this machine's vault, and
+# a public file that names them.
+"$wallet_tosctl" wallet owner new-keys --quantum-identity wallet-identity.json \
+  --mnemonic-backup-file new-words.txt --output new-keys.json
+```
+
+Copy `new-keys.json` to the online machine. Write the 24 words of `new-words.txt` on paper
+and check the copy before you go on: after the migration they are the only backup of the
+wallet's keys, and the old words derive keys that the wallet no longer obeys. Keep the old
+words as well until the migration is confirmed.
+
+The last line of `prepare` is one of:
+
+```sh
+pause
+lock
+migrate --successor new-keys.json --policy 1
+migrate --successor new-keys.json --policy 2
+```
+
+A migration always names its policy. With policy 1 the new daily key signs payments; the
+wallet installs it only while the network's AUTH policy (ConfigParam 48) matches, and never
+in a locked wallet. With policy 2 the new daily key is stored and switched off, as after a
+pause, and only the new rescue key signs.
+
+Before `sign` asks anything about a migration it makes a signature with each of the two new
+private keys from its own vault, over a statement that names the wallet and the complete
+new authority, and verifies both. So `sign` for a migration runs on the machine where
+`new-keys` ran. A key that this machine cannot sign with is not installed:
+
+- a new rescue key of all zeros is refused by `prepare` and by `sign`;
+- a new key of either role that was changed on the way, by one digit or entirely, has no
+  private key in the vault, and `sign` refuses it.
+
+**A wrong rescue key is the loss of rescue for good.** The wallet does not check it; these
+commands do. Do not build a migration by any other tool.
+
+This check on the signing machine is the only proof of possession that these commands use.
+They do not deploy or read the on-chain possession probe that
+[Deployment, possession and recovery](#deployment-possession-and-recovery) describes: the
+person who signs the migration here is the person who made the new keys, on the same
+machine, so the machine can try both private keys itself, at no fee and without publishing
+the new public keys before the migration. The probe serves a client that must convince
+somebody else, or that cannot bring both new private keys to one place.
+
+**A lock is permanent.** `sign` shows what it disables and asks for the words
+`lock for good` before it asks for the operation name. After a lock only
+`migrate --policy 2` is possible, and the wallet is run by its rescue key alone from then
+on.
+
+`sign` shows the keys and the policy the wallet has now and those it will have afterwards.
+Compare the new rescue key and the fingerprint of the new daily key with what `new-keys`
+printed.
+
+#### The identity file after a change
+
+The identity file has two parts. The fields that `wallet create` wrote are the wallet's
+first keys. They fix the address and never change; do not edit them. After a confirmed
+pause or migration the commands add a `current` section with the keys and the policy the
+wallet obeys now, and they sign and check by that section. Each machine rewrites its own
+copy of the file; do not copy the file over a newer one.
+
+A pause or a migration that is signed or sent is kept in the file as a `candidate` first.
+It becomes `current` only when a proof shows it installed:
+
+- `submit` reads the wallet's transaction and the proven state after it. It answers
+  `confirmed` only when the keys, the policy, the disabled algorithms, the epoch, the
+  nonces and the message counter are all what the operation leaves behind.
+- A machine that did not read that result, such as the signing machine, takes the
+  candidate over at the next request for this wallet whose proof shows the wallet with
+  exactly the candidate's keys and policy in a later epoch.
+
+A new epoch alone proves nothing. A migration that the wallet refuses, for example to
+policy 1 without a matching AUTH policy, also uses up the request and moves the epoch,
+and the wallet keeps its old keys. `submit` answers `failed` then, the candidate is
+dropped, and the old keys remain the current ones. Until a candidate is decided, the old
+keys stay in the vault and in the file; the commands never delete a key.
+
+When a proof shows the wallet with keys that are neither the current ones nor the
+candidate's, the commands refuse the wallet and change nothing: the file cannot tell whether
+the recorded change was installed and then replaced by another request, or never installed.
+The current section, the candidate and every key stay. To go on you need the identity file
+of the machine that made the later change, and the words of the wallet's present keys.
+
+A signing run that is interrupted can leave a candidate that no signature exists for. It
+gives no authority: orders are still signed by the current keys, and the entry is replaced
+by the next pause or migration that is signed, or dropped once a proof shows a later epoch
+with the current keys.
+
+#### Machines and keys after a migration
+
+The design keeps the daily key and the rescue key apart: the daily signing machine holds the
+daily key only, and the rescue key is restored on another offline machine when it is needed.
+A migration touches both, in this order.
+
+1. **Rescue machine, before.** Restore the wallet's present rescue key there if it is not
+   there (`self-pay-restore --only rescue` with the present words). Run `new-keys`. This
+   vault now holds the present rescue key and both new keys; `new-keys` refuses a path
+   without a vault and a vault without the wallet's rescue key, and writes nothing then.
+   Copy the new words to paper.
+2. **Online, rescue machine, online.** `prepare ... migrate`, `sign`, `submit`, until
+   `submit` answers `confirmed`. Take the identity file of the online machine, which now
+   names the new keys as `current`, as the trusted copy from here on, and keep a copy of it
+   with the new words. The new words are useless for a restore without an identity file
+   that names their keys.
+3. **Daily machine.** Copy that identity file to it and run
+   `self-pay-restore --only daily` with the new words. Its vault then holds the old daily
+   key and the new one; it signs with the new one. This step may also be done before
+   `submit`, with the identity file of the rescue machine, which has the change as a
+   `candidate`; the daily machine's file then follows at its first request.
+4. **Check, with the key that signs from now on.** After `migrate --policy 1`: sign and
+   submit one small order with the new daily key on the daily machine. After
+   `migrate --policy 2` the new daily key is switched off and `prepare` refuses an order
+   without `--rescue`; sign and submit one small order with `--rescue` on the rescue
+   machine instead, and skip step 3 or do it later, since the daily machine signs nothing
+   for such a wallet. Only then is the new key known to work where it will be used.
+5. **What may go, and when.** Nothing before `submit` has answered `confirmed` and the
+   check of step 4 for the policy used has worked. After that: the old words and the old identity copies give no power over the
+   wallet any more, and may be destroyed, together with the vault records of the old keys
+   (the commands leave them where they are; they do no harm). The rescue machine's vault
+   holds the new daily key beside the new rescue key. To return to one key per machine,
+   destroy that vault file after step 4 and restore the rescue key from the new words with
+   `--only rescue` when it is next needed; after policy 2 that is at the next order, so the
+   vault may as well be restored with `--only rescue` at once. Never destroy the new words: they are then the
+   only backup of both keys.
+
+If the migration fails or expires, the old keys remain the wallet's keys. Destroy nothing;
+the unused new keys and words may be kept for the next attempt or destroyed.
+
+A wallet whose signing machine is lost after a migration is restored the same way: the new
+words and an identity file that names the new keys, on a new machine with a new vault and,
+as [the signing ledger](#the-signing-ledger) describes, a ledger started with
+`--new-ledger` after the deadlines of all earlier signatures have passed.
+
+When the wallet was already in the state the operation leads to, `prepare` refuses with
+`already in that state`, and `submit` answers `already` for a request that executed all
+the same. Neither is a confirmation of a change.
+
 ### Limits
 
 - `sign` cannot prove that a pool does not exist yet. A `deploy-pool` order for an existing
   pool of yours adds a deposit to it.
-- The orders work only while the wallet has the keys of its identity file. A wallet whose
-  keys were replaced is refused.
+- The commands work for a wallet whose keys are the `current` ones of the identity file,
+  or its `candidate`. A wallet whose keys were replaced without this file is refused.
+- A restore needs an identity file that names the keys of the given words. Reading the
+  wallet's present keys from the chain when every such file is lost, and restoring a frozen
+  account, are not supported by these commands yet.
+- `pause`, `lock` and `migrate` need a v2 or v3 wallet; v1 wallets are refused.
+- `submit` can confirm a pause, a lock or a migration only on the machine that sent it,
+  because it compares with the state it read before sending. Elsewhere the answer is
+  `unknown`, and the identity file follows at the next request, as described above.
 
 ## Identity and wire format
 
@@ -402,6 +640,12 @@ Generate and back up the original StateInit/address before receiving funds.
 Pre-fund that address, then submit a signed external message with StateInit;
 the account pays its deployment and execution fees. No fee vault is involved.
 
+The `wallet owner` commands of this guide prove possession of new keys on the
+signing machine itself and do not use the probe described here; see
+[Pause, lock and new keys](#pause-lock-and-new-keys). `tosctl` has no command
+that deploys or reads the probe. The following paragraphs specify the probe
+contract for clients that need a proof that others can check on the chain.
+
 The separate immutable possession probe demonstrates that both successor
 keys work. Its state is `version:uint8=1, verified:bit, immutable:^Cell`.
 The immutable cell contains `magic:uint32=0x51505031, global_id:int32,
@@ -429,7 +673,10 @@ additional wallet authority.
 After same-address rotation, backup must retain the **original** StateInit,
 address and network alongside current recovery keys/authority. New keys
 alone derive a different address. Restoration must authenticate the current
-installed authority and refuse stale recovery material.
+installed authority and refuse stale recovery material. `self-pay-restore`
+does the first half from the identity file, which keeps the original keys and
+names the current ones, and refuses the first words once other keys are
+current; the signing commands authenticate the installed authority by proof.
 
 The public mobile identity envelope is `magic:uint32=0x51534931,
 address_hash:bits256, birth_state_init:^Cell`; the workchain is always zero.

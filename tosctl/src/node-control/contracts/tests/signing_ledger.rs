@@ -50,6 +50,7 @@ fn record(operation: &str, order: OwnerOrder, slot: Slot, deadline: u32) -> Sign
         message_boc: "AAAA".to_owned(),
         proven_expired: false,
         adopted: false,
+        before: None,
     }
 }
 
@@ -282,6 +283,169 @@ fn a_changed_authority_does_not_prove_that_nothing_happened() {
     let slot = new.slot(SlotRole::Daily);
     assert_refused(ledger.admit("one", &pay(1), &slot), "may have been executed");
     ledger.admit("two", &pay(2), &slot).unwrap();
+}
+
+/// A pause, a lock and a migration are requests of the rescue key like any other.
+#[test]
+fn a_control_operation_follows_the_rules_of_an_order_and_voids_what_was_open() {
+    let migrate = |key: &str| OwnerOrder::Migrate {
+        primary_key: key.repeat(4),
+        rescue_key: key.repeat(32),
+        policy: 1,
+    };
+    for control in [OwnerOrder::Pause, OwnerOrder::Lock, migrate("0c")] {
+        let at = scratch();
+        let mut ledger = new_ledger(&at.path);
+        let now = state(100, 1_000, (3, 5));
+        ledger.observe(&now).unwrap();
+        let daily = now.slot(SlotRole::Daily);
+        let rescue = now.slot(SlotRole::Rescue);
+        let signed = record("change-1", control.clone(), rescue.clone(), 2_000);
+        ledger.record(signed.clone()).unwrap();
+        // The daily key's slot is free beside it.
+        ledger.record(record("pay-1", pay(1), daily.clone(), 2_000)).unwrap();
+        // While it may execute: no second request in its slot, no second name for the
+        // same operation, and no second request under its name, through either key.
+        assert_refused(ledger.admit("pay-2", &pay(2), &rescue), "next nonce is signed");
+        assert_refused(ledger.admit("change-2", &control, &daily), "the same order is signed");
+        assert_refused(ledger.admit("change-1", &pay(2), &daily), "its result is not known");
+        // One signed request has one name.
+        let reason = "already signed as the operation change-1";
+        assert_refused(ledger.stored(&signed.request_hash, "change-2", &control), reason);
+        assert_refused(ledger.stored(&signed.request_hash, "change-1", &migrate("0d")), reason);
+        let renamed = SignedRecord { operation: "change-2".to_owned(), ..signed.clone() };
+        assert_refused(ledger.adopt(renamed, &now), reason);
+        assert_eq!(fate(&signed, &now), Fate::Open);
+
+        // The wallet moved to the next epoch: the operation was used, or another one was.
+        // Every earlier request is void, whatever key it was for.
+        let next = WalletObservation { epoch: 1, ..state(101, 1_100, (0, 0)) };
+        ledger.observe(&next).unwrap();
+        let open = record("pay-1", pay(1), daily.clone(), 2_000);
+        assert_eq!(fate(&open, &next), Fate::Superseded);
+        assert_eq!(fate(&signed, &next), Fate::Superseded);
+        // Neither name is free: both may have executed before the change.
+        for name in ["pay-1", "change-1"] {
+            assert_refused(
+                ledger.admit(name, &pay(1), &next.slot(SlotRole::Rescue)),
+                "may have been executed",
+            );
+        }
+        // The void requests block nothing else: the same order under a new name, in the
+        // slots of the new epoch.
+        ledger.admit("pay-3", &pay(1), &next.slot(SlotRole::Daily)).unwrap();
+        ledger.admit("change-3", &control, &next.slot(SlotRole::Rescue)).unwrap();
+        // The old slot is not one of the new epoch.
+        assert_refused(ledger.admit("pay-3", &pay(1), &daily), "not for the wallet's next nonce");
+
+        // A control request that this ledger first sees after the change is history.
+        let foreign = record("change-9", control.clone(), rescue.clone(), 2_500);
+        ledger.adopt(foreign.clone(), &next).unwrap();
+        assert_refused(
+            ledger.admitted(&foreign.request_hash, "change-9", &control),
+            "history only",
+        );
+        // And one that never executed leaves its name free once that is proven.
+        let late = next.slot(SlotRole::Rescue);
+        ledger.record(record("change-4", control.clone(), late.clone(), 1_200)).unwrap();
+        let expired = WalletObservation { epoch: 1, ..state(102, 1_300, (0, 0)) };
+        ledger.observe(&expired).unwrap();
+        ledger.admit("change-4", &control, &late).unwrap();
+    }
+}
+
+#[test]
+fn the_state_before_a_control_operation_is_kept_once() {
+    use contracts::owner_orders::ProvenBefore;
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let now = state(100, 1_000, (0, 0));
+    ledger.observe(&now).unwrap();
+    let signed = record("lock-1", OwnerOrder::Lock, now.slot(SlotRole::Rescue), 2_000);
+    ledger.record(signed.clone()).unwrap();
+    let first = ProvenBefore { state_hash: "b1".repeat(32), seqno: 4, retired: 0 };
+    let second = ProvenBefore { state_hash: "b2".repeat(32), seqno: 6, retired: 0 };
+    assert_refused(ledger.keep_before("unknown", first.clone()), "not in the signing ledger");
+    ledger.keep_before(&signed.request_hash, first.clone()).unwrap();
+    ledger.keep_before(&signed.request_hash, second).unwrap();
+    drop(ledger);
+    let ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    let stored = ledger.stored(&signed.request_hash, "lock-1", &OwnerOrder::Lock).unwrap();
+    assert_eq!(stored.and_then(|record| record.before.clone()), Some(first));
+}
+
+#[test]
+fn a_prepared_request_binds_its_name_and_blocks_nothing() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let now = state(100, 1_000, (0, 0));
+    ledger.observe(&now).unwrap();
+    let (one, two) = ("11".repeat(32), "22".repeat(32));
+    assert_refused(ledger.note_prepared("pay 1", &one, 2_000), "the operation id");
+    assert_refused(ledger.note_prepared("pay-1", "AB", 2_000), "64 lowercase hex digits");
+    ledger.note_prepared("pay-1", &one, 2_000).unwrap();
+    // A request without an entry was prepared elsewhere, and passes under any name.
+    ledger.require_prepared_name("anything", &two).unwrap();
+    ledger.require_prepared_name("pay-1", &one).unwrap();
+    assert_refused(
+        ledger.require_prepared_name("pay-9", &one),
+        "prepared on this machine as the operation pay-1",
+    );
+    // Prepared twice under two names, as two orders of the same content are: both hold.
+    ledger.note_prepared("pay-2", &one, 2_000).unwrap();
+    ledger.require_prepared_name("pay-2", &one).unwrap();
+    ledger.require_prepared_name("pay-1", &one).unwrap();
+    assert_refused(ledger.require_prepared_name("pay-9", &one), "prepared on this machine");
+    // It is no signature: the slot and the names are free.
+    let slot = now.slot(SlotRole::Daily);
+    ledger.admit("pay-1", &pay(1), &slot).unwrap();
+    ledger.admit("pay-3", &pay(1), &slot).unwrap();
+    ledger.record(record("pay-3", pay(1), slot, 2_000)).unwrap();
+    // A second preparation of a name replaces the first.
+    ledger.note_prepared("pay-1", &two, 2_500).unwrap();
+    ledger.require_prepared_name("pay-1", &two).unwrap();
+    assert_refused(ledger.require_prepared_name("pay-1", &one), "as the operation pay-2");
+    drop(ledger);
+    // The entries are on disk, and a proven state past their deadline lets them go.
+    let mut ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    assert_refused(ledger.require_prepared_name("pay-9", &two), "as the operation pay-1");
+    ledger.observe(&state(101, 2_200, (0, 0))).unwrap();
+    ledger.note_prepared("pay-4", &"44".repeat(32), 4_000).unwrap();
+    ledger.require_prepared_name("pay-9", &one).unwrap();
+    assert_refused(ledger.require_prepared_name("pay-9", &two), "as the operation pay-1");
+    drop(ledger);
+
+    // A ledger without the list, as it was written before, opens and says nothing.
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&at.path).unwrap()).unwrap();
+    assert!(file.as_object_mut().unwrap().remove("prepared").is_some());
+    std::fs::write(&at.path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
+    ledger.require_prepared_name("pay-9", &two).unwrap();
+    // And a ledger that prepared nothing is written without it.
+    let fresh = scratch();
+    drop(new_ledger(&fresh.path));
+    let text = std::fs::read_to_string(&fresh.path).unwrap();
+    assert!(!text.contains("prepared"), "{text}");
+}
+
+#[test]
+fn an_operation_that_went_on_with_another_request_is_known() {
+    let at = scratch();
+    let mut ledger = new_ledger(&at.path);
+    let now = state(100, 1_000, (0, 0));
+    ledger.observe(&now).unwrap();
+    let slot = now.slot(SlotRole::Daily);
+    let first = record("one", pay(1), slot.clone(), 2_000);
+    ledger.record(first.clone()).unwrap();
+    assert!(!ledger.continued_elsewhere("one", &first.request_hash));
+    ledger.observe(&state(101, 2_000, (0, 0))).unwrap();
+    assert!(!ledger.continued_elsewhere("one", &first.request_hash));
+    let second = record("one", pay(1), slot, 4_000);
+    ledger.record(second.clone()).unwrap();
+    assert!(ledger.continued_elsewhere("one", &first.request_hash));
+    assert!(!ledger.continued_elsewhere("one", &second.request_hash));
+    assert!(!ledger.continued_elsewhere("two", &first.request_hash));
 }
 
 #[test]

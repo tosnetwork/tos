@@ -6,9 +6,14 @@
 //! itself: the enrolled identity and the fixed pool code. Nothing is ever taken over
 //! from a request made on another machine; such a request is only compared with the rebuilt
 //! one, byte for byte.
+//!
+//! Three orders act on the wallet itself and send nothing: a pause, a lock and a
+//! migration to new keys. The wallet contract takes them from the rescue key only.
 
 use crate::nominator::{self, NOMINATOR_POOL_WORKCHAIN, NominatorWrapperImpl, opcodes};
-use crate::wallet_self_pay::{self, Birth, PaymentRole};
+use crate::wallet_self_pay::{
+    self, Authority, Birth, Control, PaymentRole, Policy, key_fingerprint,
+};
 use anyhow::{Context, ensure};
 use chain_block::{
     Account, AccountStatus, Cell, CurrencyCollection, Deserializable, InternalMessageHeader,
@@ -43,11 +48,39 @@ pub const MAX_CLOCK_SKEW_SECONDS: u32 = 60;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum OwnerOrder {
-    DeployPool { pool: String, amount_nanotos: u64 },
-    Deposit { pool: String, amount_nanotos: u64 },
-    Withdraw { pool: String, amount_nanotos: u64, attach_nanotos: u64 },
-    ChangeOperator { pool: String, new_operator: String, attach_nanotos: u64 },
-    Transfer { recipient: String, amount_nanotos: u64 },
+    DeployPool {
+        pool: String,
+        amount_nanotos: u64,
+    },
+    Deposit {
+        pool: String,
+        amount_nanotos: u64,
+    },
+    Withdraw {
+        pool: String,
+        amount_nanotos: u64,
+        attach_nanotos: u64,
+    },
+    ChangeOperator {
+        pool: String,
+        new_operator: String,
+        attach_nanotos: u64,
+    },
+    Transfer {
+        recipient: String,
+        amount_nanotos: u64,
+    },
+    /// Switch the daily key off and keep both keys. A later migration switches a daily
+    /// key on again.
+    Pause,
+    /// Disable the daily algorithm of this wallet for good.
+    Lock,
+    /// Replace both keys at the same address. The keys are in lowercase hex.
+    Migrate {
+        primary_key: String,
+        rescue_key: String,
+        policy: u8,
+    },
 }
 
 impl OwnerOrder {
@@ -58,6 +91,9 @@ impl OwnerOrder {
             Self::Withdraw { .. } => "withdraw from the pool",
             Self::ChangeOperator { .. } => "change the pool's operator",
             Self::Transfer { .. } => "transfer in workchain 0",
+            Self::Pause => "pause the daily key",
+            Self::Lock => "LOCK the daily algorithm of this wallet, for good",
+            Self::Migrate { .. } => "replace both keys of this wallet (migration)",
         }
     }
 
@@ -67,15 +103,31 @@ impl OwnerOrder {
             | Self::Deposit { pool, .. }
             | Self::Withdraw { pool, .. }
             | Self::ChangeOperator { pool, .. } => Some(pool),
-            Self::Transfer { .. } => None,
+            Self::Transfer { .. } | Self::Pause | Self::Lock | Self::Migrate { .. } => None,
         }
     }
 
     /// Whether the pool must already exist, and so must be proven before signing.
     pub fn needs_deployed_pool(&self) -> bool {
         match self {
-            Self::DeployPool { .. } | Self::Transfer { .. } => false,
+            Self::DeployPool { .. }
+            | Self::Transfer { .. }
+            | Self::Pause
+            | Self::Lock
+            | Self::Migrate { .. } => false,
             Self::Deposit { .. } | Self::Withdraw { .. } | Self::ChangeOperator { .. } => true,
+        }
+    }
+
+    /// Whether the order acts on the wallet itself instead of sending a message.
+    pub fn is_control(&self) -> bool {
+        match self {
+            Self::Pause | Self::Lock | Self::Migrate { .. } => true,
+            Self::DeployPool { .. }
+            | Self::Deposit { .. }
+            | Self::Withdraw { .. }
+            | Self::ChangeOperator { .. }
+            | Self::Transfer { .. } => false,
         }
     }
 }
@@ -158,6 +210,42 @@ pub struct BuiltPool {
     pub initial_operator: MsgAddressInt,
 }
 
+/// The fields of a wallet that a control operation reads or changes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WalletStanding {
+    pub authority: Authority,
+    /// The disabled algorithms, one bit each.
+    pub retired: u16,
+    pub epoch: u64,
+    pub primary_nonce: u64,
+    pub rescue_nonce: u64,
+    pub seqno: u32,
+}
+
+/// A control operation as it was rebuilt from its order.
+#[derive(Clone, Debug)]
+pub struct BuiltControl {
+    pub order: OwnerOrder,
+    pub control: Control,
+    /// The authority a migration installs.
+    pub successor: Option<Authority>,
+}
+
+/// What a control operation starts from: the wallet as the sending machine proved it in
+/// the request's epoch. The result of the operation cannot be read without it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvenBefore {
+    /// Hash of the whole account as it was proven, in lowercase hex.
+    pub state_hash: String,
+    pub seqno: u32,
+    /// The disabled algorithms. They change only together with the epoch.
+    pub retired: u16,
+}
+
+/// A refusal that is not an error of the order: the wallet is where the order leads.
+pub const ALREADY: &str = "already in that state";
+
 impl OwnerWallet {
     pub fn new(birth: Birth, pools: Vec<PoolRecord>) -> anyhow::Result<Self> {
         let init = birth.build()?;
@@ -186,6 +274,10 @@ impl OwnerWallet {
         &self.address
     }
 
+    pub fn pools(&self) -> &[PoolRecord] {
+        &self.pools
+    }
+
     fn pool(&self, name: &str) -> anyhow::Result<(BuiltPool, StateInit)> {
         let record = self
             .pools
@@ -202,11 +294,148 @@ impl OwnerWallet {
         Ok((BuiltPool { name: record.name.clone(), address, initial_operator }, init))
     }
 
+    /// Rebuild a control operation and its complete signing request. Nothing here reads
+    /// the wallet's state: the request names the authority it is for by its hash.
+    pub fn control_request(
+        &self,
+        operation: &str,
+        order: &OwnerOrder,
+        terms: &RequestTerms,
+    ) -> anyhow::Result<(BuiltControl, Cell)> {
+        check_name(operation, "the operation id")?;
+        ensure!(
+            terms.role == PaymentRole::Rescue,
+            "the wallet takes a pause, a lock or a migration from the rescue key only"
+        );
+        ensure!(
+            self.birth.profile.supports_rescue_payment(),
+            "this wallet version cannot sign an order with the rescue key"
+        );
+        let (control, successor) = match order {
+            OwnerOrder::Pause => (Control::Pause, None),
+            OwnerOrder::Lock => (Control::Lock, None),
+            OwnerOrder::Migrate { primary_key, rescue_key, policy } => {
+                let successor = self.authority(primary_key, rescue_key, *policy)?;
+                (Control::Migrate(successor.cell()?), Some(successor))
+            }
+            OwnerOrder::DeployPool { .. }
+            | OwnerOrder::Deposit { .. }
+            | OwnerOrder::Withdraw { .. }
+            | OwnerOrder::ChangeOperator { .. }
+            | OwnerOrder::Transfer { .. } => anyhow::bail!("this order sends a message"),
+        };
+        let request = wallet_self_pay::control(
+            &self.birth,
+            terms.role,
+            &self.address,
+            &terms.authority_hash,
+            terms.epoch,
+            terms.nonce,
+            terms.deadline,
+            &control,
+        )?;
+        Ok((BuiltControl { order: order.clone(), control, successor }, request))
+    }
+
+    /// An authority of this wallet's version and network from its written form. Each key
+    /// has one spelling, and neither is empty.
+    pub fn authority(
+        &self,
+        primary_key: &str,
+        rescue_key: &str,
+        policy: u8,
+    ) -> anyhow::Result<Authority> {
+        let lowercase =
+            |text: &str| text.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+        ensure!(
+            lowercase(primary_key) && lowercase(rescue_key),
+            "the new keys must be written in lowercase hex"
+        );
+        let mut rescue = [0; 32];
+        hex::decode_to_slice(rescue_key, &mut rescue)
+            .context("the new rescue key must be 32 bytes in hex")?;
+        ensure!(
+            rescue != [0; 32],
+            "the new rescue key is all zero. Nobody can sign for it: the wallet would have no \
+             rescue key, for good"
+        );
+        let successor = Authority {
+            profile: self.birth.profile,
+            global_id: self.birth.global_id,
+            namespace: self.birth.namespace,
+            primary_key: hex::decode(primary_key).context("the new daily key is not hex")?,
+            rescue_key: rescue,
+            policy: Policy::from_number(policy)?,
+        };
+        successor.cell().context("the new authority is not valid")?;
+        Ok(successor)
+    }
+
+    /// Rebuild a control operation for the wallet as it was proven, and say what the wallet
+    /// must look like right after it. An order that would change nothing, or that the
+    /// contract is known to refuse, is not signed: it would only use up the epoch.
+    pub fn control(
+        &self,
+        operation: &str,
+        order: &OwnerOrder,
+        terms: &RequestTerms,
+        before: &WalletStanding,
+    ) -> anyhow::Result<(BuiltControl, Cell, WalletStanding)> {
+        let (built, request) = self.control_request(operation, order, terms)?;
+        ensure!(
+            terms.authority_hash == before.authority.hash()?
+                && terms.epoch == before.epoch
+                && terms.nonce == before.rescue_nonce,
+            "the request is not for the wallet state its proof shows"
+        );
+        let locked = before.retired & self.birth.profile.retired_bit() != 0;
+        let mut after = WalletStanding {
+            epoch: before.epoch.checked_add(1).context("the wallet's epoch is exhausted")?,
+            primary_nonce: 0,
+            rescue_nonce: 0,
+            ..before.clone()
+        };
+        match &built.control {
+            Control::Pause => {
+                ensure!(
+                    before.authority.policy == Policy::Ready,
+                    "the daily key of this wallet is paused: {ALREADY}"
+                );
+                after.authority = before.authority.with_policy(Policy::RescueOnly);
+                after.seqno =
+                    before.seqno.checked_add(1).context("the wallet's counter is exhausted")?;
+            }
+            Control::Lock => {
+                ensure!(!locked, "the daily algorithm of this wallet is locked: {ALREADY}");
+                after.retired |= self.birth.profile.retired_bit();
+            }
+            Control::Migrate(_) => {
+                let successor =
+                    built.successor.clone().context("a migration names its new authority")?;
+                ensure!(
+                    successor != before.authority,
+                    "the wallet has exactly these keys and this policy: {ALREADY}"
+                );
+                ensure!(
+                    successor.policy == Policy::RescueOnly || !locked,
+                    "the daily algorithm of this wallet is locked for good. A migration to \
+                     policy 1 would fail and change nothing; only policy 2 can be installed"
+                );
+                after.authority = successor;
+                after.seqno = 0;
+            }
+        }
+        Ok((built, request, after))
+    }
+
     /// Build the wallet's one message for `order`.
     pub fn build(&self, operation: &str, order: &OwnerOrder) -> anyhow::Result<BuiltOrder> {
         check_name(operation, "the operation id")?;
         let query = query_id(operation);
         match order {
+            OwnerOrder::Pause | OwnerOrder::Lock | OwnerOrder::Migrate { .. } => {
+                anyhow::bail!("a control operation sends no message")
+            }
             OwnerOrder::DeployPool { pool, amount_nanotos } => {
                 let (pool, init) = self.pool(pool)?;
                 require_amount(*amount_nanotos)?;
@@ -387,7 +616,10 @@ pub fn check_against_pool(order: &OwnerOrder, pool: &PoolState) -> anyhow::Resul
         ),
         OwnerOrder::DeployPool { .. }
         | OwnerOrder::Deposit { .. }
-        | OwnerOrder::Transfer { .. } => {}
+        | OwnerOrder::Transfer { .. }
+        | OwnerOrder::Pause
+        | OwnerOrder::Lock
+        | OwnerOrder::Migrate { .. } => {}
     }
     Ok(())
 }
@@ -420,6 +652,7 @@ pub fn describe(built: &BuiltOrder, wallet: &MsgAddressInt) -> Vec<(&'static str
             lines.push(("new operator", new_operator.clone()));
         }
         OwnerOrder::Transfer { .. } => lines.push(("recipient", built.destination.to_string())),
+        OwnerOrder::Pause | OwnerOrder::Lock | OwnerOrder::Migrate { .. } => {}
     }
     lines.push((
         "wallet sends",
@@ -442,8 +675,59 @@ fn pool_operation(order: &OwnerOrder) -> Option<u32> {
         OwnerOrder::ChangeOperator { .. } => Some(opcodes::CHANGE_VALIDATOR_ADDRESS),
         OwnerOrder::DeployPool { .. }
         | OwnerOrder::Deposit { .. }
-        | OwnerOrder::Transfer { .. } => None,
+        | OwnerOrder::Transfer { .. }
+        | OwnerOrder::Pause
+        | OwnerOrder::Lock
+        | OwnerOrder::Migrate { .. } => None,
     }
+}
+
+fn describe_authority(lines: &mut Vec<(&'static str, String)>, authority: &Authority) {
+    lines.push(("daily key (SHA-256)", key_fingerprint(&authority.primary_key)));
+    lines.push(("rescue key", hex::encode(authority.rescue_key)));
+    lines.push((
+        "policy",
+        match authority.policy {
+            Policy::Ready => "1: the daily key signs payments".to_owned(),
+            Policy::RescueOnly => "2: only the rescue key signs".to_owned(),
+        },
+    ));
+}
+
+/// Everything about a control operation that the owner approves: the wallet as it was
+/// proven, and as it will be if the operation does what it says.
+pub fn describe_control(
+    built: &BuiltControl,
+    before: &WalletStanding,
+    after: &WalletStanding,
+) -> Vec<(&'static str, String)> {
+    let mut lines = vec![("order", built.order.title().to_owned())];
+    lines.push(("NOW", "the wallet as it was proven".to_owned()));
+    describe_authority(&mut lines, &before.authority);
+    lines.push(("disabled algorithms", format!("{:#06x}", before.retired)));
+    lines.push(("AFTERWARDS", "if the wallet executes this request".to_owned()));
+    describe_authority(&mut lines, &after.authority);
+    lines.push(("disabled algorithms", format!("{:#06x}", after.retired)));
+    match &built.control {
+        Control::Pause => lines.push((
+            "NOTE",
+            "the daily key stops working. Only a migration switches a daily key on again"
+                .to_owned(),
+        )),
+        Control::Lock => lines.push((
+            "WARNING",
+            "this cannot be undone. No daily key of this algorithm will ever work in this \
+             wallet again, also not after a migration. The rescue key remains"
+                .to_owned(),
+        )),
+        Control::Migrate(_) => lines.push((
+            "WARNING",
+            "from then on only the new keys work. A wrong new rescue key is the loss of \
+             rescue for good"
+                .to_owned(),
+        )),
+    }
+    lines
 }
 
 /// The deadline and clock rules of the signing machine.
@@ -500,6 +784,130 @@ mod tests {
 
     fn pool() -> PoolRecord {
         PoolRecord { name: "main".to_owned(), initial_operator: account(0x0a).to_string() }
+    }
+
+    fn terms(_: &OwnerWallet, before: &WalletStanding, role: PaymentRole) -> RequestTerms {
+        RequestTerms {
+            role,
+            authority_hash: before.authority.hash().unwrap(),
+            epoch: before.epoch,
+            nonce: before.rescue_nonce,
+            deadline: 2_000,
+        }
+    }
+
+    fn standing(wallet: &OwnerWallet) -> WalletStanding {
+        WalletStanding {
+            authority: wallet.birth().authority(),
+            retired: 0,
+            epoch: 4,
+            primary_nonce: 2,
+            rescue_nonce: 6,
+            seqno: 9,
+        }
+    }
+
+    fn migrate(policy: u8) -> OwnerOrder {
+        OwnerOrder::Migrate { primary_key: "05".repeat(2592), rescue_key: "06".repeat(32), policy }
+    }
+
+    #[test]
+    fn a_control_operation_says_what_the_wallet_looks_like_afterwards() {
+        let ours = wallet(vec![]).unwrap();
+        let before = standing(&ours);
+        let rescue = terms(&ours, &before, PaymentRole::Rescue);
+        let bit = Profile::MlDsa87.retired_bit();
+
+        let (_, _, after) = ours.control("one", &OwnerOrder::Pause, &rescue, &before).unwrap();
+        assert_eq!(after.authority, before.authority.with_policy(Policy::RescueOnly));
+        assert_eq!((after.epoch, after.primary_nonce, after.rescue_nonce), (5, 0, 0));
+        assert_eq!((after.seqno, after.retired), (10, 0));
+
+        let (_, _, after) = ours.control("one", &OwnerOrder::Lock, &rescue, &before).unwrap();
+        assert_eq!(after.authority, before.authority);
+        assert_eq!((after.epoch, after.seqno, after.retired), (5, 9, bit));
+
+        for policy in [1, 2] {
+            let (built, _, after) =
+                ours.control("one", &migrate(policy), &rescue, &before).unwrap();
+            assert_eq!(Some(&after.authority), built.successor.as_ref());
+            assert_eq!(after.authority.policy as u8, policy);
+            assert_eq!(after.authority.rescue_key, [6; 32]);
+            assert_eq!((after.epoch, after.seqno, after.retired), (5, 0, 0));
+            // The installed cell reads back as the same authority.
+            let cell = after.authority.cell().unwrap();
+            assert_eq!(Authority::read(Profile::MlDsa87, &cell).unwrap(), after.authority);
+        }
+    }
+
+    #[test]
+    fn a_control_operation_that_cannot_work_is_not_built() {
+        let ours = wallet(vec![]).unwrap();
+        let before = standing(&ours);
+        let rescue = terms(&ours, &before, PaymentRole::Rescue);
+        let refused = |order: &OwnerOrder, terms: &RequestTerms, before: &WalletStanding| {
+            format!("{:#}", ours.control("one", order, terms, before).err().expect("it was built"))
+        };
+        // Only the rescue key.
+        let daily = terms(&ours, &before, PaymentRole::Primary);
+        for order in [OwnerOrder::Pause, OwnerOrder::Lock, migrate(1)] {
+            assert!(refused(&order, &daily, &before).contains("from the rescue key only"));
+        }
+        // Not for another state than the proven one.
+        for change in [
+            (|terms: &mut RequestTerms| terms.epoch += 1) as fn(&mut RequestTerms),
+            |terms| terms.nonce += 1,
+            |terms| terms.authority_hash[0] ^= 1,
+        ] {
+            let mut other = terms(&ours, &before, PaymentRole::Rescue);
+            change(&mut other);
+            assert!(refused(&OwnerOrder::Pause, &other, &before).contains("its proof shows"));
+        }
+        // New keys in one spelling, of the right size, and a rescue key that exists.
+        let keys = |primary: String, rescue: String| OwnerOrder::Migrate {
+            primary_key: primary,
+            rescue_key: rescue,
+            policy: 1,
+        };
+        let good = ("05".repeat(2592), "06".repeat(32));
+        for (order, reason) in [
+            (keys(good.0.clone(), "00".repeat(32)), "all zero"),
+            (keys(good.0.clone(), "06".repeat(31)), "32 bytes"),
+            (keys(good.0.clone(), "0A".repeat(32)), "lowercase hex"),
+            (keys("0A".repeat(2592), good.1.clone()), "lowercase hex"),
+            (keys("05".repeat(2591), good.1.clone()), "not valid"),
+            (keys(String::new(), good.1.clone()), "not valid"),
+            (migrate(0), "policy"),
+            (migrate(3), "policy"),
+        ] {
+            let error = refused(&order, &rescue, &before);
+            assert!(error.contains(reason), "{reason}: {error}");
+        }
+        // What would change nothing.
+        let paused = WalletStanding {
+            authority: before.authority.with_policy(Policy::RescueOnly),
+            ..before.clone()
+        };
+        let paused_terms = terms(&ours, &paused, PaymentRole::Rescue);
+        assert!(refused(&OwnerOrder::Pause, &paused_terms, &paused).contains(ALREADY));
+        let locked = WalletStanding { retired: Profile::MlDsa87.retired_bit(), ..before.clone() };
+        assert!(refused(&OwnerOrder::Lock, &rescue, &locked).contains(ALREADY));
+        let same = |policy: u8| OwnerOrder::Migrate {
+            primary_key: hex::encode(&before.authority.primary_key),
+            rescue_key: hex::encode(before.authority.rescue_key),
+            policy,
+        };
+        assert!(refused(&same(1), &rescue, &before).contains(ALREADY));
+        // The same keys with the other policy are a change.
+        ours.control("one", &same(2), &rescue, &before).unwrap();
+        // A locked wallet takes policy 2 only.
+        assert!(refused(&migrate(1), &rescue, &locked).contains("only policy 2"));
+        ours.control("one", &migrate(2), &rescue, &locked).unwrap();
+        // An order that sends a message is no control operation, and the reverse.
+        let pay =
+            OwnerOrder::Transfer { recipient: format!("0:{}", "02".repeat(32)), amount_nanotos: 1 };
+        assert!(refused(&pay, &rescue, &before).contains("sends a message"));
+        assert!(ours.build("one", &OwnerOrder::Pause).is_err());
     }
 
     #[test]
