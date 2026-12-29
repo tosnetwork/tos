@@ -1198,11 +1198,16 @@ TEST(RelayExternals, ANewSetAdmitsNobodyByOldKnowledge) {
 // A new one costs a check. A bad signature closes the door to its sender for
 // five seconds. Only checks that succeed count towards the 60 in a minute that
 // an issuer has, so failed ones of many senders have no common limit.
+//
+// The counter is one for all nodes of the test, and members show certificates
+// of their own accord, in pings and in the lists of members they exchange. Time
+// stands still but for the jump, so none of that falls between two readings.
 TEST(RelayExternals, ChecksOfCertificatesAreBounded) {
   auto count = td::NamedPerfCounter::get_default().get_counter("check_signature_overlay_member_certificate").count;
   Fixture f;
   auto members = f.validators();
   members.push_back(adnl::AdnlNodeIdShort{bits(0xc0)});
+  td::Time::freeze();
   f.new_set(kValidator, members);
   auto before = count.sum();
   const auto known = f.sign_certificate(kValidator, f.id(kRelay), 0, 3600);
@@ -1227,6 +1232,7 @@ TEST(RelayExternals, ChecksOfCertificatesAreBounded) {
     f.receive_with(kValidator, f.id(kRelay), f.sign_certificate(kValidator, f.id(kRelay), 0, 4000 + i));
   }
   ASSERT_TRUE(count.sum() - before <= 60);
+  td::Time::unfreeze();
 }
 
 // Only a member of an internal overlay that is no validator adds its
