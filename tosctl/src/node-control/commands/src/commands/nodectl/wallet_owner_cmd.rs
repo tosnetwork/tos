@@ -1691,7 +1691,7 @@ async fn sign(
             "this ledger accounts for the wallet's proven state; there is nothing to adopt. \
              Leave out --adopt-chain-state"
         );
-        ledger.observe(&evaluated.state)?;
+        ledger.observe_accounted(&evaluated.state, &held)?;
     } else if cmd.new_ledger {
         // The answer that started this ledger was the decision; it is recorded as one.
         for gap in &gaps {

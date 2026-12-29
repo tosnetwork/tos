@@ -636,10 +636,10 @@ the state the chain shows, and its first entry records that you said so.
 
 The wallet moves a nonce only when it executes a signed request, and starts a new epoch
 only when it executes a pause, a lock or a migration. `sign` therefore compares the proven
-state with its ledger: every nonce the wallet used since the last state the ledger saw
-needs a request in the ledger, and every new epoch needs a pause, a lock or a migration in
-it. A request that you signed here counts whether or not you ever sent it or read its
-result. When something is missing, `sign` stops before it signs:
+state with its ledger: every nonce the wallet used since the place up to which the ledger
+answers for that key needs a request in the ledger, and every new epoch needs a pause, a
+lock or a migration in it. A request that you signed here counts whether or not you ever
+sent it or read its result. When something is missing, `sign` stops before it signs:
 
 ```text
 the wallet's proven state shows requests that were not signed with this ledger: the daily
@@ -664,6 +664,24 @@ keeps a record of the decision: the time, the state before and after, and the li
 option is refused when there is nothing to adopt, so it cannot become a habit. No option
 skips the question.
 
+The place up to which a ledger answers moves in two ways only: a `sign` run that found
+nothing missing for a key in its vault, and your typed decision. Looking does not move it.
+`prepare` and `submit` store the newest state they see, and so does a `sign` run that ends
+in a refusal or cannot load its key, but what they saw stays unexplained until one of the
+two happens. In particular:
+
+- Running `prepare` or `submit` with the signing machine's ledger does not make `sign` forget
+  what was missing.
+- The ledger of the online machine has seen every state and answers for none: it holds no
+  signature of its own. Copied to the signing machine it answers only as far as the signed
+  requests in it show, and `sign` asks about the rest. Do not use it in place of the signing
+  machine's ledger.
+- A ledger written before this check existed answers for each key from the newest request
+  of that key in it, not from the newest state it has seen. For a key without a request in
+  it, `sign` asks once.
+- A key that comes into a machine's vault later is asked about the wallet's whole history
+  at its first `sign`, because this ledger never answered for it.
+
 What this check cannot see:
 
 - A request that was signed elsewhere and has not executed yet. It can still execute until
@@ -677,7 +695,8 @@ What this check cannot see:
   daily key is not asked about the rescue key's requests or about a pause, a lock or a
   migration, and a machine that keeps only the rescue key is not asked about daily
   requests: they were made elsewhere by arrangement. Each machine answers for its own keys,
-  so keep one ledger per key that is used.
+  so keep one ledger per key that is used. Not being asked answers nothing: the ledger
+  keeps the question for the first `sign` run whose vault holds that key.
 
 When a pause, a lock or a migration was made elsewhere, the identity file of the signing
 machine does not name the wallet's present authority, and `sign` refuses for that reason
@@ -923,9 +942,13 @@ whoever does it.
 nothing. Storage fees had taken all it held before it was deleted; what its pools hold is
 still there, and the pools still obey this address. An address that is funded again can be
 deployed only with the wallet's **first** state, which installs the first keys and starts
-the nonces at zero. These commands do not do that: a wallet whose account was deleted is
-not deployed again with its first keys, and the commands keep refusing. Make a new wallet,
-and move the pool to it by the existing means.
+the nonces at zero. These commands never do that: a wallet whose account was deleted is
+not deployed again, and the commands keep refusing. The pools keep obeying that address,
+and this tool has no supported way to recover them. Contact the team before you do
+anything, and above all before you send funds to the address.
+
+Do not let it come to this: keep at least 1 TOS in the wallet at all times, also in a
+wallet that you do not use, so that storage fees never freeze or delete the account.
 
 If you ever replaced the first keys because they may be exposed, whoever holds them can
 deploy the account without you once it is funded. Do not fund the address, and withdraw

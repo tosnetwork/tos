@@ -4343,6 +4343,131 @@ async fn what_this_machine_signed_is_never_taken_for_a_request_made_elsewhere() 
     assert!(ledger.get("adoptions").is_none(), "{ledger}");
 }
 
+/// `prepare` run with the signing machine's own ledger sees what another machine did. It
+/// signs nothing, so it answers for nothing: `sign` still stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_at_the_wallet_with_the_signing_ledger_answers_for_nothing() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    // A second machine signs with a copy of this ledger; this one never hears of it.
+    let ledger = setup.path("offline-ledger.json");
+    std::fs::copy(&ledger, setup.path("copy.json")).unwrap();
+    let outcome = setup.run("deposit-1", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    std::fs::copy(setup.path("copy.json"), &ledger).unwrap();
+
+    // The next request is prepared with this very ledger.
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(setup.path("online.json")).unwrap()).unwrap();
+    config["ledger"] = ledger.to_str().unwrap().into();
+    std::fs::write(setup.path("shared.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    std::fs::copy(setup.path("online-identity.json"), setup.path("shared-identity.json")).unwrap();
+    setup.world().advance(60);
+    let cmd = PrepareCmd {
+        files: setup.files("shared"),
+        ..setup.prepare_cmd("deposit-2", "deposit-2", deposit(5))
+    };
+    prepare(&cmd, setup.clock()).await.unwrap();
+    let seen = setup.ledger_json("offline");
+    assert_eq!(seen["latest"]["primary_nonce"], 2, "{seen}");
+
+    let error = setup.refused("deposit-2").await;
+    assert!(error.contains("the daily key's nonce went from 0 to 2"), "{error}");
+    assert!(error.contains("--adopt-chain-state"), "{error}");
+    // Neither does a second look, nor the refusal itself.
+    let error = setup.refused("deposit-2").await;
+    assert!(error.contains("the daily key's nonce went from 0 to 2"), "{error}");
+    setup.sign_adopting("deposit-2").await.unwrap();
+    let recorded = setup.ledger_json("offline");
+    assert_eq!(recorded["adoptions"][0]["gaps"][0]["nonces"]["unsigned"], 1, "{recorded}");
+    assert_eq!(recorded["adoptions"].as_array().unwrap().len(), 1);
+}
+
+/// A signing run with a vault that lacks the key of the order is not asked about that
+/// key, and fails at the key. It has seen the newer state all the same; the run with the
+/// right vault is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signing_run_without_the_key_answers_nothing_for_it() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let (words, keys) = setup.make_keys("keys-2").await;
+    let outcome = setup.run("migrate-1", migrate(&keys, 1)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "the wallet holds the new keys");
+    let outcome = setup.run("deposit-1", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    // A second vault for this machine, with the rescue key only.
+    let vault = format!(
+        "file://{}?master_key={}",
+        setup.path("rescue-only-vault.json").display(),
+        "cd".repeat(32)
+    );
+    {
+        let restored = Restored::read(&setup.path("offline-identity.json"), &words).unwrap();
+        assert_eq!(restored.matched, RestoredAs::Current);
+        let store = SecretVaultBuilder::from_url(&vault).await.unwrap();
+        restored.store(&store, Some(OnlyKey::Rescue)).await.unwrap();
+    }
+    // Another machine uses the daily key with a copy of this ledger.
+    let ledger = setup.path("offline-ledger.json");
+    std::fs::copy(&ledger, setup.path("copy.json")).unwrap();
+    let outcome = setup.run("deposit-2", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+    std::fs::copy(setup.path("copy.json"), &ledger).unwrap();
+
+    setup.world().advance(60);
+    setup.prepare("deposit-3", deposit(5)).await.unwrap();
+    let cmd = setup.sign_cmd("deposit-3", "deposit-3.signed");
+    let error = sign(&cmd, setup.clock(), &vault, |_| Ok(())).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("does not hold the wallet's current daily key"), "{error}");
+    let seen = setup.ledger_json("offline");
+    assert_eq!(seen["latest"]["primary_nonce"], 2, "{seen}");
+    assert!(seen.get("adoptions").is_none(), "{seen}");
+
+    let error = setup.refused("deposit-3").await;
+    assert!(error.contains("the daily key's nonce went from 0 to 2"), "{error}");
+    setup.sign_adopting("deposit-3").await.unwrap();
+    assert_result(&setup.submit("deposit-3").await, OrderResult::Confirmed, "received 5.0");
+}
+
+/// The ledger of the machine that prepares and submits has seen every state and signed
+/// nothing. Put in the place of the signing machine's ledger, it answers only as far as
+/// the requests in it show.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_online_ledger_does_not_answer_for_the_wallet_on_the_signing_machine() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let online = setup.path("online-ledger.json");
+    let offline = setup.path("offline-ledger.json");
+    std::fs::copy(&online, setup.path("online-before.json")).unwrap();
+    let outcome = setup.run("deposit-1", deposit(5)).await;
+    assert_result(&outcome, OrderResult::Confirmed, "received 5.0");
+
+    // As it was before a request that it never saw.
+    std::fs::copy(setup.path("online-before.json"), &offline).unwrap();
+    setup.world().advance(60);
+    setup.prepare("deposit-2", deposit(5)).await.unwrap();
+    let error = setup.refused("deposit-2").await;
+    assert!(error.contains("this ledger has no record from before"), "{error}");
+    assert!(error.contains("(and 1 more)"), "{error}");
+    setup.sign_adopting("deposit-2").await.unwrap();
+    let recorded = setup.ledger_json("offline");
+    let gaps = recorded["adoptions"][0]["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 2, "{recorded}");
+    assert_eq!(gaps[0]["history"]["primary_nonce"], 2, "{recorded}");
+    assert_eq!(gaps[1]["nonces"]["unsigned"], 1, "{recorded}");
+    assert_result(&setup.submit("deposit-2").await, OrderResult::Confirmed, "received 5.0");
+
+    // As it is now, with every request of the daily key in it: it holds no request of
+    // the rescue key, and a machine that holds that key is asked.
+    std::fs::copy(&online, &offline).unwrap();
+    setup.world().advance(60);
+    setup.prepare("deposit-3", deposit(5)).await.unwrap();
+    let error = setup.refused("deposit-3").await;
+    assert!(error.contains("this ledger has no record from before"), "{error}");
+    assert!(!error.contains("more)"), "{error}");
+}
+
 /// Every place where a command can stop between its first write and its last. The tests
 /// below stop a command there and run it again.
 const PREPARE_STOPS: &[&str] = &["prepare-observed", "prepare-noted", "prepare-placed"];

@@ -199,6 +199,44 @@ struct LedgerFile {
     /// Every time the owner took over a state that this ledger could not account for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     adoptions: Vec<Adoption>,
+    /// How far this ledger answers for the wallet's use, for each key.
+    #[serde(default, skip_serializing_if = "Accounted::is_empty")]
+    accounted: Accounted,
+}
+
+/// A place in the history of one key: the epoch, and the next nonce of the key in it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Mark {
+    epoch: u64,
+    nonce: u64,
+}
+
+/// For each key, the place up to which every use of the wallet is explained: by requests
+/// signed with this ledger, or by a decision of the owner. Only a signing run that found
+/// nothing unexplained for a key it holds, or the owner's decision, moves a mark. Looking
+/// at the wallet moves none: what a proof shows stays unexplained until somebody answers
+/// for it.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Accounted {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daily: Option<Mark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rescue: Option<Mark>,
+}
+
+impl Accounted {
+    fn is_empty(&self) -> bool {
+        self.daily.is_none() && self.rescue.is_none()
+    }
+
+    fn set(&mut self, role: SlotRole, mark: Mark) {
+        match role {
+            SlotRole::Daily => self.daily = Some(mark),
+            SlotRole::Rescue => self.rescue = Some(mark),
+        }
+    }
 }
 
 /// The stored data of the active wallet at one proven block. Together with the fixed
@@ -227,7 +265,8 @@ const MAX_STATE_BOC_CHARS: usize = 16 << 10;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Gap {
-    /// This ledger has seen no state of the wallet, and the wallet has been used.
+    /// The wallet has been used, and for a key of this machine the ledger holds neither
+    /// a request signed with it nor a decision of the owner.
     History { epoch: u64, primary_nonce: u64, rescue_nonce: u64 },
     /// The wallet executed requests of one key, with the nonces `from` up to but not
     /// including `to`, and `unsigned` of them are not in this ledger.
@@ -235,19 +274,6 @@ pub enum Gap {
     /// The wallet went from the epoch `from` to the epoch `to`, and `unsigned` of these
     /// steps have no pause, lock or migration in this ledger.
     Epochs { from: u64, to: u64, unsigned: u64 },
-}
-
-impl Gap {
-    /// The key whose signature the missing requests carry. A wallet that was used before
-    /// this ledger saw it has no such key.
-    fn key(&self) -> Option<SlotRole> {
-        match self {
-            Self::History { .. } => None,
-            Self::Nonces { role, .. } => Some(*role),
-            // The wallet takes a pause, a lock and a migration from the rescue key only.
-            Self::Epochs { .. } => Some(SlotRole::Rescue),
-        }
-    }
 }
 
 impl std::fmt::Display for Gap {
@@ -386,6 +412,7 @@ impl SigningLedger {
                     expired: Vec::new(),
                     states: Vec::new(),
                     adoptions: Vec::new(),
+                    accounted: Accounted::default(),
                 };
                 let ledger = Self { path, contents, _lock: lock };
                 ledger.store(&ledger.contents)?;
@@ -455,85 +482,128 @@ impl SigningLedger {
         Ok(next)
     }
 
+    /// How far this ledger answers for the use of one key. A file that has no mark for
+    /// the key is read by what it holds: its newest request of that key was signed for
+    /// the wallet's nonce at that time. A ledger without such a request answers for
+    /// nothing, however many states it has seen.
+    fn mark(&self, role: SlotRole) -> Option<Mark> {
+        let stored = match role {
+            SlotRole::Daily => self.contents.accounted.daily,
+            SlotRole::Rescue => self.contents.accounted.rescue,
+        };
+        stored.or_else(|| {
+            self.contents
+                .records
+                .iter()
+                .filter(|record| record.slot.role == role)
+                .map(|record| Mark { epoch: record.slot.epoch, nonce: record.slot.nonce })
+                .max()
+        })
+    }
+
+    /// The nonces of one key from `from` up to but not including `to` in `epoch` that no
+    /// request signed with this ledger explains.
+    fn unsigned_nonces(&self, epoch: u64, role: SlotRole, from: u64, to: u64) -> Option<Gap> {
+        let span = to.checked_sub(from).filter(|span| *span > 0)?;
+        let known: BTreeSet<u64> = self
+            .contents
+            .records
+            .iter()
+            .filter(|record| !record.proven_expired)
+            .filter(|record| record.slot.epoch == epoch && record.slot.role == role)
+            .map(|record| record.slot.nonce)
+            .filter(|nonce| (from..to).contains(nonce))
+            .collect();
+        let known = u64::try_from(known.len()).unwrap_or(u64::MAX);
+        let unsigned = span.saturating_sub(known);
+        (unsigned > 0).then_some(Gap::Nonces { epoch, role, from, to, unsigned })
+    }
+
     /// What `state` shows that the requests signed with this ledger do not explain,
-    /// counted from the newest state the ledger has seen.
+    /// counted for each key from the place up to which this ledger answers for it.
     ///
     /// The wallet moves a nonce only when it executes a request of that key and nonce,
     /// and ends an epoch only when it executes a pause, a lock or a migration. So every
-    /// nonce between the two states needs a request in this ledger, and every epoch step
-    /// needs one of those three. A request that was signed here counts whether or not
-    /// this machine ever saw its result. One that was proven expired did not execute and
-    /// does not count. A request that was only taken in as history never counts either:
-    /// the state that showed it used is the newest one the ledger has seen, or an older one.
+    /// nonce in between needs a request in this ledger, and every epoch step needs one of
+    /// those three. A request that was signed here counts whether or not this machine
+    /// ever saw its result. One that was proven expired did not execute and does not
+    /// count.
+    ///
+    /// That place is not the newest state the ledger has seen: `observe` takes over what
+    /// a proof shows and answers for nothing.
     ///
     /// What happened in an epoch that ended before `state` is not visible in it, except
     /// that the epoch ended.
     ///
-    /// A machine answers for the keys it holds: `held` names them, and a request of
-    /// another key was signed elsewhere by definition.
+    /// A machine answers for the keys it holds: `held` names them. A request of another
+    /// key was signed elsewhere by arrangement; it is not asked about here, and it stays
+    /// unexplained in this ledger until a machine that holds that key signs with it.
     pub fn unaccounted(&self, state: &WalletObservation, held: &[SlotRole]) -> Vec<Gap> {
-        let mut gaps = self.all_unaccounted(state);
-        gaps.retain(|gap| gap.key().is_none_or(|key| held.contains(&key)));
-        gaps
-    }
-
-    fn all_unaccounted(&self, state: &WalletObservation) -> Vec<Gap> {
-        let Some(latest) = &self.contents.latest else {
-            if !state.active {
-                return Vec::new();
-            }
-            return vec![Gap::History {
+        // `observe` refuses a state that is older or went back; there is nothing to count.
+        if let Some(latest) = &self.contents.latest
+            && (state.seqno < latest.seqno || state.epoch < latest.epoch)
+        {
+            return Vec::new();
+        }
+        // A machine without a key signs nothing; it is asked about both.
+        const BOTH: [SlotRole; 2] = [SlotRole::Daily, SlotRole::Rescue];
+        let asked = if held.is_empty() { &BOTH[..] } else { held };
+        let mut gaps = Vec::new();
+        if state.active && asked.iter().any(|role| self.mark(*role).is_none()) {
+            gaps.push(Gap::History {
                 epoch: state.epoch,
                 primary_nonce: state.primary_nonce,
                 rescue_nonce: state.rescue_nonce,
-            }];
-        };
-        // `observe` refuses a state that is older or went back; there is nothing to count.
-        if state.seqno < latest.seqno || state.epoch < latest.epoch {
-            return Vec::new();
+            });
         }
-        let signed = self.contents.records.iter().filter(|record| !record.proven_expired);
-        let mut gaps = Vec::new();
-        let mut nonces = |epoch: u64, role: SlotRole, from: u64, to: u64| {
-            let Some(span) = to.checked_sub(from).filter(|span| *span > 0) else { return };
-            let known: BTreeSet<u64> = signed
-                .clone()
-                .filter(|record| record.slot.epoch == epoch && record.slot.role == role)
-                .map(|record| record.slot.nonce)
-                .filter(|nonce| (from..to).contains(nonce))
+        // The wallet takes a pause, a lock and a migration from the rescue key only.
+        if asked.contains(&SlotRole::Rescue)
+            && let Some(mark) = self.mark(SlotRole::Rescue)
+            && state.epoch > mark.epoch
+        {
+            let ended: BTreeSet<u64> = self
+                .contents
+                .records
+                .iter()
+                .filter(|record| !record.proven_expired)
+                .filter(|record| {
+                    record.order.is_control()
+                        && record.slot.role == SlotRole::Rescue
+                        && (mark.epoch..state.epoch).contains(&record.slot.epoch)
+                })
+                .map(|record| record.slot.epoch)
                 .collect();
-            let known = u64::try_from(known.len()).unwrap_or(u64::MAX);
-            let unsigned = span.saturating_sub(known);
+            let steps = state.epoch.saturating_sub(mark.epoch);
+            let unsigned = steps.saturating_sub(u64::try_from(ended.len()).unwrap_or(u64::MAX));
             if unsigned > 0 {
-                gaps.push(Gap::Nonces { epoch, role, from, to, unsigned });
+                gaps.push(Gap::Epochs { from: mark.epoch, to: state.epoch, unsigned });
             }
-        };
-        if state.epoch == latest.epoch {
-            for role in [SlotRole::Daily, SlotRole::Rescue] {
-                nonces(state.epoch, role, latest.nonce(role), state.nonce(role));
-            }
-            return gaps;
         }
-        for role in [SlotRole::Daily, SlotRole::Rescue] {
-            nonces(state.epoch, role, 0, state.nonce(role));
-        }
-        let ended: BTreeSet<u64> = signed
-            .filter(|record| {
-                record.order.is_control()
-                    && record.slot.role == SlotRole::Rescue
-                    && (latest.epoch..state.epoch).contains(&record.slot.epoch)
-            })
-            .map(|record| record.slot.epoch)
-            .collect();
-        let steps = state.epoch.saturating_sub(latest.epoch);
-        let unsigned = steps.saturating_sub(u64::try_from(ended.len()).unwrap_or(u64::MAX));
-        if unsigned > 0 {
-            gaps.insert(0, Gap::Epochs { from: latest.epoch, to: state.epoch, unsigned });
+        for role in BOTH {
+            let Some(mark) = self.mark(role).filter(|_| asked.contains(&role)) else { continue };
+            let from = match state.epoch.cmp(&mark.epoch) {
+                std::cmp::Ordering::Equal => mark.nonce,
+                // What the new epoch shows is counted from zero.
+                std::cmp::Ordering::Greater => 0,
+                std::cmp::Ordering::Less => continue,
+            };
+            gaps.extend(self.unsigned_nonces(state.epoch, role, from, state.nonce(role)));
         }
         gaps
     }
 
-    /// Take over `state` only when this ledger accounts for all of it.
+    /// The ledger as it is after taking over `state` and answering for it with the keys
+    /// in `held`.
+    fn answered(&self, state: &WalletObservation, held: &[SlotRole]) -> anyhow::Result<LedgerFile> {
+        let mut next = self.advanced(state)?;
+        for role in held {
+            next.accounted.set(*role, Mark { epoch: state.epoch, nonce: state.nonce(*role) });
+        }
+        Ok(next)
+    }
+
+    /// Take over `state` only when this ledger accounts for all of it that the keys in
+    /// `held` could have signed, and answer for it from here on.
     pub fn observe_accounted(
         &mut self,
         state: &WalletObservation,
@@ -551,7 +621,10 @@ impl SigningLedger {
                 if more > 0 { format!(" (and {more} more)") } else { String::new() }
             );
         }
-        self.observe(state)
+        let next = self.answered(state, held)?;
+        self.store(&next)?;
+        self.contents = next;
+        Ok(())
     }
 
     /// Take over a state that this ledger cannot account for, on the owner's decision,
@@ -570,7 +643,7 @@ impl SigningLedger {
             "this ledger accounts for the wallet's proven state; there is nothing to adopt. \
              Leave out --adopt-chain-state"
         );
-        let mut next = self.advanced(state)?;
+        let mut next = self.answered(state, held)?;
         next.adoptions.push(Adoption {
             at,
             new_ledger,
