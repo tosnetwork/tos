@@ -525,7 +525,8 @@ async fn set_address(
     let named = chain
         .named_registry()
         .await?
-        .context("this network has no validator registry: configuration parameter 46 is absent")?;
+        .filter(|named| named != &[0; 32])
+        .context("this network has no validator registry: configuration parameter 46 is absent or zero")?;
     let registry = known_registry(&named)?;
     // Kept until this function returns: over reading, signing, sending and the record.
     let journal = Journal::open(config, &account.validator_id)?;

@@ -6,7 +6,9 @@ registers once and again only when it changes hosts: the key of a row is `valida
 the staking account, which stays the same while the ADNL id changes with every election.
 
 The contract is not deployed on any network yet. Every node reads the one that configuration
-parameter 46 names ([Reading](#reading)); while the parameter is absent, it reads nothing.
+parameter 46 names ([Reading](#reading)); while the parameter is absent, it reads
+no contract. It then still decodes the validator sets when they change, and a member of the
+current set still asks itself every second for what the [conditions of isolation](#isolation) need.
 
 ## Messages and state
 
@@ -304,7 +306,8 @@ While no block comes, the snapshot is given out again every 30 seconds with the 
 the same time of reading.
 
 `--registry-allow-private` makes the node accept private addresses in rows. It is for test
-networks on one host or in one private network only.
+networks on one host or in one private network only. Multicast addresses and `255.255.255.255`
+are refused all the same, because an isolated node could not limit its transport to them.
 
 ## Status of a node
 
@@ -374,19 +377,20 @@ An answer that is missing counts as a condition that is not met:
 | `option` | The node was started with `--validator-isolation` |
 | `not-off` | `set-isolation off` is not in force |
 | `no-public-duty` | No public forwarding, no external masterchain nodes, and `--archive-ttl` not above its default |
+| `every-shard` | The node was started without `-M` (`--not-all-shards`) |
 | `registry` | The snapshot is usable, and the node is not catching up |
 | `member` | The node is in the current set, and in the next one if the current one ends within ten minutes |
 | `registered` | Every member of the current set has a usable row, and the node's own row is as it is configured |
 | `in-step` | The newest masterchain block, the newest block of every shard and the block this node has fully applied are less than 60 seconds old |
-| `relay` | An approved relay with a configured address has been seen within 60 seconds |
+| `relay` | An [approved relay](#setting-up-a-relay) with a configured address has been seen within 60 seconds |
 | `internal-sources` | In the internal overlay of the masterchain and of every shard, a member has answered a ping sent within the last 60 seconds |
 | `reachable` | This node and every other member of the current set have reached each other at the registered addresses within 60 seconds. Asked for only before the node leaves |
 | `waiting` | All of this has held for ten minutes, and for six hours after a node returned because it was not `in-step` |
 
-Do not start an isolated validator with `-M` (`--not-all-shards`). It then follows only some of
-the shards, and to make a block it also needs the outgoing messages of the neighbouring ones. It
-can only ask others for those, and no node answers that request, in the public overlays or in the
-internal ones. Without the option a validator follows every shard and has them itself.
+A node started with `-M` (`--not-all-shards`) stays public. It follows only some of the shards, and
+to make a block it also needs the outgoing messages of the neighbouring ones. It can only ask
+others for those, and no node answers that request, in the public overlays or in the internal
+ones. Without the option a validator follows every shard and has them itself.
 
 Look at `isolation-status` on a node without the option first: it shows the same conditions, and
 the node changes nothing. Once all of them hold, the node leaves the public overlays, and then
@@ -399,6 +403,96 @@ to the public network by itself.
 `off` is stored as the empty file `validator-isolation-off` in the database directory. If it
 cannot be written, the node is public all the same and the command says that a restart may
 isolate it again.
+
+### Setting up a relay
+
+An isolated validator talks to no public node. A relay does that for it: a public full node, not a
+validator, that is also a member of the internal overlays. It passes user messages from the public
+to the validators, and blocks from the validators to the public. A validator with
+`--public-rebroadcast` meets `no-public-duty` no longer, so it cannot be its own relay. Nor can a
+node with external masterchain nodes (`full_node_slaves` in its configuration): it refuses to
+start with that option.
+
+A relay is known by its full-node ADNL id. `config.json` of the relay holds it as `fullnode`, in
+base64, which is also the form the file below needs. The commands and options need it in
+hexadecimal:
+
+```sh
+echo '<fullnode>' | base64 -d | xxd -p -c 32
+```
+
+1. Start the relay with `--public-rebroadcast` and `--accept-certs-from '*'`. The option also takes
+   the ADNL id of one validator, but that id changes with every election. The relay needs a fixed
+   public IPv4 address, from which its own connections must come too: an isolated validator
+   accepts that address and no other.
+2. Start each validator with `--public-relay <relay id>` and `--auto-sign <relay id>`, once for
+   each relay, 16 at most. The first approves of the relay. The second lets it publish in the
+   public overlays, see [overlay/README.md](../overlay/README.md#optional-public-relay).
+3. Tell each validator where to dial the relay, because it can no longer look that up. That needs a
+   custom overlay that names the relay with `quic_ip` and `quic_port`:
+
+   ```json
+   {
+     "name": "relays",
+     "nodes": [
+       {"adnl_id": "<validator, base64>", "msg_sender": false, "msg_sender_priority": 0,
+        "block_sender": true, "quic_ip": "", "quic_port": 0},
+       {"adnl_id": "<relay, base64>", "msg_sender": false, "msg_sender_priority": 0,
+        "block_sender": false, "quic_ip": "192.0.2.7", "quic_port": 31303}
+     ],
+     "sender_shards": [],
+     "skip_public_msg_send": false,
+     "use_quic": true
+   }
+   ```
+
+   Here `192.0.2.7` stands for the relay's address. `quic_port` is the relay's own port plus 1000,
+   unless `add-quic-addr` set another one there. List every validator and every relay, and give the
+   same file to all of them with `add-custom-overlay <file>` in `validator-engine-console`. The
+   validators need no address in it: theirs come from the registry. An entry with only one of the
+   two fields, or with an address that cannot be the one of a single host, is refused.
+   `show-custom-overlays` then ends the line of the relay with `(QUIC 192.0.2.7:31303)`.
+4. Make the relay a member of the internal overlays: on a validator,
+   `add-fast-sync-overlay-client <relay id> <slot>`. A validator has five slots, 0 to 4, and each
+   relay needs one of its own there. From then on, also after a restart, the validator sends the
+   relay a certificate every minute, and each one holds for an hour. Do this on several
+   validators, or better on all: a certificate counts only while its signer is in the previous,
+   the current or the next validator set.
+
+A relay that is a member asks the validators in turn whether they answer, a few of them every one
+or two seconds. Each such question in the masterchain overlay counts as seeing it.
+
+`isolation-status` on the validator shows whether that works, before the node is isolated too. The
+condition is met when there is no line `unmet=relay` any more. Otherwise the line says what is missing:
+
+| `unmet=relay:` | What to do |
+| --- | --- |
+| `none configured` | Step 2: the validator was started without `--public-relay` |
+| `<id> without an address` | Step 3: no custom overlay of this validator gives that id an address |
+| `<id> not seen` | Step 4, or the relay is down, has not caught up, or cannot reach this validator |
+
+One relay that meets both conditions is enough, so have at least two, on different hosts. When the
+last one has not been seen for 60 seconds, or its overlay is deleted, the validator returns to the
+public network by itself, and its log says `Isolation: back to the public network, relay: ...`. It
+goes on validating there. Once a relay is seen again, the ten
+minutes of `waiting` start anew. The six hours do not apply.
+
+To take a relay out of service, first add another one. Then use
+`del-fast-sync-overlay-client <relay id>` on the validators and `del-custom-overlay <name>`, and
+add the overlay again without it. `--public-relay` changes only with a restart.
+
+## Release note (for the release that adds the registry)
+
+> Update `validator-engine-console` and `tosctl` together with the node. The entries of a custom
+> overlay (`engine.validator.customOverlayNode`) have two new fields, `quic_ip` and `quic_port`. A
+> console or a `tosctl` without them can neither add nor show the custom overlays of a node that has
+> them, nor the other way round.
+> A `custom-overlays.json` without the fields is read as before.
+>
+> Configuration parameter 46 names the validator registry. Vote it in only when **every** validator
+> runs this release or a later one. An older node finds no meaning for 46 and refuses the whole
+> configuration, so that validator can neither make masterchain blocks nor accept those of others.
+> `tosctl vote offer create --param 46` refuses unless `--assume-all-validators-upgraded` is given.
 
 ## Limits
 

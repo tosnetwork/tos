@@ -583,6 +583,47 @@ impl ToFromTL for GetAddressStatusRqRs {
     }
 }
 
+#[cfg(test)]
+mod address_status_tests {
+    use super::*;
+
+    fn decode(ip: i32, port: i32) -> anyhow::Result<Option<SocketAddrV4>> {
+        let status = tl_api::tos::engine::validator::addressstatus::AddressStatus {
+            status: "ok".into(),
+            contract: UInt256::default(),
+            balance: 0,
+            mc_seqno: 1,
+            dial_only: Default::default(),
+            not_registered: Vec::new().into(),
+            validator_id: UInt256::default(),
+            operator: UInt256::default(),
+            // Another address, so that the two cannot be mixed up.
+            registered_ip: 0x0909_0909,
+            registered_port: 9,
+            configured_ip: ip,
+            configured_port: port,
+            reason: "mismatch".into(),
+        };
+        GetAddressStatusRqRs::deserialize(status.into_boxed().into_tl_object())
+    }
+
+    #[test]
+    fn advertised_address_is_read_with_the_highest_byte_first() {
+        for (ip, port, expected) in [
+            (0x0102_0304, 30303, Some("1.2.3.4:30303")),
+            // From 128.0.0.0 on, the number is negative.
+            (-0x3f57_fef8, 65535, Some("192.168.1.8:65535")),
+            (0, 0, None),
+        ] {
+            let expected = expected.map(|address| address.parse().expect("address"));
+            assert_eq!(decode(ip, port).expect("status"), expected);
+        }
+        for port in [-1, 65536] {
+            assert!(decode(0x0102_0304, port).is_err(), "{port}");
+        }
+    }
+}
+
 struct AddQuicAddrRqRs {}
 
 impl ToFromTL for AddQuicAddrRqRs {

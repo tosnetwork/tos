@@ -259,7 +259,7 @@ target_include_directories(validator-registry PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/..
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/../crypto
 )
-target_link_libraries(validator-registry PUBLIC tos_block keys tl_api metrics-core tdactor tdutils)
+target_link_libraries(validator-registry PUBLIC adnl tos_block keys tl_api metrics-core tdactor tdutils)
 
 # When a validator leaves the public network and when it returns. It decides only and has no actor.
 add_library(validator-isolation-policy STATIC

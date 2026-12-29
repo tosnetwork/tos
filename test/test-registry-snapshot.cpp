@@ -943,6 +943,38 @@ TEST(RegistryStatus, exactly_one_public_address_must_be_advertised) {
   ASSERT_EQ("", reason_of(chain, local_node(1, {{101, {reserved}}}), true));
 }
 
+// One address that only the reader accepts would make the transport refuse the whole list.
+TEST(RegistryStatus, the_transport_takes_every_address_that_is_read) {
+  struct Case {
+    const char *ip;
+    bool with_private;
+    bool without;
+  };
+  for (const auto &[ip, with_private, without] : std::vector<Case>{{"8.8.8.8", true, true},
+                                                                   {"127.0.0.1", true, false},
+                                                                   {"192.168.1.1", true, false},
+                                                                   {"223.255.255.255", true, true},
+                                                                   {"224.0.0.0", false, false},
+                                                                   {"239.255.255.255", false, false},
+                                                                   {"240.0.0.0", true, false},
+                                                                   {"255.255.255.254", true, false},
+                                                                   {"255.255.255.255", false, false},
+                                                                   {"0.0.0.0", false, false}}) {
+    td::IPAddress address;
+    address.init_ipv4_port(ip, 1001).ensure();
+    auto chain = Chain::with(kFour, {{1, {address.get_ipv4(), 1001, 11}}});
+    for (bool allow_private : {false, true}) {
+      RegistryReadOptions options;
+      options.allow_private = allow_private;
+      const bool expected = allow_private ? with_private : without;
+      ASSERT_TRUE(state_of(chain.read(options), 1) == (expected ? State::ok : State::bad_address));
+      ASSERT_TRUE(!expected || adnl::is_single_host_ipv4(address.get_ipv4()));
+      auto report = report_of(chain, local_node(1, {{101, {address}}}), allow_private);
+      ASSERT_EQ(expected, report.configured.has_value());
+    }
+  }
+}
+
 // 64536 plus the offset of the QUIC port wraps to port 0, which cannot be registered.
 TEST(RegistryStatus, a_port_that_wraps_to_zero_is_no_address) {
   auto chain = Chain::with(kFour, kFourRows);

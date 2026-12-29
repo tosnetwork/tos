@@ -13,6 +13,8 @@ ISOLATION_TESTS = (
     "test-custom-overlay-addresses",
     "test-isolation-policy",
     "test-isolation-mode",
+    "test-registry-snapshot",
+    "test-dht",
 )
 
 REQUIRED_NATIVE_TARGETS = {
@@ -1258,6 +1260,19 @@ def main() -> int:
             re.search(rf"(?m)^\s*{re.escape(command)}\s*$", text) is not None
             and re.search(rf"(?m)^tos_test\({test_name}\)$", cmake) is not None,
             f"validator isolation CTest is absent: {test_name}",
+        )
+    for command, what in (
+        (
+            "run: uv run python test/integration/test_custom_overlays_config.py --build-dir build",
+            "the check of the custom overlays file with a real node",
+        ),
+        (
+            "cargo test --manifest-path tosctl/src/Cargo.toml -p control-client --lib --locked",
+            "the whole control client library, not one test of it,",
+        ),
+    ):
+        require(
+            re.search(rf"(?m)^\s*{re.escape(command)}\s*$", text) is not None, f"{what} is absent"
         )
     for registration, what in REFUSAL_AND_RETIREMENT_REGISTRATIONS:
         require(re.search(registration, cmake) is not None, f"{what} is absent from CMakeLists.txt")
