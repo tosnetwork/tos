@@ -146,6 +146,32 @@ def keep_failures(row: Row, judge: Callable[[Row], object]):
     ]
 
 
+def judge_single(row: Row, took: Sequence[float | None], limit: float):
+    """Messages that went out once each. `took` has those that are known by now."""
+    arrived = [t for t in took if t is not None and t <= limit]
+    row.check(
+        f"messages sent once right after the new set, on chain within {limit} s",
+        f"{len(arrived)} of {len(took)}, slowest {max(arrived, default=0):.0f} s",
+        "all",
+        len(arrived) == len(took),
+    )
+
+
+def judge_window(row: Row, made: float | None, seen: float, sent: Sequence[float], gap: float):
+    """Whether they went out so early that one could get lost. That they all arrive says nothing
+    otherwise, and it is no failure either."""
+    if made is None or not sent:
+        row.check("when they were sent", "not known", f"at most {gap} s after the key block", None)
+        return
+    row.tell("the public node has the new set", f"{seen - made:.2f} s after its key block")
+    row.check(
+        "when they were sent",
+        ", ".join(f"{at - made:.2f}" for at in sent) + " s after the key block",
+        f"at most {gap} s",
+        True if made <= min(sent) and max(sent) <= made + gap else None,
+    )
+
+
 # Where this process is.
 
 NAMESPACES = ("user", "net", "mnt", "pid")

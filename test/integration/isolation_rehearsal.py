@@ -92,6 +92,8 @@ from isolation_evidence import (
     grown,
     items,
     judge_signatures,
+    judge_single,
+    judge_window,
     keep_failures,
     level_with,
     most_at_once,
@@ -173,6 +175,11 @@ FIRST_SET = {"a": 5 * 3600, "b": 9000, "c": 5 * 3600, "d": 20 * 3600, "e": 5 * 3
 LATER_SETS = 2700
 ELECTION_OPENS = 1380
 ELECTION_CLOSES = 780
+# How long a message that is sent once may take.
+SINGLE = 60
+# After the key block with a new set, isolated validators were seen to refuse their relays from
+# 0.39 s to 0.68 s. A message that is sent later says nothing about that.
+GAP = 0.65
 
 # Of runs C and D. The way of a validator to the others, and what the default limits let it send of it.
 UPLINK = 1_000_000_000 / 8
@@ -1105,6 +1112,25 @@ class IsolationRehearsal(Rehearsal):
         client = await self.machines[self.reader()].node.toslib_client()
         return (await WalletV1(client, wallet.address, wallet.key).current).seqno
 
+    async def arrival(
+        self, wallet: WalletV1, number: int, sent: float, timeout: float
+    ) -> float | None:
+        """How long a message took to get on chain, if it is seen there in time. An answer that
+        comes later does not count, though it was asked for before."""
+        while time.time() < sent + timeout:
+            with suppress(Exception):
+                if await self.on_chain(wallet) > number:
+                    took = time.time() - sent
+                    return took if took <= timeout else None
+            await asyncio.sleep(1)
+        return None
+
+    async def small_message(self, wallet: WalletV1) -> tuple[int, Cell]:
+        """A signed message that is ready to go, and its number."""
+        number = await self.on_chain(wallet)
+        body = begin_cell().store_bytes(secrets.token_bytes(8)).end_cell()
+        return number, wallet.sign(transfer(wallet, wallet.address, body, TOS // 100), number)
+
     async def send_round(
         self, large: bool, timeout: float = 60, seen: list[float | None] | None = None
     ) -> list[float | None]:
@@ -1136,12 +1162,7 @@ class IsolationRehearsal(Rehearsal):
                 self.refused += 1
                 self.note(f"a message is refused: {error}")
                 return None
-            while time.time() < sent + timeout:
-                with suppress(Exception):
-                    if await self.on_chain(wallet) > seqno:
-                        return time.time() - sent
-                await asyncio.sleep(1)
-            return None
+            return await self.arrival(wallet, seqno, sent, timeout)
 
         async def told(wallet: WalletV1) -> float | None:
             seen.append(result := await one(wallet))
@@ -2026,30 +2047,44 @@ class IsolationRehearsal(Rehearsal):
             members = decode_validator_set(value)["validators"] if value is not None else ()
             return account in {m["controller_id_hex"] for m in members}
 
+        # Made before, so that nothing but the sending comes between the new set and them.
+        ready = [(wallet, *await self.small_message(wallet)) for wallet in self.users]
         deadline = time.time() + ELECTION_OPENS
         while not await elected():
             if time.time() > deadline:
                 raise Stopped(f"{name} did not get into the next set")
-            await asyncio.sleep(0.05)
-        self.note(f"the public node has the next set, with {name}")
+            await asyncio.sleep(0.02)
+        seen = time.time()
 
         # The validators have just made their internal overlays anew. Each of these messages goes
-        # out once, at once, and none may get lost.
+        # out once, and none may get lost.
+        out: list[float] = []
+        refused = 0
         took: list[float | None] = []
 
         def judge(row: Row):
-            arrived = [t for t in took if t is not None]
-            row.check(
-                "messages sent once right after the new set, on chain within 60 s",
-                f"{len(arrived)} of {len(took)}, slowest {max(arrived, default=0):.0f} s",
-                "all",
-                len(arrived) == len(took),
-            )
+            judge_single(row, took, SINGLE)
+
+        async def single(wallet: WalletV1, number: int, body: Cell):
+            nonlocal refused
+            sent = time.time()
+            try:
+                async with asyncio.timeout(SINGLE):
+                    await wallet.send_external(body=body)
+            except Exception as error:
+                self.note(f"a message is refused: {error!r}")
+                refused += 1
+                took.append(None)
+                return
+            out.append(time.time())
+            took.append(await self.arrival(wallet, number, sent, SINGLE))
 
         operator = self.operators[seat]
         with self.if_stopped(row, judge):
-            once = asyncio.ensure_future(self.send_round(False, seen=took))
+            once = [asyncio.ensure_future(single(*message)) for message in ready]
             try:
+                while len(out) + refused < len(ready):
+                    await asyncio.sleep(0.01)
                 # This one is repeated, as the rows after it need it.
                 tries = await self.until_taken(
                     f"the order of {name}",
@@ -2059,10 +2094,30 @@ class IsolationRehearsal(Rehearsal):
                 row.tell(f"the order of {name}, repeated until the chain has it", tries)
                 await self.until_registered(seat, operator)
                 await self.set_address(seat, self.address(seat))
-                _ = await once
+                await asyncio.gather(*once)
             finally:
-                once.cancel()
+                for task in once:
+                    task.cancel()
         judge(row)
+        made = await self.last_key_block()
+        judge_window(row, made, seen, out, GAP)
+
+    async def last_key_block(self) -> float | None:
+        """When the last key block was collated, by the validator that did it."""
+        with suppress(Exception):
+            head = (await self.client.get_masterchain_info()).last
+            assert head is not None
+            header = await self.client.get_block_header(head)
+            block = head
+            if not header.is_key_block:
+                number = header.prev_key_block_seqno
+                block = await self.client.lookup_block(-1, head.shard, number)
+            for name in self.seats:
+                self.machines[name].read_logs()
+                for at, workchain, _, _, root_hash in self.machines[name].collated:
+                    if workchain == -1 and root_hash == block.root_hash:
+                        return at
+        return None
 
     async def b6_new_member(self):
         row, stay = self.row("B6"), self.others("v1")

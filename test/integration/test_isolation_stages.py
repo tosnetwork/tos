@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Awaitable, Mapping
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast, override
 from unittest import mock
@@ -39,24 +40,52 @@ class Node:
         return self.back if self.back and self.back[0] >= since else None
 
 
-class Wallet:
-    """The chain takes what it sends, but for the first ones."""
+class Clock:
+    """Goes on only when somebody sleeps, or by hand."""
 
-    def __init__(self, lost: int):
+    def __init__(self):
+        self.now: float = 1_000_000.0
+        self.real_sleep: Any = asyncio.sleep
+
+    def time(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float):
+        self.now += seconds
+        await self.real_sleep(0)
+
+
+class Wallet:
+    """The chain does not take the first `lost` messages. It is asked for them, and answers after
+    `delay` seconds; the public node takes a message after `slow` seconds."""
+
+    def __init__(self, clock: Clock, lost: int = 0, delay: float = 0, slow: float = 0):
+        self.clock: Clock = clock
         self.lost: int = lost
-        self.sent: int = 0
+        self.delay: float = delay
+        self.slow: float = slow
+        self.sent: list[float] = []
         self.address: str = ""
 
     async def number(self) -> int:
-        return int(self.sent > self.lost)
+        if self.sent:
+            self.clock.now += self.delay
+        return int(len(self.sent) > self.lost)
 
     @property
     async def current(self) -> Any:
         return mock.Mock(seqno=await self.number())
 
-    async def send(self, _message: object, seqno: int):
-        assert seqno == 0
-        self.sent += 1
+    def sign(self, _message: object, number: int) -> int:
+        return number
+
+    async def send_external(self, body: int):
+        assert body == 0
+        self.sent.append(self.clock.now)
+        self.clock.now += self.slow
+
+    async def send(self, message: object, seqno: int):
+        await self.send_external(self.sign(message, seqno))
 
 
 class Stages(unittest.IsolatedAsyncioTestCase):
@@ -167,43 +196,38 @@ class Stages(unittest.IsolatedAsyncioTestCase):
     async def test_each_return_is_waited_for_as_long_as_the_first(self):
         """The clock is made up. v1 goes back after 100 s and v2 after 200 s, so 120 s for both
         together would end before v2."""
-        real_sleep = asyncio.sleep
         for name in ("A8", "A9"):
-            clock = [1_000_000.0]
-
-            async def sleep(seconds: float, clock: list[float] = clock):
-                clock[0] += seconds
-                await real_sleep(0)
+            clock = Clock()
 
             class Returning(Node):
-                now: list[float] = clock
+                made_up: Clock = clock
 
                 @override
                 def returned(self, since: float) -> tuple[float, str] | None:
                     back = super().returned(since)
-                    return back if back and back[0] <= self.now[0] else None
+                    return back if back and back[0] <= self.made_up.now else None
 
             seats = ("v1", "v2", "v3")
             nodes = {
-                seat: Returning(back=(clock[0] + 100 * number, "relay, in-step"))
+                seat: Returning(back=(clock.now + 100 * number, "relay, in-step"))
                 for number, seat in enumerate(seats, 1)
             }
             driver = self.driver("a", nodes)
             driver.relays = ["r1", "r2"]
             for row in ("A4", "A6", "A7", "A8", "A9"):
                 driver.rows_by_name[row] = evidence.Row(row, "")
-            driver.chain.grew[-1] = [clock[0]]
+            driver.chain.grew[-1] = [clock.now]
 
-            async def halt(*_: object, clock: list[float] = clock) -> float:
-                return clock[0]
+            async def halt(*_: object, clock: Clock = clock) -> float:
+                return clock.now
 
             async def ended(*_: object, **__: object):
                 raise evidence.NoRoom("after the returns")
 
             with (
                 self.subTest(name),
-                mock.patch.object(rehearsal, "time", mock.Mock(time=lambda c=clock: c[0])),
-                mock.patch.object(asyncio, "sleep", sleep),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
                 mock.patch.multiple(driver, halt=halt, start=ended, in_dht=ended),
                 self.assertRaises(evidence.NoRoom),
             ):
@@ -211,41 +235,78 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             took = [c.measured for c in driver.row(name).checks if c.what.startswith("v")]
             self.assertEqual(took, ["100.0 s", "200.0 s", "300.0 s"])
 
+    async def register(self, clock: Clock, single: Wallet, order: Wallet) -> tuple[str, Any]:
+        """The next set has v7, 0.3 s after its key block. The verdict of B9, and the driver."""
+        driver = self.driver("b", {"v7": Node()})
+        row = driver.rows_by_name["B9"] = evidence.Row("B9", "")
+        new: Any = driver
+        new.users, new.owners, new.operators = [single], [order], [mock.Mock()]
+        new.pools = [mock.Mock(hash_part=b"\7")]
+        new._client = mock.Mock()
+        new.until_registered = mock.AsyncMock()
+        new.set_address = mock.AsyncMock()
+        member = {"validators": [{"controller_id_hex": "07"}]}
+        with (
+            mock.patch.object(rehearsal, "time", clock),
+            mock.patch.object(asyncio, "sleep", clock.sleep),
+            mock.patch.object(rehearsal, "transfer"),
+            mock.patch.object(rehearsal, "read_parameter", mock.AsyncMock(return_value=1)),
+            mock.patch.object(rehearsal, "decode_validator_set", return_value=member),
+            mock.patch.multiple(
+                driver,
+                seat=lambda _: 0,
+                address=lambda _: "",
+                on_chain=lambda wallet: wallet.number(),
+                owner_order=mock.Mock(),
+                last_key_block=mock.AsyncMock(return_value=clock.now - 0.3),
+            ),
+        ):
+            await driver.register_elected("v7")
+        row.finished = True
+        return row.verdict(with_red=True), new
+
     async def test_the_order_is_repeated_and_the_single_messages_are_not(self):
-        """The node loses what comes in the first moments after the new set."""
-        for lost, wanted in ((0, "PASS"), (1, "FAIL")):
-            driver = self.driver("b", {"v7": Node()})
-            row = driver.rows_by_name["B9"] = evidence.Row("B9", "")
-            order, single = Wallet(lost), Wallet(lost)
-            new: Any = driver
-            new.users, new.owners, new.operators = [single], [order], [mock.Mock()]
-            new.pools = [mock.Mock(hash_part=b"\7")]
-            new.under_load, new.refused, new._client = False, 0, mock.Mock()
-            member = {"validators": [{"controller_id_hex": "07"}]}
+        for lost, wanted in ((0, "PASS"), (2, "FAIL")):
+            clock = Clock()
+            single, order = Wallet(clock, lost), Wallet(clock, lost)
+            with self.subTest(lost):
+                verdict, driver = await self.register(clock, single, order)
+                self.assertEqual(verdict, wanted)
+                self.assertEqual((len(single.sent), len(order.sent)), (1, 1 + lost))
+                for one, next_one in pairwise(order.sent):
+                    self.assertTrue(3 <= next_one - one <= 4, order.sent)
+                driver.until_registered.assert_awaited_once_with(0, driver.operators[0])
+                driver.set_address.assert_awaited_once()
+
+    async def test_a_single_message_has_sixty_seconds(self):
+        for delay, wanted in ((59, "PASS"), (61, "FAIL")):
+            clock = Clock()
+            with self.subTest(delay):
+                verdict, _ = await self.register(clock, Wallet(clock, delay=delay), Wallet(clock))
+                self.assertEqual(verdict, wanted)
+
+    async def test_a_single_message_that_went_out_late_decides_nothing(self):
+        for slow, lost, wanted in ((0.3, 0, "PASS"), (0.4, 0, "NOT DECIDED"), (0.4, 1, "FAIL")):
+            clock = Clock()
+            with self.subTest((slow, lost)):
+                late = Wallet(clock, lost, slow=slow)
+                verdict, _ = await self.register(clock, late, Wallet(clock))
+                self.assertEqual(verdict, wanted)
+
+    async def test_a_round_does_not_count_an_answer_that_comes_too_late(self):
+        for delay, wanted in ((59, 59), (61, None)):
+            clock = Clock()
+            driver: Any = self.driver("a", {"v1": Node()})
+            driver.users = [Wallet(clock, delay=delay)]
+            driver.under_load, driver.refused = False, 0
             with (
-                self.subTest(lost),
+                self.subTest(delay),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
                 mock.patch.object(rehearsal, "transfer"),
-                mock.patch.object(rehearsal, "read_parameter", mock.AsyncMock(return_value=1)),
-                mock.patch.object(rehearsal, "decode_validator_set", return_value=member),
-                mock.patch.multiple(
-                    driver,
-                    create=True,
-                    seat=lambda _: 0,
-                    address=lambda _: "",
-                    on_chain=lambda wallet: wallet.number(),
-                    owner_order=mock.Mock(),
-                    until_registered=mock.AsyncMock(),
-                    set_address=mock.AsyncMock(),
-                    send_round=lambda large, seen: rehearsal.IsolationRehearsal.send_round(
-                        driver, large, 1, seen
-                    ),
-                ),
+                mock.patch.object(driver, "on_chain", lambda wallet: wallet.number()),
             ):
-                await driver.register_elected("v7")
-            row.finished = True
-            self.assertEqual(row.verdict(with_red=True), wanted)
-            self.assertEqual((single.sent, order.sent), (1, 1 + lost))
-            self.assertIn("sent at 0.0", row.checks[0].measured)
+                self.assertEqual(await driver.send_round(False), [wanted])
 
     async def test_messages_that_were_lost_in_an_earlier_round(self):
         cases: list[tuple[list[float | None], str]] = [
