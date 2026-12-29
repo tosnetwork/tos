@@ -140,6 +140,7 @@ class OverlayManager : public Overlays {
     td::actor::ActorOwn<Overlay> overlay;
     OverlayMemberCertificate member_certificate;
     td::uint64 owner_number = 0;
+    bool attach_member_certificate = false;
   };
   const OverlayDescription *find_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id) const;
   std::map<adnl::AdnlNodeIdShort, std::map<OverlayIdShort, OverlayDescription>> overlays_;

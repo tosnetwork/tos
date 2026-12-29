@@ -42,6 +42,7 @@
 #include <utility>
 #include <vector>
 
+#include "adnl/adnl-sender-ex.h"
 #include "adnl/adnl-test-loopback-implementation.h"
 #include "adnl/adnl.h"
 #include "common/errorlog.h"
@@ -51,6 +52,7 @@
 #include "overlay/overlay-manager.h"
 #include "overlay/overlays.h"
 #include "td/actor/actor.h"
+#include "td/utils/ThreadSafeCounter.h"
 #include "td/utils/Time.h"
 #include "td/utils/crypto.h"
 #include "td/utils/filesystem.h"
@@ -219,7 +221,7 @@ using Mode = CheckingManager::Mode;
 class Fixture {
  public:
   explicit Fixture(FullNodeOptions relay_options = relay_defaults(), td::uint32 receiver_limit = kMaxUserMessage,
-                   td::int32 certificate_lifetime = 3600, bool pings = true)
+                   td::int32 certificate_lifetime = 3600, bool pings = true, bool introduced = true)
       : directory_(td::mkdtemp(td::get_temporary_dir(), "relay-externals").move_as_ok())
       , network_(std::make_shared<SimNetwork>())
       , scheduler_({0}, true)
@@ -264,7 +266,9 @@ class Fixture {
       scheduler_.run_in_context([&] { install_overlay(i); });
       settle();
     }
-    introduce();
+    if (introduced) {
+      introduce();
+    }
   }
 
   ~Fixture() {
@@ -299,6 +303,11 @@ class Fixture {
         std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},
         ArchiveBudget<adnl::AdnlNodeIdShort>{}, std::make_shared<std::atomic<size_t>>(0));
     FastSyncSelectionTest::install(nodes_[i].get_actor_unsafe(), ids_[i], std::move(actor), validators());
+  }
+  // As after a restart: whatever the overlay knew is gone.
+  void replace_overlay(std::size_t node) {
+    scheduler_.run_in_context([&] { install_overlay(node); });
+    settle();
   }
   // The node gets a new overlay actor, and a client's message at the same moment.
   void submit_to_new_overlay(std::size_t node, td::Slice message) {
@@ -335,6 +344,9 @@ class Fixture {
   }
   td::uint64 refused(std::size_t node, Refusal reason) {
     return nodes_.at(node).get_actor_unsafe().external_message_stats().refused_for(reason);
+  }
+  td::uint64 not_admitted(std::size_t node) {
+    return nodes_.at(node).get_actor_unsafe().external_message_stats().not_admitted;
   }
   td::uint64 from_relays(std::size_t node) {
     return nodes_.at(node).get_actor_unsafe().external_message_stats().from_relays;
@@ -432,12 +444,95 @@ class Fixture {
   }
 
   void set_receiver_limit(std::size_t node, td::uint32 limit) {
+    new_set(node, validators(), limit);
+    introduce();
+  }
+  // As a key block brings it. Nobody has told the node anything since.
+  void new_set(std::size_t node, std::vector<adnl::AdnlNodeIdShort> members, td::uint32 limit = kMaxUserMessage) {
+    std::vector<PublicKeyHash> roots;
+    for (const auto &id : members) {
+      roots.push_back(id.pubkey_hash());
+    }
     scheduler_.run_in_context([&] {
       td::actor::send_closure(FastSyncSelectionTest::overlay(nodes_.at(node).get_actor_unsafe()),
-                              &FullNodeFastSyncOverlay::set_validators, validator_keys(), validators(), limit);
+                              &FullNodeFastSyncOverlay::set_validators, std::move(roots), std::move(members), limit);
     });
     settle();
-    introduce();
+  }
+
+  // A message with this certificate reaches the node from `src`.
+  void receive_with(std::size_t node, adnl::AdnlNodeIdShort src, const OverlayMemberCertificate &certificate) {
+    auto extra = create_tl_object<tos_api::overlay_messageExtra>();
+    extra->flags_ = 1;
+    extra->certificate_ = certificate.tl();
+    auto data = create_serialize_tl_object_suffix<tos_api::overlay_messageWithExtra>(
+        td::Slice("no broadcast"), overlay_name().compute_short_id().tl(), std::move(extra));
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(manager_, &OverlayManager::receive_message, src, ids_.at(node), std::move(data));
+    });
+    settle();
+  }
+  OverlayMemberCertificate sign_certificate(std::size_t issuer, adnl::AdnlNodeIdShort member, td::int32 slot,
+                                            td::int32 lifetime) const {
+    const auto expire_at = static_cast<td::int32>(td::Clocks::system()) + lifetime;
+    const auto issued_by = keys_.at(issuer).compute_public_key();
+    OverlayMemberCertificate unsigned_one{issued_by, 0, slot, expire_at, td::BufferSlice()};
+    auto signature =
+        keys_.at(issuer).create_decryptor().move_as_ok()->sign(unsigned_one.to_sign_data(member).as_slice());
+    return OverlayMemberCertificate{issued_by, 0, slot, expire_at, signature.move_as_ok()};
+  }
+
+  void give_certificate(std::size_t node, OverlayMemberCertificate certificate) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(FastSyncSelectionTest::overlay(nodes_.at(node).get_actor_unsafe()),
+                              &FullNodeFastSyncOverlay::set_member_certificate, std::move(certificate));
+    });
+    settle();
+  }
+
+  // What the first relay puts on the wire for a message in another overlay.
+  enum class Kind { Public, Custom, Certificated, CertificatedAttaching };
+  std::string sent_in(Kind kind, td::Slice payload) {
+    const OverlayIdFull name{td::BufferSlice(PSLICE() << "other overlay " << static_cast<int>(kind))};
+    const auto id = name.compute_short_id();
+    std::string seen;
+    set_filter([&](auto src, auto, td::Slice data) {
+      if (src == ids_[kRelay] && data.size() > 36 && data.substr(4, 32) == td::as_slice(id.bits256_value())) {
+        seen = data.str();
+      }
+      return false;
+    });
+    OverlayPrivacyRules rules{Overlays::max_fec_broadcast_size(), CertificateFlags::AllowFec, {}};
+    OverlayOptions options;
+    options.attach_member_certificate_ = kind == Kind::CertificatedAttaching;
+    scheduler_.run_in_context([&] {
+      auto callback = std::make_unique<Overlays::Callback>();
+      switch (kind) {
+        case Kind::Public:
+          td::actor::send_closure(manager_, &OverlayManager::create_public_overlay_ex, ids_[kRelay], name.clone(),
+                                  std::move(callback), rules, "other", options);
+          td::actor::send_closure(
+              manager_, &OverlayManager::update_certificate, ids_[kRelay], id, source(kRelay),
+              std::make_shared<Certificate>(source(kValidator), static_cast<td::int32>(td::Clocks::system()) + 3600,
+                                            1u << 20, CertificateFlags::AllowFec, td::BufferSlice(64)));
+          break;
+        case Kind::Custom:
+          td::actor::send_closure(manager_, &OverlayManager::create_private_overlay_ex, ids_[kRelay], name.clone(),
+                                  ids_, std::move(callback), rules, "other", options);
+          break;
+        case Kind::Certificated:
+        case Kind::CertificatedAttaching:
+          td::actor::send_closure(manager_, &OverlayManager::create_semiprivate_overlay, ids_[kRelay], name.clone(),
+                                  validators(), validator_keys(), certificate(kRelay), std::move(callback), rules,
+                                  "other", options);
+          break;
+      }
+      td::actor::send_closure(manager_, &OverlayManager::send_message, ids_[kValidator], ids_[kRelay], id,
+                              td::BufferSlice(payload));
+    });
+    settle();
+    set_filter({});
+    return seen;
   }
 
   void hold_back(std::size_t from, std::size_t to) {
@@ -507,6 +602,9 @@ class Fixture {
     settle();
   }
 
+  adnl::AdnlNodeIdShort id(std::size_t node) const {
+    return ids_.at(node);
+  }
   std::vector<adnl::AdnlNodeIdShort> validators() const {
     return {ids_[kValidator], ids_[kOtherValidator]};
   }
@@ -522,13 +620,7 @@ class Fixture {
   }
   // Signed by the first validator, as an operator gives it to a relay.
   OverlayMemberCertificate certificate(std::size_t node) const {
-    const auto expire_at = static_cast<td::int32>(td::Clocks::system()) + certificate_lifetime_;
-    const auto slot = static_cast<td::int32>(node - kRelay);
-    const auto issuer = keys_[kValidator].compute_public_key();
-    OverlayMemberCertificate unsigned_one{issuer, 0, slot, expire_at, td::BufferSlice()};
-    auto signature =
-        keys_[kValidator].create_decryptor().move_as_ok()->sign(unsigned_one.to_sign_data(ids_[node]).as_slice());
-    return OverlayMemberCertificate{issuer, 0, slot, expire_at, signature.move_as_ok()};
+    return sign_certificate(kValidator, ids_[node], static_cast<td::int32>(node - kRelay), certificate_lifetime_);
   }
 
   std::string directory_;
@@ -990,4 +1082,171 @@ TEST(PublicOverlaySwitch, OwnClientsStillReachTheValidators) {
   ASSERT_TRUE(f.leave_public_overlays(kValidator));
   f.submit(kValidator, "after");
   ASSERT_TRUE(f.wait([&] { return f.times_checked(kOtherValidator, "after") == 1; }));
+}
+
+// What a validator knows of a relay's certificate lives in its overlay, and a
+// new set of validators brings a new overlay. The next message of the relay is
+// accepted nevertheless, without a second try, small or large.
+TEST(RelayExternals, ArrivesRightAfterANewSet) {
+  Fixture f;
+  f.submit(kRelay, "before");
+  auto members = f.validators();
+  int round = 0;
+  for (const auto &sent : {message('s', 100), message('l', 20000)}) {
+    members.push_back(adnl::AdnlNodeIdShort{bits(0xc0 + round++)});
+    f.new_set(kValidator, members);
+    f.new_set(kOtherValidator, members);
+    f.submit(kRelay, sent);
+    ASSERT_TRUE(f.wait([&] { return f.times_checked(kValidator, sent) == 1; }));
+    ASSERT_TRUE(f.wait([&] { return f.times_checked(kOtherValidator, sent) == 1; }));
+  }
+  for (auto node : {kValidator, kOtherValidator}) {
+    ASSERT_EQ(1u, f.times_checked(node, "before"));
+    ASSERT_EQ(0u, f.not_admitted(node));
+  }
+}
+
+// The same if a validator has just started, and for a relay that nobody has
+// heard of.
+TEST(RelayExternals, ArrivesRightAfterAStart) {
+  Fixture f{Fixture::relay_defaults(), kMaxUserMessage, 3600, /*pings=*/true, /*introduced=*/false};
+  f.submit(kRelay, "of a new relay");
+  ASSERT_EQ(1u, f.times_checked(kValidator, "of a new relay"));
+  ASSERT_EQ(1u, f.times_checked(kOtherValidator, "of a new relay"));
+  f.introduce();
+  // Only the relay itself brings the message to the validator that starts.
+  f.hold_back(kOtherValidator, kValidator);
+  f.replace_overlay(kValidator);
+  f.submit(kRelay, "after a restart");
+  ASSERT_EQ(1u, f.times_checked(kValidator, "after a restart"));
+  ASSERT_EQ(0u, f.not_admitted(kValidator));
+}
+
+// A certificate counts only if the set of now admits it. It does not matter
+// that the set before did, and the refused message is counted.
+TEST(RelayExternals, ANewSetAdmitsNobodyByOldKnowledge) {
+  Fixture f;
+  f.submit(kRelay, "before");
+  ASSERT_EQ(1u, f.times_checked(kValidator, "before"));
+  // The issuer of the certificates leaves.
+  const std::vector<adnl::AdnlNodeIdShort> members{f.id(kOtherValidator)};
+  f.new_set(kValidator, members);
+  f.new_set(kOtherValidator, members);
+  f.submit(kRelay, "at once");
+  f.introduce();
+  f.submit(kRelay, "later");
+  for (auto node : {kOtherValidator, kValidator}) {
+    ASSERT_EQ(0u, f.times_checked(node, "at once"));
+    ASSERT_EQ(0u, f.times_checked(node, "later"));
+    ASSERT_TRUE(f.not_admitted(node) >= 2);
+  }
+
+  // Everybody else is a stranger of his own, so that no refusal is due to the one before.
+  const auto stranger = [](int i) { return adnl::AdnlNodeIdShort{bits(0xe00 + i)}; };
+  const auto refuses = [&](adnl::AdnlNodeIdShort src, const OverlayMemberCertificate &certificate) {
+    const auto before = f.not_admitted(kValidator);
+    f.receive_with(kValidator, src, certificate);
+    return f.not_admitted(kValidator) == before + 1;
+  };
+  ASSERT_TRUE(!refuses(stranger(0), f.sign_certificate(kOtherValidator, stranger(0), 0, 3600)));
+  ASSERT_TRUE(refuses(stranger(1), f.sign_certificate(kValidator, stranger(1), 1, 3600)));
+  ASSERT_TRUE(refuses(stranger(2), f.sign_certificate(kOtherValidator, stranger(2), 1, -10)));
+  ASSERT_TRUE(refuses(stranger(3), f.sign_certificate(kOtherValidator, stranger(3), -1, 3600)));
+  ASSERT_TRUE(refuses(stranger(4),
+                      f.sign_certificate(kOtherValidator, stranger(4), FullNode::MAX_FAST_SYNC_OVERLAY_CLIENTS, 3600)));
+  // The certificate of another, and one that a relay has signed for itself.
+  ASSERT_TRUE(refuses(stranger(5), f.sign_certificate(kOtherValidator, stranger(0), 1, 3600)));
+  ASSERT_TRUE(refuses(stranger(6), f.sign_certificate(kRelay, stranger(6), 1, 3600)));
+  ASSERT_TRUE(refuses(stranger(7), OverlayMemberCertificate{}));
+}
+
+// A certificate comes with every message, and its signature is checked once.
+// New ones cost a check each, up to a bound that does not depend on how many
+// come: one bad signature closes the door to its sender for five seconds, and
+// an issuer has 60 checks in a minute.
+TEST(RelayExternals, ChecksOfCertificatesAreBounded) {
+  auto count = td::NamedPerfCounter::get_default().get_counter("check_signature_overlay_member_certificate").count;
+  Fixture f;
+  auto members = f.validators();
+  members.push_back(adnl::AdnlNodeIdShort{bits(0xc0)});
+  f.new_set(kValidator, members);
+  auto before = count.sum();
+  const auto known = f.sign_certificate(kValidator, f.id(kRelay), 0, 3600);
+  for (int i = 0; i < 500; i++) {
+    f.receive_with(kValidator, f.id(kRelay), known);
+  }
+  ASSERT_EQ(0u, f.not_admitted(kValidator));
+  ASSERT_EQ(before + 1, count.sum());
+
+  // After a bad signature not even a good certificate of that sender is looked at.
+  const adnl::AdnlNodeIdShort stranger{bits(0xe00)};
+  const auto good = f.sign_certificate(kValidator, stranger, 2, 3600);
+  f.receive_with(kValidator, stranger, f.sign_certificate(kValidator, f.id(kSecondRelay), 2, 3600));
+  f.receive_with(kValidator, stranger, good);
+  ASSERT_EQ(2u, f.not_admitted(kValidator));
+  f.jump(5.5);
+  f.receive_with(kValidator, stranger, good);
+  ASSERT_EQ(2u, f.not_admitted(kValidator));
+
+  before = count.sum();
+  for (int i = 0; i < 500; i++) {
+    f.receive_with(kValidator, f.id(kRelay), f.sign_certificate(kValidator, f.id(kRelay), 0, 4000 + i));
+  }
+  ASSERT_TRUE(count.sum() - before <= 60);
+}
+
+// Only a member of an internal overlay that is no validator adds its
+// certificate. Everybody else's messages are what they were, byte for byte.
+TEST(RelayExternals, OnlyInternalOverlaysCarryTheCertificate) {
+  Fixture f;
+  using Kind = Fixture::Kind;
+  const td::Slice payload{"payload in a message"};
+  const auto plain = [&](Kind kind) {
+    const OverlayIdFull name{td::BufferSlice(PSLICE() << "other overlay " << static_cast<int>(kind))};
+    return create_serialize_tl_object_suffix<tos_api::overlay_message>(payload, name.compute_short_id().tl())
+        .as_slice()
+        .str();
+  };
+  for (auto kind : {Kind::Public, Kind::Custom, Kind::Certificated}) {
+    ASSERT_EQ(plain(kind), f.sent_in(kind, payload));
+  }
+  const auto with_certificate = f.sent_in(Kind::CertificatedAttaching, payload);
+  ASSERT_TRUE(with_certificate.size() > plain(Kind::CertificatedAttaching).size());
+
+  // A validator does not add one either, though it can have one.
+  f.give_certificate(kValidator, f.sign_certificate(kOtherValidator, f.id(kValidator), 2, 3600));
+  std::map<adnl::AdnlNodeIdShort, std::set<bool>> attached;
+  f.set_filter([&](auto src, auto, td::Slice data) {
+    attached[src].insert(fetch_tl_prefix<tos_api::overlay_messageWithExtra>(data, true).is_ok());
+    return true;
+  });
+  f.submit(kRelay, "of a relay");
+  f.send_internal(kValidator, "of a validator");
+  ASSERT_EQ(1u, f.times_checked(kOtherValidator, "of a validator"));
+  ASSERT_TRUE(attached.at(f.id(kRelay)) == std::set<bool>{true});
+  ASSERT_TRUE(attached.at(f.id(kValidator)) == std::set<bool>{false});
+}
+
+// A validator raises the size it takes from other validators only. The largest
+// messages of a relay, with the certificate, have to pass without that.
+TEST(RelayExternals, TheCertificateFitsIntoTheLargestMessages) {
+  const std::size_t envelope = Fixture::wrap(message('x', 1000)).size() - 1000;
+  const std::size_t largest = (kMaxUserMessage + 1024) & ~std::size_t{3};
+  Fixture f;
+  std::size_t seen = 0;
+  f.set_filter([&](auto src, auto, td::Slice data) {
+    if (src == f.id(kRelay)) {
+      seen = std::max(seen, data.size());
+    }
+    return true;
+  });
+  for (std::size_t whole : {std::size_t{Overlays::max_simple_broadcast_size()}, largest}) {
+    seen = 0;
+    const auto sent = message(static_cast<char>('a' + whole % 7), whole - envelope);
+    f.submit(kRelay, sent);
+    ASSERT_TRUE(f.wait([&] { return f.times_checked(kValidator, sent) == 1; }));
+    LOG(INFO) << "a user message of " << sent.size() << " bytes takes at most " << seen << " bytes in one piece";
+    ASSERT_TRUE(seen > 0);
+    ASSERT_TRUE(seen <= adnl::AdnlSenderEx::kDefaultQuicPeerMtu);
+  }
 }

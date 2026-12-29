@@ -282,12 +282,17 @@ void OverlayManager::create_semiprivate_overlay(adnl::AdnlNodeIdShort local_id, 
                                                 td::string scope, OverlayOptions opts) {
   auto id = overlay_id.compute_short_id();
   const auto owner_number = opts.owner_number_;
+  const auto attach_member_certificate = opts.attach_member_certificate_;
   register_overlay(
       local_id, id, certificate,
       Overlay::create_semiprivate(keyring_, adnl_, quic_, actor_id(this), dht_node_, local_id, std::move(overlay_id),
                                   std::move(nodes), std::move(root_public_keys), certificate, std::move(callback),
                                   std::move(rules), std::move(scope), std::move(opts)),
       owner_number);
+  // An overlay of a later owner stays in its place, and keeps its own choice.
+  if (auto &registered = overlays_[local_id][id]; registered.owner_number == owner_number) {
+    registered.attach_member_certificate = attach_member_certificate;
+  }
 }
 
 void OverlayManager::receive_message(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort dst, td::BufferSlice data) {
@@ -447,13 +452,12 @@ void OverlayManager::send_message(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdSho
     if (it2 != it->second.end()) {
       td::actor::send_closure(it2->second.overlay, &Overlay::update_throughput_out_ctr, dst, object.size(), false,
                               false);
-      if (!it2->second.member_certificate.empty()) {
-        // do not send certificate here, we hope that all our neighbours already know of out certificate
-        // we send it every second to some random nodes. Here we don't want to increase the size of the message
-        if (false) {
-          extra->flags_ |= 1;
-          extra->certificate_ = it2->second.member_certificate.tl();
-        }
+      // Elsewhere the certificate is not sent here, so that messages stay small. Random members get it with a
+      // query about every second, and the others hear of it from them.
+      const auto &certificate = it2->second.member_certificate;
+      if (it2->second.attach_member_certificate && !certificate.empty() && !certificate.is_expired()) {
+        extra->flags_ |= 1;
+        extra->certificate_ = certificate.tl();
       }
     }
   }

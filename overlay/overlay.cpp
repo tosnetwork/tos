@@ -363,6 +363,7 @@ void OverlayImpl::receive_message(adnl::AdnlNodeIdShort src, tl_object_ptr<tos_a
                                   td::BufferSlice data) {
   if (!check_src_peer(src, extra ? extra->certificate_.get() : nullptr)) {
     VLOG(OVERLAY_WARNING) << this << ": received message in private overlay from unknown source " << src;
+    callback_->message_not_admitted(src, overlay_id_);
     return;
   }
   if (banned_peers_.contains(src)) {

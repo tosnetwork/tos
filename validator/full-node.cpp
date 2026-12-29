@@ -581,6 +581,10 @@ td::Status FullNodeOptions::add_approved_relay(std::set<PublicKeyHash> &relays, 
   return td::Status::OK();
 }
 
+void FullNodeImpl::internal_message_not_admitted() {
+  ++external_message_stats_.not_admitted;
+}
+
 void FullNodeImpl::internal_member_seen(PublicKeyHash member) {
   if (opts_.approved_relays_.contains(member)) {
     relays_seen_at_[member] = td::Time::now();
@@ -1200,6 +1204,8 @@ void FullNodeImpl::collect(metrics::MetricsPromise promise) {
   }
   set.families.push_back(metrics::MetricFamily::make_scalar("externals_from_relays_total", "counter",
                                                             static_cast<double>(external_message_stats_.from_relays)));
+  set.families.push_back(metrics::MetricFamily::make_scalar("internal_messages_not_admitted_total", "counter",
+                                                            static_cast<double>(external_message_stats_.not_admitted)));
   metrics::MetricFamily refused{.name = "externals_refused", .type = "counter", .help = std::nullopt, .metrics = {}};
   for (std::size_t i = 0; i < ExternalMessageStats::kRefusals; i++) {
     const auto reason = static_cast<ExternalMessageStats::Refusal>(i);
