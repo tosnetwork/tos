@@ -41,6 +41,7 @@ NO_RED = {
     "C0": "it only prepares the load",
     "D0": "it only prepares the load",
     "E0": "it only prepares the load",
+    "B9": "it needs a node that forgets its relays when the set changes, and is run once on one",
 }
 
 

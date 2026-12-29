@@ -119,7 +119,7 @@ from pq_mixed_election_rehearsal import (
     read_parameter,
     transfer,
 )
-from pytosiq_core import Cell, StateInit, begin_cell
+from pytosiq_core import Cell, StateInit, WalletMessage, begin_cell
 from registry_rehearsal import (
     GLOBAL_ID,
     POOL_FUNDS,
@@ -1227,21 +1227,40 @@ class IsolationRehearsal(Rehearsal):
     async def until_the_chain_hears(self):
         """A node that has just started may send its messages to nobody yet. So the first one goes
         out until it has arrived. All of them have one number, so the chain takes only one."""
-        first, tries = (await self.faucet.current).seqno, 0
 
-        async def heard():
-            nonlocal tries
-            if (await self.faucet.current).seqno > first:
+        def message() -> WalletMessage:
+            body = begin_cell().store_bytes(secrets.token_bytes(8)).end_cell()
+            return transfer(self.faucet, self.faucet.address, body, TOS // 100)
+
+        await self.until_taken("the chain hears the public node", self.faucet, message)
+
+    async def until_taken(
+        self, what: str, wallet: WalletV1, message: Callable[[], WalletMessage], timeout: int = 120
+    ) -> str:
+        """Sends until the chain has it, every 3 s. `message` has to give new bytes each time, as a
+        node hands on the same ones only once. The number is always the same, so only one counts."""
+        first, begun = (await wallet.current).seqno, time.time()
+        sent: list[float] = []
+
+        async def taken():
+            if (await wallet.current).seqno > first:
                 return True
-            if tries % 6 == 0:
-                body = begin_cell().store_bytes(secrets.token_bytes(8)).end_cell()
-                message = transfer(self.faucet, self.faucet.address, body, TOS // 100)
-                await self.faucet.send(message, first)
-            tries += 1
+            if not sent or time.time() >= sent[-1] + 3:
+                sent.append(time.time())
+                await wallet.send(message(), first)
             return None
 
-        await eventually("the chain hears the public node", heard, 120)
-        self.note(f"the chain hears the public node, after {(tries + 5) // 6} messages")
+        def told(end: str) -> str:
+            at = ", ".join(f"{t - begun:.1f}" for t in sent)
+            return f"{end} after {time.time() - begun:.1f} s, sent at {at} s"
+
+        try:
+            await eventually(what, taken, timeout)
+        except AssertionError:
+            self.note(f"{what}: {told('nothing')}")
+            raise
+        self.note(f"{what}: {told('taken')}")
+        return told("taken")
 
     async def stake_for(self, seats: Sequence[int], election: int):
         for seat in seats:
@@ -1381,7 +1400,7 @@ class IsolationRehearsal(Rehearsal):
         self.operators = list(self.wallets)
         for pool in pools:
             await self.deploy(pool.state_init, POOL_FUNDS)
-        for blueprint in [WalletV1Blueprint(0) for _ in range(0 if self.kind == "b" else 24)]:
+        for blueprint in [WalletV1Blueprint(0) for _ in range(6 if self.kind == "b" else 24)]:
             await self.fund(blueprint, (100 if self.under_load else 5) * TOS)
             self.users.append(blueprint.materialize(self.client))
 
@@ -1999,17 +2018,51 @@ class IsolationRehearsal(Rehearsal):
 
     async def register_elected(self, name: str):
         """The registry takes a new account only if it is in the current set or in the next one."""
-        seat = self.seat(name)
+        row, seat = self.row("B9"), self.seat(name)
         account = self.pools[seat].hash_part.hex()
 
         async def elected():
             value = await read_parameter(self.client, 36)
             members = decode_validator_set(value)["validators"] if value is not None else ()
-            return True if account in {m["controller_id_hex"] for m in members} else None
+            return account in {m["controller_id_hex"] for m in members}
 
-        await eventually(f"{name} is in the next set", elected, ELECTION_OPENS)
-        await self.owner_registers(seat, self.operators[seat])
-        await self.set_address(seat, self.address(seat))
+        deadline = time.time() + ELECTION_OPENS
+        while not await elected():
+            if time.time() > deadline:
+                raise Stopped(f"{name} did not get into the next set")
+            await asyncio.sleep(0.05)
+        self.note(f"the public node has the next set, with {name}")
+
+        # The validators have just made their internal overlays anew. Each of these messages goes
+        # out once, at once, and none may get lost.
+        took: list[float | None] = []
+
+        def judge(row: Row):
+            arrived = [t for t in took if t is not None]
+            row.check(
+                "messages sent once right after the new set, on chain within 60 s",
+                f"{len(arrived)} of {len(took)}, slowest {max(arrived, default=0):.0f} s",
+                "all",
+                len(arrived) == len(took),
+            )
+
+        operator = self.operators[seat]
+        with self.if_stopped(row, judge):
+            once = asyncio.ensure_future(self.send_round(False, seen=took))
+            try:
+                # This one is repeated, as the rows after it need it.
+                tries = await self.until_taken(
+                    f"the order of {name}",
+                    self.owners[seat],
+                    lambda: self.owner_order(seat, operator),
+                )
+                row.tell(f"the order of {name}, repeated until the chain has it", tries)
+                await self.until_registered(seat, operator)
+                await self.set_address(seat, self.address(seat))
+                _ = await once
+            finally:
+                once.cancel()
+        judge(row)
 
     async def b6_new_member(self):
         row, stay = self.row("B6"), self.others("v1")
@@ -2977,7 +3030,10 @@ class IsolationRehearsal(Rehearsal):
                 self.b4_b5_catch_up,
                 {"B4": "catching up from inside", "B5": "catching up from everywhere"},
             ),
-            (self.b6_new_member, {"B6": "a new member"}),
+            (
+                self.b6_new_member,
+                {"B6": "a new member", "B9": "messages right after a new set"},
+            ),
             (self.b7_member_without_address, {"B7": "a new member without an address"}),
             (self.b8_off, {"B8": "off after two elections"}),
         ]

@@ -209,13 +209,18 @@ class Rehearsal:
         body = Cell.one_from_boc((directory / f"{base}.body.boc").read_bytes())
         return body, directory / f"{base}.msg.boc"
 
-    async def owner_registers(self, seat, operator, address="none"):
+    def owner_order(self, seat, operator, address="none"):
+        """What the wallet of the owner sends to the pool. New bytes with every call."""
         _, message = self.registration(seat, operator, address)
         directory = self.fift("single-nominator-pool/send-raw-msg.fif", str(message), "64")
         order = Cell.one_from_boc((directory / "send-raw-msg.boc").read_bytes())
-        owner = self.owners[seat]
-        await owner.send(transfer(owner, self.pools[seat], order, TOS // 2))
+        return transfer(self.owners[seat], self.pools[seat], order, TOS // 2)
 
+    async def owner_registers(self, seat, operator, address="none"):
+        await self.owners[seat].send(self.owner_order(seat, operator, address))
+        await self.until_registered(seat, operator)
+
+    async def until_registered(self, seat, operator):
         async def written():
             row = (await self.rows(self.nodes[0]))[seat]
             return True if row["operator"] == operator.address.hash_part.hex() else None
