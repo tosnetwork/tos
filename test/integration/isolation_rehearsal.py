@@ -4264,18 +4264,22 @@ class IsolationRehearsal(Rehearsal):
     ) -> list[tuple[str, str, str, bool | None]]:
         """Whether the load was one. If not, nothing follows from the rest."""
         # A refused slice only fails. More than the allowance was asked for, so some were refused.
+        # The slices and the blocks also have one allowance together. A lowered one for slices leaves
+        # so much of it that all blocks are answered; else some of them have to be refused too.
+        lowered = self.allowance < HEAVY_ALLOWANCE
         heavy = medium = False
         if counts is not None:
             most = self.allowance * (end - start)
             heavy = counts["slices asked"] > most and counts["slices failed"] > 0
-            medium = counts["blocks empty"] > 0
+            medium = counts["blocks answered" if lowered else "blocks empty"] > 0
         shown = str(counts) if counts else "not known"
         # Nearly all that it may give, if that is not enough for the line.
         least = min(0.8, 0.9 * self.allowance * SLICE / UPLINK)
         full = sent >= least or None
+        wanted = "slices refused, and blocks answered" if lowered else "some of each"
         return [
             ("share of the uplink used", f"{sent:.3f}", f"at least {least:.2f}", full),
-            ("slices and blocks refused", shown, "some of each", (heavy and medium) or None),
+            ("slices and blocks refused", shown, wanted, (heavy and medium) or None),
         ]
 
     async def look(self, start: float, end: float, sent: int) -> Look:

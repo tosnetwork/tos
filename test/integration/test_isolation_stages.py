@@ -2060,6 +2060,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         """Half of the line is a full load if it may give no more."""
         driver = self.driver("d", {})
         counts = {"slices asked": 10_000, "slices failed": 1, "blocks empty": 1}
+        counts["blocks answered"] = 1
         for allowance, sent, wanted in (
             (64, 0.9, True),
             (64, 0.5, None),
@@ -2073,6 +2074,29 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         options = driver.allowing(29)
         self.assertEqual(options[1::2], ["96", "29", "72"])
         self.assertEqual(driver.allowing(640)[1::2], ["960", "640", "720"])
+
+    async def test_which_requests_have_to_be_refused(self):
+        """The counts are those of two real runs of 250 s, with the usual allowance and with 29."""
+        driver = self.driver("d", {})
+        usual = {"slices asked": 17_999, "slices failed": 6_789}
+        usual |= {"blocks answered": 7_222, "blocks empty": 2_777}
+        lowered = {"slices asked": 18_000, "slices failed": 10_837}
+        lowered |= {"blocks answered": 10_003, "blocks empty": 0}
+        for allowance, counts, wanted in (
+            (64, usual, True),
+            (29, lowered, True),
+            # Without a refused block it was not the usual load.
+            (64, usual | {"blocks empty": 0}, None),
+            (640, usual | {"slices asked": 170_000, "blocks empty": 0}, None),
+            # The lowered one refuses slices all the same, and there were blocks among the load.
+            (29, lowered | {"slices failed": 0}, None),
+            (29, lowered | {"slices asked": 7_000}, None),
+            (29, lowered | {"blocks answered": 0}, None),
+            (29, None, None),
+        ):
+            driver.allowance = allowance
+            _, second = driver.load_checks(0.9, counts, 0, 250)
+            self.assertIs(second[3], wanted, (allowance, counts))
 
     async def test_a_network_of_many_has_only_its_own_pairs(self):
         """The interval is not judged here, however clear it looks, and the values go along."""
