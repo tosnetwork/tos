@@ -253,6 +253,11 @@ class FullNodeImpl : public FullNode {
   // Everything goes to the external master if there is one.
   DownloadSides get_download_sides(ShardIdFull shard, bool historical = false);
   std::set<adnl::AdnlNodeIdShort> local_adnl_ids() const;
+  // For every new masterchain block, and when the node's own identities change: a node whose stored blocks end before it
+  // knows its identities may need these overlays to get the next block.
+  void update_internal_overlays();
+  td::Ref<MasterchainState> last_masterchain_state_;
+  std::set<ShardIdFull> last_monitoring_shards_;
   int wc_monitor_min_split_ = 0;
 
   td::actor::ActorId<keyring::Keyring> keyring_;

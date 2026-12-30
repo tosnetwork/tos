@@ -73,10 +73,12 @@ inline size_t full_node_request_cost(tos_api::Function &function) {
 }
 
 // Default admission limits of the full node: the window and the global,
-// heavy and medium allowances per window.
+// heavy and medium allowances per window. The heavy one is the smallest that
+// check_full_node_rate_limits() accepts: about 490 Mbit/s, which leaves half
+// of a line of 1 Gbit/s to the node's own blocks and votes.
 constexpr double k_default_ratelimit_window_size = 1.0;
 constexpr size_t k_default_ratelimit_global = 96;
-constexpr size_t k_default_ratelimit_heavy = 64;
+constexpr size_t k_default_ratelimit_heavy = 29;
 constexpr size_t k_default_ratelimit_medium = 72;
 
 struct FullNodeRateLimits {

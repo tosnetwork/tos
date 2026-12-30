@@ -130,7 +130,7 @@ void FullNodeImpl::add_validator_adnl_id(adnl::AdnlNodeIdShort id) {
   if (!add_validator_adnl_reference(local_validator_adnl_ids_, id)) {
     return;
   }
-  fast_sync_overlays_.set_local_ids(local_adnl_ids());
+  update_internal_overlays();
   update_validator_transport_authority();
   update_private_overlays();
   update_build_record_eligibility();
@@ -140,7 +140,7 @@ void FullNodeImpl::del_validator_adnl_id(adnl::AdnlNodeIdShort id) {
   if (!del_validator_adnl_reference(local_validator_adnl_ids_, id)) {
     return;
   }
-  fast_sync_overlays_.set_local_ids(local_adnl_ids());
+  update_internal_overlays();
   update_validator_transport_authority();
   update_private_overlays();
   update_validator_telemetry_collector();
@@ -268,14 +268,14 @@ void FullNodeImpl::arm_alarm() {
 
 void FullNodeImpl::add_collator_adnl_id(adnl::AdnlNodeIdShort id) {
   ++local_collator_nodes_[id];
-  fast_sync_overlays_.set_local_ids(local_adnl_ids());
+  update_internal_overlays();
 }
 
 void FullNodeImpl::del_collator_adnl_id(adnl::AdnlNodeIdShort id) {
   if (--local_collator_nodes_[id] == 0) {
     local_collator_nodes_.erase(id);
   }
-  fast_sync_overlays_.set_local_ids(local_adnl_ids());
+  update_internal_overlays();
 }
 
 void FullNodeImpl::sign_shard_overlay_certificate(ShardIdFull shard_id, PublicKeyHash signed_key, td::uint32 expiry_at,
@@ -326,7 +326,7 @@ void FullNodeImpl::import_shard_overlay_certificate(ShardIdFull shard_id, Public
 
 void FullNodeImpl::update_adnl_id(adnl::AdnlNodeIdShort adnl_id, td::Promise<td::Unit> promise) {
   adnl_id_ = adnl_id;
-  fast_sync_overlays_.set_local_ids(local_adnl_ids());
+  update_internal_overlays();
 
   td::MultiPromise mp;
   auto ig = mp.init_guard();
@@ -533,18 +533,26 @@ void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std
     }
   }
 
-  std::set<ShardIdFull> monitoring_shards;
+  last_monitoring_shards_.clear();
   for (ShardIdFull shard : shards_to_monitor) {
-    monitoring_shards.insert(cut_shard(shard));
+    last_monitoring_shards_.insert(cut_shard(shard));
   }
-  fast_sync_overlays_.update_overlays(state, local_adnl_ids(), std::move(monitoring_shards), zero_state_file_hash_,
-                                      opts_.fast_sync_broadcast_speed_multiplier_, keyring_, adnl_, overlays_,
-                                      validator_manager_, actor_id(this), internal_limiter_, refusal_answers_,
-                                      opts_.archive_budget);
+  last_masterchain_state_ = std::move(state);
+  update_internal_overlays();
   std::erase_if(relays_seen_at_, [&](const auto &seen) {
     return !fast_sync_overlays_.relays().contains(adnl::AdnlNodeIdShort{seen.first});
   });
   update_validator_telemetry_collector();
+}
+
+void FullNodeImpl::update_internal_overlays() {
+  if (last_masterchain_state_.is_null()) {
+    return;
+  }
+  fast_sync_overlays_.update_overlays(last_masterchain_state_, local_adnl_ids(), last_monitoring_shards_,
+                                      zero_state_file_hash_, opts_.fast_sync_broadcast_speed_multiplier_, keyring_,
+                                      adnl_, overlays_, validator_manager_, actor_id(this), internal_limiter_,
+                                      refusal_answers_, opts_.archive_budget);
 }
 
 std::set<adnl::AdnlNodeIdShort> FullNodeImpl::local_adnl_ids() const {

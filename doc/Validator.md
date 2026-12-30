@@ -98,7 +98,7 @@ start:
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `--fullnode-ratelimit-heavy <N>` | 64 | slices of up to 2 MiB, of archives and states, in each window |
+| `--fullnode-ratelimit-heavy <N>` | 29 | slices of up to 2 MiB, of archives and states, in each window |
 | `--fullnode-ratelimit-medium <N>` | 72 | blocks and proofs in each window |
 | `--fullnode-ratelimit-global <N>` | 96 | heavy and medium requests together in each window |
 | `--fullnode-ratelimit-window-size <seconds>` | 1.0 | length of the window for all of these |
@@ -107,25 +107,20 @@ The public network and the internal networks of the validators are counted separ
 these limits, so a validator that serves both can send up to twice as much. While it is isolated
 only the internal ones are left.
 
-Heavy requests can take up to `N * 16.8 / window` Mbit/s: about 1,070 Mbit/s with the defaults.
-On a slower line, lower `N` first. The smallest `N` that the node accepts is 29, about
-490 Mbit/s; with less, one peer could not load the largest piece that it needs, and the node
-refuses to start and says so (a window of 0 turns all of these limits off). To go below that,
-make the window longer: `N = 29` with a window of 4 seconds is about 120 Mbit/s on average. The slices of a window may still leave in one
-burst, and a longer window slows down blocks and proofs in the same way.
+Heavy requests can take up to `N * 16.8 / window` Mbit/s: about 490 Mbit/s with the defaults,
+which leaves half of a line of 1 Gbit/s to the validator itself. On a faster line, `N` can be
+higher. It cannot be lower: with less than 29 one peer could not load the largest piece that it
+needs, and the node refuses to start and says so (a window of 0 turns all of these limits off).
 
-For example, for a line of 1 Gbit/s that should keep half of it free of history. This is right for
-a validator that serves on one side only, as while it is isolated:
+On a slower line, or if the node serves the public network and the internal ones and both together
+should take no more than half of a line of 1 Gbit/s, make the window longer:
 
 ```
---fullnode-ratelimit-heavy 29
+--fullnode-ratelimit-window-size 2
 ```
 
-If it serves the public network and the internal ones, both together need half of that each:
-
-```
---fullnode-ratelimit-heavy 29 --fullnode-ratelimit-window-size 2
-```
+A window of 4 seconds is about 120 Mbit/s on average for each side. The slices of a window may
+still leave in one burst, and a longer window slows down blocks and proofs in the same way.
 
 A lower limit shortens the wait of the votes, but does not remove it as long as somebody asks for
 all that the node gives.
