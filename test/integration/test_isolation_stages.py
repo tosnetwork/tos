@@ -2202,7 +2202,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         heavy = "--fullnode-ratelimit-heavy"
         for kind, allowance, wanted in (
             ("d", evidence.FULL_ALLOWANCE, "64"),
-            ("d", evidence.HEAVY_ALLOWANCE, str(evidence.HEAVY_ALLOWANCE)),
+            ("d", evidence.LOWERED_ALLOWANCE, "29"),
             ("a", evidence.HEAVY_ALLOWANCE, None),
         ):
             driver = self.driver(kind, dict.fromkeys(("v1", "v2"), Node()))
@@ -2216,7 +2216,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(given, [wanted, None], (kind, allowance))
 
     async def test_which_requests_have_to_be_refused(self):
-        """The counts are those of two real runs of 250 s, with the usual allowance and with 29."""
+        """The counts are those of two real runs of 250 s, with the usual allowance and with the lowered one."""
         driver = self.driver("d", {})
         usual = {"slices asked": 17_999, "slices failed": 6_789}
         usual |= {"blocks answered": 7_222, "blocks empty": 2_777}

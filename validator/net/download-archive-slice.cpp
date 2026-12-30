@@ -19,6 +19,7 @@
 */
 #include <tos/tos-tl.hpp>
 
+#include "common/delay.h"
 #include "td/utils/overloaded.h"
 #include "td/utils/port/path.h"
 
@@ -236,7 +237,12 @@ void DownloadArchiveSlice::source_info(size_t i, td::Result<td::BufferSlice> dat
 
 void DownloadArchiveSlice::slice_failed(td::Status reason) {
   auto &sources = plan_.sources;
-  if (offset_ != 0 || sources.size() != 2) {
+  if (offset_ != 0) {
+    retry_slice(std::move(reason));
+    return;
+  }
+  // Nothing is lost yet: whoever asked for the archive tries another peer.
+  if (sources.size() != 2) {
     abort_query(std::move(reason));
     return;
   }
@@ -250,6 +256,27 @@ void DownloadArchiveSlice::slice_failed(td::Status reason) {
   }
   LOG(INFO) << "archive import: backup provider #" << masterchain_seqno_;
   get_archive_slice();
+}
+
+// The same slice of the same peer after a pause, as a state download does. A
+// peer that refuses a query for capacity resets its stream and has room again
+// a moment later. Without an answer each retry can take a whole query timeout,
+// so there are few of them.
+void DownloadArchiveSlice::retry_slice(td::Status reason) {
+  const unsigned max_retries = reason.code() == ErrorCode::failure ? 10 : reason.code() == ErrorCode::timeout ? 2 : 0;
+  if (slice_retries_ >= max_retries) {
+    abort_query(std::move(reason));
+    return;
+  }
+  auto retry_at = td::Timestamp::in(static_cast<double>(++slice_retries_));
+  if (timeout_ && timeout_.at() <= retry_at.at()) {
+    abort_query(std::move(reason));
+    return;
+  }
+  LOG(INFO) << "archive slice #" << masterchain_seqno_ << " " << shard_prefix_.to_str() << " at " << offset_ << " from "
+            << download_from_ << " failed, retry " << slice_retries_ << ": " << reason;
+  delay_action([self = actor_id(this)] { td::actor::send_closure(self, &DownloadArchiveSlice::get_archive_slice); },
+               retry_at);
 }
 
 void DownloadArchiveSlice::get_archive_slice() {
@@ -308,6 +335,7 @@ void DownloadArchiveSlice::got_archive_slice(td::BufferSlice data) {
   }
 
   offset_ += data.size();
+  slice_retries_ = 0;
 
   double elapsed = prev_logged_timer_.elapsed();
   if (elapsed > 10.0) {

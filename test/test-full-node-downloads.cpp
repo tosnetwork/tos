@@ -130,7 +130,7 @@ class Overlays final : public overlay::Overlays {
   std::optional<adnl::AdnlNodeIdShort> cut_off;
   // The pings of this peer are answered when the test says so.
   std::optional<adnl::AdnlNodeIdShort> hold_pongs_of;
-  std::map<overlay::OverlayIdShort, std::vector<std::function<void()>>> held_pongs;
+  std::map<overlay::OverlayIdShort, std::vector<std::function<void(bool)>>> held_pongs;
   // The peers that say what they support, and what each of them says.
   std::map<adnl::AdnlNodeIdShort, std::string> capabilities;
   std::map<overlay::OverlayIdShort, std::unique_ptr<Callback>> callbacks;
@@ -157,7 +157,10 @@ class Overlays final : public overlay::Overlays {
       auto answer = cut_off == src ? capabilities.end() : capabilities.find(dst);
       if (hold_pongs_of == dst && answer != capabilities.end()) {
         held_pongs[id].push_back([promise = std::make_shared<td::Promise<td::BufferSlice>>(std::move(promise)),
-                                  pong = answer->second] { promise->set_value(td::BufferSlice(pong)); });
+                                  pong = answer->second](bool answered) {
+          promise->set_result(answered ? td::Result<td::BufferSlice>(td::BufferSlice(pong))
+                                       : td::Status::Error(ErrorCode::timeout, "no answer to a ping"));
+        });
       } else if (answer != capabilities.end()) {
         promise.set_value(td::BufferSlice(answer->second));
       } else {
@@ -1009,13 +1012,13 @@ class NodeHarness {
   void hold_pongs_of(adnl::AdnlNodeIdShort id) {
     on(overlays_, [&](Overlays &overlays) { return overlays.hold_pongs_of = id, true; });
   }
-  // In each own overlay the first or the last of the held pongs arrives.
-  void release_pong(bool first) {
+  // In each own overlay the first or the last of the held pings is answered, or ends without an answer.
+  void release_pong(bool first, bool answered = true) {
     on(overlays_, [&](Overlays &overlays) {
       CHECK(!overlays.held_pongs.empty());
       for (auto &[_, pongs] : overlays.held_pongs) {
         auto it = first ? pongs.begin() : std::prev(pongs.end());
-        (*it)();
+        (*it)(answered);
         pongs.erase(it);
       }
       return true;
@@ -1074,15 +1077,16 @@ class NodeHarness {
       return true;
     });
   }
-  // The sources of an identity in the masterchain's own overlay, with the time of
+  // The sources of an identity in the own overlay of a shard, with the time of
   // the last answer.
-  std::map<adnl::AdnlNodeIdShort, double> last_answers(adnl::AdnlNodeIdShort local) {
+  std::map<adnl::AdnlNodeIdShort, double> last_answers(adnl::AdnlNodeIdShort local,
+                                                       ShardIdFull shard = ShardIdFull{masterchainId}) {
     std::atomic<bool> done{false};
     std::map<adnl::AdnlNodeIdShort, double> answers;
     on(node_, [&](FullNodeImpl &node) {
       node.get_internal_sources(local, [&](td::Result<std::map<ShardIdFull, std::vector<InternalSource>>> R) {
         auto by_shard = R.move_as_ok();
-        for (auto &source : by_shard[ShardIdFull{masterchainId}]) {
+        for (auto &source : by_shard[shard]) {
           answers[source.id] = source.last_answer.at();
         }
         done = true;
@@ -1461,8 +1465,7 @@ TEST(FullNodeDownloads, ASourcePastItsShareIsRefused) {
     auto answer = h.send(create_serialize_tl_object<tos_api::tosNode_getArchiveSlice>(3, 4, kLargestSlice), kOtherPeer);
     return **answer;
   };
-  // The share of a source is a quarter, rounded up.
-  for (size_t i = 0; i < (k_default_ratelimit_heavy + 3) / 4 / 8; i++) {
+  for (size_t i = 0; i < k_default_ratelimit_heavy / 4 / 8; i++) {
     ASSERT_EQ("data", slice());
   }
   h.calls();
@@ -2104,6 +2107,73 @@ TEST(InternalDownloads, ALateAnswerIsOld) {
   h.finish();
 }
 
+// Two pings of a member may end in any order. The one that was sent last decides, whether it was answered or not.
+TEST(InternalDownloads, AnOlderPingChangesNothing) {
+  for (bool older_first : {true, false}) {
+    for (bool older_answered : {true, false}) {
+      for (bool newer_answered : {true, false}) {
+        auto &h = validator_node({});
+        h.leave_public_overlays();
+        h.hold_pongs_of(member(1));
+        h.set_answering({member(1)});
+        // Members are pinged every one to two seconds.
+        h.run_for(4.2);
+        h.release_pong(older_first, older_first ? older_answered : newer_answered);
+        h.release_pong(!older_first, older_first ? newer_answered : older_answered);
+        ASSERT_EQ(newer_answered ? 1u : 0u, h.sources(kLocal).size());
+        auto [query, status] = h.download(block_request(kBlock));
+        ASSERT_EQ(newer_answered, query.has_value());
+        ASSERT_TRUE(!query || query->to == member(1));
+        h.finish();
+      }
+    }
+  }
+}
+
+// However many members there are, each gets its turn to give an archive that the others do not have.
+TEST(InternalDownloads, EveryMemberIsAskedForAnArchive) {
+  constexpr td::uint8 kMembers = 20;
+  std::vector<adnl::AdnlNodeIdShort> members;
+  for (td::uint8 i = 1; i <= kMembers; i++) {
+    members.push_back(member(i));
+  }
+  for (auto shard : {ShardIdFull{masterchainId}, ShardIdFull{basechainId}}) {
+    auto &h = NodeHarness::create(3600.0, {kPublicPeer});
+    h.set_answering(members);
+    auto validators = members;
+    validators.push_back(kLocal);
+    h.new_state(1, validators);
+    h.leave_public_overlays();
+    h.run_until([&] { return h.last_answers(kLocal, shard).size() == kMembers; });
+    auto asked = std::make_shared<std::set<adnl::AdnlNodeIdShort>>();
+    h.set_answer([asked](const Overlays::Query &query) -> td::Result<td::BufferSlice> {
+      const bool info =
+          query.type == tos_api::tosNode_getArchiveInfo::ID || query.type == tos_api::tosNode_getShardArchiveInfo::ID;
+      // The node also looks for the next blocks by itself.
+      if (!info && query.type != tos_api::tosNode_getArchiveSlice::ID) {
+        return td::Status::Error(ErrorCode::notready, "no block");
+      }
+      asked->insert(query.to);
+      // The last one is the only one that has it.
+      if (asked->size() < kMembers) {
+        return td::Status::Error(ErrorCode::notready, "no archive");
+      }
+      return info ? create_serialize_tl_object<tos_api::tosNode_archiveInfo>(1) : td::BufferSlice{"all of it"};
+    });
+    const auto directory = td::mkdtemp(td::get_temporary_dir(), "archive").move_as_ok();
+    td::Status status = td::Status::Error("not asked");
+    for (int i = 0; i < kMembers && status.is_error(); i++) {
+      status = h.download_all([&](FullNodeImpl &node, auto done) {
+                  node.download_archive(31, shard, ArchiveDownloadDir{directory}, td::Timestamp::in(kFullTime), 3,
+                                        false, report<std::string>(done));
+                }).second;
+    }
+    LOG_CHECK(status.is_ok()) << status << " after " << asked->size() << " members";
+    td::rmrf(directory).ignore();
+    h.finish();
+  }
+}
+
 // Every kind of download, and which side it asks first: the own overlay while more than half of the six validators
 // answer in it, and the public one otherwise. The other side follows in the same download, also if only one member
 // answers. If none does, only the public side is asked, and an isolated node asks only inside.
@@ -2575,7 +2645,8 @@ TEST(InternalDownloads, AnArchiveGoesOnAtTheSecondSide) {
                               });
       });
       LOG_CHECK(status.is_ok()) << status;
-      ASSERT_EQ(has_a_part ? 5u : 3u, asked.size());
+      // The second part is asked for twice more before the first side is given up.
+      ASSERT_EQ(has_a_part ? 7u : 3u, asked.size());
       ASSERT_TRUE(asked.front().internal == inside_first && asked.back().internal != inside_first);
       // Half of the time would be two seconds, and a first question to a source has three.
       ASSERT_TRUE(asked[0].time > 2.5);

@@ -136,9 +136,11 @@ def default_allowance(source: str) -> int:
 
 # So many slices a validator gives in a second to all who ask, as long as nobody tells it otherwise.
 HEAVY_ALLOWANCE = default_allowance(LIMITS.read_text())
-# And so many the loaded validator of runs C, D and E: more than its line takes. That was the default
-# when their limits were laid down and when they were measured, so the rows keep it.
+# And so many the loaded validator of runs C, D and E: more than its line takes. Their limits were laid
+# down and measured with it, so the rows keep it whatever the release has.
 FULL_ALLOWANCE = 64
+# And so many as the node accepts at the least.
+LOWERED_ALLOWANCE = 29
 # So many whole archives the chain is filled with for the load.
 ARCHIVES = 10
 
@@ -173,7 +175,7 @@ def balanced(seed: int, networks: int, pairs: int) -> list[tuple[bool, ...]]:
     return list(zip(*turns, strict=True))
 
 
-# Run D on several networks at once, as many with the full allowance as with that of the release, and
+# Run D on several networks at once, as many with the full allowance as with the lowered one, and
 # each of the two judged by itself. Of four pairs that were measured before, the time until the vote
 # varied most against its limit: the ratio had a deviation of 0.16 from pair to pair, and all together
 # were 0.09 below the limit. With twelve pairs that is twice the error of their mean. They also have
@@ -221,7 +223,7 @@ SUITES["ab"] = {
 # Whether the loaded validator loses its signatures at all, and whether it still does if it gives
 # only as much as the design allows at the least. They are no acceptance.
 SUITES["look"] = of_run_d("look", LOOK_SEED, 4, 1, archives=3, allowance=FULL_ALLOWANCE)
-SUITES["less"] = of_run_d("less", LOOK_SEED, 4, 1, archives=3)
+SUITES["less"] = of_run_d("less", LOOK_SEED, 4, 1, archives=3, allowance=LOWERED_ALLOWANCE)
 SUITES["e"] = {
     "e-served": Group("e", ("E0", "E1", "E2", "E5"), archives=3, allowance=FULL_ALLOWANCE),
     "e-masterchain": Group("e", ("E0", "E3"), archives=3, allowance=FULL_ALLOWANCE),
@@ -244,6 +246,7 @@ for _wave in range(1, WAVES + 1):
         *(f"l{_wave}", LOWERED_SEED + _wave, NETWORKS // WAVES, PAIRS_OF_ONE),
         waits=USUAL,
         wave=_wave,
+        allowance=LOWERED_ALLOWANCE,
     )
 # What goes wrong at the hands of an operator, and a network without its directory of addresses. No
 # whole run has these rows.
@@ -736,7 +739,7 @@ class Joined:
     def judge_the_load(self, name: str, networks: Mapping[str, Sequence[Any]]):
         """What needs the pairs of all networks with one allowance."""
         row = self.rows.setdefault(name, Row(name, ""))
-        allowance = HEAVY_ALLOWANCE if name == "C1L" else FULL_ALLOWANCE
+        allowance = LOWERED_ALLOWANCE if name == "C1L" else FULL_ALLOWANCE
         row.title = f"what the load costs with {allowance} slices a second, all its pairs together"
         self.broken[name] = None
         tallies: list[list[Pair]] = [

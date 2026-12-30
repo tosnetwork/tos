@@ -2,11 +2,11 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace tos::validator::fullnode {
 
@@ -46,30 +46,26 @@ class ArchiveBudget {
 };
 
 // One height on one demand lane. Rank zero means untried, then oldest
-// first. Churn can evict an old ID but cannot grow the history.
+// first. The history is longer than any choice of peers, so each gets its
+// turn; churn can evict an old ID but cannot grow it beyond the capacity.
 template <class Peer>
 class ArchiveRetryOrder {
  public:
-  static constexpr size_t capacity = 16;
+  static constexpr size_t capacity = 1024;
   size_t rank(const Peer& peer) const {
-    auto end = peers_.begin() + size_;
-    auto it = std::find(peers_.begin(), end, peer);
-    return it == end ? 0 : static_cast<size_t>(it - peers_.begin()) + 1;
+    auto it = std::find(peers_.begin(), peers_.end(), peer);
+    return it == peers_.end() ? 0 : static_cast<size_t>(it - peers_.begin()) + 1;
   }
   void record(const Peer& peer) {
-    auto old = rank(peer);
-    if (old || size_ == capacity) {
-      auto start = peers_.begin() + (old ? old - 1 : 0);
-      std::move(start + 1, peers_.begin() + size_, start);
-    } else {
-      ++size_;
+    std::erase(peers_, peer);
+    peers_.push_back(peer);
+    if (peers_.size() > capacity) {
+      peers_.erase(peers_.begin());
     }
-    peers_[size_ - 1] = peer;
   }
 
  private:
-  std::array<Peer, capacity> peers_{};
-  size_t size_ = 0;
+  std::vector<Peer> peers_;
 };
 
 // Deep windows can keep multiple suppliers busy with independent files.
