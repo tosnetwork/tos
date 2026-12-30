@@ -1882,7 +1882,8 @@ TEST(QuicRefusedQuery, EndsAtOnceForTheAsker) {
       // One query over the handler's limit, and one with a prefix that nobody serves.
       auto refused = co_await t.send_prefixed_query_ex(a, b, i % 2 ? "L" : "?", "a long question", 20.0, 1024).wrap();
       ASSERT_TRUE(refused.is_error());
-      ASSERT_TRUE(refused.error().code() != tos::ErrorCode::timeout);
+      // The callers that ask again after a refusal go by this code.
+      ASSERT_EQ(tos::ErrorCode::failure, refused.error().code());
       ASSERT_TRUE(td::Time::now() < started + 10.0);
     }
     ASSERT_EQ((co_await t.send_prefixed_query_ex(a, b, "L", "short", 20.0, 1024)).as_slice(), td::Slice("Lshort"));
