@@ -58,9 +58,13 @@ struct State {
     late: Late,
     /// The node has thrown the old transactions away.
     history_gone: bool,
+    /// The same for the account whose newest transaction has this time.
+    history_gone_at: Option<u64>,
     signed: Vec<Payment>,
     sent: usize,
     pauses: usize,
+    /// The process is ended in this pause.
+    ends_in_pause: Option<usize>,
     /// Another message reaches the registry at this time, right after the one of the wallet.
     change_after: Option<u64>,
     /// The real contract, for the tests that need its rules.
@@ -130,9 +134,11 @@ impl FakeChain {
             unreadable: false,
             late: Late::default(),
             history_gone: false,
+            history_gone_at: None,
             signed: Vec::new(),
             sent: 0,
             pauses: 0,
+            ends_in_pause: None,
             change_after: None,
             contract: None,
             validators: Default::default(),
@@ -240,6 +246,9 @@ impl State {
             Next::IsNotPaid => append(&mut self.wallet_steps, lt, external, vec![], None),
             Next::IsOnTheWay => {
                 append(&mut self.wallet_steps, lt, external, vec![order], None);
+                if let Some(lt) = self.change_after.take() {
+                    append(&mut self.registry_steps, lt, id(3), vec![], None);
+                }
             }
             Next::Executes | Next::IsUndone | Next::IsRefused(_) => {
                 append(&mut self.wallet_steps, lt, external, vec![order], None);
@@ -356,7 +365,10 @@ impl RegistryChain for FakeChain {
     }
     async fn history(&self, address: &MsgAddressInt, from: &Position) -> anyhow::Result<Vec<Step>> {
         let state = self.0.lock().unwrap();
-        ensure!(!state.history_gone, "cannot find the block");
+        ensure!(
+            !state.history_gone && state.history_gone_at != Some(from.lt),
+            "cannot find the block"
+        );
         let registry = *address == registry_address(0).unwrap();
         let steps = if registry { &state.registry_steps } else { &state.wallet_steps };
         // Two at a time, so that a search has to go on.
@@ -386,7 +398,14 @@ impl RegistryChain for FakeChain {
         anyhow::bail!("connection reset")
     }
     async fn pause(&self) {
-        self.0.lock().unwrap().pauses += 1;
+        let ends = {
+            let mut state = self.0.lock().unwrap();
+            state.pauses += 1;
+            state.ends_in_pause == Some(state.pauses)
+        };
+        if ends {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -822,6 +841,32 @@ async fn what_a_run_has_seen_counts_for_the_next_one() {
     chain.change(|state| append(&mut state.registry_steps, 5000, id(5), vec![], None));
     desk.run(&chain, &pooled(), Some(OLD)).await.unwrap_err();
     assert_eq!(desk.attempt().unwrap().registry_lt, 5000);
+}
+
+/// The process ends in the pause after a look that has shown a newer state.
+#[tokio::test]
+async fn what_a_poll_has_seen_survives_the_end_of_the_process() {
+    // The row shows something else; the message is not there yet; its result cannot be read.
+    for (next, unreadable) in
+        [(Next::IsUndone, false), (Next::IsOnTheWay, false), (Next::IsOnTheWay, true)]
+    {
+        let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| {
+            state.next = next;
+            state.change_after = Some(2000);
+            state.history_gone_at = unreadable.then_some(2000);
+            state.ends_in_pause = Some(2);
+        });
+        let mut desk = Desk::new();
+        let (account, wait) = (pooled(), std::time::Duration::from_millis(300));
+        let run = desk.run(&chain, &account, Some(NEW));
+        assert!(tokio::time::timeout(wait, run).await.is_err(), "the pause has an end");
+        assert_eq!(desk.attempt().unwrap().registry_lt, 2000, "{next:?}, {unreadable}");
+        if next == Next::IsUndone {
+            chain.change(|state| state.next = Next::Executes);
+            chain.show_later(1, 1, &right_after_the_message());
+            assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+        }
+    }
 }
 
 #[tokio::test]

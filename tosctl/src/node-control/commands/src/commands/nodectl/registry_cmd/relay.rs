@@ -572,7 +572,7 @@ pub(super) async fn submit(
     };
     // The registry accepts no change from the future at all.
     let examined = examine(chain, &registry, change, 0, &mut seen.registry).await;
-    journal.note(&registry, seen.registry)?;
+    journal.note(&registry, wallet, seen)?;
     let (mut lines, row) = examined?;
     if row == Some(row_after(change)) {
         return Ok(Outcome::NothingToDo);

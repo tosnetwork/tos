@@ -406,18 +406,23 @@ impl Journal {
         Ok(Some(attempt))
     }
 
-    /// Keeps the newest state of the registry with the record, also of a run that sends nothing.
-    /// Without a record nothing was sent that an older state could hide.
-    fn note(&self, registry: &MsgAddressInt, last_lt: u64) -> anyhow::Result<()> {
-        match self.load()? {
-            Some(mut attempt)
-                if attempt.registry == registry.to_string() && attempt.registry_lt < last_lt =>
-            {
-                attempt.registry_lt = last_lt;
-                self.save(&attempt)
-            }
-            _ => Ok(()),
+    /// Keeps the newest states with the record, also of a run that sends nothing. Without a record
+    /// nothing was sent that an older state could hide.
+    fn note(
+        &self,
+        registry: &MsgAddressInt,
+        wallet: &MsgAddressInt,
+        seen: Seen,
+    ) -> anyhow::Result<()> {
+        let Some(mut attempt) = self.load()? else { return Ok(()) };
+        let before = attempt.clone();
+        if attempt.registry == registry.to_string() {
+            attempt.registry_lt = attempt.registry_lt.max(seen.registry);
         }
+        if attempt.wallet == wallet.to_string() {
+            attempt.wallet_lt = attempt.wallet_lt.max(seen.wallet);
+        }
+        if attempt == before { Ok(()) } else { self.save(&attempt) }
     }
 
     fn save(&self, attempt: &Attempt) -> anyhow::Result<()> {
@@ -776,7 +781,7 @@ async fn set_address(
 
     let direct = order.relay.is_none() && account.validator_id == account.wallet;
     let view = read_registry(chain, &registry, &mut seen.registry, OLDER_ANSWERS).await;
-    journal.note(&registry, seen.registry)?;
+    journal.note(&registry, &account.wallet, seen)?;
     let view = view.context(NOTHING_SENT)?;
     let row = row_of(view.data, account, order)?;
     // Nothing to clear. A message would only open an empty row and pay for it.
@@ -891,8 +896,9 @@ impl Entry<'_> {
         ui: &mut dyn Ui,
     ) -> anyhow::Result<Outcome> {
         let value = attached_value(self.price)?;
-        let mut known = self.seen.wallet;
-        let wallet = read_wallet(chain, self.wallet, &mut known).await;
+        let mut seen = self.seen;
+        let wallet = read_wallet(chain, self.wallet, &mut seen.wallet).await;
+        journal.note(self.registry, self.wallet, seen)?;
         let wallet = wallet.context(NOTHING_SENT)?;
         // The time of the chain: a wrong clock of this machine must not make a message that lives
         // long.
@@ -947,8 +953,8 @@ impl Entry<'_> {
             valid_until,
             message_hash: hex::encode(signed.hash),
             after_lt: wallet.last_lt,
-            registry_lt: self.seen.registry,
-            wallet_lt: known,
+            registry_lt: seen.registry,
+            wallet_lt: seen.wallet,
             settled: false,
         };
         // Written before it is sent: afterwards a crash must not forget it.
@@ -960,38 +966,42 @@ impl Entry<'_> {
         };
         for _ in 0..POLLS {
             chain.pause().await;
-            let outcome = match fate(chain, &mut attempt).await {
-                Ok(Fate::Waiting | Fate::OnTheWay) => continue,
-                Ok(Fate::Refused(code)) => Outcome::Refused(code),
-                Ok(Fate::NotSent(why)) => Outcome::NotSent(why),
-                Ok(Fate::Executed) => {
-                    // This loop asks again by itself.
-                    let known = &mut attempt.registry_lt;
-                    let view = read_registry(chain, self.registry, known, 0).await;
-                    match view.and_then(|view| (self.missing)(view.data)) {
-                        Ok(None) => Outcome::Done,
-                        Ok(Some(found)) => {
-                            last = format!("the registry accepted the message, but shows {found}");
-                            continue;
-                        }
-                        Err(error) => {
-                            last = format!("{error:#}");
-                            continue;
-                        }
-                    }
-                }
-                Err(error) => {
-                    last = format!("{error:#}");
-                    continue;
-                }
-            };
-            attempt.settled = true;
-            journal.save(&attempt)?;
-            return Ok(outcome);
+            let before = attempt.clone();
+            let outcome = self.poll(chain, &mut attempt).await.unwrap_or_else(|error| {
+                last = format!("{error:#}");
+                None
+            });
+            attempt.settled = outcome.is_some();
+            // Before anything else: what has been seen counts also if the process ends now.
+            if attempt != before {
+                journal.save(&attempt)?;
+            }
+            if let Some(outcome) = outcome {
+                return Ok(outcome);
+            }
         }
-        // What has been seen counts for the next run, also without a result.
-        journal.save(&attempt)?;
         Ok(Outcome::Unknown(last))
+    }
+
+    /// One look at the message; empty while it is under way.
+    async fn poll(
+        &self,
+        chain: &dyn RegistryChain,
+        attempt: &mut Attempt,
+    ) -> anyhow::Result<Option<Outcome>> {
+        Ok(match fate(chain, attempt).await? {
+            Fate::Waiting | Fate::OnTheWay => None,
+            Fate::Refused(code) => Some(Outcome::Refused(code)),
+            Fate::NotSent(why) => Some(Outcome::NotSent(why)),
+            Fate::Executed => {
+                // The caller asks again by itself.
+                let view = read_registry(chain, self.registry, &mut attempt.registry_lt, 0).await?;
+                if let Some(found) = (self.missing)(view.data)? {
+                    anyhow::bail!("the registry accepted the message, but shows {found}");
+                }
+                Some(Outcome::Done)
+            }
+        })
     }
 }
 
