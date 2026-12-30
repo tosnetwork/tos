@@ -178,6 +178,7 @@ from registry_rehearsal import (
     relays_of,
 )
 from tosapi import tos_api
+from toslib.toslibjson import ToslibError
 from tostester.network import DHTNode, FullNode, Network, StartOptions
 from tostester.pq_election_fixture import make_pool_fixture
 from tostester.pq_initial_validator import (
@@ -223,6 +224,8 @@ THIRD = "r3"
 MOVED_TO = {MOVER: f"{SUBNET}.33", RELAY_MOVER: f"{SUBNET}.34"}
 METRICS_PORT = 9100
 RPC_PORT = 9200
+# The network counts as started when each node has this masterchain block.
+FIRST_HEIGHT = 4
 
 GIB = 2**30
 FREE_TO_GO_ON = 50 * GIB
@@ -1855,6 +1858,38 @@ class IsolationRehearsal(Rehearsal):
 
         await eventually(f"all validators have block {head.seqno}", known)
 
+    async def until_all_answer(self, height: int, limit: float = 180):
+        """The network waits for its first full node only. Any other may still be at the zero block
+        then, and cannot answer for it: a read through its lite server would end the run."""
+        late: dict[str, str] = dict.fromkeys(self.machines, "not asked yet")
+
+        async def answers(name: str):
+            machine = self.machines[name]
+            while name in late:
+                try:
+                    async with machine.client_lock:
+                        client = await machine.node.toslib_client()
+                        last = (await client.get_masterchain_info()).last
+                except ToslibError as error:
+                    if not str(error).startswith(("LITE_SERVER_NOTREADY", "LITE_SERVER_NETWORK")):
+                        raise
+                    late[name] = str(error)
+                else:
+                    if last is not None and last.seqno >= height:
+                        del late[name]
+                        return
+                    late[name] = f"at block {last and last.seqno}"
+                await asyncio.sleep(0.2)
+
+        begun = time.time()
+        try:
+            async with asyncio.timeout(limit):
+                _ = await asyncio.gather(*map(answers, list(late)))
+        except TimeoutError as error:
+            told = "; ".join(f"{name}: {why}" for name, why in late.items())
+            raise Stopped(f"without block {height} after {limit:g} s: {told}") from error
+        self.note(f"all nodes have block {height}, {time.time() - begun:.1f} s after the first")
+
     async def until_the_chain_hears(self):
         """A node that has just started may send its messages to nobody yet. So the first one goes
         out until it has arrived. All of them have one number, so the chain takes only one."""
@@ -1977,7 +2012,8 @@ class IsolationRehearsal(Rehearsal):
         for dht in self.dhts.values():
             await dht.run(StartOptions(threads=1, verbosity=1))
         await self.start(*self.machines)
-        await asyncio.wait_for(net.wait_mc_block(4), 180)
+        await asyncio.wait_for(net.wait_mc_block(FIRST_HEIGHT), 180)
+        await self.until_all_answer(FIRST_HEIGHT)
         self.watching_since = time.time()
         watchers = [self.watch_heights(name) for name in self.machines]
         watchers += [self.watch_states(name) for name in self.seats]
