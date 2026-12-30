@@ -7057,7 +7057,10 @@ fn names_in(directory: &Path) -> Vec<String> {
 /// one that made the keys, and the signing machine, which has the public identity file
 /// and nothing else.
 struct Handover {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
+    /// The directory of both machines, as the commands resolve it: a message names a
+    /// file by its resolved path, whatever links lead to the temporary directory.
+    root: PathBuf,
     made: String,
     signing: String,
     address: String,
@@ -7077,26 +7080,27 @@ impl Handover {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap();
+        let root = dir.path().canonicalize().unwrap();
         for machine in ["made", "signing"] {
-            std::fs::create_dir(dir.path().join(machine)).unwrap();
+            std::fs::create_dir(root.join(machine)).unwrap();
         }
         let url = |machine: &str, key: &str| {
-            let vault = dir.path().join(machine).join("vault.json");
+            let vault = root.join(machine).join("vault.json");
             format!("file://{}?master_key={}", vault.display(), key.repeat(32))
         };
         let (made, signing) = (url("made", "ab"), url("signing", "cd"));
-        let identity = dir.path().join("made/identity.json");
+        let identity = root.join("made/identity.json");
         enroll_fixture(&made, &identity, profile, (GLOBAL_ID, namespace), Vec::new())
             .await
             .unwrap();
-        std::fs::copy(&identity, dir.path().join("signing/identity.json")).unwrap();
+        std::fs::copy(&identity, root.join("signing/identity.json")).unwrap();
         let identity = read_identity(&identity).unwrap();
         let birth = identity.birth().unwrap();
-        Self { dir, made, signing, address: identity.address, birth, _guard: None }
+        Self { _dir: dir, root, made, signing, address: identity.address, birth, _guard: None }
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name)
+        self.root.join(name)
     }
 
     fn role(&self) -> Role {

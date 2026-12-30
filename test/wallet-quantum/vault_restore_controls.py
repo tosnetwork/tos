@@ -20,8 +20,10 @@ def main():
     cases = [
         (
             "enrollment_before_store",
-            "derived_key != expected_key",
-            "false",
+            # The comparison before any store, in the helper that a restore and an
+            # import of a daily seed share.
+            "if !seed_gives_key(&seed, role, expected_key).await? {",
+            "if false {",
             "stored mismatched derived key",
         ),
         (
@@ -58,7 +60,11 @@ def main():
     for _, old, _, _ in cases:
         assert original.count(old) == 1
 
-    def run(label):
+    # The same deleted comparison must also be seen on the other path of the helper.
+    import_tests = "vault::transfer_tests"
+    import_witness = "assertion failed: !target.exists(&id).await.unwrap()"
+
+    def run(label, tests="vault::restore_tests"):
         result = subprocess.run(
             [
                 "cargo",
@@ -71,7 +77,7 @@ def main():
                 "--features",
                 "vault",
                 "--lib",
-                "vault::restore_tests",
+                tests,
             ],
             capture_output=True,
             text=True,
@@ -84,6 +90,8 @@ def main():
     def positive(label):
         code, log = run(label)
         assert code == 0 and "3 passed; 0 failed" in log, log[-5000:]
+        code, log = run(f"{label}_import", import_tests)
+        assert code == 0 and "1 passed; 0 failed" in log, log[-5000:]
 
     results = {}
     try:
@@ -93,6 +101,11 @@ def main():
             code, log = run(name)
             assert code != 0 and "test result: FAILED" in log and witness in log, log[-5000:]
             results[name] = {"exit": code, "semantic_witness": witness}
+            if name == "enrollment_before_store":
+                code, log = run(f"{name}_import", import_tests)
+                assert code != 0 and "test result: FAILED" in log, log[-5000:]
+                assert import_witness in log, log[-5000:]
+                results[name]["import_witness"] = import_witness
             path.write_text(original)
     finally:
         path.write_text(original)
