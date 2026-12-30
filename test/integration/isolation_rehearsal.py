@@ -121,6 +121,7 @@ from isolation_evidence import (
     compare,
     describe,
     end_by_signals_again,
+    got_nothing,
     grown,
     how_long,
     in_time,
@@ -276,6 +277,10 @@ STREAMERS = 48
 CHANGES = 3
 # After a validator says that it has a new list, a packet may still be judged by the old one.
 HANDED_OVER = 1
+# A validator that reaches nobody has applied all blocks of its own database so long after its start.
+OWN_BLOCKS = 60
+# So long after a block all have told it.
+LAST_TOLD = 2
 # How long the packets of a relay that does not know of its removal are waited for.
 STILL_SENDS = 120
 # Without a relay: a message through each public node every so many seconds, for a minute after the
@@ -2789,10 +2794,31 @@ class IsolationRehearsal(Rehearsal):
         until = max(since.values(), default=time.time()) + STILL_SENDS
         while not all_sent(counts().values()) and time.time() < until:
             await asyncio.sleep(1)
-        # That there was none says only that none came.
-        good = (len(since) == len(names) and all_sent(counts().values())) or None
+        refused = counts()
+        # It picks its partners by itself, and stops as soon as it has loaded the blocks that it
+        # missed and so knows of its removal. So not every one gets a packet, and that nobody got
+        # one says only that none came.
+        good = (len(since) == len(names) and any(refused.values())) or None
         what = f"packets of {REMOVED} refused by the internal overlays after the return"
-        row.check(what, counts(), "above 0 for each", good)
+        row.check(what, refused, "above 0 in at least one", good)
+        none = [name for name, count in refused.items() if count == 0]
+        row.tell(f"validators that no packet of {REMOVED} came to", ", ".join(none) or "none")
+
+        # The node counts no packet that it took. It says whom its overlays let in, and they refuse
+        # everybody else.
+        def let_in(start: Mapping[str, float]) -> dict[str, int | None]:
+            return {
+                name: len(self.machines[name].changed(key, at, there=True))
+                if self.machines[name].relays_known
+                else None
+                for name, at in start.items()
+            }
+
+        after, ever = let_in(since), let_in(dict.fromkeys(names, 0))
+        good = none_sent(after.values()) if len(since) == len(names) else None
+        what = f"how often the internal overlays let {REMOVED} in after the return"
+        row.check(what, after, "0 for each", good)
+        row.red("the same count since the beginning of the run", ever, all_sent(ever.values()))
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
         unblock(REMOVED)
@@ -3245,14 +3271,15 @@ class IsolationRehearsal(Rehearsal):
         if self.with_red:
             block_all_but(name, ())
             since = await self.start(name)
-            await self.until(since + 30)
+            # It first looks for the others, for half a minute, and then applies what it has itself.
+            await self.until(since + OWN_BLOCKS)
             low = machine.fresh_progress()
             await self.until(since + 150)
             high = machine.fresh_progress()
-            still = None
-            if low is not None and high is not None:
-                still = (low.masterchain, low.shards) == (high.masterchain, high.shards)
-            row.red("with everybody blocked nothing more is applied", (low, high), still)
+            # The others told the last block before its stop only a moment after it.
+            top = self.chain.top_by(stopped + LAST_TOLD)
+            what = "with everybody blocked it applies nothing that came after its stop"
+            row.red(what, f"stopped at {top}, then {low}, {high}", got_nothing(top, low, high))
             self.check_missed(row, high)
         if allowed is not None:
             block_all_but(name, allowed)

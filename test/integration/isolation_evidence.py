@@ -887,6 +887,14 @@ class Chain:
             return False
         return self.longest(inside, start, end) <= INTERVAL / 2
 
+    def top_by(self, at: float) -> int | None:
+        """The highest masterchain block that anybody had told by then. None if nobody looked just
+        before."""
+        looks, blocks = bisect_right(self.asked, at), bisect_right(self.grew[-1], at)
+        if not looks or not blocks or at - self.asked[looks - 1] > INTERVAL / 2:
+            return None
+        return self.tops[-1][blocks - 1]
+
     def heights(self, chain: int, start: float, end: float) -> range | None:
         """The blocks that the chain got in that time, from what the nodes answered and from no
         log. None if nobody looked for a while, so that the first or the last is not known."""
@@ -1522,6 +1530,19 @@ class Progress:
         block = re.match(r"\(-1,8000000000000000,(\d+)\)", stats.get("masterchainblock", ""))
         shards = stats.get("shardclientmasterchainseqno", "")
         return cls(at, int(block[1]), int(shards)) if block and shards.isdecimal() else None
+
+
+def got_nothing(top: int | None, low: Progress | None, high: Progress | None) -> bool | None:
+    """Whether a node that was stopped when the chain had block `top`, and is up again without a way
+    to anybody, got nothing since. What it had when it was stopped it may still apply, for example a
+    block whose certificate was in its own database; so nothing above `top`, and nothing more once
+    that is done, from `low` to `high`."""
+    first, last = ((look.masterchain, look.shards) if look else None for look in (low, high))
+    if last and top is not None and last[0] > top:
+        return False
+    if first and last and first != last:
+        return False
+    return True if first and last and top is not None else None
 
 
 # Two nodes that are this near to each other are level.
