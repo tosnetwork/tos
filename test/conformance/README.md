@@ -82,8 +82,8 @@ every digest to match its content.
 
 ## Coverage gate
 
-The line measurements for `adnl/adnl-sender-ex.h`, `overlay/overlay-peers.cpp`
-and `overlay/overlay.cpp` also include the peer cleanup and Plumtree policy
+The line measurements for `adnl/adnl-sender-ex.h`, `overlay/overlay-peers.cpp`,
+`overlay/overlay.cpp` and `overlay/overlay.hpp` also include the peer cleanup and Plumtree policy
 actor tests. Other files use the original profiles. The two-step header contains only declarations
 after the sender setter was removed and has no executable line to measure.
 
