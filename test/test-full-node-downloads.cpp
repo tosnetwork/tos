@@ -130,7 +130,7 @@ class Overlays final : public overlay::Overlays {
   std::optional<adnl::AdnlNodeIdShort> cut_off;
   // The pings of this peer are answered when the test says so.
   std::optional<adnl::AdnlNodeIdShort> hold_pongs_of;
-  std::map<overlay::OverlayIdShort, std::vector<std::function<void()>>> held_pongs;
+  std::map<overlay::OverlayIdShort, std::vector<std::function<void(bool)>>> held_pongs;
   // The peers that say what they support, and what each of them says.
   std::map<adnl::AdnlNodeIdShort, std::string> capabilities;
   std::map<overlay::OverlayIdShort, std::unique_ptr<Callback>> callbacks;
@@ -157,7 +157,10 @@ class Overlays final : public overlay::Overlays {
       auto answer = cut_off == src ? capabilities.end() : capabilities.find(dst);
       if (hold_pongs_of == dst && answer != capabilities.end()) {
         held_pongs[id].push_back([promise = std::make_shared<td::Promise<td::BufferSlice>>(std::move(promise)),
-                                  pong = answer->second] { promise->set_value(td::BufferSlice(pong)); });
+                                  pong = answer->second](bool answered) {
+          promise->set_result(answered ? td::Result<td::BufferSlice>(td::BufferSlice(pong))
+                                       : td::Status::Error(ErrorCode::timeout, "no answer to a ping"));
+        });
       } else if (answer != capabilities.end()) {
         promise.set_value(td::BufferSlice(answer->second));
       } else {
@@ -1009,13 +1012,13 @@ class NodeHarness {
   void hold_pongs_of(adnl::AdnlNodeIdShort id) {
     on(overlays_, [&](Overlays &overlays) { return overlays.hold_pongs_of = id, true; });
   }
-  // In each own overlay the first or the last of the held pongs arrives.
-  void release_pong(bool first) {
+  // In each own overlay the first or the last of the held pings is answered, or ends without an answer.
+  void release_pong(bool first, bool answered = true) {
     on(overlays_, [&](Overlays &overlays) {
       CHECK(!overlays.held_pongs.empty());
       for (auto &[_, pongs] : overlays.held_pongs) {
         auto it = first ? pongs.begin() : std::prev(pongs.end());
-        (*it)();
+        (*it)(answered);
         pongs.erase(it);
       }
       return true;
@@ -2103,6 +2106,29 @@ TEST(InternalDownloads, ALateAnswerIsOld) {
   h.release_pong(true);
   ASSERT_TRUE(h.last_answers(kLocal).at(member(1)) >= newer);
   h.finish();
+}
+
+// Two pings of a member may end in any order. The one that was sent last decides, whether it was answered or not.
+TEST(InternalDownloads, AnOlderPingChangesNothing) {
+  for (bool older_first : {true, false}) {
+    for (bool older_answered : {true, false}) {
+      for (bool newer_answered : {true, false}) {
+        auto &h = validator_node({});
+        h.leave_public_overlays();
+        h.hold_pongs_of(member(1));
+        h.set_answering({member(1)});
+        // Members are pinged every one to two seconds.
+        h.run_for(4.2);
+        h.release_pong(older_first, older_first ? older_answered : newer_answered);
+        h.release_pong(!older_first, older_first ? newer_answered : older_answered);
+        ASSERT_EQ(newer_answered ? 1u : 0u, h.sources(kLocal).size());
+        auto [query, status] = h.download(block_request(kBlock));
+        ASSERT_EQ(newer_answered, query.has_value());
+        ASSERT_TRUE(!query || query->to == member(1));
+        h.finish();
+      }
+    }
+  }
 }
 
 // However many members there are, each gets its turn to give an archive that the others do not have.

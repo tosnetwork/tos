@@ -462,19 +462,29 @@ void FullNodeFastSyncOverlay::ping(adnl::AdnlNodeIdShort id) {
 
 void FullNodeFastSyncOverlay::got_pong(adnl::AdnlNodeIdShort id, td::Timestamp asked_at,
                                        td::Result<td::BufferSlice> answer) {
+  // While it was asked, it may have ceased to be a member, or become a local
+  // identity.
+  if (!may_be_source(id)) {
+    remove_source(id);
+    newest_ended_ping_.erase(id);
+    return;
+  }
+  // Two pings may end in any order. The older one says nothing any more.
+  auto &newest = newest_ended_ping_.emplace(id, asked_at).first->second;
+  if (asked_at.at() < newest.at()) {
+    return;
+  }
+  newest = asked_at;
   // An answer that says nothing is as good as none, and so is one of a member
-  // that serves no downloads here. And while it was asked, it may have ceased to
-  // be a member, or become a local identity.
+  // that serves no downloads here.
   auto capabilities = answer.is_ok() ? fetch_tl_object<tos_api::tosNode_capabilities>(answer.move_as_ok(), true)
                                      : answer.move_as_error();
-  if (capabilities.is_error() || !FullNodeQueryHandler::serves_internal_overlays(*capabilities.ok()) ||
-      !may_be_source(id)) {
+  if (capabilities.is_error() || !FullNodeQueryHandler::serves_internal_overlays(*capabilities.ok())) {
     remove_source(id);
     return;
   }
-  // The answer may have waited here for long. Two answers may come in any order.
-  auto &last_answer = sources_.emplace(id, asked_at).first->second;
-  last_answer = std::max(last_answer, asked_at);
+  // The answer may have waited here for long.
+  sources_.insert_or_assign(id, asked_at);
   source_count_->store(sources_.size(), std::memory_order_relaxed);
   route_.neighbour_answered(id, td::Timestamp::now().at() - asked_at.at(), *capabilities.ok());
 }
@@ -495,6 +505,7 @@ void FullNodeFastSyncOverlay::remove_former_sources() {
   for (auto id : former) {
     remove_source(id);
   }
+  std::erase_if(newest_ended_ping_, [&](const auto &ping) { return !may_be_source(ping.first); });
 }
 
 void FullNodeFastSyncOverlay::try_init() {

@@ -154,6 +154,8 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
   static constexpr double kPingTimeout = 1.0;
   std::set<adnl::AdnlNodeIdShort> local_ids_;
   std::map<adnl::AdnlNodeIdShort, td::Timestamp> sources_;
+  // When the newest ping that has ended was sent, answered or not. Only members are here.
+  std::map<adnl::AdnlNodeIdShort, td::Timestamp> newest_ended_ping_;
   // The size of the table above, for the full node to read when it chooses a way.
   std::shared_ptr<std::atomic<size_t>> source_count_;
   td::Timestamp ping_at_;
