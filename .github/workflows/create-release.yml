@@ -77,7 +77,24 @@ jobs:
       - name: Stage release assets
         run: |
           python3 scripts/release-artifacts.py stage --set full --artifacts release-inputs --out stage
-          cp recent_changelog.md stage-notes.md
+
+      # The notes come from this workflow's commit on main, not from the tag:
+      # they can then be reviewed after the commit to release is chosen. Notes
+      # written for another release, or naming another commit than the tag's,
+      # are refused before anything is attested.
+      - name: Take the release notes for this tag from main
+        env:
+          TAG: ${{ inputs.tag }}
+          TAG_SHA: ${{ steps.tag.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:recent_changelog.md" > stage-notes.md
+          # One section, whose heading and first line both name this release.
+          [ "$(grep -c '^## ' stage-notes.md)" -eq 1 ] || { echo "recent_changelog.md on main must have one section" >&2; exit 1; }
+          [ "$(awk 'NR == 1' stage-notes.md)" = "## ${TAG#v} Update" ] || { echo "recent_changelog.md on main is not headed ${TAG#v}" >&2; exit 1; }
+          first="$(awk 'NR == 3' stage-notes.md)"
+          [[ "$first" == "Tagged \`$TAG\` on commit \`$TAG_SHA\`."* ]] || { echo "recent_changelog.md on main is not for $TAG at $TAG_SHA" >&2; exit 1; }
 
       - name: Hand the staged assets to the publishing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
