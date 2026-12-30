@@ -105,18 +105,8 @@ If it serves the public network and the internal ones, both together need half o
 --fullnode-ratelimit-heavy 29 --fullnode-ratelimit-window-size 2
 ```
 
-Measured in December 2026 on local networks of four validators whose lines were limited to
-1 Gbit/s, while other validators asked one of them for as much as it would give:
-
-| `--fullnode-ratelimit-heavy` | Sent by it | Median wait in its line | Final certificates with its signature, without and with the load |
-|---|---|---|---|
-| 64 | about 890 Mbit/s | about 28 ms | 67 % and 19 % |
-| 29 | about 480 Mbit/s | about 10 ms | 67 % and 49 % |
-
-Its votes were all cast in time. A certificate needs three of the four votes, and the ones that
-arrive later are left out. The row for 29 was computed afterwards from the records of a run
-whose own acceptance check did not count it. The numbers belong to that network, with nearly
-no distance between its validators; they show the direction, not what a real network will lose.
+A lower limit shortens the wait of the votes, but does not remove it as long as somebody asks for
+all that the node gives.
 
 The production values are aligned with the validator-engine, consensus,
 storage, and peer-to-peer operating model that TOS inherits from the network
