@@ -1316,6 +1316,27 @@ class AnswersOfMembers(unittest.TestCase):
         (item,) = evidence.items([served], [self.download()])
         self.assertEqual(item.applied, 4)
 
+    def test_the_time_of_a_pause_is_no_wait_for_an_answer(self):
+        """The node stood from 100 to 130. Only that is left out, and nothing before or after it."""
+        watch = evidence.Watch()
+        watch.is_back(0)
+        watch.leaves(100)
+        watch.is_back(130)
+        for what, asked, applied, wanted in (
+            ("asked just before the pause", 99.9, 131, 1.1),
+            ("it waited long before the pause", 80, 145, 35),
+            ("it waited long after the pause", 99.9, 165, 35.1),
+            ("all of it before the pause", 60, 99, 39),
+            ("all of it after the pause", 130.5, 170, 39.5),
+        ):
+            with self.subTest(what):
+                served = self.answer(asked, applied - 1, "served", block=SHARD)
+                came = [self.download(at=applied - 1)]
+                (item,) = evidence.items([served], came, watch=watch)
+                self.assertAlmostEqual(item.applied or 0, wanted)
+                (item,) = evidence.items([served], came)
+                self.assertAlmostEqual(item.applied or 0, applied - asked)
+
     def test_a_download_from_somewhere_else(self):
         served = self.answer(1, 3, "served", block=SHARD)
         for other in (

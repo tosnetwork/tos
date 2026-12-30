@@ -4992,12 +4992,14 @@ class IsolationRehearsal(Rehearsal):
         known, first = True, self.in_force
 
         def refused_then_applied(answers: Iterable[Answer]) -> list[Item]:
-            found = items(answers, self.downloads_of("v4"))
+            # It may have asked just before a pause. The pause is no wait for an answer.
+            watch = self.machines["v4"].watch
+            found = items(answers, self.downloads_of("v4"), watch=watch)
             return [i for i in found if i.refused and i.applied is not None]
 
         def check_slowest(row: Row, after: Iterable[Item]):
             slowest = max((i.applied for i in after if i.applied is not None), default=None)
-            row.at_most("the slowest of them", slowest, 30)
+            row.at_most("the slowest of them, without the time in which v4 stood", slowest, 30)
 
         def judge(row: Row):
             check_slowest(row, refused_then_applied(self.answers_so_far("v4", first)))

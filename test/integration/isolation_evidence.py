@@ -1012,13 +1012,16 @@ class Watch:
     def is_back(self, at: float):
         self.away[-1] = (self.away[-1][0], at)
 
+    def hidden(self, start: float, end: float) -> float:
+        """How much of that time it was away."""
+        return sum(max(0.0, min(end, e) - max(start, s)) for s, e in self.away)
+
     def longest_gap(self, start: float, end: float) -> float:
         """The longest time in which nobody saw it though it was there."""
         marks = [start, *(t for t in self.seen if start < t < end), end]
         longest = 0.0
         for a, b in pairwise(marks):
-            hidden = sum(max(0.0, min(b, e) - max(a, s)) for s, e in self.away)
-            longest = max(longest, b - a - hidden)
+            longest = max(longest, b - a - self.hidden(a, b))
         return longest
 
 
@@ -2166,7 +2169,8 @@ class Item:
     refused: int
     # From the first request to the end of the first good answer. None: no member served it.
     took: float | None
-    # From the first request until the node had applied what a member gave it.
+    # From the first request until the node had applied what a member gave it. If the node stood in
+    # between, only that time is left out: what it waited before the pause and after it counts.
     applied: float | None
 
     @property
@@ -2198,8 +2202,12 @@ def asked_after(
 
 
 def items(
-    answers: Iterable[Answer], downloads: Sequence[Download] = (), back: float | None = None
+    answers: Iterable[Answer],
+    downloads: Sequence[Download] = (),
+    back: float | None = None,
+    watch: Watch | None = None,
 ) -> list[Item]:
+    """`watch` is that of the node that asked. It says when the node stood."""
     by_item: dict[tuple[str, int], list[Answer]] = defaultdict(list)
     for answer in answers:
         by_item[answer.block, answer.function].append(answer)
@@ -2222,7 +2230,9 @@ def items(
                 most_at_once(found, back),
                 refused,
                 None if served is None else served - first,
-                None if applied is None else applied - first,
+                None
+                if applied is None
+                else applied - first - (watch.hidden(first, applied) if watch else 0.0),
             )
         )
     return result

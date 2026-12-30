@@ -2141,6 +2141,50 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             told = next(c.measured for c in row.checks if c.what == "where they wait with load")
             self.assertIn("cast: 1.0000, and with the wait in the line: 0.0000", told)
 
+    async def test_the_slowest_item_of_an_overloaded_member(self):
+        """v4 asked just before it stood. That it stood is no fault of the member, but what it
+        waited while it ran is."""
+        block = "(-1,8000000000000000,5):AA:BB"
+        for asked, applied, wanted in (
+            (99.9, 131.0, True),
+            (99.9, 161.0, False),
+            (75.0, 140, False),
+        ):
+            watch = evidence.Watch()
+            watch.is_back(0)
+            watch.leaves(100)
+            watch.is_back(130)
+            node = Node()
+            cast(Any, node).watch = watch
+            driver = self.driver("e", {"v4": node})
+            driver.in_force = 1
+            row = driver.rows_by_name["E2"] = evidence.Row("E2", "")
+            answers = [
+                evidence.Answer("v1", at, at + 0.1, 7, block, False, "", "", outcome)
+                for at, outcome in ((asked, "refused"), (applied - 1, "served"))
+            ]
+            came = [evidence.Download(block, "internal", applied - 0.5, applied)]
+            space = mock.Mock(sent_bytes=mock.Mock(return_value=0))
+            with mock.patch.multiple(
+                driver,
+                meanwhile=mock.Mock(),
+                nothing_outside=mock.Mock(),
+                order_answers=mock.AsyncMock(),
+                begin_load=mock.Mock(),
+                end_load=mock.Mock(),
+                until=mock.AsyncMock(),
+                miss_and_catch_up=mock.AsyncMock(side_effect=[answers, [], []]),
+                load_checks=mock.Mock(return_value=[]),
+                asked=mock.Mock(),
+                downloads_of=mock.Mock(return_value=came),
+                leavers=mock.Mock(return_value=evidence.Returns([], True)),
+                sent=mock.AsyncMock(return_value={"v4": 0}),
+                space=space,
+            ):
+                await driver.e2_overloaded()
+            slowest = next(c for c in row.checks if c.what.startswith("the slowest of them"))
+            self.assertIs(slowest.good, wanted, slowest)
+
     async def test_who_is_behind_is_seen_in_every_run_with_load(self):
         for kind, wanted in (("c", True), ("d", True), ("a", False)):
             driver = self.driver(kind, {"v1": Node()})
