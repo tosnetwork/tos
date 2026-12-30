@@ -264,6 +264,12 @@ and neither pays nor reports success by an older one. It asks again for about ha
 then stops with `nothing is sent` and `older state`: repeat it later, or take the endpoint that
 lags out of the configuration.
 
+If the known time is too high because a wrong endpoint once named it, no waiting helps. Take
+that endpoint out of the configuration first, and then repeat the command with
+`--forget-earlier`. It shows the last message, the known time and the newest one that the
+endpoints show now, asks for a confirmation that `--yes` cannot give, and then starts from the
+present state. The old record stays beside the new one, with `earlier-<number>` in its name.
+
 **An earlier message whose result stays unknown.** That a message has expired does not settle
 it: the wallet may have taken it before, and what the wallet has sent on does not expire. The
 command goes on only when the chain shows one of these:
@@ -279,7 +285,8 @@ person has to decide:
    message up in an explorer, or ask a node that keeps the whole history.
 2. When it has reached the registry, or the wallet has not sent it on, repeat the command with
    `--forget-earlier`. It asks for a confirmation that `--yes` cannot give. If the message does
-   arrive later, it replaces the address set now: read the row again and correct it.
+   arrive later, it replaces the address set now: read the row again and correct it. The old
+   record is kept here too.
 
 ### Moving nodes
 

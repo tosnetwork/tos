@@ -950,6 +950,77 @@ async fn a_history_that_is_gone_needs_a_person() {
     assert_eq!(desk.run(&chain, &pooled(), None).await.unwrap(), Outcome::NothingToDo);
 }
 
+/// A wrong endpoint has shown a time that no other one reaches, and it is in the record.
+#[tokio::test]
+async fn a_person_can_take_back_a_time_that_is_too_high() {
+    const WRONG: u64 = 9_000_000;
+    for (of_wallet, settled) in [(false, true), (false, false), (true, true), (true, false)] {
+        let what = format!("wallet {of_wallet}, settled {settled}");
+        let next = if settled { Next::Executes } else { Next::IsOnTheWay };
+        let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = next);
+        let mut desk = Desk::new();
+        desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+        chain.change(|state| {
+            state.next = Next::Executes;
+            state.time = NOW + 1000;
+        });
+        let mut attempt = desk.attempt().unwrap();
+        assert_eq!(attempt.settled, settled);
+        *if of_wallet { &mut attempt.wallet_lt } else { &mut attempt.registry_lt } = WRONG;
+        Journal::open(&desk.config, -7, &id(POOL)).unwrap().save(&attempt).unwrap();
+
+        // The error names the way out, and nothing is lowered without it.
+        for _ in 0..2 {
+            let error = desk.run(&chain, &pooled(), None).await.unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("older state"), "{what}: {error}");
+            assert!(error.contains("--forget-earlier"), "{what}: {error}");
+        }
+        desk.ui = Script { refuse: true, ..Script::default() };
+        assert_eq!(desk.forget(&chain, None).await.unwrap(), Outcome::Cancelled, "{what}");
+        assert_eq!(desk.attempt().unwrap(), attempt, "{what}");
+        assert_eq!((desk.ui.asked.len(), chain.sent()), (1, 1), "{what}");
+        let shown = desk.ui.lines.join("\n");
+        let now = if of_wallet { 1001 } else { if settled { 1002 } else { 90 } };
+        for part in [NEW, &attempt.message_hash, &WRONG.to_string(), &format!("at most {now}")] {
+            assert!(shown.contains(part), "{what}: {part} is not in {shown}");
+        }
+
+        // It goes on from the present state, and the old record stays beside the new one.
+        desk.ui = Script::default();
+        assert_eq!(desk.forget(&chain, None).await.unwrap(), Outcome::Done, "{what}");
+        assert_eq!((desk.ui.asked.len(), chain.sent()), (2, 2), "{what}");
+        let name = format!(
+            "tosctl-config.json.registry-{}.network-7.earlier-1.json",
+            hex::encode(id(POOL))
+        );
+        let kept = std::fs::read_to_string(desk.config.with_file_name(name)).unwrap();
+        assert_eq!(serde_json::from_str::<Attempt>(&kept).unwrap(), attempt, "{what}");
+        let new = desk.attempt().unwrap();
+        assert!(new.settled && new.registry_lt < WRONG && new.wallet_lt < WRONG, "{what}");
+        assert_eq!(desk.run(&chain, &pooled(), Some(OLD)).await.unwrap(), Outcome::Done);
+    }
+}
+
+/// The way out does not give up what the chain still settles by itself.
+#[tokio::test]
+async fn a_message_that_can_still_be_taken_is_not_given_up() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = Next::IsNeverSeen);
+    let mut desk = Desk::new();
+    desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    let mut attempt = desk.attempt().unwrap();
+    attempt.wallet_lt = 9_000_000;
+    Journal::open(&desk.config, -7, &id(POOL)).unwrap().save(&attempt).unwrap();
+    desk.ui.asked.clear();
+    let error = desk.forget(&chain, None).await.unwrap_err().to_string();
+    assert!(error.contains("in 121 seconds") && desk.ui.asked.is_empty(), "{error}");
+    assert_eq!(desk.attempt().unwrap(), attempt);
+    // Without a record, or with one that holds nothing back, there is nothing to ask.
+    let mut other = Desk::new();
+    assert_eq!(other.forget(&chain, Some(OLD)).await.unwrap(), Outcome::NothingToDo);
+    assert!(other.ui.asked.is_empty());
+}
+
 #[test]
 fn giving_up_on_a_message_cannot_be_scripted() {
     use clap::Parser;

@@ -425,10 +425,26 @@ impl Journal {
         if attempt == before { Ok(()) } else { self.save(&attempt) }
     }
 
+    /// Writes a copy beside the record, under a name that no other one has.
+    fn keep(&self, attempt: &Attempt) -> anyhow::Result<PathBuf> {
+        for number in 1..u32::MAX {
+            let path = self.path.with_extension(format!("earlier-{number}.json"));
+            if !path.try_exists()? {
+                self.save_as(&path, attempt)?;
+                return Ok(path);
+            }
+        }
+        anyhow::bail!("too many earlier records beside {}", self.path.display())
+    }
+
     fn save(&self, attempt: &Attempt) -> anyhow::Result<()> {
+        self.save_as(&self.path, attempt)
+    }
+
+    fn save_as(&self, path: &Path, attempt: &Attempt) -> anyhow::Result<()> {
         let text = serde_json::to_vec_pretty(attempt)?;
-        secrets_vault::private_file::write_private_atomic(&self.path, &text)
-            .with_context(|| format!("cannot write {}", self.path.display()))
+        secrets_vault::private_file::write_private_atomic(path, &text)
+            .with_context(|| format!("cannot write {}", path.display()))
     }
 }
 
@@ -549,6 +565,34 @@ async fn fate(chain: &dyn RegistryChain, attempt: &mut Attempt) -> anyhow::Resul
     })
 }
 
+/// Sets a bound that the endpoints no longer reach to what they show at most, and says so. The
+/// caller does not write it down before a person has agreed.
+async fn lower(
+    chain: &dyn RegistryChain,
+    what: &str,
+    account: &str,
+    known: &mut u64,
+) -> anyhow::Result<Option<String>> {
+    let address = account.parse::<MsgAddressInt>()?;
+    let mut newest = None;
+    for _ in 0..OLDER_ANSWERS {
+        // A read that fails says nothing about the time.
+        newest = newest.max(chain.account(&address).await.ok().map(|view| view.last.lt));
+        if newest >= Some(*known) {
+            return Ok(None);
+        }
+        chain.pause().await;
+    }
+    Ok(newest.map(|newest| {
+        let line = format!(
+            "{what} {account}: the logical time {known} is known, and the endpoints now show at \
+             most {newest}"
+        );
+        *known = newest;
+        line
+    }))
+}
+
 /// An earlier message that could still arrive would undo what this run writes. Its result comes
 /// from the chain; no length of time stands for it, because what the wallet has sent on has no
 /// expiry. Returns what this run may not fall behind, and nothing when it must not go on.
@@ -563,7 +607,14 @@ async fn settle_earlier(
     let Some(mut attempt) = journal.load()? else {
         return Ok(Some(Seen::default()));
     };
-    if attempt.settled {
+    let before = attempt.clone();
+    let mut lowered = Vec::new();
+    if forget_earlier {
+        let Attempt { registry, registry_lt, wallet, wallet_lt, .. } = &mut attempt;
+        lowered.extend(lower(chain, "registry", registry, registry_lt).await?);
+        lowered.extend(lower(chain, "wallet", wallet, wallet_lt).await?);
+    }
+    if attempt.settled && lowered.is_empty() {
         return Ok(Some(attempt.seen(registry, wallet)));
     }
     let undecided = "an earlier message of this command may still take effect, and its result \
@@ -574,9 +625,17 @@ async fn settle_earlier(
         attempt.wallet_lt = known;
     }
     let fate = fate(chain, &mut attempt).await;
-    // Also without a result.
-    journal.save(&attempt)?;
+    // Also without a result, but never lower than before.
+    if lowered.is_empty() {
+        journal.save(&attempt)?;
+    }
     let (reason, waiting) = match fate {
+        _ if attempt.settled => ("its result was known".to_owned(), false),
+        Ok(fate @ (Fate::Executed | Fate::Refused(_) | Fate::NotSent(_)))
+            if !lowered.is_empty() =>
+        {
+            (format!("by what the endpoints show now: {fate:?}"), false)
+        }
         Ok(Fate::Executed | Fate::Refused(_) | Fate::NotSent(_)) => {
             attempt.settled = true;
             journal.save(&attempt)?;
@@ -589,7 +648,7 @@ async fn settle_earlier(
         Err(error) => (format!("{error:#}"), false),
     };
     let valid_until = u64::from(attempt.valid_until);
-    if waiting || now <= valid_until {
+    if waiting || !attempt.settled && now <= valid_until {
         anyhow::bail!(
             "an earlier message of this command may still take effect: {reason}. Nothing is \
              sent. Repeat the command in {} seconds",
@@ -611,11 +670,19 @@ async fn settle_earlier(
         );
     }
     ui.show(&format!("earlier message: {earlier}"));
-    ui.show(&format!("its result is unknown: {reason}"));
+    ui.show(&format!("its state: {reason}"));
     ui.show("If it still arrives, it replaces what this command writes now.");
-    if !ui.confirm("Have you seen in an explorer that it cannot arrive any more?")? {
+    lowered.iter().for_each(|line| ui.show(line));
+    let question = if lowered.is_empty() {
+        "Have you seen in an explorer that it cannot arrive any more?"
+    } else {
+        "Have you seen in an explorer that it cannot arrive any more, and that the endpoints show \
+         the present state?"
+    };
+    if !ui.confirm(question)? {
         return Ok(None);
     }
+    ui.show(&format!("the old record is kept: {}", journal.keep(&before)?.display()));
     attempt.settled = true;
     journal.save(&attempt)?;
     Ok(Some(attempt.seen(registry, wallet)))
@@ -644,7 +711,9 @@ fn not_older(account: &MsgAddressInt, shown: u64, known: &mut u64) -> anyhow::Re
         shown >= *known,
         "the RPC endpoints show an older state of {account} than this command has seen before: \
          its last transaction there has the logical time {shown}, and {known} is known. Repeat \
-         the command later, or take the endpoint that lags out of the configuration"
+         the command later, or take the endpoint that lags out of the configuration. If the known \
+         time came from a wrong endpoint, take that one out and repeat the command with \
+         --forget-earlier: it shows both times and asks before it starts from the present state"
     );
     *known = shown;
     Ok(())

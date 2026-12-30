@@ -805,6 +805,35 @@ async fn a_removed_relay_is_not_taken_for_present() {
     assert_eq!(chain.sent(), 2);
 }
 
+/// The way out from a wrong time is the same for a change of the list.
+#[tokio::test]
+async fn a_person_can_take_back_a_time_for_a_relay() {
+    let voters = four();
+    let chain = network(&voters);
+    let mut desk = Desk::new();
+    let change = addition(&chain, RELAY).await;
+    let signatures = desk.signed_by(&chain, &change, &voters).await;
+    assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
+    let journal = Journal::open(&desk.config, -7, &change.adnl_id).unwrap();
+    let mut attempt = journal.load().unwrap().unwrap();
+    attempt.registry_lt = 9_000_000;
+    journal.save(&attempt).unwrap();
+    drop(journal);
+    let error = desk.submit(&chain, &change, &signatures).await.unwrap_err();
+    assert!(format!("{error:#}").contains("--forget-earlier"), "{error:#}");
+    desk.ui.asked.clear();
+    let submission = Submission {
+        change,
+        signatures: &signatures,
+        wallet: masterchain(WALLET),
+        yes: true,
+        forget_earlier: true,
+    };
+    let outcome = submit(&chain, &submission, &desk.config, &mut desk.ui).await.unwrap();
+    assert_eq!((outcome, chain.sent(), desk.ui.asked.len()), (Outcome::NothingToDo, 1, 1));
+    assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::NothingToDo);
+}
+
 #[tokio::test]
 async fn only_its_operator_moves_a_relay() {
     let voters = four();
