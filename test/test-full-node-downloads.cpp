@@ -132,6 +132,7 @@ class Overlays final : public overlay::Overlays {
   std::function<void(td::Promise<td::BufferSlice>, td::Timestamp, td::BufferSlice)> transport;
   // Not answered until the test does it.
   bool hold_downloads = false;
+  bool hold_internal = false;
   std::vector<std::function<void()>> held;
   // The pings of this local identity reach nobody.
   std::optional<adnl::AdnlNodeIdShort> cut_off;
@@ -180,7 +181,7 @@ class Overlays final : public overlay::Overlays {
     auto answer = [this, query, promise = std::make_shared<td::Promise<td::BufferSlice>>(std::move(promise))] {
       promise->set_result(answer_download(query));
     };
-    if (hold_downloads) {
+    if (hold_downloads || (hold_internal && query.internal)) {
       held.push_back(answer);
     } else {
       answer();
@@ -530,6 +531,9 @@ class Manager final : public ValidatorManagerImpl {
     promise.set_value(td::Unit());
   }
   void validate_block_proof(BlockIdExt, td::BufferSlice, td::Promise<td::Unit> promise) override {
+    promise.set_value(td::Unit());
+  }
+  void validate_block_proof_rel(BlockIdExt, BlockIdExt, td::BufferSlice, td::Promise<td::Unit> promise) override {
     promise.set_value(td::Unit());
   }
 
@@ -1004,6 +1008,22 @@ class NodeHarness {
     });
     run_for(0.05);
   }
+  // The members take the downloads and say nothing until the test lets them.
+  void hold_internal_downloads() {
+    on(overlays_, [](Overlays &overlays) { return overlays.hold_internal = true; });
+  }
+  size_t release_internal_downloads() {
+    const auto released = on(overlays_, [](Overlays &overlays) {
+      overlays.hold_internal = false;
+      auto held = std::exchange(overlays.held, {});
+      for (auto &answer : held) {
+        answer();
+      }
+      return held.size();
+    });
+    run_for(0.1);
+    return released;
+  }
   void set_answer(std::function<td::Result<td::BufferSlice>(const Overlays::Query &)> answer) {
     on(overlays_, [&](Overlays &overlays) { return overlays.answer_download = std::move(answer), true; });
   }
@@ -1108,13 +1128,14 @@ class NodeHarness {
     return {all[0], std::move(result)};
   }
   // A block the manager can take when a peer sends it.
-  void know(BlockIdExt id) {
+  void know(BlockIdExt id, bool is_key_block = false) {
     on(manager_, [&](Manager &manager) {
       auto handle = create_empty_block_handle(id);
       handle->set_received();
       handle->set_proof();
       handle->set_split(false);
       handle->set_unix_time(1);
+      handle->set_is_key_block(is_key_block);
       handle->flushed_upto(handle->version());
       return manager.stored[id] = handle, true;
     });
@@ -2266,6 +2287,81 @@ TEST(InternalDownloads, ARelayIsHeldUpByNeitherNetwork) {
     auto [asked, status] = h.download_all(block_request(missed.id));
     LOG_CHECK(status.is_ok()) << status;
     ASSERT_EQ(inside_is_dead ? 2u : 1u, asked.size());
+    h.finish();
+  }
+}
+
+// The members take the query and say nothing. When their part of the time is over the public side is asked, and its
+// answer completes the download. What a member says after that changes nothing.
+TEST(InternalDownloads, ARelayDoesNotWaitForASilentMember) {
+  auto &h = validator_node(kAllMembers);
+  h.become_relay();
+  const SentBlock missed{2};
+  h.set_answer([missed](const Overlays::Query &) { return serialize_tl_object(missed.full(), true); });
+  h.hold_internal_downloads();
+  std::atomic<size_t> completed{0};
+  const auto start = td::Timestamp::now();
+  auto [asked, status] = h.download_all([&](FullNodeImpl &node, auto done) {
+    node.download_block(missed.id, 1, td::Timestamp::in(2.0), report<ReceivedBlock>([&, done](td::Status status) {
+                          if (++completed == 1) {
+                            done(std::move(status));
+                          }
+                        }));
+  });
+  const double took = td::Timestamp::now().at() - start.at();
+  LOG_CHECK(status.is_ok()) << status;
+  LOG_CHECK(took > 0.9 && took < 1.9) << took;
+  ASSERT_EQ(2u, asked.size());
+  ASSERT_TRUE(asked[0].internal && !asked[1].internal);
+  ASSERT_EQ(1u, h.release_internal_downloads());
+  ASSERT_EQ(1u, completed.load());
+  h.finish();
+}
+
+// A member has no newer key block, which it says with an empty list. That is no reason not to ask the public side,
+// and if that has none or does not answer, the empty list is the result.
+TEST(InternalDownloads, ARelayAsksInPublicForKeyBlocksThatNoMemberHas) {
+  const auto next = masterchain_block(8);
+  enum class Public { has_one, has_none, is_dead };
+  for (auto side : {Public::has_one, Public::has_none, Public::is_dead}) {
+    auto &h = validator_node(kAllMembers);
+    h.become_relay();
+    h.know(next, /* is_key_block = */ true);
+    h.set_answer([&, side](const Overlays::Query &query) -> td::Result<td::BufferSlice> {
+      if (query.type == tos_api::tosNode_getNextKeyBlockIds::ID) {
+        std::vector<tl_object_ptr<tos_api::tosNode_blockIdExt>> ids;
+        if (!query.internal && side == Public::is_dead) {
+          return td::Status::Error(ErrorCode::timeout, "no answer");
+        }
+        if (!query.internal && side == Public::has_one) {
+          ids.push_back(create_tl_block_id(next));
+        }
+        return create_serialize_tl_object<tos_api::tosNode_keyBlocks>(std::move(ids), true, false);
+      }
+      if (query.type == tos_api::tosNode_prepareKeyBlockProof::ID) {
+        return create_serialize_tl_object<tos_api::tosNode_preparedProof>();
+      }
+      return td::BufferSlice{"proof"};
+    });
+    std::vector<BlockIdExt> found;
+    auto [asked, status] = h.download_all([&](FullNodeImpl &node, auto done) {
+      node.get_next_key_blocks(kBlock, td::Timestamp::in(10.0), [&, done](td::Result<std::vector<BlockIdExt>> R) {
+        if (R.is_ok()) {
+          found = R.move_as_ok();
+          done(td::Status::OK());
+        } else {
+          done(R.move_as_error());
+        }
+      });
+    });
+    LOG_CHECK(status.is_ok()) << status;
+    ASSERT_TRUE(asked.size() >= 2 && asked[0].internal && !asked[1].internal);
+    // The public side has what is left of all of the time, at most a second for this kind.
+    ASSERT_TRUE(asked[1].time > 0.9);
+    ASSERT_EQ(side == Public::has_one ? 1u : 0u, found.size());
+    if (side == Public::has_one) {
+      ASSERT_EQ(next, found[0]);
+    }
     h.finish();
   }
 }

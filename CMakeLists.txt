@@ -2832,6 +2832,7 @@ set_tests_properties(
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
   test-overlay-instances
+  test-overlay-returning-peers
   test-relay-externals
   test-http-server-limits
   test-json-rpc-transport
