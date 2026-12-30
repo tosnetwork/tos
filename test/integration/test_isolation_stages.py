@@ -937,7 +937,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         arrives: bool,
         takes: int = 0,
         first: float | None = None,
-        shards: Callable[[float], int] = lambda _: 5,
+        shards: Callable[[float], int | None] = lambda _: 5,
     ) -> str:
         """Row B10. The validators have the third relay 10 s after the submission. It takes no message
         in the first `takes` tries, and has so many `shards` blocks so long after it is let out.
@@ -956,7 +956,10 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             return [None if number <= 4 * takes else 1.0 if arrives else math.inf]
 
         async def read_progress(_: str) -> evidence.Progress:
-            return evidence.Progress(clock.now, 5, shards(clock.now - let_out[0]))
+            seen = shards(clock.now - let_out[0])
+            if seen is None:
+                raise TimeoutError
+            return evidence.Progress(clock.now, 5, seen)
 
         node = Node()
         driver: Any = self.driver("b", {"v1": Node(), "v2": node})
@@ -1052,6 +1055,14 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(found, "PASS")
         self.assertGreaterEqual(self.quiet_for, 25 + rehearsal.STAYS_IN_STEP)
+
+    async def test_a_relay_that_cannot_be_read(self):
+        """Nobody knows where it was meanwhile, so the time in step begins anew."""
+        found = await self.third_relay(
+            True, 0.1, False, shards=lambda at: None if 1 < at < 1 + rehearsal.STAYS_IN_STEP else 5
+        )
+        self.assertEqual(found, "PASS")
+        self.assertGreaterEqual(self.quiet_for, 1 + 2 * rehearsal.STAYS_IN_STEP)
 
     async def sends_all_the_time(
         self,

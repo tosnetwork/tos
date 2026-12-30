@@ -988,7 +988,12 @@ class IsolationRehearsal(Rehearsal):
         async with machine.console_lock, asyncio.timeout(4):
             answer = await machine.node.engine_console.request(request)
         stats = {item.key: item.value for item in request.parse_result(answer).stats}
-        return Progress.read(time.time(), stats)
+        progress = Progress.read(time.time(), stats)
+        if progress is not None:
+            self.heights.write(
+                f"{progress.at:.3f} {name} applied {progress.masterchain} {progress.shards}\n"
+            )
+        return progress
 
     async def watch_progress(self, name: str):
         machine = self.machines[name]
@@ -1000,10 +1005,6 @@ class IsolationRehearsal(Rehearsal):
                         if self.kind == "c":
                             # The shards are never ahead of the masterchain, so this is both.
                             self.looks.append((progress.at, name, progress.shards))
-                        self.heights.write(
-                            f"{progress.at:.3f} {name} applied {progress.masterchain} "
-                            f"{progress.shards}\n"
-                        )
             await asyncio.sleep(0.4)
 
     async def watch_states(self, name: str):
@@ -3267,16 +3268,16 @@ class IsolationRehearsal(Rehearsal):
 
             async def in_step(_: str) -> bool | None:
                 nonlocal since
+                # Until this look has shown that it still is. A look may also fail.
+                began, since = since, None
                 # It is no validator, whose progress is read all the time.
                 progress = await self.read_progress(THIRD)
                 if progress is None:
-                    since = None
                     return None
                 least = min(progress.masterchain, progress.shards)
                 if least < self.chain.best[-1] - IN_STEP:
-                    since = None
                     return False
-                since = since or progress.at
+                since = began or progress.at
                 return progress.at - since >= STAYS_IN_STEP
 
             what = f"until {THIRD} has been in step for {STAYS_IN_STEP} s"
