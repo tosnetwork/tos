@@ -12,6 +12,7 @@
     "third-party/mldsa-native",
     "third-party/falcon-reference",
     "third-party/slhdsa-c",
+    "third-party/bitcoin-sha256",
     "third-party/lms-reference",
     "test/validator/elector-control-fixture.rs",
     "tools/shielded-pool-codec",
