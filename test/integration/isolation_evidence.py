@@ -12,10 +12,12 @@ import math
 import os
 import random
 import re
+import secrets
 import signal
 import stat
 import struct
 import subprocess
+import time
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -42,6 +44,20 @@ ENOUGH = 10
 KNOWN_BYTES = 4096
 # Heights of two nodes are compared only if they were read within this time.
 TOGETHER = 3
+# Of the disk of the host, which all networks on it share. A small file is written and flushed there so
+# often in a second. That takes some thousandths of a second. One that takes longer than SLOW_FLUSH is
+# a time in which the disk stood, and two of them with less than SAME_STALL between them are one: what
+# lies between was seen by too few flushes to say that the disk went on. If nobody looked for longer
+# than that, a stall may have been missed.
+FLUSHES_A_SECOND = 2
+SLOW_FLUSH = 0.25
+SAME_STALL = 2
+# Longer times without a block are taken down one by one.
+NAMED_GAP = 1.5
+# So many networks without load have to stand at the same time before that is the host's doing and not
+# their own. One alone may have had a trouble of its own just then, and with four networks at a time a
+# loaded one has no more than two others without load.
+IDLE_TOGETHER = 2
 
 # The result.
 
@@ -125,7 +141,8 @@ class Group:
     order: tuple[bool, ...] = ()
     archives: int = ARCHIVES
     allowance: int = HEAVY_ALLOWANCE
-    # A later wave is run only if the ones before it did not decide.
+    # Of a suite whose networks do not all run at the same time. All waves are run, whatever the ones
+    # before have shown.
     wave: int = 1
 
 
@@ -149,7 +166,16 @@ def balanced(seed: int, networks: int, pairs: int) -> list[tuple[bool, ...]]:
 # decide about one in a hundred. More pairs on fewer networks need less room on the disk.
 NETWORKS = 4
 PAIRS_OF_ONE = 3
-WAVES = 1
+# So many networks at once make the disk of the host stand, so half of them run after the others. Each
+# wave has as many of one allowance as of the other. Both waves are laid down here, and they are judged
+# only together: nothing is said after the first, and there is no third.
+WAVES = 2
+# The starter of a wave writes there, beside its networks, which ones it starts.
+WAVE_LIST = "wave.json"
+# And all of a suite with several waves belong to one campaign, laid down here before the first.
+CAMPAIGN = "campaign.json"
+# Beside it, a line for each wave that was started: its number, when, and the campaign.
+STARTED = "started.txt"
 # Of the order, drawn before there were any data: of the waves, and of the two short looks.
 WAVE_SEED = 20261230
 LOWERED_SEED = 20270100
@@ -189,14 +215,17 @@ SUITES["e"] = {
 # With the usual waits, so the loaded validator is of the ordinary engine.
 SUITES["cd"] = {
     "c-archives": Group("c", ("C0", "C4"), waits=USUAL),
-    "c-tenfold": Group("c", ("C0", "C5"), waits=USUAL, allowance=10 * HEAVY_ALLOWANCE),
+    # In the last wave, so that all of C1 comes at the end.
+    "c-delayed": Group("c", ("C0", "C5"), waits=USUAL, wave=WAVES),
 }
 for _wave in range(1, WAVES + 1):
     SUITES["cd"] |= of_run_d(
-        f"d{_wave}", WAVE_SEED + _wave, NETWORKS, PAIRS_OF_ONE, waits=USUAL, wave=_wave
+        *(f"d{_wave}", WAVE_SEED + _wave, NETWORKS // WAVES, PAIRS_OF_ONE),
+        waits=USUAL,
+        wave=_wave,
     )
     SUITES["cd"] |= of_run_d(
-        *(f"l{_wave}", LOWERED_SEED + _wave, NETWORKS, PAIRS_OF_ONE),
+        *(f"l{_wave}", LOWERED_SEED + _wave, NETWORKS // WAVES, PAIRS_OF_ONE),
         waits=USUAL,
         wave=_wave,
         allowance=LOWERED_ALLOWANCE,
@@ -231,6 +260,128 @@ def judged_in(group: Group) -> str:
 def suite_of(run: str) -> str | None:
     """What a group is joined in. None of a whole run and of the usual one."""
     return next((name for name, groups in SUITES.items() if run in groups), None)
+
+
+class NoCampaign(Exception):
+    """What is there is not of one campaign, or not of this one."""
+
+
+@dataclass(frozen=True)
+class Campaign:
+    """All waves of one suite, laid down before the first of them. Each wave and each result carries
+    its number, so nobody can put together waves of different ones: with a choice, the good wave of
+    each could be taken."""
+
+    id: str
+    suite: str
+    # The commit and the digest of the plan.
+    driver: dict[str, str]
+    # Where each group runs, below the directory of the campaign.
+    directories: dict[str, str]
+
+    @staticmethod
+    def begin(suite: str, root: Path, driver: Mapping[str, str]) -> "Campaign":
+        if not re.fullmatch("[0-9a-f]{40}", driver["commit"]):
+            raise NoCampaign(f"the driver is not as it was committed: {driver['commit']}")
+        places = {name: f"{group.wave}/{name}" for name, group in SUITES[suite].items()}
+        new = Campaign(secrets.token_hex(16), suite, dict(driver), places)
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / CAMPAIGN).open("x") as file:
+            json.dump(asdict(new), file, indent=1)
+        return new
+
+    @staticmethod
+    def read(root: Path) -> "Campaign":
+        try:
+            return Campaign(**json.loads((root / CAMPAIGN).read_text()))
+        except (OSError, ValueError, TypeError) as error:
+            raise NoCampaign(f"no campaign can be read in {root}: {error}") from error
+
+    @property
+    def waves(self) -> list[int]:
+        return sorted({int(place.split("/")[0]) for place in self.directories.values()})
+
+    def groups(self, wave: int) -> list[str]:
+        return [name for name, place in self.directories.items() if place == f"{wave}/{name}"]
+
+    @staticmethod
+    def started(root: Path) -> list[str]:
+        path = root / STARTED
+        return path.read_text().splitlines() if path.exists() else []
+
+    def begun(self, root: Path) -> list[int]:
+        """The waves that have begun, whether they came to an end or not, and also if nothing of them
+        is there any more. None of them runs again."""
+        started = {line.split()[0] for line in self.started(root)}
+        found: list[int] = []
+        for wave in self.waves:
+            path = root / str(wave) / WAVE_LIST
+            if not path.exists():
+                if str(wave) in started:
+                    found.append(wave)
+                continue
+            if (whose := json.loads(path.read_text()).get("campaign")) != self.id:
+                raise NoCampaign(f"{path} is of the campaign {whose}, not of {self.id}")
+            found.append(wave)
+        return found
+
+    def begin_wave(self, root: Path, wave: int) -> list[str]:
+        """Once, and in order. Returns the groups that have to be started."""
+        left = [other for other in self.waves if other not in self.begun(root)]
+        if not left or wave != left[0]:
+            raise NoCampaign(f"wave {wave} is not the next one, of those that are left: {left}")
+        with (root / STARTED).open("a") as file:
+            _ = file.write(f"{wave} {time.strftime('%FT%TZ', time.gmtime())} {self.id}\n")
+            file.flush()
+            os.fsync(file.fileno())
+        directory = root / str(wave)
+        directory.mkdir(exist_ok=True)
+        names = self.groups(wave)
+        with (directory / WAVE_LIST).open("x") as file:
+            json.dump({"campaign": self.id, "wave": wave, "groups": names}, file)
+        return names
+
+    def results(self, root: Path) -> dict[str, dict[str, Any]]:
+        """Of all groups that left one. Nothing before all waves have begun, not even of what has
+        failed: what a wave shows must not decide whether the next is run."""
+        if missing := [wave for wave in self.waves if wave not in self.begun(root)]:
+            raise NoCampaign(f"nothing is said before all waves have begun: not {missing}")
+        found: dict[str, dict[str, Any]] = {}
+        for name, place in self.directories.items():
+            path = root / place / "result.json"
+            if not path.exists():
+                continue
+            result = json.loads(path.read_text())
+            whose = (result.get("campaign"), result.get("run"), result.get("driver"))
+            if whose != (self.id, name, self.driver):
+                raise NoCampaign(f"{path} is not of this campaign, group and driver: {whose}")
+            found[name] = result
+        return found
+
+
+def campaign_of(run: str, out: Path, driver: Mapping[str, str]) -> str | None:
+    """The number of the campaign that this network runs for. A group of run C may also run alone, for
+    none. Nobody can join it then."""
+    path, group = out.parent / WAVE_LIST, GROUPS[run]
+    if not path.exists():
+        if group.kind == "d":
+            raise NoCampaign(f"{run} measures with others, and there is no {path}")
+        return None
+    names = json.loads(path.read_text())["groups"]
+    if out.name != run or run not in names or not set(names) >= set(wave_of(run)):
+        raise NoCampaign(f"{run} measures with others, and {path} does not name them all")
+    suite = suite_of(run) or ""
+    if len({other.wave for other in SUITES[suite].values()}) == 1:
+        return None
+    root = out.parent.parent
+    campaign = Campaign.read(root)
+    if group.wave not in campaign.begun(root) or campaign.directories.get(run) != str(
+        out.relative_to(root)
+    ):
+        raise NoCampaign(f"{out} is no place of the campaign in {root}")
+    if campaign.driver != dict(driver) or campaign.suite != suite:
+        raise NoCampaign(f"the campaign in {root} is of another driver: {campaign.driver}")
+    return campaign.id
 
 
 def wave_of(run: str) -> list[str]:
@@ -459,14 +610,13 @@ class Joined:
     """The rows of all groups, from the results that each of them wrote. A row that has parts in
     several groups is good only if all of them are, and one red control is enough for it.
 
-    `waves` were started, whether they left a result or not. `commit` is that of the program that
-    joins: another one may understand a result differently."""
+    All groups of the suite count, whether they left a result or not. `commit` is that of the program
+    that joins: another one may understand a result differently."""
 
     def __init__(
         self,
         suite: str,
         results: Mapping[str, Mapping[str, Any]],
-        waves: int = 1,
         commit: str | None = None,
     ):
         self.suite: str = suite
@@ -494,7 +644,8 @@ class Joined:
         if commit is not None and commits != {commit}:
             self.comparable = False
             self.lines.append(f"joined by {commit}, and that is not the driver that ran")
-        for wave in range(1, waves + 1):
+        groups = SUITES[suite]
+        for wave in sorted({plan.wave for plan in groups.values()}):
             began = {
                 result.get("began")
                 for group, result in results.items()
@@ -506,7 +657,6 @@ class Joined:
         for name, result in results.items():
             waits = " ".join(f"{what}={value}" for what, value in result["waits"].items())
             self.lines.append(f"{name} ran with the waits {waits}")
-        groups = {n: plan for n, plan in SUITES[suite].items() if plan.wave <= waves}
         self.passed: bool = results.keys() >= groups.keys()
         for group, plan in groups.items():
             result = results.get(group)
@@ -543,6 +693,13 @@ class Joined:
                     row.checks[-1].measured += f" [{group}]"
                     if check["red"]:
                         self.controls[name].add(group)
+        # The periods without load, with the network that each is of.
+        self.quiet: list[tuple[str, Look]] = [
+            (group, Look.read(pair[0]["look"]))
+            for group, result in results.items()
+            for pair in result.get("pairs", [])
+            if pair
+        ]
         # What each of the two loads broke, for the comparison of the two.
         self.broken: dict[str, list[str] | None] = {}
         for name in ("C1", "C1L"):
@@ -586,7 +743,13 @@ class Joined:
             row.check("pairs", f"{len(known)} measured", "all of all networks", None)
             return
         quiet, loaded = (Look.of_all([pair[i] for pair in known]) for i in (0, 1))
-        checks = compare(quiet, loaded)
+        both = {where: pair for where, pair in looks.items() if pair}
+        # Of the networks with either allowance: without load they are all the same.
+        elsewhere = {
+            where: [look for other, look in self.quiet if not where.startswith(f"{other},")]
+            for where in both
+        }
+        checks = compare(both, elsewhere)
         for check in checks:
             row.check(*check)
         for told in certificates(quiet.period, loaded.period):
@@ -596,6 +759,10 @@ class Joined:
         enough = len(networks) >= NETWORKS and all(
             len(pairs) == PAIRS_OF_ONE for pairs in networks.values()
         )
+        row.tell(
+            f"times without a block above {NAMED_GAP} s, in UTC",
+            named_gaps(both, elsewhere) or "none",
+        )
         row.check(
             "networks and pairs",
             f"{len(networks)} and {len(known)}",
@@ -604,9 +771,12 @@ class Joined:
         )
         # One bad pair can hide among so many.
         broken = {
-            where: [f"{what}: {measured}" for what, measured, _, good in compare(*pair) if not good]
-            for where, pair in looks.items()
-            if pair
+            where: [
+                f"{what}: {measured}"
+                for what, measured, _, good in compare({"": pair}, {"": elsewhere[where]})
+                if not good
+            ]
+            for where, pair in both.items()
         }
         worst = max(broken, key=lambda where: len(broken[where]))
         row.tell(
@@ -1141,6 +1311,79 @@ class Chain:
         return range(self.tops[chain][first - 1] + 1, self.tops[chain][last - 1] + 1)
 
 
+# The disk of the host.
+
+
+Span = tuple[float, float]
+
+
+def shared(spans: Iterable[Span], start: float, end: float) -> float:
+    """How much of that time lies in one of them. They do not overlap each other."""
+    return sum(max(0.0, min(b, end) - max(a, start)) for a, b in spans)
+
+
+def merged(spans: Iterable[Span]) -> list[Span]:
+    """The same times, and none of them overlaps another."""
+    found: list[Span] = []
+    for a, b in sorted(spans):
+        if found and a <= found[-1][1]:
+            found[-1] = (found[-1][0], max(b, found[-1][1]))
+        else:
+            found.append((a, b))
+    return found
+
+
+def in_so_many(spans: Collection[Span], count: int) -> list[Span]:
+    """The times that lie in at least so many of them."""
+    edges = sorted({edge for span in spans for edge in span})
+    return merged(
+        (a, b) for a, b in pairwise(edges) if sum(c <= a and b <= d for c, d in spans) >= count
+    )
+
+
+def touched(spans: Iterable[Span], start: float, end: float) -> bool:
+    return any(a <= end and start <= b for a, b in spans)
+
+
+class HostDisk:
+    """How long each flush took, and when it began. What stands on a network while the disk of the
+    host stands may come from the disk, and whether it does nobody can tell."""
+
+    def __init__(self):
+        self.flushes: list[Span] = []
+
+    def add(self, begun: float, took: float):
+        self.flushes.append((begun, begun + took))
+
+    def stood(self, start: float, end: float) -> list[Span]:
+        """The times in which it stood that touch this one, whole."""
+        found: list[Span] = []
+        # The thread that flushes goes on adding.
+        for a, b in list(self.flushes):
+            if b - a <= SLOW_FLUSH:
+                continue
+            if found and a - found[-1][1] < SAME_STALL:
+                found[-1] = (found[-1][0], b)
+            else:
+                found.append((a, b))
+        return [(a, b) for a, b in found if a <= end and start <= b]
+
+    def longest_unseen(self, start: float, end: float) -> float:
+        """The longest time without a flush, and none was going on either."""
+        inside = [(a, b) for a, b in list(self.flushes) if a <= end and start <= b]
+        ends = [start, *(b for _, b in inside)]
+        begins = [*(a for a, _ in inside), end]
+        return max(0.0, *(a - b for b, a in zip(ends, begins, strict=True)))
+
+
+def clock(at: float) -> str:
+    return time.strftime("%H:%M:%S", time.gmtime(at))
+
+
+def shown_stalls(spans: Iterable[Span]) -> str:
+    return ", ".join(f"{clock(a)} for {b - a:.1f} s" for a, b in spans) or "none"
+
+
 # How the consensus went, from the session logs of the validators.
 
 
@@ -1194,6 +1437,11 @@ class Period:
     finals: list[float] = field(default_factory=list)
     # The same, but until others had the certificate, or only of some blocks: see FINALS.
     finals_of: dict[str, list[float]] = field(default_factory=dict)
+    # The times without a block above NAMED_GAP: the chain, from when, until when, and how much of it
+    # the disk of the host stood.
+    long: list[list[float]] = field(default_factory=list)
+    # The longest one that is not among them, also with the edges.
+    usual: dict[int, float | None] = field(default_factory=lambda: {-1: None, 0: None})
 
     @property
     def receive_to_vote(self) -> float | None:
@@ -1215,8 +1463,9 @@ class Period:
     def read(found: Mapping[str, Any]) -> "Period":
         """From JSON, which has only text for keys."""
         values = dict(found)
-        for name in ("gaps", "longest"):
-            values[name] = {int(chain): value for chain, value in found[name].items()}
+        for name in ("gaps", "longest", "usual"):
+            if name in found:
+                values[name] = {int(chain): value for chain, value in found[name].items()}
         return Period(**values)
 
     @staticmethod
@@ -1228,9 +1477,12 @@ class Period:
 
         led = [period.windows_led for period in periods]
         longest: dict[int, float | None] = {}
+        usual: dict[int, float | None] = {}
         for chain in (-1, 0):
             known = [value for p in periods if (value := p.longest[chain]) is not None]
             longest[chain] = max(known) if known and len(known) == len(periods) else None
+            known = [value for p in periods if (value := p.usual[chain]) is not None]
+            usual[chain] = max(known) if known and len(known) == len(periods) else None
         return Period(
             together([period.votes for period in periods]),
             sum(led) if all(led) else 0,
@@ -1242,6 +1494,8 @@ class Period:
                 key: together([period.finals_of.get(key, []) for period in periods])
                 for key in FINALS
             },
+            [gap for period in periods for gap in period.long],
+            usual,
         )
 
 
@@ -1373,14 +1627,17 @@ class Consensus:
         for slots in self.accepted_by.values():
             slots -= old
 
-    def _windows(self, name: str, start: float, end: float) -> tuple[int, int] | None:
+    def _windows(
+        self, name: str, start: float, end: float, stood: Sequence[Span]
+    ) -> tuple[int, int] | None:
         """The leader windows of this validator, and how many of them brought no block. Only
         those between two blocks count: before and after them the session may not have run. None if
-        its place in a session is not known."""
-        slots: dict[str, set[int]] = defaultdict(set)
+        its place in a session is not known. One without a block is left out if the disk of the host
+        `stood` between the blocks before and after it."""
+        slots: dict[str, dict[int, float]] = defaultdict(dict)
         for (session, slot), at in self.made().items():
             if start <= at <= end:
-                slots[session].add(slot)
+                slots[session][slot] = at
         led = skipped = 0
         for session, found in slots.items():
             known = self.sessions[session]
@@ -1393,8 +1650,16 @@ class Consensus:
                 for window in range(min(fruitful), max(fruitful) + 1)
                 if window % known.leaders == place
             ]
-            led += len(mine)
-            skipped += sum(window not in fruitful for window in mine)
+            for window in mine:
+                if window in fruitful:
+                    led += 1
+                    continue
+                edge = window * known.slots_per_window
+                before = max(at for slot, at in found.items() if slot < edge)
+                after = min(at for slot, at in found.items() if slot >= edge)
+                if not touched(stood, before, after):
+                    led += 1
+                    skipped += 1
         return led, skipped
 
     def spoke(self, names: Iterable[str], start: float, end: float) -> bool:
@@ -1410,8 +1675,14 @@ class Consensus:
         start: float,
         end: float,
         record: Mapping[int, range | None],
+        stood: Sequence[Span] = (),
+        without: bool = False,
     ) -> Period:
-        """`record` has the blocks of both chains in that time, from another source."""
+        """`record` has the blocks of both chains in that time, from another source. The disk of the
+        host `stood` in these times. `without` them: a block that was on its way in one of them is
+        left out, and of a long time between two blocks only the rest counts. That is never left out
+        as a whole: what the load adds to a stall of the host has to stay in it. A usual one stays as
+        it is, or the longest usual one would look shorter for a stall that did not lengthen it."""
         complete = self.accepted and others and self.spoke(others, start, end)
         if not complete or not self.holds(record):
             return Period()
@@ -1422,9 +1693,14 @@ class Consensus:
             voted[slot] - received[slot] if slot in voted and slot in received else math.inf
             for slot, at in made.items()
             if start <= at <= end
+            and not (
+                without and touched(stood, received.get(slot, at), max(at, voted.get(slot, at)))
+            )
         ]
+        long: list[list[float]] = []
         between: dict[int, list[float]] = {}
         longest: dict[int, float | None] = {}
+        usual: dict[int, float | None] = {}
         for chain in (-1, 0):
             heights: dict[int, float] = {}
             for slot, at in made.items():
@@ -1432,9 +1708,18 @@ class Consensus:
                 if block and block[0] == chain and start <= at <= end:
                     heights[block[1]] = min(at, heights.get(block[1], at))
             times = sorted(heights.values())
-            gaps = [b - a for a, b in pairwise([start, *times, end])]
+            spans = list(pairwise([start, *times, end]))
+            gaps = [
+                b - a - (shared(stood, a, b) if without and b - a > NAMED_GAP else 0)
+                for a, b in spans
+            ]
+            long += [
+                [chain, a, b, shared(stood, a, b)] for a, b in spans if times and b - a > NAMED_GAP
+            ]
             between[chain] = gaps[1:-1]
             longest[chain] = max(gaps) if times else None
+            few = [b - a for a, b in spans if times and b - a <= NAMED_GAP]
+            usual[chain] = max(few, default=None)
         firsts: dict[Slot, float] = {}
         for times_of_one in self.received.values():
             for slot, at in times_of_one.items():
@@ -1443,6 +1728,8 @@ class Consensus:
         finals_of: dict[str, list[float]] = {key: [] for key in FINALS}
         for slot, at in self.final.items():
             if not start <= at <= end or slot not in firsts:
+                continue
+            if without and touched(stood, firsts[slot], at):
                 continue
             finals.append(at - firsts[slot])
             # One that never had it took longer than any other.
@@ -1454,8 +1741,8 @@ class Consensus:
             if (place := session.place_of(name)) >= 0 and session.slots_per_window:
                 led = slot[1] // session.slots_per_window % session.leaders == place
                 finals_of["led" if led else "not_led"].append(at - firsts[slot])
-        led, skipped = self._windows(name, start, end) or (0, 0)
-        return Period(waits, led, skipped, between, longest, finals, finals_of)
+        led, skipped = self._windows(name, start, end, stood if without else ()) or (0, 0)
+        return Period(waits, led, skipped, between, longest, finals, finals_of, long, usual)
 
 
 def behind(
@@ -1464,9 +1751,11 @@ def behind(
     others: Sequence[str],
     start: float,
     end: float,
+    stood: Sequence[Span] = (),
 ) -> list[int] | None:
     """How far a validator was behind the best of the others, at each look at it. Its own height
-    says nothing about that. None if there was a time without a look at it or at one of them."""
+    says nothing about that. None if there was a time without a look at it or at one of them. Looks
+    in the times in which the disk of the host `stood` are left out."""
     latest: dict[str, tuple[float, int]] = {}
     times: list[float] = []
     found: list[int] = []
@@ -1479,7 +1768,8 @@ def behind(
         fresh = [latest[o][1] for o in others if o in latest and at - latest[o][0] <= TOGETHER]
         if others and len(fresh) == len(others):
             times.append(at)
-            found.append(max(0, max(fresh) - height))
+            if not touched(stood, at, at):
+                found.append(max(0, max(fresh) - height))
     return found if Chain.longest(times, start, end) <= LONGEST_GAP else None
 
 
@@ -1491,10 +1781,24 @@ class Look:
     behind: list[int] | None
     # Of its uplink.
     sent: float
+    # When it was, and when the disk of the host stood meanwhile.
+    start: float = 0.0
+    end: float = 0.0
+    stood: list[Span] = field(default_factory=list)
+    # The same without these times, if there are any.
+    rest: "Look | None" = None
+
+    @property
+    def without_stalls(self) -> "Look":
+        return self.rest or self
 
     @staticmethod
     def read(found: Mapping[str, Any]) -> "Look":
-        return Look(Period.read(found["period"]), found["behind"], found["sent"])
+        values = dict(found)
+        values["period"] = Period.read(found["period"])
+        values["stood"] = [(a, b) for a, b in found.get("stood", ())]
+        values["rest"] = Look.read(found["rest"]) if found.get("rest") else None
+        return Look(**values)
 
     @staticmethod
     def of_all(looks: Sequence["Look"]) -> "Look":
@@ -1504,11 +1808,19 @@ class Look:
             Period.of_all([look.period for look in looks]),
             behind if all(look.behind for look in looks) else None,
             fmean(look.sent for look in looks),
+            rest=Look.of_all([look.without_stalls for look in looks])
+            if any(look.rest for look in looks)
+            else None,
         )
 
 
-def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
-    """What the load may cost: the name, both values, the limit, and whether it is kept."""
+# What a load may cost: the name, both values, the limit, and whether it is kept.
+Line = tuple[str, str, str, bool | None]
+WHOLE_NETWORK = "the whole network, from a candidate to the final certificate, p95"
+
+
+def compare_once(base: Look, load: Look) -> list[Line]:
+    """All limits except the one of the longest interval, which every pair has to keep by itself."""
 
     def shown(value: float | None) -> str:
         return "not measured" if value is None else f"{value:.4g}"
@@ -1541,7 +1853,7 @@ def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
         ),
         line("its windows without a block", a.skipped, b.skipped, "+0.01", plus(a.skipped, 0.01)),
         line(
-            "the whole network, from a candidate to the final certificate, p95",
+            WHOLE_NETWORK,
             a.received_to_final,
             b.received_to_final,
             "x1.2",
@@ -1551,9 +1863,127 @@ def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
     for chain in (-1, 0):
         one, two = a.interval[chain], b.interval[chain]
         result.append(line(f"interval of chain {chain}, p95", one, two, "x1.2", times(one, 1.2)))
-        one, two = a.longest[chain], b.longest[chain]
-        result.append(line(f"longest interval of chain {chain}", one, two, "+1 s", plus(one, 1)))
     return result
+
+
+def longest_kept(
+    quiet: Look, loaded: Look, chain: int, elsewhere: Sequence[Look]
+) -> tuple[bool | None, float | None]:
+    """Whether the longest time without a block of one pair keeps its limit, and that limit: one
+    second more than the longest one without the load, and there what comes from the host does not
+    count. Else a stall of the host without the load would allow the load one as long.
+
+    With the load, one that keeps the limit as it was measured is good. One that breaks it with what
+    is left of it after the times of the host is a failure. One that breaks it only through these
+    times is not decided: nobody can tell what the load would have done meanwhile. The times of the
+    host are those in which its disk stood, and those in which IDLE_TOGETHER networks without load had
+    no block either: then the host stood in a way that its disk did not show. `elsewhere` are the
+    periods without load of other networks."""
+
+    def left_of(look: Look, others: int) -> list[float | None]:
+        """How long the longest usual time without a block was, or None if nobody knows that; and of
+        each long one the parts that are not the host's."""
+        long = [(a, b, [chain, a, b, 0]) for of, a, b, _ in look.period.long if of == chain]
+        usual = look.period.usual[chain] if long else look.period.longest[chain]
+        return [
+            usual,
+            *(
+                b - a - shared(merged([*look.stood, *stood_with(gap, elsewhere, others)]), a, b)
+                for a, b, gap in long
+            ),
+        ]
+
+    # This network has no load itself, so it is one of those that stand together.
+    found = left_of(quiet, IDLE_TOGETHER - 1)
+    before = [value for value in found if value is not None]
+    whole = loaded.period.longest[chain]
+    if len(before) < len(found) or whole is None:
+        return None, None
+    limit = max(before) + 1
+    if whole <= limit:
+        return True, limit
+    # One that is not known does not hide another one that breaks the limit.
+    kept = [None if left is None else left <= limit for left in left_of(loaded, IDLE_TOGETHER)]
+    return (False if False in kept else None), limit
+
+
+def stood_with(gap: Sequence[float], looks: Iterable[Look], count: int) -> list[Span]:
+    """The parts of a time without a block in which at least so many of these networks had none on
+    the same chain. No two of the looks are of one network at the same time."""
+    chain, start, end, _ = gap
+    theirs = [
+        (max(a, start), min(b, end))
+        for look in looks
+        for other, a, b, _ in look.period.long
+        if other == chain and a < end and start < b
+    ]
+    return in_so_many(theirs, count)
+
+
+def compare(
+    pairs: Mapping[str, Sequence[Look]], elsewhere: Mapping[str, Sequence[Look]] | None = None
+) -> list[Line]:
+    """Quiet and loaded, by the name of the pair. All together have to keep the limits, and each by
+    itself that of the longest interval. Whatever would come out another way without the times in
+    which the disk of the host stood is not decided."""
+    quiet, loaded = (Look.of_all([pair[i] for pair in pairs.values()]) for i in (0, 1))
+    result = compare_once(quiet, loaded)
+    if quiet.rest or loaded.rest:
+        rest = compare_once(quiet.without_stalls, loaded.without_stalls)
+        result = [
+            whole
+            if whole[3] is left[3]
+            else (*(whole[0], f"{whole[1]}; {WITHOUT_STALLS}: {left[1]}", whole[2]), None)
+            for whole, left in zip(result, rest, strict=True)
+        ]
+    for chain in (-1, 0):
+        verdicts: dict[str, bool | None] = {}
+        shown: dict[str, str] = {}
+        excess: dict[str, float] = {}
+        for name, (one, two) in pairs.items():
+            others = (elsewhere or {}).get(name, ())
+            verdicts[name], limit = longest_kept(one, two, chain, others)
+            if limit is None:
+                shown[name], excess[name] = "not measured", math.inf
+                continue
+            most = two.period.longest[chain] or 0
+            excess[name] = most - limit
+            left = two.without_stalls.period.longest[chain] or 0
+            shown[name] = f"{limit - 1:.4g} without, {most:.4g} with load"
+            if most != left:
+                shown[name] += f", {left:.4g} {WITHOUT_STALLS}"
+        # All that are not good are named, and if there is none, the one that comes nearest.
+        bad = [name for name, good in verdicts.items() if not good]
+        named = bad or [max(excess, key=lambda name: excess[name])]
+        text = "; ".join(f"{name}: {shown[name]}" if name else shown[name] for name in named)
+        good = all_there(verdicts.values())
+        result.append((f"longest interval of chain {chain}", text, "+1 s, each pair", good))
+    return result
+
+
+WITHOUT_STALLS = "without the times in which the disk of the host stood"
+
+
+def named_gaps(
+    pairs: Mapping[str, Sequence[Look]], elsewhere: Mapping[str, Sequence[Look]] | None = None
+) -> list[str]:
+    """Every long time without a block: how long the disk of the host stood meanwhile, and how long
+    networks without load had none either."""
+    found: list[str] = []
+    for name, pair in pairs.items():
+        looks = (elsewhere or {}).get(name, ())
+        for look, load in zip(pair, ("without", "with"), strict=True):
+            for gap in sorted(look.period.long, key=lambda gap: gap[1]):
+                chain, start, end, stood = gap
+                count = sum(other.start <= start and end <= other.end for other in looks)
+                needed = IDLE_TOGETHER - (load == "without")
+                both = shared(stood_with(gap, looks, needed), start, end)
+                near = f", and at least {needed} of {count} others without load {both:.1f} s"
+                found.append(
+                    f"{name} {load} load, chain {chain:.0f}, {clock(start)} for {end - start:.1f} s: "
+                    f"the disk of the host stood {stood:.1f} s of them{near if looks else ''}"
+                )
+    return found
 
 
 def certificates(base: Period, load: Period) -> list[tuple[str, str]]:

@@ -48,6 +48,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.request
@@ -74,19 +75,24 @@ from contract import WalletV1, WalletV1Blueprint
 from isolation_evidence import (
     ALONE,
     ARCHIVES,
+    FLUSHES_A_SECOND,
     GROUPS,
     HEAVY_ALLOWANCE,
     INTERVAL,
     LONGEST_GAP,
+    NAMED_GAP,
     NO_CONDITION,
     PAIR_SECONDS,
     PAIRS_OF_RUN,
+    SAME_STALL,
     SIGNATURE_PERIOD,
     SIGNATURE_SETTLE,
+    SLOW_FLUSH,
     SUITES,
     TOGETHER_WITHIN,
     USUAL,
     WAY_IN,
+    WHOLE_NETWORK,
     Answer,
     Chain,
     Consensus,
@@ -95,11 +101,14 @@ from isolation_evidence import (
     Elections,
     Group,
     Growing,
+    HostDisk,
     Item,
     Lacking,
+    Line,
     Look,
     Looks,
     NoArchives,
+    NoCampaign,
     NoEvidence,
     NoRoom,
     Pair,
@@ -124,6 +133,7 @@ from isolation_evidence import (
     asked_after,
     behind,
     block_ids,
+    campaign_of,
     certificates,
     commit_of,
     compare,
@@ -143,6 +153,7 @@ from isolation_evidence import (
     level_with,
     look_up,
     most_at_once,
+    named_gaps,
     namespaces,
     next_change,
     none_arrived,
@@ -157,7 +168,9 @@ from isolation_evidence import (
     read_parent,
     seconds,
     share_of,
+    shared,
     shown_loss,
+    shown_stalls,
     signature_loss,
     slowest,
     space_needed,
@@ -355,6 +368,19 @@ GAP = 0.65
 UPLINK = 1_000_000_000 / 8
 LINE_DELAY = 0.02
 DELAY = ("limit", "20000", "delay", "20ms")
+# The red control of the load: with the same load, everything that v1 sends is on its way for so much
+# longer. Laid down before the first run of it, with the limit that has to break: WHOLE_NETWORK, the
+# time from a candidate to its final certificate in the whole network. A block that v1 makes gets to the
+# others over that line, and v1 itself has it at once. Then the others vote twice. That took 0.067 s at
+# the least in all periods that were measured before, so with the delay it takes 0.217 s or more. The
+# limit is 1.2 times the value without load, whose highest was 0.164 s in 24 periods: 0.196 s. A quarter
+# of all blocks are made by v1, and the value is the one that a twentieth of them exceed. A slower line
+# would be no such control: how long things wait in front of it depends on what those who send do.
+HARM = 0.15
+HARMED = ("limit", "40000", "delay", f"{(LINE_DELAY + HARM) * 1000:.0f}ms")
+# What v1 has to give away meanwhile, of its uplink. Each answer takes longer, and those who ask have
+# only so many bytes on their way to them, so it may be less than without the delay.
+STILL_LOADED = 0.5
 PERIOD = 1200
 PAIRS = 3
 OTHER_THREE = ("v2", "v3", "v4")
@@ -372,8 +398,6 @@ SLICE = 2**21
 READY = "ready"
 ALL_KNOW = 30
 WAIT_FOR_THE_WAVE = 600
-# The starter writes there which networks it starts.
-WAVE_LIST = "wave.json"
 
 # Of run E. How long a validator stands, so that it misses blocks and has half a minute to get them.
 MISSED = 30
@@ -449,6 +473,15 @@ class Seen:
     cast: dict[int, dict[str, float]] = field(default_factory=dict)
 
 
+def driver_of(suite: str | None) -> dict[str, str]:
+    """This program as it was committed, and what it is going to do."""
+    load = numbers(globals()) | {"ASKED": ASKED, "DELAY": DELAY, "HARMED": HARMED}
+    return {
+        "commit": commit_of(Path(__file__).parent),
+        "plan": digest_of_plan(suite, load),
+    }
+
+
 # The network.
 
 
@@ -496,6 +529,16 @@ class Namespaces(LocalProcessBackend):
 
     def delay(self, name: str, *more: object):
         sh(*inside(name, "tc", "qdisc", "add", "dev", "eth0", "root", "netem", *DELAY, *more))
+
+    def change_delay(self, name: str, delay: Sequence[str]):
+        """Of a validator: its rate stays as it was."""
+        command = ("tc", "qdisc", "change", "dev", "eth0", "root", "netem", *delay)
+        sh(*inside(name, *command, "rate", "1gbit"))
+
+    def delay_of(self, name: str) -> float:
+        """In seconds, from what is in force."""
+        shown = json.loads(sh(*inside(name, "tc", "-j", "qdisc", "show", "dev", "eth0")))
+        return float(shown[0]["options"]["delay"]["delay"])
 
     def sent_bytes(self, name: str) -> int:
         links = json.loads(sh(*inside(name, "ip", "-s", "-j", "link", "show", "eth0")))
@@ -952,6 +995,7 @@ class IsolationRehearsal(Rehearsal):
         test_engine: Path | None,
         out: Path,
         with_red: bool,
+        campaign: str | None = None,
     ):
         super().__init__(build, tosctl, order_tool, out)
         self.name: str = run
@@ -968,11 +1012,8 @@ class IsolationRehearsal(Rehearsal):
         # Rows of other groups for which this one finds something.
         self.for_others: dict[str, Row] = {}
         self.with_red: bool = with_red
-        load = numbers(globals()) | {"ASKED": ASKED, "DELAY": DELAY}
-        self.driver: dict[str, str] = {
-            "commit": commit_of(Path(__file__).parent),
-            "plan": digest_of_plan(suite_of(self.name), load),
-        }
+        self.driver: dict[str, str] = driver_of(suite_of(self.name))
+        self.campaign: str | None = campaign
         # When the networks of this wave began to measure, all at the same time.
         self.wave_began: float | None = None
         self.test_engine: Path | None = test_engine
@@ -1057,6 +1098,8 @@ class IsolationRehearsal(Rehearsal):
         self.pair_looks: dict[int, list[Look]] = {}
         self.queue: list[tuple[float, float]] = []
         self.stores: dict[str, Growing] = {}
+        # Of the disk that this network and all others of the host write to.
+        self.disk: HostDisk = HostDisk()
         # Of run E: when each validator was last let in again.
         self.let_in: dict[str, float] = {}
         # Of each of the others: the height, and whose signatures are in the certificate.
@@ -1068,6 +1111,7 @@ class IsolationRehearsal(Rehearsal):
         self.packet_log: TextIO = (out / "packets.log").open("w", buffering=1)
         self.line_log: TextIO = (out / "line.log").open("w", buffering=1)
         self.load_log: TextIO = (out / "load.log").open("w", buffering=1)
+        self.disk_log: TextIO = (out / "disk.log").open("w", buffering=1)
         # The wrapper: the commands run beside the public node, whose JSON-RPC is on its loopback.
         self.wrapper: Path = self.beside("p", tosctl)
         self.plain_tosctl: Path = tosctl
@@ -1149,12 +1193,11 @@ class IsolationRehearsal(Rehearsal):
 
     @staticmethod
     def allowing(heavy: int) -> list[str]:
-        """So many slices in a second. If they are more than usual, the other limits grow too."""
-        factor = max(1, heavy // HEAVY_ALLOWANCE)
+        """So many slices in a second. The other limits are those that it has by itself."""
         return [
-            *("--fullnode-ratelimit-global", str(96 * factor)),
+            *("--fullnode-ratelimit-global", "96"),
             *("--fullnode-ratelimit-heavy", str(heavy)),
-            *("--fullnode-ratelimit-medium", str(72 * factor)),
+            *("--fullnode-ratelimit-medium", "72"),
         ]
 
     def orders_of(self, name: str) -> Path:
@@ -1338,6 +1381,20 @@ class IsolationRehearsal(Rehearsal):
                 f"{gap:.1f} s",
                 f"at most {LONGEST_GAP} s",
                 True if gap <= LONGEST_GAP else None,
+            )
+        if self.kind not in ("c", "d"):
+            return
+        unseen, stood = self.disk.longest_unseen(start, end), self.disk.stood(start, end)
+        for name in rows:
+            self.row(name).check(
+                "longest time in which nobody looked at the disk of the host",
+                f"{unseen:.1f} s",
+                f"at most {SAME_STALL} s",
+                True if unseen <= SAME_STALL else None,
+            )
+            self.row(name).tell(
+                f"times in which the disk of the host stood, a flush above {SLOW_FLUSH} s, in UTC",
+                shown_stalls(stood),
             )
 
     async def count(self, name: str):
@@ -2233,6 +2290,8 @@ class IsolationRehearsal(Rehearsal):
         watchers += [self.watch_packets(name) for name in self.seats]
         if self.kind == "d":
             watchers.append(self.watch_the_line())
+        if self.kind in ("c", "d"):
+            watchers.append(self.watch_the_disk())
         self.watchers = [asyncio.create_task(w) for w in (*watchers, self.watch_the_run())]
         await self.first_order()
 
@@ -4352,7 +4411,7 @@ class IsolationRehearsal(Rehearsal):
         new.write_text("\n".join([f"target {target}", *archives, *lines]) + "\n")
         new.replace(path)
 
-    def begin_load(self, times: int = 1):
+    def begin_load(self):
         """From the three other validators, over the connections that the consensus uses, and from
         a client: together they may use all that the limits allow."""
         ids = [
@@ -4360,7 +4419,7 @@ class IsolationRehearsal(Rehearsal):
             for chain in (-1, 0)
             for block in block_ids(self.archive_of("p", chain, self.full[0]).read_bytes())[:20]
         ]
-        rates = [f"{what} {rate * times}" for what, rate in ASKED.items()]
+        rates = [f"{what} {rate}" for what, rate in ASKED.items()]
         for name in self.loaders:
             self.order(name, [*ids, *rates])
 
@@ -4417,12 +4476,20 @@ class IsolationRehearsal(Rehearsal):
         if self.consensus.unread or not all(machine.sessions.complete for machine in machines):
             raise Stopped("a session log has a hole")
         # What v1 is compared with comes from the three others only.
-        others = self.others("v1")
-        return Look(
-            self.consensus.period("v1", others, start, end, record),
-            behind(self.looks, "v1", others, start, end),
-            sent / (UPLINK * (end - start)),
-        )
+        others, share = self.others("v1"), sent / (UPLINK * (end - start))
+        stood = self.disk.stood(start, end)
+
+        def seen(without: bool) -> Look:
+            return Look(
+                self.consensus.period("v1", others, start, end, record, stood, without),
+                behind(self.looks, "v1", others, start, end, stood if without else ()),
+                *(share, start, end, stood),
+            )
+
+        look = seen(False)
+        if stood:
+            look.rest = seen(True)
+        return look
 
     async def measure(self, seconds: float) -> tuple[float, float, int]:
         start, before = time.time(), self.space.sent_bytes("v1")
@@ -4445,8 +4512,10 @@ class IsolationRehearsal(Rehearsal):
         self.quiet_look = await self.look(*quiet)
         for check in self.load_checks(look.sent, self.asked(*loaded[:2]), *loaded[:2]):
             row.check(*check)
-        for what, measured, limit, good in compare(self.quiet_look, look):
-            row.check(what, measured, limit, good)
+        pair = {"": (self.quiet_look, look)}
+        for check in compare(pair):
+            row.check(*check)
+        row.tell(f"times without a block above {NAMED_GAP} s, in UTC", named_gaps(pair) or "none")
         gone = self.leavers(self.seats, begun)
         row.check("returns", gone, "none", gone.none)
 
@@ -4474,11 +4543,18 @@ class IsolationRehearsal(Rehearsal):
         if self.group:
             # The pairs of all networks together decide.
             return
-        looks = [self.pair_looks[number] for number, pair in enumerate(self.seen, 1) if pair]
+        looks = {
+            f"pair {number}": self.pair_looks[number]
+            for number, pair in enumerate(self.seen, 1)
+            if pair
+        }
         if looks and not why:
-            quiet, loaded = (Look.of_all([look[i] for look in looks]) for i in (0, 1))
-            for check in compare(quiet, loaded):
+            quiet, loaded = (Look.of_all([look[i] for look in looks.values()]) for i in (0, 1))
+            for check in compare(looks):
                 row.check(*check)
+            row.tell(
+                f"times without a block above {NAMED_GAP} s, in UTC", named_gaps(looks) or "none"
+            )
             for told in certificates(quiet.period, loaded.period):
                 row.tell(*told)
         row.tell(
@@ -4521,6 +4597,28 @@ class IsolationRehearsal(Rehearsal):
             self.queue.append((at, json.loads(shown)[0]["backlog"] / UPLINK))
             _ = self.line_log.write(f"{at:.3f} {self.queue[-1][1]:.6f}\n")
             await self.until(at + 0.5)
+
+    async def watch_the_disk(self):
+        """Writes a small file and flushes it, where the nodes of this network write. In a thread of
+        its own: a flush takes as long as the disk stands, and reading the logs holds up the rest."""
+        ended = threading.Event()
+        threading.Thread(target=self.flush_until, args=(ended,), daemon=True).start()
+        try:
+            while True:
+                await asyncio.sleep(60)
+        finally:
+            ended.set()
+
+    def flush_until(self, ended: threading.Event):
+        with (self.out / "disk.probe").open("wb", buffering=0) as file:
+            while not ended.is_set():
+                begun, since = time.time(), time.monotonic()
+                _ = os.pwrite(file.fileno(), b"x" * 4096, 0)
+                os.fsync(file.fileno())
+                took = time.monotonic() - since
+                self.disk.add(begun, took)
+                _ = self.disk_log.write(f"{begun:.3f} {took:.4f}\n")
+                _ = ended.wait(max(0, 1 / FLUSHES_A_SECOND - took))
 
     @staticmethod
     def votes(whole: Tally, late: Sequence[float]) -> str:
@@ -4740,8 +4838,15 @@ class IsolationRehearsal(Rehearsal):
             start, before = time.time(), self.space.sent_bytes("v1")
             # It asks v1 and nobody else.
             self.order("c2", [f"store {store}"])
+
+            def in_time() -> float:
+                """For the time in which the disk of the host stood there is as much more, but what
+                comes only then says nothing."""
+                now = time.time()
+                return start + 600 + shared(self.disk.stood(start, now), start, now)
+
             with self.if_stopped(row, compare_them):
-                while time.time() < start + 600 and not all(path.exists() for path, _, _ in wanted):
+                while time.time() < in_time() and not all(path.exists() for path, _, _ in wanted):
                     await asyncio.sleep(1)
             end = time.time()
             sent = self.space.sent_bytes("v1") - before
@@ -4752,7 +4857,7 @@ class IsolationRehearsal(Rehearsal):
             f"archives of each chain, out of {self.archives}, in {end - start:.0f} s",
             dict(Counter(chain for _, chain, _ in there)),
             "all within 600 s",
-            len(there) == len(wanted),
+            False if len(there) < len(wanted) else True if end <= start + 601 else None,
         )
         share = sent / (UPLINK * (end - start))
         row.check(
@@ -4770,74 +4875,63 @@ class IsolationRehearsal(Rehearsal):
             found = archive_problems(bytes(spoilt), right)
             row.red("an archive with one wrong bit", found, bool(found))
 
-    async def c_too_much(self):
-        """The red control of the pairs: with ten times the allowance the limits must not hold."""
-        assert self.quiet_look is not None
-        await self.halt("v1")
-        factor = 10
-        self.allowance = HEAVY_ALLOWANCE * factor
-        started = await self.start("v1")
-        # The stop may have cut the last line of its session log.
-        self.machines["v1"].read_logs()
-        self.consensus.unread = 0
-        await self.isolated(self.row("C1"), ["v1"], started, self.waits.settle + 300)
-        self.begin_load(factor)
+    async def harmed(self) -> Look | None:
+        """The red control of the pairs: a time with the same load, but with HARM on the line of v1.
+        None if the delay or the load was not there. Then nothing follows from what breaks."""
+        self.begin_load()
         try:
-            await self.until(time.time() + 60)
-            loaded = await self.measure(PERIOD / 2)
-        finally:
-            self.end_load()
-        look = await self.look(*loaded)
-        there = self.tenfold_there(factor, look.sent, *loaded[:2])
-        broken = [
-            f"{what}: {measured}"
-            for what, measured, _, good in compare(self.quiet_look, look)
-            if good is False
-        ]
-        for name, row in self.rows_by_name.items():
-            if name not in ("C0", "C4"):
-                caught = bool(broken) if there else None
-                row.red("ten times the allowance", broken or "no limit broken", caught)
-
-    def tenfold_there(self, factor: int, sent: float, start: float, end: float) -> bool | None:
-        """Whether v1 was given so much more to do. If not, a limit was broken by something else."""
-        counts = self.asked(start, end) or {}
-        # A client has only so many questions open, so on a full line it cannot ask for all.
-        wanted = factor / 2 * sum(ASKED[w] for w in ("masterchain", "shard")) * len(self.loaders)
-        asked = counts.get("slices asked", 0) / (end - start)
-        pid = self.machines["v1"].node.process_id
-        words = Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0") if pid else []
-        limits = self.allowing(HEAVY_ALLOWANCE * factor)
-        in_force = any(words[i : i + len(limits)] == limits for i in range(len(words)))
-        row = self.row("C5") if "C5" in self.rows_by_name else self.row("C1")
-        there = asked >= wanted and in_force and sent >= 0.8
-        row.tell(
-            f"whether the load was {factor} times as much: {'yes' if there else 'NO'}",
-            f"{asked:.0f} slices asked for in a second, at least {wanted:.0f}; "
-            f"v1 runs with that allowance: {in_force}; "
-            f"share of the uplink used {sent:.3f}, at least 0.80",
-        )
-        return there or None
-
-    async def c5_tenfold(self):
-        """The same for the pairs of many networks: here the validator gives ten times as much from
-        its start."""
-        factor = self.allowance // HEAVY_ALLOWANCE
-        await self.until(time.time() + SIGNATURE_SETTLE)
-        quiet = await self.measure(SIGNATURE_PERIOD)
-        self.begin_load(factor)
-        try:
+            self.space.change_delay("v1", HARMED)
             await self.until(time.time() + SIGNATURE_SETTLE)
+            before = self.space.delay_of("v1")
             loaded = await self.measure(SIGNATURE_PERIOD)
+            after = self.space.delay_of("v1")
         finally:
             self.end_load()
-        looks = [await self.look(*period) for period in (quiet, loaded)]
-        lines = compare(looks[0], looks[1])
-        broken = [f"{what}: {measured}" for what, measured, _, good in lines if good is False]
-        there = self.tenfold_there(factor, looks[1].sent, *loaded[:2])
-        self.row("C5").tell("limits that are not kept", broken)
-        caught = bool(broken) if there else None
-        self.row("C1").red(f"{factor} times the allowance", broken or "none", caught)
+            self.space.change_delay("v1", DELAY)
+        look = await self.look(*loaded)
+        counts = await asyncio.to_thread(self.asked, *loaded[:2]) or {}
+        asked = counts.get("slices asked", 0) / (loaded[1] - loaded[0])
+        delayed = min(before, after) >= LINE_DELAY + HARM - 0.001
+        there = delayed and asked > self.allowance and look.sent >= STILL_LOADED
+        self.row("C5" if "C5" in self.rows_by_name else "C1").tell(
+            f"whether the delay and the load were there: {'yes' if there else 'NO'}",
+            f"{before:.3f} and {after:.3f} s on the line of v1 at the beginning and at the end, "
+            f"with {LINE_DELAY + HARM:.3f} ordered; {asked:.0f} slices asked for in a second, above "
+            f"{self.allowance}; share of the uplink used {look.sent:.3f}, at least {STILL_LOADED}",
+        )
+        return look if there else None
+
+    def judge_the_control(
+        self, quiet: Look, harmed: Look | None, rows: Iterable[str]
+    ) -> list[Line]:
+        """It counts only if the limit breaks that was named before. Another one may have been broken
+        by something else."""
+        lines = compare({"": (quiet, harmed)}) if harmed else []
+        named = next((line for line in lines if line[0] == WHOLE_NETWORK), None)
+        for name in rows:
+            what = f"{HARM} s more on the line of v1 break the limit of {WHOLE_NETWORK}"
+            caught = None if named is None or named[3] is None else not named[3]
+            self.row(name).red(what, named[1] if named else "not there", caught)
+        return lines
+
+    async def c_harmed(self):
+        assert self.quiet_look is not None
+        rows = [name for name in self.rows_by_name if name not in ("C0", "C4")]
+        _ = self.judge_the_control(self.quiet_look, await self.harmed(), rows)
+
+    async def c5_delayed(self):
+        """The same for the pairs of many networks."""
+        row = self.row("C5")
+        await self.until(time.time() + SIGNATURE_SETTLE)
+        quiet = await self.look(*await self.measure(SIGNATURE_PERIOD))
+        harmed = await self.harmed()
+        lines = self.judge_the_control(quiet, harmed, ["C1"])
+        for what, measured, _, good in lines:
+            verdict = {True: "kept", False: "broken", None: "not decided"}[good]
+            row.tell(f"{what}: {verdict}", measured)
+        if harmed:
+            gaps = named_gaps({"": (quiet, harmed)})
+            row.tell(f"times without a block above {NAMED_GAP} s, in UTC", gaps or "none")
 
     # Run E.
 
@@ -5272,7 +5366,7 @@ class IsolationRehearsal(Rehearsal):
         more = [
             (self.a0_enter, {"A0": "all isolated, for the rows after it"}),
             (self.a19_stay, {"A19": "ten minutes isolated"}),
-            (self.c5_tenfold, {"C5": "ten times the allowance"}),
+            (self.c5_delayed, {"C5": f"the same load, and v1 is {HARM} s further away"}),
             (self.w1_wrong_address, {"W1": "one has a wrong address, and the others go in"}),
             (self.w2_corrected, {"W2": "its address is corrected, and it goes in"}),
             (
@@ -5338,7 +5432,7 @@ class IsolationRehearsal(Rehearsal):
                 (self.c0_enter, {"C0": "isolated, with full archives to give"}),
                 *pairs,
                 (self.c4_archives, {"C4": "whole archives under the load"}),
-                *([(self.c_too_much, {})] if self.with_red else []),
+                *([(self.c_harmed, {})] if self.with_red else []),
             ]
         if self.kind == "d":
             return [
@@ -5553,6 +5647,7 @@ class IsolationRehearsal(Rehearsal):
         document = {
             "run": self.name,
             "driver": self.driver,
+            "campaign": self.campaign,
             "began": self.wave_began,
             "waits": self.waits.named,
             "programs": {copy.name: was for copy, was in self.space.copies.values()},
@@ -5683,11 +5778,12 @@ def main(make: type[IsolationRehearsal] = IsolationRehearsal, description: str |
     if any(contains(engine, s.encode()) for s in (SOURCES, LOAD, ANSWERS, WAITS)):
         parser.error("the ordinary engine contains a switch for tests")
     out = args.out.resolve()
-    if args.run in GROUPS and GROUPS[args.run].kind == "d":
-        wave = out.parent / WAVE_LIST
-        started = json.loads(wave.read_text())["groups"] if wave.exists() else []
-        if out.name != args.run or not set(started) >= set(wave_of(args.run)):
-            parser.error(f"{args.run} measures with others, and {wave} does not name them all")
+    campaign = None
+    if args.run in GROUPS and GROUPS[args.run].kind in ("c", "d"):
+        try:
+            campaign = campaign_of(args.run, out, driver_of(suite_of(args.run)))
+        except NoCampaign as error:
+            parser.error(str(error))
     out.parent.mkdir(parents=True, exist_ok=True)
     # Runs a and b and the groups of one suite may go on beside each other. What measures under load
     # wants to be alone with its suite.
@@ -5718,7 +5814,14 @@ def main(make: type[IsolationRehearsal] = IsolationRehearsal, description: str |
 
     async def rehearse() -> bool:
         rehearsal = make(
-            args.run, build, args.tosctl.resolve(), order_tool, test_engine, out, args.red_controls
+            args.run,
+            build,
+            args.tosctl.resolve(),
+            order_tool,
+            test_engine,
+            out,
+            args.red_controls,
+            campaign,
         )
         rehearsal.old_build = old_build
         return await rehearsal.rehearse()

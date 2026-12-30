@@ -3,6 +3,9 @@
 
 A row may have its checks and its red control in different groups. A group without a result leaves
 its rows undecided. The exit status is 0 only if every row is PASS.
+
+A suite of several waves is joined from the directory of its campaign, and from no other place. That is
+done only when all waves have begun. Before that nothing is said, not even of what has already failed.
 """
 
 import argparse
@@ -11,19 +14,28 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from isolation_evidence import SUITES, Joined, commit_of
+from isolation_evidence import SUITES, Campaign, Joined, NoCampaign, commit_of
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=tuple(SUITES), default="ab")
-    parser.add_argument(
-        "--waves", type=int, default=1, help="how many were started, with or without a result"
-    )
-    parser.add_argument("directory", type=Path, nargs="+", help="where a group has run")
+    parser.add_argument("--campaign", type=Path, help="the directory of all waves")
+    parser.add_argument("directory", type=Path, nargs="*", help="where a group has run")
     parser.add_argument("--out", type=Path, required=True, help="a new file")
     args = parser.parse_args()
+    several = len({group.wave for group in SUITES[args.suite].values()}) > 1
+    if several != (args.campaign is not None) or several == bool(args.directory):
+        parser.error("a suite of several waves needs its campaign, and any other one directories")
     results: dict[str, dict[str, Any]] = {}
+    if several:
+        try:
+            campaign = Campaign.read(args.campaign)
+            if campaign.suite != args.suite:
+                raise NoCampaign(f"the campaign is of the suite {campaign.suite}")
+            results = campaign.results(args.campaign)
+        except NoCampaign as error:
+            parser.error(str(error))
     for directory in args.directory:
         path = directory / "result.json"
         if not path.exists():
@@ -35,12 +47,10 @@ def main():
             parser.error(
                 f"{path} is of {name}, which is no group of {args.suite} or was there before"
             )
-        if SUITES[args.suite][name].wave > args.waves:
-            parser.error(f"{path} is of a later wave than {args.waves}")
         results[name] = result
-    if not 1 <= args.waves <= max(group.wave for group in SUITES[args.suite].values()):
-        parser.error(f"{args.suite} has no wave {args.waves}")
-    joined = Joined(args.suite, results, args.waves, commit_of(Path(__file__).parent))
+    joined = Joined(args.suite, results, commit_of(Path(__file__).parent))
+    if several:
+        joined.lines += [f"started: wave {line}" for line in Campaign.started(args.campaign)]
     with args.out.open("x") as out:
         _ = out.write(joined.text() + "\n")
     print(joined.text())
