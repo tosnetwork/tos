@@ -10,6 +10,7 @@ import hashlib
 import inspect
 import json
 import math
+import os
 import sys
 import tempfile
 import textwrap
@@ -2151,14 +2152,12 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             (64, 0.5, None),
             (29, 0.47, True),
             (29, 0.3, None),
-            (640, 0.9, True),
         ):
             driver.allowance = allowance
             first, _ = driver.load_checks(sent, counts, 0, 10)
             self.assertIs(first[3], wanted, (allowance, sent))
         options = driver.allowing(29)
         self.assertEqual(options[1::2], ["96", "29", "72"])
-        self.assertEqual(driver.allowing(640)[1::2], ["960", "640", "720"])
 
     async def test_which_requests_have_to_be_refused(self):
         """The counts are those of two real runs of 250 s, with the usual allowance and with 29."""
@@ -2172,7 +2171,6 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             (29, lowered, True),
             # Without a refused block it was not the usual load.
             (64, usual | {"blocks empty": 0}, None),
-            (640, usual | {"slices asked": 170_000, "blocks empty": 0}, None),
             # The lowered one refuses slices all the same, and there were blocks among the load.
             (29, lowered | {"slices failed": 0}, None),
             (29, lowered | {"slices asked": 7_000}, None),
@@ -2389,28 +2387,223 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 planned = [evidence.period_begins(p, s) for p in (0, 1) for s in (False, True)]
                 self.assertEqual([at - began for at in begun], planned)
 
-    async def test_ten_times_the_load_has_to_be_there(self):
-        """Else what broke a limit was something else, and the control says nothing."""
-        full = rehearsal.IsolationRehearsal.allowing(640)
-        for asked, words, sent, wanted in (
-            (500, full, 0.9, True),
-            (70, full, 0.9, None),
-            (None, full, 0.9, None),
-            (500, rehearsal.IsolationRehearsal.allowing(64), 0.9, None),
-            (500, full, 0.5, None),
+    async def control(self, **more: Any) -> tuple[evidence.Row, evidence.Row, list[str]]:
+        """Row C5 with made-up periods: that of the control has these times to the final
+        certificate, and what else is given differs from a good one."""
+        given: dict[str, Any] = {"finals": 0.3, "asked": 72, "sent": 0.8, "delays": (0.17, 0.17)}
+        given |= more
+        driver = self.driver("c", {"v1": Node()})
+        driver.group, driver.with_red = evidence.GROUPS["c-delayed"], True
+        driver.rows_by_name = {"C0": evidence.Row("C0", ""), "C5": evidence.Row("C5", "")}
+        done: list[str] = []
+        delays = iter(given["delays"])
+
+        def look(finals: float, sent: float, longest: float) -> evidence.Look:
+            gaps = {-1: [0.4] * 20, 0: [0.4] * 20}
+            both: dict[int, float | None] = {-1: longest, 0: longest}
+            period = evidence.Period([0.1] * 20, 100, 0, gaps, both, [finals] * 20)
+            return evidence.Look(period, [0, 0], sent)
+
+        async def measure(seconds: float) -> tuple[float, float, int]:
+            self.assertEqual(seconds, evidence.SIGNATURE_PERIOD)
+            done.append("measured")
+            return 0.0, 10.0, 0
+
+        looks = [
+            look(0.14, 0.01, 1.2),
+            look(given["finals"], given["sent"], more.get("longest", 1.2)),
+        ]
+        if rest := more.get("rest"):
+            looks[1].rest = look(rest, 0.8, 1.2)
+        space = mock.Mock(
+            change_delay=lambda name, delay: done.append(f"{name} {delay[3]}"),
+            delay_of=lambda _: next(delays),
+        )
+        with mock.patch.multiple(
+            driver,
+            until=mock.AsyncMock(),
+            measure=measure,
+            look=mock.AsyncMock(side_effect=looks),
+            asked=mock.Mock(return_value=given["asked"] and {"slices asked": 10 * given["asked"]}),
+            begin_load=lambda: done.append("load"),
+            end_load=lambda: done.append("no load"),
+            space=space,
         ):
-            machine = mock.Mock()
-            machine.node.process_id = 7
-            driver = self.driver("c", {"v1": machine})
-            driver.group, driver.loaders = evidence.GROUPS["c-tenfold"], ["v2", "v3", "v4", "c1"]
-            driver.rows_by_name = {"C5": evidence.Row("C5", "")}
-            counts = None if asked is None else {"slices asked": asked * 10}
-            line = "\0".join(["engine", *words, "--more", ""]).encode()
-            with (
-                mock.patch.object(driver, "asked", return_value=counts),
-                mock.patch.object(Path, "read_bytes", return_value=line),
+            await driver.c5_delayed()
+        return driver.for_others["C1"], driver.rows_by_name["C5"], done
+
+    async def test_the_control_of_the_load(self):
+        """It counts only if the limit breaks that was named before, and if both the delay and the
+        load were there."""
+        for more, wanted in (
+            ({}, True),
+            ({"finals": 0.15}, False),
+            # Another limit breaks, as through the disk of the host.
+            ({"finals": 0.15, "longest": 6.8}, False),
+            ({"asked": 60}, None),
+            ({"asked": None}, None),
+            ({"sent": 0.3}, None),
+            ({"delays": (0.02, 0.17)}, None),
+            ({"delays": (0.17, 0.02)}, None),
+            # It broke only through a time in which the disk stood, or only without that time.
+            ({"rest": 0.15}, None),
+            ({"finals": 0.15, "rest": 0.3}, None),
+            ({"rest": 0.31}, True),
+        ):
+            with self.subTest(more):
+                control, row, done = await self.control(**more)
+                (check,) = control.checks
+                self.assertIs(check.good, wanted, check)
+                self.assertTrue(check.red)
+                self.assertIn(evidence.WHOLE_NETWORK, check.what)
+                self.assertTrue(all(c.good for c in row.checks))
+                # The delay is there before the settling, and it goes away again.
+                order = ["measured", "load", "v1 170ms", "measured", "no load", "v1 20ms"]
+                self.assertEqual(done, order)
+
+    async def test_what_the_control_harms_in_a_whole_run(self):
+        driver = self.driver("c", {"v1": Node()})
+        driver.with_red, driver.quiet_look = True, evidence.Look(evidence.Period(), None, 0)
+        names = ("C0", "C1", "C2", "C3", "C4")
+        driver.rows_by_name = {name: evidence.Row(name, "") for name in names}
+        self.assertIn(driver.c_harmed, [stage for stage, _ in driver.whole_plan()])
+        with mock.patch.object(driver, "harmed", mock.AsyncMock(return_value=None)):
+            await driver.c_harmed()
+        found = {name for name, row in driver.rows_by_name.items() if row.checks}
+        self.assertEqual(found, {"C1", "C2", "C3"})
+        self.assertEqual(driver.rows_by_name["C1"].checks[0].good, None)
+
+    async def test_the_delay_on_the_line(self):
+        """What is ordered is what is asked for in the answer of the kernel, with the same rate."""
+        space, asked = rehearsal.Namespaces(["v1"]), list[str]()
+        answer = json.dumps([{"kind": "netem", "options": {"delay": {"delay": 0.17}}}])
+
+        def sh(*command: object, **_: object) -> str:
+            asked.append(" ".join(map(str, command)))
+            return answer
+
+        with mock.patch.object(rehearsal, "sh", sh):
+            space.change_delay("v1", rehearsal.HARMED)
+            self.assertEqual(space.delay_of("v1"), 0.17)
+        self.assertTrue(asked[0].endswith("netem limit 40000 delay 170ms rate 1gbit"), asked[0])
+        self.assertIn("--net=/run/netns/v1 ", asked[1])
+
+    async def test_the_disk_is_watched_all_the_time(self):
+        """Also while the event loop is held up, and each flush is written down."""
+        driver = self.driver("c", {})
+        driver.disk = evidence.HostDisk()
+        slow = iter([0.0, 0.4])
+        with (self.out / "disk.log").open("w", buffering=1) as log:
+            driver.disk_log = log
+            with mock.patch.object(os, "fsync", lambda _: time.sleep(next(slow, 0.0))):
+                began = time.time()
+                watching = asyncio.create_task(driver.watch_the_disk())
+                await asyncio.sleep(0)
+                time.sleep(1.8)
+                _ = watching.cancel()
+                _ = await asyncio.gather(watching, return_exceptions=True)
+                ended = time.time()
+            stood = driver.disk.stood(began, ended)
+            self.assertEqual(len(stood), 1)
+            self.assertAlmostEqual(stood[0][1] - stood[0][0], 0.4, delta=0.1)
+            count = len(driver.disk.flushes)
+            self.assertGreaterEqual(count, 3)
+            time.sleep(0.7)
+            self.assertLessEqual(len(driver.disk.flushes), count + 1)
+        self.assertEqual(len((self.out / "disk.log").read_text().splitlines()), count)
+
+    async def test_the_disk_in_the_result_of_a_row(self):
+        for kind, flushes, wanted in (
+            ("c", [(at / 2, 0.01) for at in range(20)], True),
+            ("d", [(at / 2, 0.01) for at in range(20) if not 5 < at < 12], None),
+            ("a", [], "nothing"),
+        ):
+            driver = self.driver(kind, {"v1": Node()})
+            driver.disk = evidence.HostDisk()
+            for flush in flushes:
+                driver.disk.add(*flush)
+            driver.disk.add(9.0, 0.5)
+            row = driver.rows_by_name["C0"] = evidence.Row("C0", "")
+            machine = cast(Any, driver.machines["v1"])
+            machine.unread, machine.watch = [], mock.Mock(longest_gap=lambda *_: 0.0)
+            driver.judge_the_watch(["C0"], 0, 10)
+            found = {check.what[:30]: check for check in row.checks[1:]}
+            if wanted == "nothing":
+                self.assertEqual(found, {})
+                continue
+            looked, stood = found.values()
+            self.assertIs(looked.good, wanted)
+            self.assertEqual(stood.measured, "00:00:09 for 0.5 s")
+
+    async def test_a_look_without_the_times_of_the_host(self):
+        driver = self.driver("d", {"v1": Node()})
+        driver.genesis_seats = ["v1"]
+        machine = cast(Any, driver.machines["v1"])
+        machine.sessions, machine.read_logs = mock.Mock(complete=True), mock.Mock()
+        asked: list[tuple[Any, ...]] = []
+
+        def period(*args: Any) -> evidence.Period:
+            asked.append(args)
+            return evidence.Period(votes=[float(len(asked))])
+
+        driver.consensus = mock.Mock(unread=0, holds=lambda _: True, period=period)
+        driver.looks, driver.disk = [], evidence.HostDisk()
+        driver.disk.add(14, 1)
+        with mock.patch.object(driver, "until", mock.AsyncMock()):
+            quiet = await driver.look(0, 10, 1000)
+            self.assertIsNone(quiet.rest)
+            loaded = await driver.look(10, 20, 1000)
+        self.assertEqual((loaded.start, loaded.end, loaded.stood), (10, 20, [(14, 15)]))
+        assert loaded.rest is not None
+        self.assertEqual((loaded.period.votes, loaded.rest.period.votes), ([2.0], [3.0]))
+        self.assertEqual([a[-2:] for a in asked[1:]], [([(14, 15)], False), ([(14, 15)], True)])
+        self.assertIsNone(loaded.rest.rest)
+
+    async def test_archives_that_come_only_in_the_time_of_the_host(self):
+        """They are no failure and no success."""
+        for after, stood, wanted in (
+            (100, 30, True),
+            (615, 30, None),
+            (700, 30, False),
+            (615, 0, False),
+        ):
+            clock, driver = Clock(), self.driver("c", {})
+            driver.full, driver.disk = [100], evidence.HostDisk()
+            row = driver.rows_by_name["C4"] = evidence.Row("C4", "")
+            began = clock.time()
+            if stood:
+                driver.disk.add(began + 200, stood)
+
+            async def wait(
+                seconds: float, began: float = began, after: float = after, clock: Any = clock
             ):
-                self.assertIs(driver.tenfold_there(10, sent, 0, 10), wanted, (asked, sent))
+                await clock.sleep(seconds)
+                if clock.time() >= began + 60 + after:
+                    for path in ("masterchain.150", "shard.150"):
+                        (self.out / "archives" / path).touch()
+
+            space = mock.Mock(sent_bytes=mock.Mock(return_value=0))
+            with (
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", wait),
+                mock.patch.object(rehearsal, "archive_problems", return_value=[]),
+                mock.patch.object(rehearsal, "block_ids", return_value=[0] * rehearsal.ARCHIVE),
+                mock.patch.object(Path, "read_bytes", return_value=b""),
+                mock.patch.multiple(
+                    driver,
+                    begin_load=mock.Mock(),
+                    end_load=mock.Mock(),
+                    order=mock.Mock(),
+                    space=space,
+                    archive_of=mock.Mock(return_value=Path("x")),
+                ),
+            ):
+                await driver.c4_archives()
+            with self.subTest((after, stood)):
+                self.assertIs(row.checks[0].good, wanted, row.checks[0])
+            for path in (self.out / "archives").iterdir():
+                path.unlink()
+            (self.out / "archives").rmdir()
 
     async def test_a_control_in_another_row_is_there(self):
         """The driver names a row and how its checks begin. The stage of that row has to write one

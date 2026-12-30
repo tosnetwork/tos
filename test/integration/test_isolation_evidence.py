@@ -505,7 +505,7 @@ class ConsensusOfFour(unittest.TestCase):
         quiet = self.session().period("v1", OTHERS, 10, 190, RECORD)
 
         def broken(look: evidence.Look) -> set[str]:
-            lines = evidence.compare(self.look(quiet), look)
+            lines = evidence.compare({"": (self.look(quiet), look)})
             return {what for what, _, _, good in lines if good is False}
 
         self.assertEqual(broken(self.look(quiet)), set())
@@ -533,11 +533,46 @@ class ConsensusOfFour(unittest.TestCase):
         for slot in range(100, 140):
             del consensus.voted["v1"]["s", slot]
         quiet = self.session().period("v1", OTHERS, 10, 190, RECORD)
-        lines = evidence.compare(
-            self.look(quiet), self.look(consensus.period("v1", OTHERS, 10, 190, RECORD))
-        )
+        loaded = self.look(consensus.period("v1", OTHERS, 10, 190, RECORD))
+        lines = evidence.compare({"": (self.look(quiet), loaded)})
         broken = {what for what, _, _, good in lines if good is False}
         self.assertEqual(broken, {"from a candidate to the vote, p95"})
+
+    def test_without_the_times_in_which_the_disk_stood(self):
+        """A block that was on its way then is left out, and so is a window without a block. Of the
+        time between two blocks the rest still counts."""
+        consensus = self.session(silent=range(160, 164))
+        whole = consensus.period("v1", OTHERS, 10, 190, RECORD)
+        ((chain, start, end, stood),) = [gap for gap in whole.long if gap[0] == -1]
+        self.assertEqual((chain, stood, whole.windows_skipped), (-1, 0, 1))
+        self.assertAlmostEqual(end - start, 2.5)
+        for spans, skipped, longest in (
+            # Only half a second of the gap is the disk's.
+            ([(start + 1, start + 1.5)], 0, 2.0),
+            ([(start - 5, end + 5)], 0, 0.5),
+            ([(start - 20, start - 19)], 1, 2.5),
+        ):
+            with self.subTest(spans):
+                with_them, rest = (
+                    consensus.period("v1", OTHERS, 10, 190, RECORD, spans, w) for w in (False, True)
+                )
+                self.assertEqual(with_them.windows_skipped, 1)
+                self.assertAlmostEqual(with_them.longest[-1] or 0, 2.5)
+                self.assertEqual(rest.windows_skipped, skipped)
+                self.assertAlmostEqual(rest.longest[-1] or 0, longest, places=5)
+                self.assertEqual(whole.windows_led - rest.windows_led, 1 - skipped)
+                own = [gap[3] for gap in with_them.long if gap[0] == -1]
+                self.assertAlmostEqual(own[0], evidence.shared(spans, start, end))
+        spans = [(100.0, 110.0)]
+        rest = consensus.period("v1", OTHERS, 10, 190, RECORD, spans, True)
+        for some, all_of_them in ((rest.votes, whole.votes), (rest.finals, whole.finals)):
+            # Two blocks in a second.
+            self.assertAlmostEqual(len(all_of_them) - len(some), 20, delta=2)
+        # A vote that never came in such a time is not the load's either.
+        del consensus.voted["v1"]["s", 205]
+        self.assertIn(math.inf, consensus.period("v1", OTHERS, 10, 190, RECORD, spans).votes)
+        rest = consensus.period("v1", OTHERS, 10, 190, RECORD, spans, True)
+        self.assertNotIn(math.inf, rest.votes)
 
     def test_it_never_spoke_in_a_session(self):
         consensus = self.session(silent=range(160, 162))
@@ -549,7 +584,7 @@ class ConsensusOfFour(unittest.TestCase):
     def test_not_measured(self):
         quiet = self.session().period("v1", OTHERS, 10, 190, RECORD)
         nothing = evidence.Consensus().period("v1", OTHERS, 10, 190, RECORD)
-        lines = evidence.compare(self.look(quiet), evidence.Look(nothing, None, 0.0))
+        lines = evidence.compare({"": (self.look(quiet), evidence.Look(nothing, None, 0.0))})
         self.assertEqual({good for *_, good in lines}, {None})
 
     def test_a_broken_line(self):
@@ -1595,7 +1630,7 @@ class ManyNetworks(unittest.TestCase):
             ]
             if name == "c-archives":
                 rows[1]["checks"] = [good, good | {"red": True}]
-            if name == "c-tenfold":
+            if name == "c-delayed":
                 rows.append(
                     {"row": "C1", "title": "", "planned": False, "finished": False}
                     | {"no_evidence": False, "checks": [good | {"red": True}]}
@@ -1764,6 +1799,158 @@ class ManyNetworks(unittest.TestCase):
         joined = evidence.Joined("look", {})
         joined.judge_the_load("C1", pairs)
         self.assertEqual(joined.verdict(), "NOT DECIDED")
+
+    def pair(self, *looks: Any) -> list[evidence.Look]:
+        """Two periods, each with its long times without a block: how long, how much of it the disk
+        stood, and when it began."""
+        found: list[evidence.Look] = []
+        for number, gaps in enumerate(looks):
+            start = 1000.0 * number
+            made = [
+                [chain, start + at, start + at + took, stood]
+                for took, stood, at in gaps
+                for chain in (-1, 0)
+            ]
+
+            def period(least: float, stalls: bool = True, made: Any = made) -> evidence.Period:
+                most = max([least, *(b - a - (0 if stalls else s) for _, a, b, s in made)])
+                gaps = {-1: [0.4] * 20, 0: [0.4] * 20}
+                args = ([0.1] * 20, 100, 0, gaps, {-1: most, 0: most}, [0.14] * 20)
+                return evidence.Period(*args, long=made)
+
+            look = evidence.Look(period(1.2), [0], 0.9, start, start + 500)
+            if any(stood for _, stood, _ in gaps):
+                look.rest = evidence.Look(period(1.2, False), [0], 0.9, start, start + 500)
+            found.append(look)
+        # From a file and back.
+        return [evidence.Look.read(json.loads(json.dumps(asdict(look)))) for look in found]
+
+    def test_the_longest_interval_of_a_pair(self):
+        """No row turns a failure into something good. The third column is what other networks had
+        without load, at the time of the loaded period."""
+        for quiet, loaded, elsewhere, wanted in (
+            ([], [], [], True),
+            ([], [(2.1, 0, 50)], [], True),
+            ([], [(2.3, 0, 50)], [], False),
+            # Only through the host.
+            ([], [(6.8, 6.2, 50)], [], None),
+            # What the load added to it, or what it did beside it.
+            ([], [(9.8, 6.2, 50)], [], False),
+            ([], [(6.8, 6.2, 50), (4.0, 0, 200)], [], False),
+            # A stall without the load is no measure for what the load may do.
+            ([(6.8, 6.2, 50)], [(6.9, 0, 50)], [], False),
+            ([(6.8, 6.2, 50)], [(6.9, 6.2, 50)], [], None),
+            ([(6.8, 6.2, 50)], [(2.1, 0, 50)], [], True),
+            # The others stood at the same moment, as long, or not so long, or at another moment.
+            ([], [(3.0, 0, 50)], [(2.9, 0, 50.1)], None),
+            ([], [(3.0, 0, 50)], [(1.9, 0, 50)], False),
+            ([], [(3.0, 0, 50)], [(2.9, 0, 80)], False),
+            # One of its two is its own.
+            ([], [(3.0, 0, 50), (3.0, 0, 90)], [(2.9, 0, 50.1)], False),
+        ):
+            with self.subTest((quiet, loaded, elsewhere)):
+                pair = self.pair(quiet, loaded)
+                other = self.pair([], elsewhere)[1]
+                lines = evidence.compare({"one": pair}, {"one": [other]})
+                for chain in (-1, 0):
+                    line = next(x for x in lines if x[0] == f"longest interval of chain {chain}")
+                    self.assertIs(line[3], wanted, line)
+                self.assertTrue(all(line[3] for line in lines if "longest" not in line[0]))
+                if not wanted:
+                    self.assertIn("one: ", lines[-1][1])
+        # The network without the load stood with all others: no measure either.
+        pair = self.pair([(6.0, 0, 50)], [(5.0, 0, 50)])
+        for elsewhere, wanted in ((6.0, False), (0, True)):
+            other = self.pair([(elsewhere, 0, 50)], [])[0]
+            self.assertIs(evidence.compare({"": pair}, {"": [other]})[-1][3], wanted)
+
+    def test_every_pair_has_to_keep_the_longest_interval(self):
+        good, bad = self.pair([(6.8, 6.2, 50)], []), self.pair([], [(6.8, 0, 50)])
+        for pairs, wanted in (
+            ({"a": good}, True),
+            ({"a": good, "b": bad}, False),
+            ({"a": good, "b": self.pair([], [(6.8, 6.2, 50)])}, None),
+            ({"a": bad, "b": self.pair([], [(6.8, 6.2, 50)])}, False),
+        ):
+            *_, line = evidence.compare(pairs)
+            self.assertIs(line[3], wanted)
+        gaps = evidence.named_gaps({"b": bad, "a": good}, {"b": [], "a": []})
+        self.assertEqual(len(gaps), 4)
+        self.assertIn("a without load, chain -1, 00:00:50 for 6.8 s: the disk", gaps[2])
+        self.assertIn("stood 6.2 s", gaps[2])
+
+    def test_a_limit_that_only_the_stalls_break(self):
+        """What comes out another way without them is not decided, in both directions."""
+        for whole, rest, wanted in (
+            (0.3, 0.14, None),
+            (0.14, 0.3, None),
+            (0.3, 0.3, False),
+            (0.14, 0.14, True),
+        ):
+            quiet, loaded = self.pair([], [(1.6, 1.0, 50)])
+            assert loaded.rest is not None
+            loaded.period.finals, loaded.rest.period.finals = [whole] * 20, [rest] * 20
+            lines = evidence.compare({"": (quiet, loaded)})
+            line = next(x for x in lines if x[0] == evidence.WHOLE_NETWORK)
+            self.assertIs(line[3], wanted)
+            self.assertEqual(evidence.WITHOUT_STALLS in line[1], wanted is None)
+
+    def test_the_host_in_the_joined_result(self):
+        """The networks of both allowances say what those without load had at the same moment."""
+
+        def results(stood: float, others: bool) -> dict[str, Any]:
+            found = self.results()
+            for name, result in found.items():
+                for number, pair in enumerate(result["pairs"]):
+                    for look, loaded in ((pair[0]["look"], False), (pair[1]["look"], True)):
+                        # The first network has the load while the others do not.
+                        first = loaded == (name == "d1-01")
+                        look["start"] = 1000.0 * number + 500 * (not first)
+                        look["end"] = look["start"] + 500
+                        if number or not (name == "d1-01" and loaded or others and not loaded):
+                            continue
+                        rest = json.loads(json.dumps(look))
+                        look["period"]["longest"] = {"-1": 6.8, "0": 6.8}
+                        rest["period"]["longest"] = {"-1": 6.8 - stood, "0": 6.8 - stood}
+                        for one in (look, rest):
+                            one["period"]["long"] = [[c, 100.0, 106.8, stood] for c in (-1, 0)]
+                        if stood:
+                            look["rest"] = rest
+            return found
+
+        for stood, others, wanted in (
+            (0.0, False, "FAIL"),
+            (6.0, False, "NOT DECIDED"),
+            (0.0, True, "NOT DECIDED"),
+        ):
+            with self.subTest((stood, others)):
+                verdict, rows = self.verdicts(results(stood, others))
+                self.assertEqual((verdict, rows), (wanted, {"C1": wanted}))
+        text = evidence.Joined("cd", results(0.0, True)).text()
+        self.assertIn("d1-01, pair 1 with load, chain -1, 00:01:40 for 6.8 s", text)
+        self.assertIn("stood 0.0 s of them, others without load then 6.8 s", text)
+
+    def test_the_disk_of_the_host(self):
+        disk = evidence.HostDisk()
+        for begun, took in (
+            (0, 0.01),
+            (0.5, 0.25),
+            (1, 0.3),
+            (3.2, 0.4),
+            (3.8, 0.01),
+            (6, 1.0),
+            (7.5, 0.01),
+        ):
+            disk.add(begun, took)
+        # The first two are less than two seconds apart, and the third is not.
+        self.assertEqual(disk.stood(0, 10), [(1, 3.6), (6, 7)])
+        self.assertEqual(disk.stood(3, 5), [(1, 3.6)])
+        self.assertEqual(disk.stood(3.7, 5.9), [])
+        self.assertAlmostEqual(disk.longest_unseen(0, 7.6), 6 - 3.81)
+        self.assertAlmostEqual(disk.longest_unseen(6.2, 6.8), 0)
+        self.assertAlmostEqual(disk.longest_unseen(7.5, 12), 12 - 7.51)
+        self.assertEqual(evidence.HostDisk().longest_unseen(0, 5), 5)
+        self.assertAlmostEqual(evidence.shared([(1, 3), (6, 7)], 2, 6.5), 1.5)
 
     def test_periods_together(self):
         one = evidence.Period([1.0], 10, 1, {-1: [1.0], 0: [2.0]}, {-1: 1.0, 0: 2.0}, [3.0])
