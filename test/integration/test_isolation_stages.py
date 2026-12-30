@@ -200,6 +200,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         new.rows_by_name, new.so_far, new.watchers = {}, [], []
         new.archives, new.allowance = evidence.ARCHIVES, evidence.HEAVY_ALLOWANCE
         new.name, new.for_others = kind, {}
+        new.driver, new.wave_began = {}, None
         new.space = rehearsal.Namespaces([])
         new.stopped = asyncio.get_running_loop().create_future()
         new.chain = evidence.Chain()
@@ -1588,12 +1589,13 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         for reading, changed_late, wanted in ((100, 0, ""), (130, 0, "pair 2"), (0, 10, "pair 1")):
             clock, driver = Clock(), self.driver("d", {})
             began = driver.wave_began = clock.time()
-            driver.load_changed, begun = 0.0, []
+            driver.load_changed, driver.loading, begun = 0.0, False, []
 
             def switch(
                 on: bool, driver: Any = driver, clock: Any = clock, late: int = changed_late
             ):
-                driver.load_changed = clock.time() + late * on
+                if on != driver.loading:
+                    driver.loading, driver.load_changed = on, clock.time() + late * on
 
             async def measure(
                 seconds: float, begun: list[float] = begun, clock: Any = clock
