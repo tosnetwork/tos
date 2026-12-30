@@ -663,14 +663,19 @@ TEST(ReturningPeers, ALivingPeerAmongManyDeadOnesIsFound) {
   LOG_CHECK(parts > 40) << parts;
   ASSERT_TRUE(f.peers() > kDead / 2);
 
-  const auto again = f.relay(kDead - 1);
-  f.look([&](TestOverlay &overlay) {
-    if (!overlay.is_known(again)) {
-      return true;
+  // One of the dead ones that are still kept answers.
+  std::optional<adnl::AdnlNodeIdShort> again;
+  for (size_t i = 0; i < kDead && !again; i++) {
+    if (f.look([&](TestOverlay &overlay) { return overlay.is_known(f.relay(i)); })) {
+      again = f.relay(i);
     }
-    ASSERT_TRUE(!overlay.is_listed_as_neighbour(again));
-    overlay.on_ping_result(again, true);
-    ASSERT_TRUE(overlay.is_listed_as_neighbour(again));
+  }
+  ASSERT_TRUE(again.has_value());
+  f.look([&](TestOverlay &overlay) {
+    ASSERT_TRUE(overlay.is_known(*again) && !overlay.is_alive(*again));
+    ASSERT_TRUE(!overlay.is_listed_as_neighbour(*again));
+    overlay.on_ping_result(*again, true);
+    ASSERT_TRUE(overlay.is_listed_as_neighbour(*again));
     return true;
   });
 }
