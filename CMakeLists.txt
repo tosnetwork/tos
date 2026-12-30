@@ -769,6 +769,10 @@ add_executable(test-overlay-plumtree-repair test/test-td-main.cpp test/test-over
   test/plumtree/scheduler.cpp test/plumtree/transport.cpp)
 target_link_libraries(test-overlay-plumtree-repair PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
 
+add_executable(test-overlay-returning-peers test/test-td-main.cpp test/test-overlay-returning-peers.cpp
+  test/plumtree/scheduler.cpp test/plumtree/transport.cpp)
+target_link_libraries(test-overlay-returning-peers PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
+
 add_executable(test-overlay-plumtree-policy test/test-td-main.cpp test/test-overlay-plumtree-policy.cpp
   test/plumtree/transport.cpp test/plumtree/scheduler.cpp)
 target_link_libraries(test-overlay-plumtree-policy PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
@@ -794,8 +798,13 @@ add_test(NAME plumtree-graph-sim-smoke COMMAND plumtree-graph-sim --smoke)
 add_test(NAME plumtree-graph-sim-simple-smoke COMMAND plumtree-graph-sim --smoke --broadcast-mode simple)
 add_test(NAME plumtree-graph-sim-loss
   COMMAND plumtree-graph-sim --smoke --packet-loss 0.10 --broadcast-count 5 --seed 17)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+# A broadcast of one part can miss a node when messages are lost, so this one counts over many seeds. The share is
+# 2.9 percent; 300 seeds vary by 0.15 around it.
 add_test(NAME plumtree-graph-sim-simple-loss
-  COMMAND plumtree-graph-sim --smoke --broadcast-mode simple --packet-loss 0.08 --broadcast-count 5 --seed 17)
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/plumtree/loss-rate.py
+          --seeds 300 --due-per-run 60 --max-missed-percent 3.9 $<TARGET_FILE:plumtree-graph-sim>
+          --smoke --broadcast-mode simple --packet-loss 0.08 --broadcast-count 5)
 add_test(NAME plumtree-graph-sim-partition-recovery
   COMMAND plumtree-graph-sim --smoke --isolate-node 11 --isolate-broadcasts 2 --broadcast-count 3 --seed 23)
 add_test(NAME plumtree-graph-sim-selective-forwarding
@@ -2001,6 +2010,7 @@ tos_test(test-overlay-plumtree-policy)
 tos_test(test-overlay-twostep-relays)
 tos_test(test-current-validator-adnl-ids)
 tos_test(test-overlay-plumtree-repair)
+tos_test(test-overlay-returning-peers)
 tos_test(test-overlay-broadcast-capacity)
 tos_test(test-overlay-simple-broadcast-entry)
 tos_test(test-overlay-instances)
@@ -2074,7 +2084,6 @@ add_test(NAME n6-instrumentation-byte-equivalence
   COMMAND test-measurement-contract --filter InstrumentationByteEquivalence)
 add_test(NAME n6-disabled-instrumentation-cost
   COMMAND test-measurement-contract --filter DisabledTraceIdProviderIsLazy)
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
 if (TARGET tos-adnl-transport)
   # two or more real sidecars on loopback; the red controls are
   # adnl/test-adnl-transport-mutants.py, run by hand (adnl/TRANSPORT.md)
@@ -2826,11 +2835,13 @@ set_tests_properties(
   test-adnl-network-manager
   test-quic-endpoints
   test-transport-isolation
+  test-registry-snapshot
   test-isolation-policy
   test-isolation-mode
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
   test-overlay-instances
+  test-overlay-returning-peers
   test-relay-externals
   test-http-server-limits
   test-json-rpc-transport

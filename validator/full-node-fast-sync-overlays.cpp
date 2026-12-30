@@ -687,6 +687,12 @@ bool FullNodeFastSyncOverlays::is_validator(PublicKeyHash key) const {
                             adnl::AdnlNodeIdShort{key});
 }
 
+bool FullNodeFastSyncOverlays::is_only_relay() const {
+  return !id_to_overlays_.empty() && std::ranges::all_of(id_to_overlays_, [&](const auto &entry) {
+    return !entry.second.is_validator_ && relays_.contains(entry.first);
+  });
+}
+
 void FullNodeFastSyncOverlays::set_relays(std::set<adnl::AdnlNodeIdShort> relays, BlockSeqno mc_seqno) {
   std::vector<adnl::AdnlNodeIdShort> added, removed;
   std::set_difference(relays.begin(), relays.end(), relays_.begin(), relays_.end(), std::back_inserter(added));

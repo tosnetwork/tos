@@ -242,8 +242,14 @@ class FullNodeImpl : public FullNode {
   // Each download takes one way for all of its time, chosen anew for every
   // download: through the public overlay, or, if the shard asked for has none,
   // through an own one. An empty answer is the public one.
+  // A relay that is no validator asks for small things, that is for blocks,
+  // proofs and key blocks, in its own overlay also beside a public one, and
+  // takes the public one after it in the same download. So neither network can
+  // hold it up. States and archives stay public: they are what costs the
+  // validators most, and a relay follows the chain without them.
   td::actor::ActorId<FullNodeShard> get_public_shard(ShardIdFull shard, bool historical = false);
   td::actor::ActorId<FullNodeFastSyncOverlay> choose_own_overlay(ShardIdFull shard, bool no_public_overlay);
+  td::actor::ActorId<FullNodeFastSyncOverlay> choose_own_overlay_for_small(ShardIdFull shard, bool no_public_overlay);
   std::set<adnl::AdnlNodeIdShort> local_adnl_ids() const;
   int wc_monitor_min_split_ = 0;
 

@@ -27,6 +27,7 @@
 //
 // And which way a download takes: through the public overlay of its shard, or, if
 // there is none, through the validators' own one, among the members that answer.
+// A relay takes both for small things, the own one first.
 
 #include <atomic>
 #include <functional>
@@ -63,6 +64,16 @@
 #include "validator/impl/ext-message-pool.hpp"
 #include "validator/impl/shard.hpp"
 #include "validator/manager.hpp"
+
+namespace tos::validator::fullnode {
+struct FastSyncSelectionTest {
+  // The node is no longer a validator, and stays in the internal network as a relay.
+  static void become_relay(FullNodeImpl &node, adnl::AdnlNodeIdShort id) {
+    node.fast_sync_overlays_.id_to_overlays_.at(id).is_validator_ = false;
+    node.fast_sync_overlays_.relays_ = {id};
+  }
+};
+}  // namespace tos::validator::fullnode
 
 namespace {
 
@@ -121,6 +132,7 @@ class Overlays final : public overlay::Overlays {
   std::function<void(td::Promise<td::BufferSlice>, td::Timestamp, td::BufferSlice)> transport;
   // Not answered until the test does it.
   bool hold_downloads = false;
+  bool hold_internal = false;
   std::vector<std::function<void()>> held;
   // The pings of this local identity reach nobody.
   std::optional<adnl::AdnlNodeIdShort> cut_off;
@@ -169,7 +181,7 @@ class Overlays final : public overlay::Overlays {
     auto answer = [this, query, promise = std::make_shared<td::Promise<td::BufferSlice>>(std::move(promise))] {
       promise->set_result(answer_download(query));
     };
-    if (hold_downloads) {
+    if (hold_downloads || (hold_internal && query.internal)) {
       held.push_back(answer);
     } else {
       answer();
@@ -516,6 +528,12 @@ class Manager final : public ValidatorManagerImpl {
     promise.set_error(td::Status::Error(ErrorCode::notready, "not here"));
   }
   void validate_block_is_next_proof(BlockIdExt, BlockIdExt, td::BufferSlice, td::Promise<td::Unit> promise) override {
+    promise.set_value(td::Unit());
+  }
+  void validate_block_proof(BlockIdExt, td::BufferSlice, td::Promise<td::Unit> promise) override {
+    promise.set_value(td::Unit());
+  }
+  void validate_block_proof_rel(BlockIdExt, BlockIdExt, td::BufferSlice, td::Promise<td::Unit> promise) override {
     promise.set_value(td::Unit());
   }
 
@@ -990,6 +1008,22 @@ class NodeHarness {
     });
     run_for(0.05);
   }
+  // The members take the downloads and say nothing until the test lets them.
+  void hold_internal_downloads() {
+    on(overlays_, [](Overlays &overlays) { return overlays.hold_internal = true; });
+  }
+  size_t release_internal_downloads() {
+    const auto released = on(overlays_, [](Overlays &overlays) {
+      overlays.hold_internal = false;
+      auto held = std::exchange(overlays.held, {});
+      for (auto &answer : held) {
+        answer();
+      }
+      return held.size();
+    });
+    run_for(0.1);
+    return released;
+  }
   void set_answer(std::function<td::Result<td::BufferSlice>(const Overlays::Query &)> answer) {
     on(overlays_, [&](Overlays &overlays) { return overlays.answer_download = std::move(answer), true; });
   }
@@ -1059,8 +1093,11 @@ class NodeHarness {
     return queries("ping_member");
   }
   using Request = std::function<void(FullNodeImpl &, std::function<void(td::Status)>)>;
-  // Runs one download to its end and says what it asked first, and its result.
-  std::pair<std::optional<Overlays::Query>, td::Status> download(const Request &request) {
+  void become_relay() {
+    on(node_, [](FullNodeImpl &node) { return FastSyncSelectionTest::become_relay(node, kLocal), true; });
+  }
+  // Runs one download to its end and says what it asked in turn, and its result.
+  std::pair<std::vector<Overlays::Query>, td::Status> download_all(const Request &request) {
     auto before = downloads().size();
     std::atomic<bool> done{false};
     td::Status result;
@@ -1073,23 +1110,32 @@ class NodeHarness {
     });
     run_until([&] { return done.load(); });
     auto all = downloads();
-    if (all.size() == before) {
+    all.erase(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(before));
+    for (auto &query : all) {
+      CHECK(!query.to.is_zero());
+    }
+    return {std::move(all), std::move(result)};
+  }
+  // The same for one that goes one way: what it asked first.
+  std::pair<std::optional<Overlays::Query>, td::Status> download(const Request &request) {
+    auto [all, result] = download_all(request);
+    if (all.empty()) {
       return {std::nullopt, std::move(result)};
     }
-    for (size_t i = before; i < all.size(); i++) {
-      CHECK(all[i].internal == all[before].internal);
-      CHECK(!all[i].to.is_zero());
+    for (auto &query : all) {
+      CHECK(query.internal == all[0].internal);
     }
-    return {all[before], std::move(result)};
+    return {all[0], std::move(result)};
   }
   // A block the manager can take when a peer sends it.
-  void know(BlockIdExt id) {
+  void know(BlockIdExt id, bool is_key_block = false) {
     on(manager_, [&](Manager &manager) {
       auto handle = create_empty_block_handle(id);
       handle->set_received();
       handle->set_proof();
       handle->set_split(false);
       handle->set_unix_time(1);
+      handle->set_is_key_block(is_key_block);
       handle->flushed_upto(handle->version());
       return manager.stored[id] = handle, true;
     });
@@ -2172,6 +2218,186 @@ TEST(InternalDownloads, NoPublicRoute) {
   for (size_t i = before; i < all.size(); i++) {
     ASSERT_TRUE(all[i].internal && all[i].to == member(1));
   }
+  h.finish();
+}
+
+// A relay, which is in the public overlays for good, asks the members first for everything small, and the public
+// peers in the same download when that brings nothing. States and archives stay public.
+TEST(InternalDownloads, ARelayAsksInsideFirstAndThenInPublic) {
+  auto &h = validator_node(kAllMembers);
+  h.become_relay();
+  for (int i = 0; i < 3; i++) {
+    for (auto &request : small_requests()) {
+      auto [asked, status] = h.download_all(request);
+      ASSERT_TRUE(status.is_error());
+      ASSERT_EQ(2u, asked.size());
+      ASSERT_TRUE(asked[0].internal && !asked[1].internal && asked[1].to == kPublicPeer);
+      ASSERT_EQ(asked[0].type, asked[1].type);
+    }
+    for (auto &request : bulk_requests()) {
+      expect_internal(h, request, false);
+    }
+  }
+  // Nobody inside answers any more: at once in public.
+  h.set_answering({});
+  h.run_for(2.2);
+  for (auto &request : small_requests()) {
+    expect_internal(h, request, false);
+  }
+  // Out of the public overlays, as a validator is, everything goes inside.
+  h.set_answering({member(1)});
+  h.run_for(2.2);
+  h.leave_public_overlays();
+  for (auto &request : small_requests()) {
+    expect_internal(h, request, true);
+  }
+  h.finish();
+}
+
+namespace {
+// A block as a peer sends it, which the node can take.
+struct SentBlock {
+  explicit SentBlock(BlockSeqno seqno) : data(PSTRING() << "block " << seqno) {
+    id = BlockIdExt{masterchainId, shardIdAll, seqno, bits(static_cast<td::uint8>(seqno)), td::sha256_bits256(data)};
+  }
+  tl_object_ptr<tos_api::tosNode_DataFull> full() const {
+    return create_tl_object<tos_api::tosNode_dataFull>(create_tl_block_id(id), td::BufferSlice{"proof"},
+                                                       td::BufferSlice{data}, false);
+  }
+  std::string data;
+  BlockIdExt id;
+};
+}  // namespace
+
+// A relay has missed a block. Of its two networks one is dead, that is, takes every query and says nothing, and the
+// other one has the block. The relay takes it from there, whichever it is.
+TEST(InternalDownloads, ARelayIsHeldUpByNeitherNetwork) {
+  for (bool inside_is_dead : {false, true}) {
+    auto &h = validator_node(kAllMembers);
+    h.become_relay();
+    const SentBlock missed{2};
+    h.set_answer([missed, inside_is_dead](const Overlays::Query &query) -> td::Result<td::BufferSlice> {
+      if (query.internal == inside_is_dead) {
+        return td::Status::Error(ErrorCode::timeout, "no answer");
+      }
+      if (query.type == tos_api::tosNode_downloadBlockFull::ID) {
+        return serialize_tl_object(missed.full(), true);
+      }
+      return td::Status::Error(ErrorCode::notready, "not asked for in this test");
+    });
+    auto [asked, status] = h.download_all(block_request(missed.id));
+    LOG_CHECK(status.is_ok()) << status;
+    ASSERT_EQ(inside_is_dead ? 2u : 1u, asked.size());
+    h.finish();
+  }
+}
+
+// The members take the query and say nothing. When their part of the time is over the public side is asked, and its
+// answer completes the download. What a member says after that changes nothing.
+TEST(InternalDownloads, ARelayDoesNotWaitForASilentMember) {
+  auto &h = validator_node(kAllMembers);
+  h.become_relay();
+  const SentBlock missed{2};
+  h.set_answer([missed](const Overlays::Query &) { return serialize_tl_object(missed.full(), true); });
+  h.hold_internal_downloads();
+  std::atomic<size_t> completed{0};
+  const auto start = td::Timestamp::now();
+  auto [asked, status] = h.download_all([&](FullNodeImpl &node, auto done) {
+    node.download_block(missed.id, 1, td::Timestamp::in(2.0), report<ReceivedBlock>([&, done](td::Status status) {
+                          if (++completed == 1) {
+                            done(std::move(status));
+                          }
+                        }));
+  });
+  const double took = td::Timestamp::now().at() - start.at();
+  LOG_CHECK(status.is_ok()) << status;
+  LOG_CHECK(took > 0.9 && took < 1.9) << took;
+  ASSERT_EQ(2u, asked.size());
+  ASSERT_TRUE(asked[0].internal && !asked[1].internal);
+  ASSERT_EQ(1u, h.release_internal_downloads());
+  ASSERT_EQ(1u, completed.load());
+  h.finish();
+}
+
+// A member has no newer key block, which it says with an empty list. That is no reason not to ask the public side,
+// and if that has none or does not answer, the empty list is the result.
+TEST(InternalDownloads, ARelayAsksInPublicForKeyBlocksThatNoMemberHas) {
+  const auto next = masterchain_block(8);
+  enum class Public { has_one, has_none, is_dead };
+  for (auto side : {Public::has_one, Public::has_none, Public::is_dead}) {
+    auto &h = validator_node(kAllMembers);
+    h.become_relay();
+    h.know(next, /* is_key_block = */ true);
+    h.set_answer([&, side](const Overlays::Query &query) -> td::Result<td::BufferSlice> {
+      if (query.type == tos_api::tosNode_getNextKeyBlockIds::ID) {
+        std::vector<tl_object_ptr<tos_api::tosNode_blockIdExt>> ids;
+        if (!query.internal && side == Public::is_dead) {
+          return td::Status::Error(ErrorCode::timeout, "no answer");
+        }
+        if (!query.internal && side == Public::has_one) {
+          ids.push_back(create_tl_block_id(next));
+        }
+        return create_serialize_tl_object<tos_api::tosNode_keyBlocks>(std::move(ids), true, false);
+      }
+      if (query.type == tos_api::tosNode_prepareKeyBlockProof::ID) {
+        return create_serialize_tl_object<tos_api::tosNode_preparedProof>();
+      }
+      return td::BufferSlice{"proof"};
+    });
+    std::vector<BlockIdExt> found;
+    auto [asked, status] = h.download_all([&](FullNodeImpl &node, auto done) {
+      node.get_next_key_blocks(kBlock, td::Timestamp::in(10.0), [&, done](td::Result<std::vector<BlockIdExt>> R) {
+        if (R.is_ok()) {
+          found = R.move_as_ok();
+          done(td::Status::OK());
+        } else {
+          done(R.move_as_error());
+        }
+      });
+    });
+    LOG_CHECK(status.is_ok()) << status;
+    ASSERT_TRUE(asked.size() >= 2 && asked[0].internal && !asked[1].internal);
+    // The public side has what is left of all of the time, at most a second for this kind.
+    ASSERT_TRUE(asked[1].time > 0.9);
+    ASSERT_EQ(side == Public::has_one ? 1u : 0u, found.size());
+    if (side == Public::has_one) {
+      ASSERT_EQ(next, found[0]);
+    }
+    h.finish();
+  }
+}
+
+// The same for the loop that follows the masterchain, with a public side that is as far behind as the relay.
+TEST(InternalDownloads, ARelayFollowsTheChainInsideWhenThePublicSideStands) {
+  auto &h = validator_node(kAllMembers);
+  h.become_relay();
+  const SentBlock missed{2};
+  h.store(1, 100000);
+  h.know(missed.id);
+  h.set_answer([missed](const Overlays::Query &query) -> td::Result<td::BufferSlice> {
+    if (!query.internal) {
+      return td::Status::Error(ErrorCode::notready, "as far behind");
+    }
+    std::vector<tl_object_ptr<tos_api::tosNode_DataFull>> blocks;
+    blocks.push_back(missed.full());
+    return create_serialize_tl_object<tos_api::tosNode_nextBlocksFull>(std::move(blocks));
+  });
+  h.start_from(1);
+  h.run_until([&] { return !h.taken().empty(); });
+  ASSERT_EQ(2u, h.taken().front());
+  h.finish();
+}
+
+// Half of the time of a download is for the members, and what is left of all of it for the public peers.
+TEST(InternalDownloads, ARelayLeavesTimeForThePublicSide) {
+  auto &h = validator_node(kAllMembers);
+  h.become_relay();
+  auto [asked, status] = h.download_all([](FullNodeImpl &node, auto done) {
+    node.download_block(kBlock, 1, td::Timestamp::in(10.0), report<ReceivedBlock>(done));
+  });
+  ASSERT_EQ(2u, asked.size());
+  ASSERT_TRUE(asked[0].time > 4.0 && asked[0].time <= 5.0);
+  ASSERT_TRUE(asked[1].time > 9.0 && asked[1].time <= 10.0);
   h.finish();
 }
 

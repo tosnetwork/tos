@@ -25,6 +25,7 @@
 #include "auto/tl/tos_api.h"
 #include "overlay/overlay-node-version.h"
 #include "td/actor/coro_utils.h"
+#include "td/utils/Random.h"
 #include "td/utils/Status.h"
 #include "td/utils/Time.h"
 #include "td/utils/port/IPAddress.h"
@@ -68,9 +69,8 @@ void OverlayImpl::del_peer(const adnl::AdnlNodeIdShort &id) {
     }
   }
   broadcasts_plumtree_.remove_peer(this, id);
-  del_from_all_neighbour_lists(P);
+  del_from_neighbour_list(P);
   peer_list_.peers_.remove(id);
-  peer_list_.bad_peers_.erase(id);
 }
 
 void OverlayImpl::del_from_neighbour_list(OverlayPeer *P) {
@@ -93,32 +93,6 @@ void OverlayImpl::del_from_neighbour_list(OverlayPeer *P) {
   P->set_neighbour(false);
 }
 
-void OverlayImpl::del_from_plumtree_neighbour_list(OverlayPeer *P) {
-  CHECK(P);
-  if (!P->is_plumtree_neighbour()) {
-    return;
-  }
-  auto id = P->get_id();
-  bool deleted = false;
-  auto &neighbours = peer_list_.plumtree_neighbours_;
-  for (auto &n : neighbours) {
-    if (n == id) {
-      n = neighbours[neighbours.size() - 1];
-      neighbours.resize(neighbours.size() - 1);
-      deleted = true;
-      break;
-    }
-  }
-  CHECK(deleted);
-  P->set_plumtree_neighbour(false);
-}
-
-void OverlayImpl::del_from_all_neighbour_lists(OverlayPeer *P) {
-  CHECK(P);
-  del_from_neighbour_list(P);
-  del_from_plumtree_neighbour_list(P);
-}
-
 void OverlayImpl::del_from_neighbour_list(const adnl::AdnlNodeIdShort &id) {
   auto P = peer_list_.peers_.get(id);
   CHECK(P != nullptr);
@@ -132,17 +106,8 @@ void OverlayImpl::del_some_peers() {
   const size_t max_iterations = 10;
   size_t iteration_seqno = 0;
   while (peer_list_.peers_.size() > max_peers() && iteration_seqno++ < max_iterations) {
-    OverlayPeer *P;
-    if (peer_list_.bad_peers_.empty()) {
-      P = get_random_peer();
-    } else {
-      auto it = peer_list_.bad_peers_.upper_bound(peer_list_.next_bad_peer_);
-      if (it == peer_list_.bad_peers_.end()) {
-        it = peer_list_.bad_peers_.begin();
-      }
-      P = peer_list_.peers_.get(peer_list_.next_bad_peer_ = *it);
-    }
-    if (P && !P->is_permanent_member()) {
+    auto *P = peer_list_.peers_.get_random();
+    if (P && !P->is_permanent_member() && !broadcasts_plumtree_.is_eager_peer(P->get_id())) {
       auto id = P->get_id();
       del_peer(id);
     }
@@ -223,11 +188,6 @@ void OverlayImpl::add_peer(OverlayNode node, bool verified, bool checked_signatu
         !(X->get_node()->flags() & OverlayMemberFlags::DoNotReceiveBroadcasts) && X->get_id() != local_id_) {
       peer_list_.neighbours_.push_back(X->get_id());
       X->set_neighbour(true);
-    }
-    if (X != nullptr && !X->is_plumtree_neighbour() &&
-        peer_list_.plumtree_neighbours_.size() < max_plumtree_neighbours() && X->get_id() != local_id_) {
-      peer_list_.plumtree_neighbours_.push_back(X->get_id());
-      X->set_plumtree_neighbour(true);
     }
 
     update_neighbours(0);
@@ -374,14 +334,16 @@ void OverlayImpl::on_ping_result(adnl::AdnlNodeIdShort peer, bool success, doubl
       p->last_ping_time = store_ping_time;
     }
     if (p->is_alive()) {
-      peer_list_.bad_peers_.erase(peer);
-    } else {
-      peer_list_.bad_peers_.insert(peer);
-      if (p->is_neighbour() || p->is_plumtree_neighbour()) {
-        del_from_all_neighbour_lists(p);
-        update_neighbours(0);
-      }
+      return;
     }
+    // A dead member that is named in the member list stays, and is asked as often as the others until it answers. Any
+    // other peer leaves, with all that is kept of it, and comes back through a new probe when it is heard of again.
+    if (p->is_permanent_member()) {
+      del_from_neighbour_list(p);
+    } else {
+      del_peer(peer);
+    }
+    update_neighbours(0);
   }
 }
 
@@ -481,137 +443,129 @@ void OverlayImpl::update_neighbours(td::uint32 nodes_to_change, bool allow_delet
   if (peer_list_.peers_.size() == 0) {
     return;
   }
-  auto update_list = [&](std::vector<adnl::AdnlNodeIdShort> &neighbours, td::uint32 max_neighbours,
-                         td::uint32 nodes_to_change, auto is_neighbour, auto set_neighbour, const char *neighbour_name,
-                         bool include_non_receivers) {
-    td::uint32 iter = 0;
-    td::uint32 max_iterations = nodes_to_change == 0 ? 10 : 100;
-    while (iter++ < max_iterations && (nodes_to_change > 0 || neighbours.size() < max_neighbours)) {
-      auto X = peer_list_.peers_.get_random();
-      if (!X) {
-        break;
-      }
-      if (X->get_id() == local_id_) {
-        continue;
-      }
-      if (allow_delete && overlay_type_ != OverlayType::FixedMemberList &&
-          X->get_version() <= td::Clocks::system() - Overlays::overlay_peer_ttl()) {
-        if (X->is_permanent_member()) {
-          del_from_all_neighbour_lists(X);
-        } else {
-          del_peer(X->get_id());
-        }
-        continue;
-      }
-      if (!include_non_receivers && (X->get_node()->flags() & OverlayMemberFlags::DoNotReceiveBroadcasts)) {
-        del_from_neighbour_list(X);
-        continue;
-      }
-      if (is_neighbour(X) || !X->is_alive()) {
-        continue;
-      }
-      if (neighbours.size() < max_neighbours) {
-        VLOG(OVERLAY_INFO) << this << ": adding new " << neighbour_name << " " << X->get_id();
-        neighbours.push_back(X->get_id());
-        set_neighbour(X, true);
-      } else {
-        CHECK(nodes_to_change > 0);
-        auto i = td::Random::fast(0, static_cast<td::uint32>(neighbours.size()) - 1);
-        auto Y = peer_list_.peers_.get(neighbours[i]);
-        CHECK(Y != nullptr);
-        CHECK(is_neighbour(Y));
-        set_neighbour(Y, false);
-        neighbours[i] = X->get_id();
-        set_neighbour(X, true);
-        --nodes_to_change;
-        VLOG(OVERLAY_INFO) << this << ": changing " << neighbour_name << " " << Y->get_id() << " -> " << X->get_id();
-      }
+  auto &neighbours = peer_list_.neighbours_;
+  td::uint32 iter = 0;
+  td::uint32 max_iterations = nodes_to_change == 0 ? 10 : 100;
+  while (iter++ < max_iterations && (nodes_to_change > 0 || neighbours.size() < max_neighbours())) {
+    auto X = peer_list_.peers_.get_random();
+    if (!X) {
+      break;
     }
-  };
-
-  update_list(
-      peer_list_.neighbours_, max_neighbours(), nodes_to_change, [](OverlayPeer *peer) { return peer->is_neighbour(); },
-      [](OverlayPeer *peer, bool value) { peer->set_neighbour(value); }, "neighbour", false);
-  if (max_plumtree_neighbours() > 0) {
-    auto plumtree_nodes_to_change = nodes_to_change == 0 ? 0 : std::max<td::uint32>(nodes_to_change, 5);
-    // Sample this list from the entire member set: members flagged as not
-    // receiving broadcasts still take their share of the slots, which keeps
-    // the announce fan-out from concentrating on the receiving members. The
-    // flag is honored at send time instead.
-    update_list(
-        peer_list_.plumtree_neighbours_, max_plumtree_neighbours(), plumtree_nodes_to_change,
-        [](OverlayPeer *peer) { return peer->is_plumtree_neighbour(); },
-        [](OverlayPeer *peer, bool value) { peer->set_plumtree_neighbour(value); }, "Plumtree neighbour", true);
+    if (X->get_id() == local_id_) {
+      continue;
+    }
+    if (allow_delete && overlay_type_ != OverlayType::FixedMemberList &&
+        X->get_version() <= td::Clocks::system() - Overlays::overlay_peer_ttl()) {
+      if (X->is_permanent_member()) {
+        del_from_neighbour_list(X);
+      } else {
+        del_peer(X->get_id());
+      }
+      continue;
+    }
+    if (X->get_node()->flags() & OverlayMemberFlags::DoNotReceiveBroadcasts) {
+      del_from_neighbour_list(X);
+      continue;
+    }
+    if (X->is_neighbour() || !X->is_alive()) {
+      continue;
+    }
+    if (neighbours.size() < max_neighbours()) {
+      VLOG(OVERLAY_INFO) << this << ": adding new neighbour " << X->get_id();
+      neighbours.push_back(X->get_id());
+      X->set_neighbour(true);
+    } else {
+      CHECK(nodes_to_change > 0);
+      auto i = td::Random::fast(0, static_cast<td::uint32>(neighbours.size()) - 1);
+      auto Y = peer_list_.peers_.get(neighbours[i]);
+      CHECK(Y != nullptr);
+      CHECK(Y->is_neighbour());
+      Y->set_neighbour(false);
+      neighbours[i] = X->get_id();
+      X->set_neighbour(true);
+      --nodes_to_change;
+      VLOG(OVERLAY_INFO) << this << ": changing neighbour " << Y->get_id() << " -> " << X->get_id();
+    }
   }
 }
 
+bool OverlayImpl::should_remove_peer(const OverlayPeer &peer, double now) const {
+  return !peer.is_permanent_member() &&
+         (peer.get_version() + Overlays::overlay_peer_ttl() < now ||
+          (overlay_type_ == OverlayType::Semiprivate && !authorized_semiprivate_nodes_.contains(peer.get_id())));
+}
+
+static constexpr size_t peer_sampling_extra_attempts = 16;
+
 OverlayPeer *OverlayImpl::get_random_peer(bool only_alive) {
-  size_t skip_bad = 3;
-  OverlayPeer *res = nullptr;
+  auto now = td::Clocks::system();
+  OverlayPeer *result = nullptr;
   bool removed_peer = false;
-  while (!res && peer_list_.peers_.size() > (only_alive ? peer_list_.bad_peers_.size() : 0)) {
-    auto P = peer_list_.peers_.get_random();
-    if (!P->is_permanent_member() && P->get_version() + 3600 < td::Clocks::system()) {
-      VLOG(OVERLAY_INFO) << this << ": deleting outdated peer " << P->get_id();
-      del_peer(P->get_id());
+  for (size_t i = 0; i < 1 + peer_sampling_extra_attempts && !result; ++i) {
+    auto *peer = peer_list_.peers_.get_random();
+    if (!peer) {
+      break;
+    }
+    if (should_remove_peer(*peer, now)) {
+      auto peer_id = peer->get_id();
+      VLOG(OVERLAY_INFO) << this << ": deleting outdated peer " << peer_id;
+      del_peer(peer_id);
       removed_peer = true;
-      continue;
+    } else if (!only_alive || peer->is_alive()) {
+      result = peer;
     }
-    if (!P->is_alive()) {
-      if (only_alive) {
-        continue;
-      }
-      if (skip_bad > 0) {
-        --skip_bad;
-        continue;
-      }
-    }
-    res = P;
   }
   if (removed_peer) {
     update_neighbours(0, false);
   }
-  return res;
+  return result;
 }
 
 OverlayPeer *OverlayImpl::get_random_neighbour_peer() {
-  auto neighbours = peer_list_.neighbours_.size();
-  auto plumtree_neighbours = peer_list_.plumtree_neighbours_.size();
-  auto total = neighbours + plumtree_neighbours;
-  if (total == 0) {
+  auto &neighbours = peer_list_.neighbours_;
+  if (neighbours.empty()) {
     return nullptr;
   }
+  return peer_list_.peers_.get(neighbours[td::Random::fast(0, static_cast<td::int32>(neighbours.size()) - 1)]);
+}
 
-  auto index = static_cast<size_t>(td::Random::fast(0, static_cast<td::uint32>(total - 1)));
-  auto &peer =
-      index < neighbours ? peer_list_.neighbours_[index] : peer_list_.plumtree_neighbours_[index - neighbours];
-  return peer_list_.peers_.get(peer);
+std::vector<adnl::AdnlNodeIdShort> OverlayImpl::get_random_alive_peers(td::uint32 max_size) {
+  std::vector<adnl::AdnlNodeIdShort> result;
+  bool removed_peer = false;
+  auto now = td::Clocks::system();
+  auto max_iterations = static_cast<size_t>(max_size) + peer_sampling_extra_attempts;
+  // Among a few peers independent draws miss one now and then although there is room for it, and nobody else may
+  // offer it the part. So these are all looked at, in random order.
+  std::vector<adnl::AdnlNodeIdShort> all;
+  if (peer_list_.peers_.size() <= max_iterations) {
+    peer_list_.peers_.iterate([&](const adnl::AdnlNodeIdShort &id, const OverlayPeer &) { all.push_back(id); });
+    td::Random::Fast random;
+    td::random_shuffle(td::MutableSpan<adnl::AdnlNodeIdShort>(all), random);
+    max_iterations = all.size();
+  }
+  for (size_t i = 0; i < max_iterations && result.size() < max_size; ++i) {
+    auto *peer = all.empty() ? peer_list_.peers_.get_random() : peer_list_.peers_.get(all[i]);
+    if (!peer) {
+      break;
+    }
+    auto peer_id = peer->get_id();
+    if (should_remove_peer(*peer, now)) {
+      del_peer(peer_id);
+      removed_peer = true;
+    } else if (peer_id != local_id_ && peer->is_alive() &&
+               std::find(result.begin(), result.end(), peer_id) == result.end()) {
+      result.push_back(peer_id);
+    }
+  }
+  if (removed_peer) {
+    update_neighbours(0, false);
+  }
+  return result;
 }
 
 void OverlayImpl::get_overlay_random_peers(td::uint32 max_peers,
                                            td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) {
-  std::vector<adnl::AdnlNodeIdShort> v;
-  auto t = td::Clocks::system();
-  while (v.size() < max_peers && v.size() < peer_list_.peers_.size() - peer_list_.bad_peers_.size()) {
-    auto P = peer_list_.peers_.get_random();
-    if (!P->is_permanent_member() && P->get_version() + 3600 < t) {
-      VLOG(OVERLAY_INFO) << this << ": deleting outdated peer " << P->get_id();
-      del_peer(P->get_id());
-    } else if (P->is_alive()) {
-      bool dup = false;
-      for (auto &n : v) {
-        if (n == P->get_id()) {
-          dup = true;
-          break;
-        }
-      }
-      if (!dup) {
-        v.push_back(P->get_id());
-      }
-    }
-  }
-  update_neighbours(0);
-  promise.set_result(std::move(v));
+  promise.set_value(get_random_alive_peers(max_peers));
 }
 
 void OverlayImpl::receive_nodes_from_db(tl_object_ptr<tos_api::overlay_nodes> tl_nodes) {
@@ -725,10 +679,6 @@ void OverlayImpl::update_peer_ip_str(adnl::AdnlNodeIdShort peer_id, td::string i
   }
 }
 
-bool OverlayImpl::has_good_peers() const {
-  return peer_list_.peers_.size() > peer_list_.bad_peers_.size();
-}
-
 static std::vector<adnl::AdnlNodeIdShort> choose_neighbours(const std::vector<adnl::AdnlNodeIdShort> &neighbours,
                                                             td::uint32 max_size) {
   if (max_size == 0 || max_size >= neighbours.size()) {
@@ -753,10 +703,6 @@ std::vector<adnl::AdnlNodeIdShort> OverlayImpl::get_neighbours(td::uint32 max_si
   return choose_neighbours(peer_list_.neighbours_, max_size);
 }
 
-std::vector<adnl::AdnlNodeIdShort> OverlayImpl::get_plumtree_neighbours(td::uint32 max_size) const {
-  return choose_neighbours(peer_list_.plumtree_neighbours_, max_size);
-}
-
 void OverlayImpl::send_message_to_neighbours(td::BufferSlice data) {
   for (auto &n : peer_list_.neighbours_) {
     td::actor::send_closure(manager_, &OverlayManager::send_message, n, local_id_, overlay_id_, data.clone());
@@ -770,10 +716,6 @@ size_t OverlayImpl::neighbours_cnt() const {
 void OverlayImpl::get_neighbours_count(td::Promise<td::uint32> promise) {
   promise.set_value(
       static_cast<td::uint32>(std::min<size_t>(neighbours_cnt(), std::numeric_limits<td::uint32>::max())));
-}
-
-size_t OverlayImpl::plumtree_neighbours_cnt() const {
-  return peer_list_.plumtree_neighbours_.size();
 }
 
 void OverlayImpl::update_root_member_list(std::vector<adnl::AdnlNodeIdShort> ids, OverlayPrivacyRules rules) {

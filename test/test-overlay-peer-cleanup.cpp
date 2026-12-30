@@ -54,18 +54,14 @@ class OverlayImplPeerCleanupTest {
 
   // Everything an overlay keeps about members and senders.
   struct Kept {
-    size_t peers, limiters, listed, pending, bad;
+    size_t peers, limiters, listed, pending;
     td::uint32 max_peers;
     bool operator==(const Kept &) const = default;
   };
   static Kept kept(const OverlayImpl &overlay) {
     const auto &list = overlay.peer_list_;
-    return {list.peers_.size(),
-            overlay.authorized_key_limiters_.size(),
-            overlay.authorized_semiprivate_nodes_.size(),
-            list.pending_peers_.size(),
-            list.bad_peers_.size(),
-            overlay.opts_.max_peers_};
+    return {list.peers_.size(), overlay.authorized_key_limiters_.size(), overlay.authorized_semiprivate_nodes_.size(),
+            list.pending_peers_.size(), overlay.opts_.max_peers_};
   }
   static std::vector<adnl::AdnlNodeIdShort> neighbours(const OverlayImpl &overlay) {
     return overlay.peer_list_.neighbours_;

@@ -54,7 +54,9 @@ on:
       - 'test/test-overlay-broadcast-capacity.cpp'
       - 'test/test-overlay-simple-broadcast-entry.cpp'
       - 'test/test-overlay-instances.cpp'
+      - 'test/test-overlay-returning-peers.cpp'
       - 'test/test-relay-externals.cpp'
+      - 'test/test-registry-snapshot.cpp'
       - 'test/test-isolation-policy.cpp'
       - 'test/test-isolation-mode.cpp'
       - 'validator/isolation-policy.*'
@@ -176,7 +178,9 @@ jobs:
           test-overlay-broadcast-capacity \
           test-overlay-simple-broadcast-entry \
           test-overlay-instances \
+          test-overlay-returning-peers \
           test-relay-externals \
+          test-registry-snapshot \
           test-isolation-policy \
           test-isolation-mode \
           test-http-server-limits \
@@ -233,7 +237,9 @@ jobs:
             "test-overlay-broadcast-capacity",
             "test-overlay-simple-broadcast-entry",
             "test-overlay-instances",
+            "test-overlay-returning-peers",
             "test-relay-externals",
+            "test-registry-snapshot",
             "test-isolation-policy",
             "test-isolation-mode",
             "test-http-server-limits",
