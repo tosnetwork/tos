@@ -1429,7 +1429,11 @@ impl Trusted {
             let reserve =
                 payment_fee_reserve(wallet, deadline, &request, install, None, signature)?;
             require_payment_balance(balance, 0, reserve)?;
-            let built = Built::Control { built, before: standing.clone(), after };
+            let built = Built::Control {
+                built: Box::new(built),
+                before: Box::new(standing.clone()),
+                after: Box::new(after),
+            };
             let pool = None;
             return Ok(Evaluated { built, request, terms, state, balance, pool, presence });
         }
@@ -1476,10 +1480,10 @@ impl Trusted {
 enum Built {
     Order(Box<BuiltOrder>),
     Control {
-        built: BuiltControl,
+        built: Box<BuiltControl>,
         /// The wallet as it was proven, and as the operation leaves it.
-        before: WalletStanding,
-        after: WalletStanding,
+        before: Box<WalletStanding>,
+        after: Box<WalletStanding>,
     },
 }
 
@@ -1972,8 +1976,8 @@ async fn sign(
     ledger.admit(&request.operation, &request.order, &slot)?;
 
     check_signing_time(request.terms.deadline, time, now)?;
-    if let Built::Control { built: BuiltControl { successor: Some(successor), .. }, .. } =
-        &evaluated.built
+    if let Built::Control { built, .. } = &evaluated.built
+        && let Some(successor) = &built.successor
     {
         // Before anybody is asked: keys that nobody on this machine can sign with are not
         // installed.
@@ -2321,7 +2325,7 @@ struct Outcome {
 /// What a signed file orders, rebuilt without a look at the chain.
 enum Signed {
     Order(Box<BuiltOrder>),
-    Control(BuiltControl),
+    Control(Box<BuiltControl>),
 }
 
 /// A signed order as this machine built it again.
@@ -2918,7 +2922,7 @@ fn rebuild(
 ) -> anyhow::Result<(Signed, Cell)> {
     if order.is_control() {
         let (built, request) = trusted.wallet.control_request(operation, order, terms)?;
-        Ok((Signed::Control(built), request))
+        Ok((Signed::Control(Box::new(built)), request))
     } else {
         let (built, request) = trusted.wallet.request(operation, order, terms)?;
         Ok((Signed::Order(Box::new(built)), request))
