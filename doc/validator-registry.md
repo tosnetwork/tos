@@ -855,9 +855,6 @@ minutes as before.
 > configuration, so that validator can neither make masterchain blocks nor accept those of others.
 > `tosctl vote offer create --param 46` refuses unless `--assume-all-validators-upgraded` is given.
 >
-> The option `--public-relay` is gone, and a node does not start with it: take it out of the start
-> command. The relays are those in the registry.
->
 > Only the validators and the relays in the registry are members of the internal overlays. The member
 > certificates of these overlays are gone, with the console commands `add-fast-sync-overlay-client`,
 > `del-fast-sync-overlay-client`, `import-fast-sync-member-certificate` and
@@ -865,6 +862,14 @@ minutes as before.
 > The lists `fast_sync_member_certificates` and `fast_sync_overlay_clients` in `config.json` are read
 > without effect and are gone when the node or `tos-pq-consensus-key` next writes the file; the operator
 > has nothing to do.
+>
+> The following holds for every node, also without a registry:
+>
+> - Upgrade nodes that are still catching up first, or let them finish. An older node that loads a saved
+>   state gives it up at the first refusal of an upgraded one, and starts again.
+> - A public overlay admits at most 10 peers per IPv4 address. With more than eleven nodes behind one
+>   address some may get few or no broadcasts. They follow by downloading blocks.
+> - A full-node slave does not start with `--public-rebroadcast`: take the option out of its start command.
 
 ## Limits
 

@@ -127,9 +127,6 @@ class IsolationPolicy {
   State state() const {
     return state_;
   }
-  bool is_off() const {
-    return off_;
-  }
   // As IPAddress::get_ipv4 returns them.
   const std::set<td::uint32> &allowed() const {
     return allowed_;
