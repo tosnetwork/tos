@@ -506,13 +506,13 @@ class Town(rollout.Rollout):
             failed |= set() if "gullible" in self.wrong else {"address"}
         if network != rollout.GLOBAL_ID and "any-network" not in self.wrong:
             failed.add("global_id")
-        if "poor" in self.wrong and name == "v2":
+        if "poor" in self.wrong and name == "v2" or "off-reason" in self.wrong:
             failed.add("block")
         checks = [{"name": one, "ok": one not in failed, "detail": ""} for one in names]
         output = json.dumps({"ok": not failed, "checks": checks}, indent=2)
         if failed:
             output += f"\nerror: do not vote: failed checks: {', '.join(sorted(failed))}"
-        return not failed, output
+        return not failed and not ("mute-exit" in self.wrong and name == "v4"), output
 
     def new_offer(self, words: list[str]) -> str:
         if "--assume-all-validators-upgraded" not in words and "willing" not in self.wrong:
@@ -536,7 +536,7 @@ class Town(rollout.Rollout):
         if "misled" in self.wrong:
             for other in self.offers.values():
                 other["voters"].add(name)
-        if offer is None or offer["won_in"] == self.set_number():
+        if offer is None or offer["won_in"] == self.set_number() or "unheard" in self.wrong:
             return
         offer["voters"].add(name)
         if len(offer["voters"]) < rollout.VOTERS:
@@ -690,6 +690,8 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             "swapped": ("R4", "'v1': \"no vote, failed: ['proposal', 'address']\""),
             "poor": ("R4", "'v2': \"no vote, failed: ['block']\", 'v3': 'voted'"),
             "speechless": ("R4", "'v4': 'no vote, failed: None'"),
+            "mute-exit": ("R4", "'v4': 'no vote, failed: []'"),
+            "unheard": ("R4", "timed out waiting for round 1 is won"),
             "misled": ("R4", "votes and rounds of the other proposal after round 1"),
             "one-round": ("R4", "parameter 46 after round 1"),
             "halt": ("R4", "also while 46 came into force"),
@@ -728,13 +730,19 @@ class Rows(unittest.IsolatedAsyncioTestCase):
         for fault, words in {
             "gullible": "round 1, a proposal with another address: voted for",
             "any-network": "round 1, another --global-id: voted for",
+            "off-reason": "another address: refused for ['block', 'address']",
         }.items():
             with self.subTest(fault=fault):
                 self.assertNotEqual((await self.verdicts("r-rollout", fault))["R4"], "PASS")
                 self.assertIn(words, self.failed())
-        (self.out / "offer-checks.jsonl").unlink()
+        reports = self.out / "offer-checks.jsonl"
+        reports.unlink()
+        self.assertEqual((await self.verdicts("r-rollout", "swapped"))["R4"], "FAIL")
+        # Two controls, and five voters that ask for a while each.
+        self.assertLess(len(reports.read_text().splitlines()), 7 * (rollout.REPEATS + 2))
+        reports.unlink()
         self.assertEqual((await self.verdicts("r-rollout", "slow"))["R4"], "PASS", self.failed())
-        kept = [json.loads(x) for x in (self.out / "offer-checks.jsonl").read_text().splitlines()]
+        kept = [json.loads(x) for x in reports.read_text().splitlines()]
         # Two rounds with five voters, and what was refused.
         voted = [one["voter"] for one in kept if one["may_vote"]]
         self.assertEqual(sorted(voted), sorted(["v1", "v2", "v3", "v4", "v5"] * 2))
