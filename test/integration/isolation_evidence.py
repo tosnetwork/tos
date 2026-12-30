@@ -77,7 +77,8 @@ class Waits:
 
 
 USUAL = Waits()
-SHORT = Waits(settle=60, before_end=60, hold=180, record=300)
+# The hold is so long that its rest can still be told from the usual wait when a halted chain goes on.
+SHORT = Waits(settle=60, before_end=60, hold=300, record=300)
 
 
 @dataclass(frozen=True)
@@ -393,15 +394,20 @@ class Joined:
         # The groups that a row has its red controls from.
         self.controls: dict[str, set[str]] = defaultdict(set)
         self.failed: bool = False
+        # Whether every group came to its end by itself, with its red controls and a good result.
         same = {
-            (json.dumps(r["waits"], sort_keys=True), json.dumps(r["engines"], sort_keys=True))
+            (json.dumps(r["waits"], sort_keys=True), json.dumps(r["programs"], sort_keys=True))
             for r in results.values()
         }
         self.comparable: bool = len(same) == 1
         if not self.comparable:
             self.lines.append("the groups did not run with the same waits and the same programs")
+        for name, result in results.items():
+            waits = " ".join(f"{what}={value}" for what, value in result["waits"].items())
+            self.lines.append(f"{name} ran with the waits {waits}")
         last = max((SUITES[suite][group].wave for group in results), default=1)
         groups = {n: plan for n, plan in SUITES[suite].items() if plan.wave <= last}
+        self.passed: bool = results.keys() >= groups.keys()
         for group, plan in groups.items():
             result = results.get(group)
             if result is None:
@@ -411,6 +417,12 @@ class Joined:
                     _ = self.rows.setdefault(name, Row(name, f"see {group}"))
                 continue
             self.failed |= result["result"] == "FAIL"
+            if result["result"] != "PASS":
+                self.lines.append(f"{group} for itself is {result['result']}")
+            if not result["programs_kept"]:
+                self.lines.append(f"the programs of {group} were changed while it was going on")
+            good = result["result"] == "PASS" and result["programs_kept"]
+            self.passed &= good and result["red_controls"] and not result["stopped"]
             if result["stopped"]:
                 self.lines.append(f"{group} stopped: {result['stopped']}")
             if not result["red_controls"]:
@@ -489,7 +501,7 @@ class Joined:
         verdicts = [row.verdict(with_red=True) for row in self.rows.values()]
         if self.failed or "FAIL" in verdicts:
             return "FAIL"
-        good = self.comparable and set(verdicts) == {"PASS"}
+        good = self.comparable and self.passed and set(verdicts) == {"PASS"}
         return "PASS" if good else "NOT DECIDED"
 
     def text(self) -> str:

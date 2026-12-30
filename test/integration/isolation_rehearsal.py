@@ -43,6 +43,7 @@ import re
 import resource
 import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -402,6 +403,22 @@ class Namespaces(LocalProcessBackend):
     def __init__(self, names: Sequence[str]):
         self.names: list[str] = list(names)
         self.engines: dict[str, Path] = {}
+        # Of each program that nodes run: the copy that they really run, and its SHA-256.
+        self.copies: dict[Path, tuple[Path, str]] = {}
+
+    def keep(self, programs: Mapping[str, Path], directory: Path):
+        """Copies programs before the first node starts. Whatever is built meanwhile, a node starts
+        again with the same one."""
+        directory.mkdir()
+        for name, program in programs.items():
+            copy = directory / name
+            _ = shutil.copy2(program, copy)
+            self.copies[program] = copy, digest(copy)
+
+    @property
+    def unchanged(self) -> bool:
+        """Whether the copies are still what they were when they were made."""
+        return all(copy.exists() and digest(copy) == was for copy, was in self.copies.values())
 
     def delay(self, name: str, *more: object):
         sh(*inside(name, "tc", "qdisc", "add", "dev", "eth0", "root", "netem", *DELAY, *more))
@@ -464,10 +481,17 @@ class Namespaces(LocalProcessBackend):
         stderr: int = asyncio.subprocess.PIPE,
     ) -> asyncio.subprocess.Process:
         name = self.name(node_name)
-        command = inside(name, self.engines.get(name, executable), *args)
+        program = Path(self.engines.get(name, executable))
+        program, _ = self.copies.get(program, (program, ""))
+        command = inside(name, program, *args)
         return await super().spawn(
             node_name, command[0], command[1:], cwd, env, capture_stdout, stderr=stderr
         )
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def count_packets(name: str, members: Iterable[str], removed: str):
@@ -2497,6 +2521,11 @@ class IsolationRehearsal(Rehearsal):
 
         def judge(row: Row):
             judge_stream(row, relay, node.sent, SINGLE, MOST_SILENCE, changes(), COVERED)
+            row.tell(
+                f"what the messages of {relay} say here",
+                "none is lost. Other public nodes may have brought them in: that it does so itself "
+                "shows only where it is the only relay",
+            )
             counts = refused()
             what = f"packets of {relay} that the internal overlays refused while it is in the list"
             row.check(what, counts, "0 for each", none_sent(counts.values()))
@@ -3377,6 +3406,52 @@ class IsolationRehearsal(Rehearsal):
         signatures = [await self.sign(change, self.seat(name)) for name in ("v2", "v3", "v4")]
         self.third = change, signatures, (await self.active_set())["since"]
 
+    async def stays_in_step(self, row: Row, relay: str):
+        """A node that was cut off gets there in leaps, and stands between them. While it lacks the
+        shard its lite server takes no message. So it has to have both chains, and for a while."""
+        since: float | None = None
+
+        async def in_step(_: str) -> bool | None:
+            nonlocal since
+            # Until this look has shown that it still is. A look may also fail.
+            began, since = since, None
+            # It is no validator, whose progress is read all the time.
+            progress = await self.read_progress(relay)
+            if progress is None:
+                return None
+            least = min(progress.masterchain, progress.shards)
+            if least < self.chain.best[-1] - IN_STEP:
+                return False
+            since = began or progress.at
+            return progress.at - since >= STAYS_IN_STEP
+
+        what = f"until {relay} has been in step for {STAYS_IN_STEP} s"
+        await self.needed(row, what, [relay], in_step, time.time(), CATCH_UP)
+
+    async def cut_off(
+        self, row: Row, relay: str, reached: Sequence[str], wallets: Sequence[WalletV1]
+    ) -> list[float | None]:
+        """Messages given only to a node that reaches only these. All of those have to be isolated:
+        a public one would hand the messages on. It gets no blocks from them and soon takes no
+        message, so they go out right after the cut. One that it did not take says nothing: then it
+        is let out until it is in step, and cut off again."""
+        took: list[float | None] = [None] * len(wallets)
+        until = time.time() + TO_BE_TAKEN
+        while True:
+            left = [i for i, one in enumerate(took) if one is None]
+            block_all_but(relay, [self.ip(name) for name in reached])
+            try:
+                more = await asyncio.gather(
+                    *(self.only_through(relay, [wallets[i]], []) for i in left)
+                )
+            finally:
+                unblock(relay)
+            for i, one in zip(left, more, strict=True):
+                took[i] = one[0]
+            await self.stays_in_step(row, relay)
+            if None not in took or time.time() >= until:
+                return took
+
     async def b10_third_relay(self):
         row, names = self.row("B10"), self.seats[1:]
         assert self.third is not None
@@ -3385,43 +3460,11 @@ class IsolationRehearsal(Rehearsal):
         begun = time.time()
         _ = self.meanwhile(row, names, begun)
         if self.with_red:
-            block_all_but(THIRD, [self.ip(name) for name in self.seats])
-            # Cut off, it lacks the shard now and then, and takes no message until it has it. One
-            # that it never took says nothing, so it is given another one.
-            took: list[float | None] = [None] * 4
-            until = time.time() + TO_BE_TAKEN
-            while None in took and time.time() < until:
-                left = [i for i, one in enumerate(took) if one is None]
-                more = await asyncio.gather(
-                    *(self.only_through(THIRD, [self.users[i]], []) for i in left)
-                )
-                for i, one in zip(left, more, strict=True):
-                    took[i] = one[0]
-            unblock(THIRD)
+            # Not v1: it has left the set and is public, and hands on what it gets to the relays.
+            took = await self.cut_off(row, THIRD, names, self.users[:4])
             what = f"messages given only to {THIRD} before it is in the list"
             row.red(what, arrivals(took), none_arrived(took))
             self.row("B11").red(f"{what} (B10)", arrivals(took), none_arrived(took))
-
-            # It gets there in leaps, and stands between them. While it lacks the shard its lite
-            # server takes no message. So it has to have both chains, and for a while.
-            since: float | None = None
-
-            async def in_step(_: str) -> bool | None:
-                nonlocal since
-                # Until this look has shown that it still is. A look may also fail.
-                began, since = since, None
-                # It is no validator, whose progress is read all the time.
-                progress = await self.read_progress(THIRD)
-                if progress is None:
-                    return None
-                least = min(progress.masterchain, progress.shards)
-                if least < self.chain.best[-1] - IN_STEP:
-                    return False
-                since = began or progress.at
-                return progress.at - since >= STAYS_IN_STEP
-
-            what = f"until {THIRD} has been in step for {STAYS_IN_STEP} s"
-            await self.needed(row, what, [THIRD], in_step, time.time(), CATCH_UP)
         signatures = [*signatures, *[await self.sign(change, self.seat(n)) for n in ("v5", "v6")]]
         sets = signed_in, (await self.active_set())["since"]
         what = "the sets in which three and two validators signed"
@@ -4521,6 +4564,7 @@ class IsolationRehearsal(Rehearsal):
             self.rows_by_name |= {name: Row(name, title) for name, title in rows.items()}
         cause: Exception | None = None
         try:
+            self.space.keep(self.programs(), self.out / "programs")
             self.space.create()
             self.space.prove_separation()
             async with Network(
@@ -4594,6 +4638,10 @@ class IsolationRehearsal(Rehearsal):
         if why:
             lines.append(f"the run stopped: {why}")
         result = outcome([*verdicts.values(), *others.values()], cause)
+        kept = self.space.unchanged
+        if not kept:
+            lines.append("the programs were changed while the run was going on")
+            result = "NOT DECIDED" if result == "PASS" else result
         passed = result == "PASS"
         if passed and self.with_red and self.group:
             lines.append("ISOLATION_GROUP_OK, and the joined result of all groups decides")
@@ -4612,7 +4660,8 @@ class IsolationRehearsal(Rehearsal):
         document = {
             "run": self.name,
             "waits": self.waits.named,
-            "engines": self.engines_used(),
+            "programs": {copy.name: was for copy, was in self.space.copies.values()},
+            "programs_kept": kept,
             "red_controls": self.with_red,
             "stopped": why,
             "result": result,
@@ -4647,15 +4696,14 @@ class IsolationRehearsal(Rehearsal):
             for number, pair in enumerate(self.pairs(), 1)
         ]
 
-    def engines_used(self) -> dict[str, str]:
-        """The SHA-256 of each engine that a node may have run."""
-        ordinary = self.install.build_dir / "validator-engine/validator-engine"
-        paths = {"ordinary": ordinary, "for tests": self.test_engine}
-        return {
-            what: hashlib.sha256(path.read_bytes()).hexdigest()
-            for what, path in paths.items()
-            if path is not None
-        }
+    def programs(self) -> dict[str, Path]:
+        """Those that the nodes run. With other waits than usual that is only the engine for tests."""
+        found = {"dht-server": self.install.dht_server_exe}
+        if self.waits == USUAL:
+            found["validator-engine"] = self.install.validator_engine_exe
+        if self.test_engine is not None:
+            found["validator-engine-for-tests"] = self.test_engine
+        return found
 
 
 # Its own small world.

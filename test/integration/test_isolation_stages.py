@@ -3,12 +3,16 @@
 The driver is the real one, with made-up nodes. Needs the bindings, but no node and no right.
 """
 
+import ast
 import asyncio
 import base64
+import hashlib
+import inspect
 import json
 import math
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from collections import Counter
@@ -193,7 +197,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         new.rows_by_name, new.so_far, new.watchers = {}, [], []
         new.archives, new.allowance = evidence.ARCHIVES, evidence.HEAVY_ALLOWANCE
         new.name, new.for_others = kind, {}
-        new.engines_used = dict  # pyright: ignore[reportAttributeAccessIssue]
+        new.space = rehearsal.Namespaces([])
         new.stopped = asyncio.get_running_loop().create_future()
         new.chain = evidence.Chain()
         new.note = lambda _: None  # pyright: ignore[reportAttributeAccessIssue]
@@ -948,19 +952,22 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         `first` is what became of the first message."""
         clock = SharedClock()
         let_out: list[float] = []
+        cuts: list[tuple[str, tuple[str, ...]]] = []
         tries = 0
 
         async def only_through(*_: Any) -> list[float | None]:
             nonlocal tries
             tries += 1
             number = tries
+            # Only while it is cut off.
+            self.assertEqual(len(cuts), len(let_out) + 1)
             await clock.sleep(1)
             if number == 1 and first is not None:
                 return [first]
             return [None if number <= 4 * takes else 1.0 if arrives else math.inf]
 
         async def read_progress(_: str) -> evidence.Progress:
-            seen = shards(clock.now - let_out[0])
+            seen = shards(clock.now - let_out[-1])
             if seen is None:
                 raise TimeoutError
             return evidence.Progress(clock.now, 5, seen)
@@ -986,7 +993,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
         @asynccontextmanager
         async def steady(*of: Any) -> AsyncGenerator[None]:
-            self.quiet_for = clock.now - let_out[0]
+            self.quiet_for = clock.now - let_out[-1]
             knows.append(of[4]("v2"))
             self.assertEqual(of[3](), [None, None])
             yield
@@ -1000,7 +1007,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(asyncio, "sleep", clock.sleep),
             mock.patch.multiple(
                 rehearsal,
-                block_all_but=mock.Mock(),
+                block_all_but=lambda name, reached: cuts.append((name, tuple(reached))),
                 unblock=lambda _: let_out.append(clock.now),
             ),
             mock.patch.multiple(
@@ -1025,6 +1032,10 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         ):
             await driver.b10_third_relay()
         self.assertEqual(submitted, [("r3", "there", "change", ["2", "3", "4", "5", "6"])])
+        # v1 is public by then, and would hand the messages on to the other relays.
+        self.assertEqual(set(cuts), {("r3", ("v2",))})
+        self.assertEqual(len(cuts), len(let_out))
+        self.assertGreaterEqual(len(cuts), min(takes, 5) + 1)
         self.assertIsNone(knows[0])
         early = next(c.measured for c in row.checks if "refused before that" in c.what)
         self.assertEqual(early, "{'v2': 1}" if refused > 1 else "{'v2': 2}")
@@ -1412,6 +1423,41 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([check.good for check in row.checks], [wanted])
                 self.assertLessEqual(clock.now, begun + limit + rehearsal.SINGLE + 20)
 
+    async def test_nodes_run_copies_of_the_programs(self):
+        """A program that is built anew meanwhile is not run, and a copy that changes is noticed."""
+        built = self.out / "engine"
+        _ = built.write_text("first")
+        driver = self.driver("a", {})
+        space = driver.space = rehearsal.Namespaces(["v1"])
+        space.keep({"engine-for-tests": built}, self.out / "programs")
+        space.engines["v1"] = built
+        _ = built.write_text("second")
+        seen: list[str] = []
+
+        async def spawn(_: object, __: str, *command: Any, **___: object):
+            seen.extend(Path(part).read_text() for part in command[1] if "engine" in str(part))
+
+        with (
+            mock.patch.object(rehearsal.LocalProcessBackend, "spawn", spawn),
+            mock.patch.object(space, "name", lambda _: "v1"),
+        ):
+            for _ in range(2):
+                await space.spawn("node2", "ordinary", [], self.out, {})
+        self.assertEqual(seen, ["first", "first"])
+
+        row = driver.rows_by_name["A2"] = evidence.Row("A2", "")
+        row.tell("x", "y")
+        row.finished = driver.with_red = True
+        for changed, wanted in ((False, "PASS"), (True, "NOT DECIDED")):
+            if changed:
+                _ = (self.out / "programs/engine-for-tests").write_text("third")
+            with self.subTest(changed=changed):
+                self.assertIs(driver.report(None), not changed)
+                result = json.loads((self.out / "result.json").read_text())
+                self.assertEqual((result["result"], result["programs_kept"]), (wanted, not changed))
+                was = hashlib.sha256(b"first").hexdigest()
+                self.assertEqual(result["programs"], {"engine-for-tests": was})
+
     async def test_the_groups_have_every_row(self):
         whole: set[str] = set()
         for kind in ("a", "b", "c", "d", "e"):
@@ -1501,6 +1547,41 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             told = next(c.measured for c in row.checks if c.what == "where they wait with load")
             self.assertIn("cast: 1.0000, and with the wait in the line: 0.0000", told)
 
+    async def test_a_control_in_another_row_is_there(self):
+        """The driver names a row and how its checks begin. The stage of that row has to write one
+        that begins so, or the control could never be decided."""
+        stages = {
+            name: stage
+            for kind in ("a", "b", "e")
+            for stage, rows in self.driver(kind, {}).whole_plan()
+            for name in rows
+        }
+        source = Path(rehearsal.__file__).read_text()
+        called = [
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "red_in"
+        ]
+        found: list[str] = []
+        for call in called:
+            _, row, begins = (ast.literal_eval(argument) for argument in call.args)
+            stage = ast.parse(textwrap.dedent(inspect.getsource(stages[row])))
+            written = [
+                str(ast.literal_eval(node.args[0]))
+                for node in ast.walk(stage)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "check"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+            ]
+            with self.subTest(row=row, begins=begins):
+                self.assertTrue(any(what.startswith(begins) for what in written), written)
+            found.append(row)
+        self.assertEqual(sorted(found), ["A14", "A7", "B6", "E1"])
+
     async def test_a_node_that_waits_otherwise(self):
         """The line of each start has to be there, and the last one has to have the waits."""
 
@@ -1508,7 +1589,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await look())
 
         short = str(evidence.SHORT)
-        self.assertEqual(short, "before_end=60 hold=180 record=300 settle=60")
+        self.assertEqual(short, "before_end=60 hold=300 record=300 settle=60")
         for told, starts, wanted in (
             ([short], 1, None),
             ([str(evidence.USUAL), short], 2, None),
@@ -1533,10 +1614,10 @@ class Stages(unittest.IsolatedAsyncioTestCase):
     async def test_the_rest_of_the_long_wait(self):
         """From the return on. If no more than the usual wait is left of it, it does not show."""
         for ago, left, wanted in (
-            (20, "161 s", True),
+            (20, "281 s", True),
             (20, "60 s", False),
             (20, None, False),
-            (130, "60 s", None),
+            (250, "60 s", None),
         ):
             clock = Clock()
             driver = self.driver("a", {"v1": Node()})
