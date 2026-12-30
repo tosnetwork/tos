@@ -91,6 +91,9 @@ class OverlayImplPeerCleanupTest : public OverlayImpl {
   void hear_of(OverlayNode node) {
     add_peer(std::move(node), /* verified = */ false);
   }
+  std::vector<adnl::AdnlNodeIdShort> draw(td::uint32 count) {
+    return get_random_alive_peers(count);
+  }
   bool is_known(adnl::AdnlNodeIdShort id) {
     return peer_list_.peers_.exists(id);
   }
@@ -354,6 +357,31 @@ TEST(ReturningPeers, ADeadPublicPeerGivesItsPlaceBackOnce) {
     return true;
   });
   ASSERT_TRUE(f.is_alive(f.relay(0)));
+}
+
+// In a small overlay nobody is left out by chance: as long as there is room, each draw has every living peer. With one
+// more than there is room for, all have the same share.
+TEST(ReturningPeers, ADrawHasAllOfAFewPeers) {
+  constexpr size_t kDraws = 5000;
+  for (size_t members : {5, 6}) {
+    Fixture f{OverlayType::Semiprivate, members, 0};
+    std::map<adnl::AdnlNodeIdShort, size_t> drawn;
+    f.look([&](TestOverlay &overlay) {
+      for (size_t i = 0; i < kDraws; i++) {
+        auto ids = overlay.draw(5);
+        LOG_CHECK(ids.size() == 5) << "draw " << i << " has " << ids.size() << " of " << members;
+        for (auto id : ids) {
+          drawn[id]++;
+        }
+      }
+      return true;
+    });
+    ASSERT_EQ(members, drawn.size());
+    for (auto [id, count] : drawn) {
+      const auto share = kDraws * 5 / members;
+      LOG_CHECK(count > share - 250 && count < share + 250) << id << " was drawn " << count << " times";
+    }
+  }
 }
 
 // Of the members that are alive and receive, each is offered parts within a few broadcasts, however many there are.
