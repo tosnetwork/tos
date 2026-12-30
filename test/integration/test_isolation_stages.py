@@ -12,7 +12,7 @@ import tempfile
 import time
 import unittest
 from collections import Counter
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from itertools import pairwise
 from pathlib import Path
@@ -191,6 +191,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         new.seats = new.genesis_seats = list(nodes)
         new.machines = cast(Any, nodes)
         new.rows_by_name, new.so_far, new.watchers = {}, [], []
+        new.archives, new.allowance = evidence.ARCHIVES, evidence.HEAVY_ALLOWANCE
         new.name, new.for_others = kind, {}
         new.engines_used = dict  # pyright: ignore[reportAttributeAccessIssue]
         new.stopped = asyncio.get_running_loop().create_future()
@@ -1413,9 +1414,11 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_groups_have_every_row(self):
         whole: set[str] = set()
-        for kind in ("a", "b"):
+        for kind in ("a", "b", "c", "d", "e"):
             driver = self.driver(kind, {})
             whole |= {name for _, rows in driver.whole_plan() for name in rows}
+        # The networks of run D have what these need, and one of them has the red control.
+        whole = whole - {"C1", "C2", "C3"} | {"C5"}
         parts: set[str] = set()
         for name, group in (evidence.GROUPS | evidence.ALONE).items():
             with self.subTest(group=name):
@@ -1428,6 +1431,75 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 if name in evidence.GROUPS:
                     parts |= set(group.rows)
         self.assertEqual(parts, whole | {"A0"})
+
+    async def test_what_the_engine_of_a_group_has_to_understand(self):
+        for name, wanted in {
+            "a-moves": {rehearsal.WAITS, rehearsal.SOURCES},
+            "b-sets": {rehearsal.WAITS},
+            "look-01": {rehearsal.WAITS, rehearsal.LOAD},
+            "e-shard": {rehearsal.WAITS, rehearsal.LOAD, rehearsal.ANSWERS},
+            # With the usual waits, so that the loaded one is the ordinary engine.
+            "d1-01": {rehearsal.LOAD},
+            "c-archives": {rehearsal.LOAD},
+        }.items():
+            self.assertEqual(set(rehearsal.SWITCHES[name]), wanted, name)
+
+    async def test_the_load_has_to_be_what_the_validator_may_give(self):
+        """Half of the line is a full load if it may give no more."""
+        driver = self.driver("d", {})
+        counts = {"slices asked": 10_000, "slices failed": 1, "blocks empty": 1}
+        for allowance, sent, wanted in (
+            (64, 0.9, True),
+            (64, 0.5, None),
+            (29, 0.47, True),
+            (29, 0.3, None),
+            (640, 0.9, True),
+        ):
+            driver.allowance = allowance
+            first, _ = driver.load_checks(sent, counts, 0, 10)
+            self.assertIs(first[3], wanted, (allowance, sent))
+        options = driver.allowing(29)
+        self.assertEqual(options[1::2], ["96", "29", "72"])
+        self.assertEqual(driver.allowing(640)[1::2], ["960", "640", "720"])
+
+    async def test_a_network_of_many_has_only_its_own_pairs(self):
+        """The interval is not judged here, however clear it looks, and the values go along."""
+        group = evidence.Group("d", ("D0", "D1"), order=(True, False))
+        for broken in (False, True):
+            driver = self.driver("d", {"v1": Node()})
+            driver.group, driver.waits, driver.seen = group, group.waits, []
+            driver.queue, driver.pair_looks, driver.certificates = [(10, 0.05)], {}, {}
+            row = driver.rows_by_name["D1"] = evidence.Row("D1", "")
+            cast = {1: {"v1": 10.0, "v2": 10.0, "v3": 10.01, "v4": 10.02}}
+            quiet = rehearsal.Seen(0, 5, 0.1, [1], [1], set(), [0.0], cast)
+            loaded = rehearsal.Seen(6, 20, 0.9, [1], [1], set(), [0.0], cast)
+
+            async def pairs(
+                order: Sequence[bool],
+                driver: Any = driver,
+                broken: bool = broken,
+                both: Any = (quiet, loaded),
+            ) -> str:
+                self.assertEqual(tuple(order), (True, False))
+                for number in (1, 2):
+                    driver.seen.append(None if broken and number == 2 else both)
+                    look = evidence.Look(evidence.Period(votes=[0.1]), [0], 0.9)
+                    driver.pair_looks[number] = [look, look]
+                driver.certificates = {name: {1: ["v1"]} for name in rehearsal.OTHER_THREE}
+                return "pair 2 was not measured" if broken else ""
+
+            driver.d_pairs = pairs
+            nothing = mock.Mock(return_value=evidence.Returns([], True))
+            with mock.patch.multiple(driver, meanwhile=mock.Mock(), leavers=nothing):
+                await driver.d_signatures()
+            row.finished = True
+            self.assertEqual(row.part_verdict(), "NOT DECIDED" if broken else "PASS")
+            joined = json.loads(json.dumps(driver.pairs_to_join()))
+            self.assertEqual([pair is None for pair in joined], [False, broken])
+            self.assertEqual(evidence.Look.read(joined[0][1]["look"]).period.votes, [0.1])
+            self.assertEqual(joined[0][0]["tally"]["counted"], 3)
+            told = next(c.measured for c in row.checks if c.what == "where they wait with load")
+            self.assertIn("cast: 1.0000, and with the wait in the line: 0.0000", told)
 
     async def test_a_node_that_waits_otherwise(self):
         """The line of each start has to be there, and the last one has to have the waits."""

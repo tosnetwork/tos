@@ -9,10 +9,11 @@ same in many short periods, and counts in how many final certificates its signat
 Run E lets isolated validators miss blocks, while the others are overloaded or answer nothing but
 pings.
 
-Runs A and B can also be run in groups of rows, each on a network of its own and all at the same
-time (`--run a-moves` and so on). Their nodes are of the engine for tests and wait shorter, which
-the limits follow. No row is left out, but it may have its red control in another group: only
-isolation_join.py says what the results of all groups mean. `--run usual` lets the ordinary engine
+The runs can also be run in groups of rows, each on a network of its own and many at the same time
+(`--run a-moves` and so on). A suite is what is joined: `ab`, `e`, `cd`, and two short looks at the
+signatures, `look` and `less`. Except in `cd` their nodes are of the engine for tests and wait
+shorter, which the limits follow. No row is left out, but it may have its red control in another
+group: only isolation_join.py says what the results of all groups mean. `--run usual` lets the ordinary engine
 enter with the usual waits, stay for ten minutes and leave.
 
 Every node has a network namespace. Nothing leads out of them, and nothing outside is touched:
@@ -60,7 +61,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -70,15 +71,17 @@ from typing import Any, TextIO, override
 from contract import WalletV1, WalletV1Blueprint
 from isolation_evidence import (
     ALONE,
+    ARCHIVES,
     GROUPS,
+    HEAVY_ALLOWANCE,
     INTERVAL,
     LONGEST_GAP,
-    ORDER_SEED,
     PAIR_SECONDS,
     PAIRS_PER_LOOK,
     SIGNATURE_LIMIT,
     SIGNATURE_PERIOD,
     SIGNATURE_SETTLE,
+    SUITES,
     USUAL,
     WAY_IN,
     Answer,
@@ -110,6 +113,7 @@ from isolation_evidence import (
     all_arrived,
     all_sent,
     all_there,
+    among_the_first,
     announce_parent,
     answers_until_now,
     archive_problems,
@@ -145,6 +149,7 @@ from isolation_evidence import (
     read_parent,
     seconds,
     share_of,
+    shown_loss,
     signature_loss,
     slowest,
     space_needed,
@@ -190,14 +195,20 @@ WAITS = "TOS_TEST_ISOLATION_WAITS"
 # An option of every engine. A database reserves a little more than this on the disk for each of its
 # logs, and with the usual 64 MiB the many small ones of a network take 13 GB when it begins.
 MEMTABLE = "TOS_ROCKSDB_WRITE_BUFFER_SIZE"
-# What the engine for tests has to understand. A group is a part of run A or B with short waits.
+# What the engine for tests has to understand. A group is a part of a run.
 SWITCHES = {
     "a": (SOURCES,),
     "b": (),
     "c": (LOAD,),
     "d": (LOAD,),
     "e": (LOAD, ANSWERS),
-    **{name: (WAITS, SOURCES) if g.kind == "a" else (WAITS,) for name, g in GROUPS.items()},
+    **{
+        name: (
+            *((WAITS,) if g.waits != USUAL else ()),
+            *{"a": (SOURCES,), "b": (), "e": (LOAD, ANSWERS)}.get(g.kind, (LOAD,)),
+        )
+        for name, g in GROUPS.items()
+    },
     **dict.fromkeys(ALONE, ()),
 }
 SUBNET = "10.77.0"
@@ -290,10 +301,10 @@ TO_BE_TAKEN = 240
 # 0.39 s to 0.68 s. A message that is sent later says nothing about that.
 GAP = 0.65
 
-# Of runs C and D. The way of a validator to the others, and what the default limits let it send of it.
+# Of runs C and D. The way of a validator to the others.
 UPLINK = 1_000_000_000 / 8
+LINE_DELAY = 0.02
 DELAY = ("limit", "20000", "delay", "20ms")
-HEAVY_ALLOWANCE = 64
 PERIOD = 1200
 PAIRS = 3
 OTHER_THREE = ("v2", "v3", "v4")
@@ -302,7 +313,6 @@ OTHER_THREE = ("v2", "v3", "v4")
 # slices and 40 blocks, so some of each kind have to be refused.
 ASKED = {"masterchain": 5, "shard": 13, "blocks": 5}
 ARCHIVE = 100
-ARCHIVES = 10
 # The isolation takes ten minutes, and ten archives of a chain that goes on less than that.
 FILLING = 1200
 SLICE = 2**21
@@ -368,6 +378,8 @@ class Seen:
     unlogged: set[int]
     # How long after the first of the three others, in seconds.
     late: list[float]
+    # Of each of these blocks, when each validator cast its final vote.
+    cast: dict[int, dict[str, float]] = field(default_factory=dict)
 
 
 # The network.
@@ -775,6 +787,9 @@ class IsolationRehearsal(Rehearsal):
         if self.group:
             run, self.waits = self.group.kind, self.group.waits
         self.elections = self.group.elections if self.group else ELECTIONS[run]
+        self.archives: int = self.group.archives if self.group else ARCHIVES
+        # What v1 gives. The red control of run C changes it.
+        self.allowance: int = self.group.allowance if self.group else HEAVY_ALLOWANCE
         self.kind: str = run
         # Rows of other groups for which this one finds something.
         self.for_others: dict[str, Row] = {}
@@ -846,10 +861,12 @@ class IsolationRehearsal(Rehearsal):
         self.load_changed: float = 0
         # Quiet and loaded. None: that pair was not measured.
         self.seen: list[tuple[Seen, Seen] | None] = []
+        # Of each pair, what run C compares. And the line of v1: when, and how many seconds long.
+        self.pair_looks: dict[int, list[Look]] = {}
+        self.queue: list[tuple[float, float]] = []
         self.stores: dict[str, Growing] = {}
-        # Of run E: when each validator was last let in again, and what the first pause did.
+        # Of run E: when each validator was last let in again.
         self.let_in: dict[str, float] = {}
-        self.served_gone: Returns | None = None
         # Of each of the others: the height, and whose signatures are in the certificate.
         self.certificates: dict[str, dict[int, list[str]]] = {name: {} for name in OTHER_THREE}
         # Of the event loop that runs the rehearsal, so made inside it.
@@ -857,6 +874,7 @@ class IsolationRehearsal(Rehearsal):
         self.heights: TextIO = (out / "heights.log").open("w", buffering=1)
         self.state_log: TextIO = (out / "states.log").open("w", buffering=1)
         self.packet_log: TextIO = (out / "packets.log").open("w", buffering=1)
+        self.line_log: TextIO = (out / "line.log").open("w", buffering=1)
         self.load_log: TextIO = (out / "load.log").open("w", buffering=1)
         # The wrapper: the commands run beside the public node, whose JSON-RPC is on its loopback.
         self.wrapper: Path = self.beside("p", tosctl)
@@ -905,7 +923,11 @@ class IsolationRehearsal(Rehearsal):
         env: dict[str, str] = {}
         if self.waits != USUAL:
             env[WAITS] = ",".join(str(self.waits).split())
+        # So that many networks find room. The one that is measured keeps what operators have.
+        if self.waits != USUAL or (self.group and self.under_load and name != "v1"):
             env[MEMTABLE] = str(8 * 2**20)
+        if name == "v1" and self.allowance != HEAVY_ALLOWANCE:
+            args += self.allowing(self.allowance)
         if name in self.seats:
             args += [
                 "--validator-isolation",
@@ -927,6 +949,16 @@ class IsolationRehearsal(Rehearsal):
         threads = 4 if self.under_load and name in self.seats else 1
         verbosity = self.verbosity.get(name, 2)
         return StartOptions(threads=threads, verbosity=verbosity, args=args, env=env)
+
+    @staticmethod
+    def allowing(heavy: int) -> list[str]:
+        """So many slices in a second. If they are more than usual, the other limits grow too."""
+        factor = max(1, heavy // HEAVY_ALLOWANCE)
+        return [
+            *("--fullnode-ratelimit-global", str(96 * factor)),
+            *("--fullnode-ratelimit-heavy", str(heavy)),
+            *("--fullnode-ratelimit-medium", str(72 * factor)),
+        ]
 
     def orders_of(self, name: str) -> Path:
         """What the client inside this node is to ask for."""
@@ -1927,6 +1959,8 @@ class IsolationRehearsal(Rehearsal):
         watchers += [self.watch_states(name) for name in self.seats]
         watchers += [self.watch_progress(name) for name in self.seats]
         watchers += [self.watch_packets(name) for name in self.seats]
+        if self.kind == "d":
+            watchers.append(self.watch_the_line())
         self.watchers = [asyncio.create_task(w) for w in (*watchers, self.watch_the_run())]
         for name in self.seats:
             await self.set_isolation(False, name)
@@ -3478,7 +3512,7 @@ class IsolationRehearsal(Rehearsal):
                 await self.send_round(True, 30)
             await asyncio.sleep(0.1)
 
-        filling = asyncio.create_task(until_enough(made, fill, ARCHIVES, FILLING))
+        filling = asyncio.create_task(until_enough(made, fill, self.archives, FILLING))
         try:
             # Judged before anything else may end the run.
             _ = await self.entered_in_time(
@@ -3489,7 +3523,7 @@ class IsolationRehearsal(Rehearsal):
         finally:
             filling.cancel()
             await asyncio.gather(filling, return_exceptions=True)
-        self.full = made()[:ARCHIVES]
+        self.full = made()[: self.archives]
 
         async def stored():
             chains = ((name, chain) for name in ("v1", "p") for chain in (-1, 0))
@@ -3551,20 +3585,22 @@ class IsolationRehearsal(Rehearsal):
                 total.update(counts)
         return dict(total)
 
-    @staticmethod
     def load_checks(
-        sent: float, counts: Mapping[str, int] | None, start: float, end: float
+        self, sent: float, counts: Mapping[str, int] | None, start: float, end: float
     ) -> list[tuple[str, str, str, bool | None]]:
         """Whether the load was one. If not, nothing follows from the rest."""
         # A refused slice only fails. More than the allowance was asked for, so some were refused.
         heavy = medium = False
         if counts is not None:
-            most = HEAVY_ALLOWANCE * (end - start)
+            most = self.allowance * (end - start)
             heavy = counts["slices asked"] > most and counts["slices failed"] > 0
             medium = counts["blocks empty"] > 0
         shown = str(counts) if counts else "not known"
+        # Nearly all that it may give, if that is not enough for the line.
+        least = min(0.8, 0.9 * self.allowance * SLICE / UPLINK)
+        full = sent >= least or None
         return [
-            ("share of the uplink used", f"{sent:.3f}", "at least 0.8", sent >= 0.8 or None),
+            ("share of the uplink used", f"{sent:.3f}", f"at least {least:.2f}", full),
             ("slices and blocks refused", shown, "some of each", (heavy and medium) or None),
         ]
 
@@ -3621,10 +3657,15 @@ class IsolationRehearsal(Rehearsal):
         row = self.row("D1")
         begun, before = time.time(), size_of(self.out)
         _ = self.meanwhile(row, self.seats, begun, interval=False)
-        order = quiet_first()
-        (self.out / "order.json").write_text(json.dumps({"seed": ORDER_SEED, "quiet": order}))
+        order = self.group.order if self.group else quiet_first()
+        (self.out / "order.json").write_text(json.dumps({"quiet": order}))
+
+        def missing() -> int:
+            """One network of many has its pairs. If they do not decide, other networks follow."""
+            return len(order) - len(self.seen) if self.group else pairs_to_add(self.pairs())
+
         growth, why = GROWTH, ""
-        while not why and (more := pairs_to_add(self.pairs())):
+        while not why and (more := missing()):
             done = len(self.seen)
             if done:
                 self.note(f"not decided after {done} pairs: {self.loss()}")
@@ -3635,21 +3676,22 @@ class IsolationRehearsal(Rehearsal):
                 why = await self.d_pairs(order[done : done + more])
                 await self.find_the_rest()
         self.write_look()
-        if why:
-            row.check("the pairs that were laid down", why, "all of them", None)
+        if why or self.group:
+            shown = why or len(self.seen)
+            row.check("the pairs that were laid down", shown, "all of them", None if why else True)
         gone = self.leavers(self.seats, begun)
         row.check("returns", gone, "none", gone.none)
         pairs = self.pairs()
+        self.tell_the_votes(row, pairs)
+        if self.group:
+            # The pairs of all networks together decide.
+            return
         row.check(
             f"final certificates without its signature, more with load, mean of {len(pairs)} pairs",
             self.loss(),
             f"the interval within +{SIGNATURE_LIMIT}; beyond it is a failure",
             judge_signatures(pairs),
         )
-        for number, what in enumerate(("without load", "with load")):
-            whole = sum((pair[number] for pair in pairs if pair), Tally())
-            late = [late for pair in self.seen if pair for late in pair[number].late]
-            row.tell(f"its final votes {what}", self.votes(whole, late))
         # The same data, but without its signature in one certificate out of twenty.
         worse = [pair and (pair[0], pair[1].without_signatures(0.05)) for pair in pairs]
         verdict = judge_signatures(worse)
@@ -3658,6 +3700,41 @@ class IsolationRehearsal(Rehearsal):
             self.loss(worse),
             None if verdict is None else not verdict,
         )
+
+    def tell_the_votes(self, row: Row, pairs: Sequence[Pair]):
+        for number, what in enumerate(("without load", "with load")):
+            whole = sum((pair[number] for pair in pairs if pair), Tally())
+            seen = [pair[number] for pair in self.seen if pair]
+            late = [late for period in seen for late in period.late]
+            row.tell(f"its final votes {what}", self.votes(whole, late))
+            queue = [q for q in self.queue if any(s.start <= q[0] <= s.end for s in seen)]
+            waits = [seconds for _, seconds in queue]
+            cast = [at for period in seen for at in period.cast.values()]
+            measured = (
+                share_of(waits, 0.5),
+                share_of(waits),
+                among_the_first(cast, []),
+                among_the_first(cast, queue) if queue else None,
+            )
+            middle, most, alone, behind_it = (
+                "not known" if value is None else f"{value:.4f}" for value in measured
+            )
+            row.tell(
+                f"where they wait {what}",
+                f"in the line, in seconds, up to {LINE_DELAY} of them its delay: median {middle}, "
+                f"p95 {most}; share among the first three by when they were cast: {alone}, "
+                f"and with the wait in the line: {behind_it}",
+            )
+
+    async def watch_the_line(self):
+        """What waits in the line of v1, as the time that the line needs for it."""
+        command = inside("v1", "tc", "-s", "-j", "qdisc", "show", "dev", "eth0")
+        while True:
+            at = time.time()
+            shown = await asyncio.to_thread(sh, *command)
+            self.queue.append((at, json.loads(shown)[0]["backlog"] / UPLINK))
+            _ = self.line_log.write(f"{at:.3f} {self.queue[-1][1]:.6f}\n")
+            await self.until(at + 0.5)
 
     @staticmethod
     def votes(whole: Tally, late: Sequence[float]) -> str:
@@ -3676,11 +3753,7 @@ class IsolationRehearsal(Rehearsal):
         return text
 
     def loss(self, pairs: Sequence[Pair] | None = None) -> str:
-        found = signature_loss(self.pairs() if pairs is None else pairs)
-        if found is None:
-            return "not measured"
-        low, high = map(str, found)
-        return low if low == high else f"{low} or {high}, by what the missing certificates hold"
+        return shown_loss(signature_loss(self.pairs() if pairs is None else pairs))
 
     def pairs(self) -> list[Pair]:
         """From what the stores have shown until now."""
@@ -3752,6 +3825,8 @@ class IsolationRehearsal(Rehearsal):
             known = list(heights or ())
             both.append(Seen(start, end, share, known, [], set(known), []))
         self.match_votes(both)
+        if self.group:
+            self.pair_looks[number] = [await self.look(*found[loaded]) for loaded in (False, True)]
         start, end, _ = found[True]
         counts = await asyncio.to_thread(self.asked, start, end)
         for what, measured, limit, good in self.load_checks(both[1].sent, counts, start, end):
@@ -3789,8 +3864,10 @@ class IsolationRehearsal(Rehearsal):
                 if slot not in decided["v1"]:
                     continue
                 seen.voted.append(height)
-                if first := [decided[name][slot] for name in OTHER_THREE if slot in decided[name]]:
-                    seen.late.append(decided["v1"][slot] - min(first))
+                cast = {name: decided[name][slot] for name in decided if slot in decided[name]}
+                seen.cast[height] = cast
+                if first := [cast[name] for name in OTHER_THREE if name in cast]:
+                    seen.late.append(cast["v1"] - min(first))
 
     async def read_certificates(self):
         """Whose signatures are in the certificates that the three others have stored since."""
@@ -3869,7 +3946,7 @@ class IsolationRehearsal(Rehearsal):
             self.end_load()
         there = [found for found in wanted if found[0].exists()]
         row.check(
-            f"archives of each chain, out of {ARCHIVES}, in {end - start:.0f} s",
+            f"archives of each chain, out of {self.archives}, in {end - start:.0f} s",
             dict(Counter(chain for _, chain, _ in there)),
             "all within 600 s",
             len(there) == len(wanted),
@@ -3895,11 +3972,7 @@ class IsolationRehearsal(Rehearsal):
         assert self.quiet_look is not None
         await self.halt("v1")
         factor = 10
-        self.more_options["v1"] = [
-            *("--fullnode-ratelimit-global", str(96 * factor)),
-            *("--fullnode-ratelimit-heavy", str(HEAVY_ALLOWANCE * factor)),
-            *("--fullnode-ratelimit-medium", str(72 * factor)),
-        ]
+        self.allowance = HEAVY_ALLOWANCE * factor
         started = await self.start("v1")
         # The stop may have cut the last line of its session log.
         self.machines["v1"].read_logs()
@@ -3920,6 +3993,25 @@ class IsolationRehearsal(Rehearsal):
         for name, row in self.rows_by_name.items():
             if name not in ("C0", "C4"):
                 row.red("ten times the allowance", broken or "no limit broken", bool(broken))
+
+    async def c5_tenfold(self):
+        """The same for the pairs of many networks: here the validator gives ten times as much from
+        its start."""
+        factor = self.allowance // HEAVY_ALLOWANCE
+        await self.until(time.time() + SIGNATURE_SETTLE)
+        quiet = await self.measure(SIGNATURE_PERIOD)
+        self.begin_load(factor)
+        try:
+            await self.until(time.time() + SIGNATURE_SETTLE)
+            loaded = await self.measure(SIGNATURE_PERIOD)
+        finally:
+            self.end_load()
+        looks = [await self.look(*period) for period in (quiet, loaded)]
+        lines = compare(looks[0], looks[1])
+        broken = [f"{what}: {measured}" for what, measured, _, good in lines if good is False]
+        self.row("C5").tell("share of the uplink used", f"{looks[1].sent:.3f}")
+        self.row("C5").tell("limits that are not kept", broken)
+        self.row("C1").red(f"{factor} times the allowance", broken or "none", bool(broken))
 
     # Run E.
 
@@ -4114,7 +4206,7 @@ class IsolationRehearsal(Rehearsal):
         self.nothing_outside(row, {"v4": since})
         await self.order_answers("v4", {})
         _ = await self.miss_and_catch_up(row, "all serve")
-        self.served_gone = gone = self.leavers(self.seats, since)
+        gone = self.leavers(self.seats, since)
         row.check("returns", gone, "none", gone.none)
         packets = await self.sent("outside", {"v4": since})
         row.check("packets of v4 to outside", packets, "0", none_sent(packets.values()))
@@ -4253,8 +4345,7 @@ class IsolationRehearsal(Rehearsal):
             await self.let_in_again(one)
             self.so_far.remove(others_stay)
         if self.with_red:
-            gone = self.served_gone
-            row.red("the same pause while all serve", gone, None if gone is None else gone.none)
+            row.red_in("the same pause while all serve", "E1", "returns")
 
     async def e5_off(self):
         row, one = self.row("E5"), "v1"
@@ -4296,6 +4387,7 @@ class IsolationRehearsal(Rehearsal):
         more = [
             (self.a0_enter, {"A0": "all isolated, for the rows after it"}),
             (self.a19_stay, {"A19": "ten minutes isolated"}),
+            (self.c5_tenfold, {"C5": "ten times the allowance"}),
         ]
         for name in self.group.rows:
             if name in done:
@@ -4524,6 +4616,7 @@ class IsolationRehearsal(Rehearsal):
             "red_controls": self.with_red,
             "stopped": why,
             "result": result,
+            "pairs": self.pairs_to_join(),
             "rows": [
                 {
                     "row": r.name,
@@ -4540,6 +4633,19 @@ class IsolationRehearsal(Rehearsal):
         (self.out / "result.json").write_text(json.dumps(document, indent=1) + "\n")
         self.note(text)
         return passed and self.with_red
+
+    def pairs_to_join(self) -> list[list[dict[str, Any]] | None]:
+        """Quiet and loaded, with all values: a percentile of many networks needs them."""
+        if self.group is None or self.group.kind != "d":
+            return []
+        return [
+            pair
+            and [
+                {"tally": asdict(tally), "look": asdict(look)}
+                for tally, look in zip(pair, self.pair_looks[number], strict=True)
+            ]
+            for number, pair in enumerate(self.pairs(), 1)
+        ]
 
     def engines_used(self) -> dict[str, str]:
         """The SHA-256 of each engine that a node may have run."""
@@ -4625,14 +4731,24 @@ def main():
         parser.error("the ordinary engine contains a switch for tests")
     out = args.out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    # Runs a and b and their groups may go on beside each other. The others measure under load and
-    # want to be alone.
+    # Runs a and b and the groups of one suite may go on beside each other. What measures under load
+    # wants to be alone with its suite.
     beside = args.run in ("a", "b", *GROUPS, *ALONE)
+    suite = next((name for name, groups in SUITES.items() if args.run in groups), "ab")
+    suites = {name: (out.parent / f"isolation-suite-{name}.lock").open("w") for name in SUITES}
+    turn = (out.parent / "isolation-start.lock").open("w")
     lock = (out.parent / "isolation-rehearsal.lock").open("w")
     own = (out.parent / f"isolation-rehearsal-{args.run}.lock").open("w")
     try:
         fcntl.flock(lock, (fcntl.LOCK_SH if beside else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         fcntl.flock(own, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # One after the other, or two that start together would be in each other's way here.
+        fcntl.flock(turn, fcntl.LOCK_EX)
+        fcntl.flock(suites[suite], fcntl.LOCK_SH | fcntl.LOCK_NB)
+        for other in suites.keys() - {suite}:
+            fcntl.flock(suites[other], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(suites[other], fcntl.LOCK_UN)
+        turn.close()
     except BlockingIOError:
         parser.error("another run is going on")
     if free_space(out.parent) < FREE_TO_START[args.run]:

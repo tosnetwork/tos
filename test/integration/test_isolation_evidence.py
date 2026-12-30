@@ -18,6 +18,7 @@ import tempfile
 import unittest
 import zlib
 from collections.abc import Iterable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, override
 
@@ -1406,6 +1407,153 @@ class HowLong(unittest.TestCase):
                 self.assertIs(evidence.all_there(found), wanted)
 
 
+class ManyNetworks(unittest.TestCase):
+    """The pairs of run D from several networks, and what is joined from them."""
+
+    @staticmethod
+    def network(loss: float, slow: float = 1.0) -> list[Any]:
+        """Two pairs of one network, which differ from each other but not from those of others."""
+        pairs: list[Any] = []
+        for number in range(evidence.PAIRS_OF_ONE):
+            both: list[Any] = []
+            for loaded in (False, True):
+                late = 200 + round(1000 * (loss + (0.004 if number else -0.004)) if loaded else 0)
+                factor = slow if loaded else 1.0
+                period = evidence.Period(
+                    [0.1 * factor] * 20,
+                    100,
+                    1,
+                    {-1: [0.4] * 20, 0: [0.4] * 20},
+                    {-1: 1.0, 0: 1.0},
+                    [0.3 * factor] * 20,
+                )
+                look = evidence.Look(period, [0, 1], 0.9 if loaded else 0.1)
+                tally = Tally(counted=1000 - late, late=late)
+                both.append({"tally": asdict(tally), "look": asdict(look)})
+            pairs.append(both)
+        return pairs
+
+    def results(self, waves: int = 1, loss: float = 0.0, slow: float = 1.0) -> dict[str, Any]:
+        results: dict[str, Any] = {}
+        good = {"what": "x", "measured": "m", "limit": "l", "good": True, "red": False, "see": None}
+        for number, (name, group) in enumerate(evidence.SUITES["cd"].items()):
+            if group.wave > waves:
+                continue
+            rows = [
+                {"row": row, "title": row, "planned": True, "finished": True}
+                | {"no_evidence": False, "checks": [good]}
+                for row in group.rows
+            ]
+            if name == "c-archives":
+                rows[1]["checks"] = [good, good | {"red": True}]
+            if name == "c-tenfold":
+                rows.append(
+                    {"row": "C1", "title": "", "planned": False, "finished": False}
+                    | {"no_evidence": False, "checks": [good | {"red": True}]}
+                )
+            spread = 0.002 if number % 2 else -0.002
+            pairs = self.network(loss + spread, slow) if group.kind == "d" else []
+            result = {"waits": {}, "engines": {}, "rows": rows, "pairs": pairs, "stopped": ""}
+            results[name] = result | {"result": "PASS", "red_controls": True}
+        # As they come from the files.
+        return json.loads(json.dumps(results))
+
+    def verdicts(self, results: dict[str, Any]) -> tuple[str, dict[str, str]]:
+        joined = evidence.Joined("cd", results)
+        rows = {name: row.verdict(with_red=True) for name, row in joined.rows.items()}
+        self.assertEqual("ISOLATION_REHEARSAL_OK" in joined.text(), joined.verdict() == "PASS")
+        return joined.verdict(), {name: v for name, v in rows.items() if v != "PASS"}
+
+    def test_the_order(self):
+        """At any time half of the networks have the load."""
+        for suite, networks in (("look", 4), ("cd", 3 * evidence.NETWORKS)):
+            orders = [g.order for g in evidence.SUITES[suite].values() if g.kind == "d"]
+            self.assertEqual(len(orders), networks)
+            for turn in zip(*orders, strict=True):
+                self.assertEqual(sum(turn), networks / 2)
+        one = evidence.balanced(1, 14, 2)
+        self.assertEqual(one, evidence.balanced(1, 14, 2))
+        self.assertNotEqual(one, evidence.balanced(2, 14, 2))
+
+    def test_a_network_counts_once(self):
+        """However alike its pairs are, they are not two proofs."""
+        pairs = [
+            [(Tally(counted=80, late=20), Tally(counted=80 - loss, late=20 + loss))] * 2
+            for loss in (0, 2, 0, 2)
+        ]
+        found = evidence.loss_of_networks(pairs)
+        assert found is not None
+        alone = evidence.Interval.of([0.0, 0.02, 0.0, 0.02])
+        self.assertEqual(str(found[0]), str(alone))
+        self.assertIsNone(evidence.loss_of_networks([*pairs, []]))
+        self.assertIsNone(evidence.loss_of_networks([*pairs, [None, pairs[0][0]]]))
+        self.assertIsNone(evidence.judge_networks(pairs))
+
+    def test_all_good(self):
+        for waves in (1, 2, 3):
+            self.assertEqual(self.verdicts(self.results(waves)), ("PASS", {}), waves)
+
+    def test_it_loses_signatures(self):
+        self.assertEqual(self.verdicts(self.results(loss=0.05)), ("FAIL", {"D1": "FAIL"}))
+
+    def test_one_wave_does_not_decide(self):
+        verdict = self.verdicts(self.results(loss=0.01))
+        self.assertEqual(verdict, ("NOT DECIDED", {"D1": "NOT DECIDED"}))
+
+    def test_the_load_makes_the_votes_slow(self):
+        self.assertEqual(self.verdicts(self.results(slow=1.3)), ("FAIL", {"C1": "FAIL"}))
+
+    def test_a_network_that_is_missing(self):
+        wanted = ("NOT DECIDED", {"D0", "D1", "C1"})
+        for waves, name in ((1, "d1-03"), (2, "d2-03"), (2, "d1-03")):
+            results = self.results(waves)
+            del results[name]
+            verdict, rows = self.verdicts(results)
+            self.assertEqual((verdict, rows.keys()), wanted)
+
+    def test_a_pair_that_was_not_measured(self):
+        results = self.results()
+        results["d1-03"]["pairs"][1] = None
+        verdict, rows = self.verdicts(results)
+        self.assertEqual((verdict, rows.keys()), ("NOT DECIDED", {"D1", "C1"}))
+
+    def test_one_bad_pair_is_named(self):
+        """All together keep the limits."""
+        results = self.results()
+        results["d1-05"]["pairs"][1][1]["look"]["period"]["votes"] = [9.0] * 20
+        joined = evidence.Joined("cd", results)
+        self.assertEqual(joined.verdict(), "PASS")
+        self.assertIn("('d1-05, pair 2', ['from a candidate to the vote, p95", joined.text())
+
+    def test_the_look_accepts_nothing(self):
+        pairs = {name: self.network(0)[:1] for name in evidence.SUITES["look"]}
+        joined = evidence.Joined("look", {})
+        joined.judge_the_load(pairs)
+        self.assertEqual(joined.verdict(), "NOT DECIDED")
+
+    def test_periods_together(self):
+        one = evidence.Period([1.0], 10, 1, {-1: [1.0], 0: [2.0]}, {-1: 1.0, 0: 2.0}, [3.0])
+        two = evidence.Period([5.0], 30, 1, {-1: [4.0], 0: [2.0]}, {-1: 4.0, 0: 2.0}, [7.0])
+        both = evidence.Period.of_all([one, two])
+        self.assertEqual((both.votes, both.finals), ([1.0, 5.0], [3.0, 7.0]))
+        self.assertEqual((both.skipped, both.longest), (0.05, {-1: 4.0, 0: 2.0}))
+        nothing = evidence.Period.of_all([one, evidence.Period()])
+        self.assertEqual(nothing, evidence.Period(windows_skipped=1, gaps={-1: [], 0: []}))
+        self.assertIsNone(nothing.skipped)
+
+    def test_what_the_line_alone_would_cost(self):
+        """v2 to v4 vote at 0, 10 and 20 ms. A store needs two of the three votes that come to it,
+        so v1 has to be there before the second of the two others."""
+        votes = [{"v1": 100.005, "v2": 100.0, "v3": 100.01, "v4": 100.02}]
+        self.assertEqual(evidence.among_the_first(votes, []), 1)
+        # Before 20 ms at v2 and v3, but not before 10 ms at v4.
+        self.assertAlmostEqual(evidence.among_the_first(votes, [(99, 0.008)]) or 0, 2 / 3)
+        self.assertEqual(evidence.among_the_first(votes, [(99, 0.05)]), 0)
+        # What was read last before the vote counts.
+        self.assertEqual(evidence.among_the_first(votes, [(99, 0.0), (101, 9.0)]), 1)
+        self.assertIsNone(evidence.among_the_first([{"v1": 1.0, "v2": 1.0}], []))
+
+
 class Groups(unittest.TestCase):
     """What the results of the groups say together."""
 
@@ -1419,7 +1567,7 @@ class Groups(unittest.TestCase):
         """Every row has a good check in its groups, and a red control in one of them."""
         done: set[str] = set()
         results: dict[str, Any] = {}
-        for name, group in evidence.GROUPS.items():
+        for name, group in evidence.SUITES["ab"].items():
             rows: list[dict[str, Any]] = []
             for row in group.rows:
                 checks = [self.check(), *([] if row in done else [self.check(red=True)])]
@@ -1438,7 +1586,7 @@ class Groups(unittest.TestCase):
 
     def verdicts(self, results: dict[str, Any]) -> tuple[str, set[str]]:
         """Of the whole, and which rows are not good."""
-        joined = evidence.Joined(results)
+        joined = evidence.Joined("ab", results)
         bad = {n for n, row in joined.rows.items() if row.verdict(with_red=True) != "PASS"}
         self.assertEqual("ISOLATION_REHEARSAL_OK" in joined.text(), joined.verdict() == "PASS")
         return joined.verdict(), bad
@@ -1474,7 +1622,7 @@ class Groups(unittest.TestCase):
         found |= {"no_evidence": False, "checks": [self.check(red=True)]}
         results["a-halts"]["rows"].append(found)
         self.assertEqual(self.verdicts(results), ("PASS", set()))
-        self.assertIn("its red controls are from a-halts", evidence.Joined(results).text())
+        self.assertIn("its red controls are from a-halts", evidence.Joined("ab", results).text())
         found["checks"][0]["good"] = False
         self.assertEqual(self.verdicts(results), ("FAIL", {"A7"}))
 

@@ -48,6 +48,7 @@ NO_RED = {
     "C0": "it only prepares the load",
     "D0": "it only prepares the load",
     "E0": "it only prepares the load",
+    "C5": "it is itself the red control of C1",
     "A0": "it only prepares the rows after it",
     "A19": "its checks have their controls in the groups",
     "B9": "it needs a node that forgets its relays when the set changes, and is run once on one",
@@ -95,17 +96,60 @@ class Elections:
         return 0.4 * (self.opens - self.closes)
 
 
+# So many slices a validator gives in a second to all who ask, as long as nobody tells it otherwise.
+HEAVY_ALLOWANCE = 64
+# So many whole archives the chain is filled with for the load.
+ARCHIVES = 10
+
+
 @dataclass(frozen=True)
 class Group:
-    """Some rows of run A or B on a network of their own, with short waits."""
+    """Some rows of a run on a network of their own."""
 
     kind: str
     rows: tuple[str, ...]
     elections: Elections = Elections()
     waits: Waits = SHORT
+    # Of the runs under load. Of each pair of periods, whether the quiet one comes first; and how
+    # many slices the loaded validator gives in a second.
+    order: tuple[bool, ...] = ()
+    archives: int = ARCHIVES
+    allowance: int = HEAVY_ALLOWANCE
+    # A later wave is run only if the ones before it did not decide.
+    wave: int = 1
 
 
-GROUPS = {
+def balanced(seed: int, networks: int, pairs: int) -> list[tuple[bool, ...]]:
+    """For each network which period of a pair comes first. At any time half of the networks have
+    the load. Else what disturbs the host for a while would shift all pairs the same way."""
+    chance = random.Random(seed)
+    turns: list[list[bool]] = []
+    for _ in range(pairs):
+        turn = [i % 2 == 0 for i in range(networks)]
+        chance.shuffle(turn)
+        turns.append(turn)
+    return list(zip(*turns, strict=True))
+
+
+# Run D on several networks at once. Its three looks are after one, two and three waves of them.
+NETWORKS = 14
+PAIRS_OF_ONE = 2
+WAVES = 3
+# Of the order, drawn before there were any data: of the waves, and of the two short looks.
+WAVE_SEED = 20261230
+LOOK_SEED = 20261231
+
+
+def of_run_d(name: str, seed: int, networks: int, pairs: int, **more: Any) -> dict[str, Group]:
+    return {
+        f"{name}-{i:02}": Group("d", ("D0", "D1"), order=order, **more)
+        for i, order in enumerate(balanced(seed, networks, pairs), 1)
+    }
+
+
+# What is joined, and with what else. The groups of one of them may run at the same time.
+SUITES: dict[str, dict[str, Group]] = {}
+SUITES["ab"] = {
     "a-stretch": Group("a", ("A1", "A2", "A3", "A4", "A5", "A6", "A7")),
     "a-sources": Group("a", ("A1", "A0", "A18", "A12")),
     "a-halts": Group("a", ("A1", "A0", "A8", "A9", "A17", "A10")),
@@ -117,6 +161,25 @@ GROUPS = {
     "b-relay": Group("b", ("B0", "B6", "B9", "B11", "B10"), Elections(660, 1800, 300, 120)),
     "b-sets": Group("b", ("B0", "B6", "B9", "B11", "B7", "B8"), Elections(660, 420, 300, 120)),
 }
+# Whether the loaded validator loses its signatures at all, and whether it still does if it gives
+# only as much as the design allows at the least. They are no acceptance.
+SUITES["look"] = of_run_d("look", LOOK_SEED, 4, 1, archives=3)
+SUITES["less"] = of_run_d("less", LOOK_SEED, 4, 1, archives=3, allowance=29)
+SUITES["e"] = {
+    "e-served": Group("e", ("E0", "E1", "E2", "E5"), archives=3),
+    "e-masterchain": Group("e", ("E0", "E3"), archives=3),
+    "e-shard": Group("e", ("E0", "E4"), archives=3),
+}
+# With the usual waits, so the loaded validator is of the ordinary engine.
+SUITES["cd"] = {
+    "c-archives": Group("c", ("C0", "C4"), waits=USUAL),
+    "c-tenfold": Group("c", ("C0", "C5"), waits=USUAL, allowance=10 * HEAVY_ALLOWANCE),
+}
+for _wave in range(1, WAVES + 1):
+    SUITES["cd"] |= of_run_d(
+        f"d{_wave}", WAVE_SEED + _wave, NETWORKS, PAIRS_OF_ONE, waits=USUAL, wave=_wave
+    )
+GROUPS = {name: group for suite in SUITES.values() for name, group in suite.items()}
 
 
 # Not a part of the whole: the program of the operators, with the usual waits.
@@ -320,7 +383,8 @@ class Joined:
     """The rows of all groups, from the results that each of them wrote. A row that has parts in
     several groups is good only if all of them are, and one red control is enough for it."""
 
-    def __init__(self, results: Mapping[str, Mapping[str, Any]]):
+    def __init__(self, suite: str, results: Mapping[str, Mapping[str, Any]]):
+        self.suite: str = suite
         self.lines: list[str] = []
         self.rows: dict[str, Row] = {}
         # Of each row, for every group that has it: whether it came to its end, and if not,
@@ -336,7 +400,9 @@ class Joined:
         self.comparable: bool = len(same) == 1
         if not self.comparable:
             self.lines.append("the groups did not run with the same waits and the same programs")
-        for group, plan in GROUPS.items():
+        last = max((SUITES[suite][group].wave for group in results), default=1)
+        groups = {n: plan for n, plan in SUITES[suite].items() if plan.wave <= last}
+        for group, plan in groups.items():
             result = results.get(group)
             if result is None:
                 self.lines.append(f"{group} has no result")
@@ -362,10 +428,62 @@ class Joined:
                     row.checks[-1].measured += f" [{group}]"
                     if check["red"]:
                         self.controls[name].add(group)
+        if loaded := [group for group, plan in groups.items() if plan.kind == "d"]:
+            self.judge_the_load(
+                {group: results.get(group, {}).get("pairs", []) for group in loaded}
+            )
+            ends["C1"] = ends["D1"]
         look_up(self.rows)
         for name, row in self.rows.items():
             row.finished = bool(ends[name]) and all(end for end, _ in ends[name])
             row.no_evidence = all(end or nothing for end, nothing in ends[name])
+
+    def judge_the_load(self, networks: Mapping[str, Sequence[Any]]):
+        """What needs the pairs of all networks: rows D1 and C1."""
+        row = self.rows["D1"]
+        tallies: list[list[Pair]] = [
+            [pair and (Tally(**pair[0]["tally"]), Tally(**pair[1]["tally"])) for pair in pairs]
+            for pairs in networks.values()
+        ]
+        row.check(
+            f"final certificates without its signature, more with load, {len(networks)} networks",
+            shown_loss(loss_of_networks(tallies)),
+            f"the interval within +{SIGNATURE_LIMIT}; beyond it is a failure",
+            judge_networks(tallies),
+        )
+        worse = [[p and (p[0], p[1].without_signatures(0.05)) for p in pairs] for pairs in tallies]
+        verdict = judge_networks(worse)
+        row.red(
+            "5 % of the certificates without its signature in addition",
+            shown_loss(loss_of_networks(worse)),
+            None if verdict is None else not verdict,
+        )
+        self.controls["D1"].add("the joined pairs")
+
+        row = self.rows.setdefault("C1", Row("C1", ""))
+        row.title = "what the load costs, all pairs together"
+        looks = {
+            f"{group}, pair {number}": pair and [Look.read(period["look"]) for period in pair]
+            for group, pairs in networks.items()
+            for number, pair in enumerate(pairs, 1)
+        }
+        known = [look for look in looks.values() if look]
+        if not known or len(known) < len(looks) or not all(networks.values()):
+            row.check("pairs", f"{len(known)} measured", "all of all networks", None)
+            return
+        quiet, loaded = (Look.of_all([pair[i] for pair in known]) for i in (0, 1))
+        for check in compare(quiet, loaded):
+            row.check(*check)
+        # One bad pair can hide among so many.
+        broken = {
+            where: [f"{what}: {measured}" for what, measured, _, good in compare(*pair) if not good]
+            for where, pair in looks.items()
+            if pair
+        }
+        worst = max(broken, key=lambda where: len(broken[where]))
+        row.tell(
+            "the worst pair, by the limits that it alone does not keep", (worst, broken[worst])
+        )
 
     def verdict(self) -> str:
         verdicts = [row.verdict(with_red=True) for row in self.rows.values()]
@@ -375,7 +493,7 @@ class Joined:
         return "PASS" if good else "NOT DECIDED"
 
     def text(self) -> str:
-        lines = ["runs a and b, joined from their groups", *self.lines]
+        lines = [f"{self.suite}, joined from its groups", *self.lines]
         for name in sorted(self.rows, key=lambda name: (name[0], int(name[1:]))):
             row = self.rows[name]
             lines.append(f"{row.verdict(with_red=True):<12} {name:<4} {row.title}")
@@ -903,18 +1021,62 @@ class Session:
 
 @dataclass
 class Period:
-    """What is compared between a time without load and one with it. None: not measured."""
+    """What is compared between a time without load and one with it. Empty: not measured."""
 
-    receive_to_vote: float | None
-    windows_led: int
-    windows_skipped: int
-    interval: dict[int, float | None]
-    longest: dict[int, float | None]
-    received_to_final: float | None
+    # Of each block, from its candidate to the vote of the loaded validator.
+    votes: list[float] = field(default_factory=list)
+    windows_led: int = 0
+    windows_skipped: int = 0
+    # Of each chain, the times between two blocks, and the longest one with the edges.
+    gaps: dict[int, list[float]] = field(default_factory=dict)
+    longest: dict[int, float | None] = field(default_factory=lambda: {-1: None, 0: None})
+    # Of each block, from its candidate to the final certificate.
+    finals: list[float] = field(default_factory=list)
+
+    @property
+    def receive_to_vote(self) -> float | None:
+        return share_of(self.votes)
+
+    @property
+    def interval(self) -> dict[int, float | None]:
+        return {chain: share_of(self.gaps.get(chain, ())) for chain in (-1, 0)}
+
+    @property
+    def received_to_final(self) -> float | None:
+        return share_of(self.finals)
 
     @property
     def skipped(self) -> float | None:
         return self.windows_skipped / self.windows_led if self.windows_led else None
+
+    @staticmethod
+    def read(found: Mapping[str, Any]) -> "Period":
+        """From JSON, which has only text for keys."""
+        values = dict(found)
+        for name in ("gaps", "longest"):
+            values[name] = {int(chain): value for chain, value in found[name].items()}
+        return Period(**values)
+
+    @staticmethod
+    def of_all(periods: Sequence["Period"]) -> "Period":
+        """All of them as one. What one of them does not have is not known of all."""
+
+        def together(lists: Sequence[list[float]]) -> list[float]:
+            return [value for one in lists for value in one] if all(lists) else []
+
+        led = [period.windows_led for period in periods]
+        longest: dict[int, float | None] = {}
+        for chain in (-1, 0):
+            known = [value for p in periods if (value := p.longest[chain]) is not None]
+            longest[chain] = max(known) if known and len(known) == len(periods) else None
+        return Period(
+            together([period.votes for period in periods]),
+            sum(led) if all(led) else 0,
+            sum(period.windows_skipped for period in periods),
+            {c: together([period.gaps.get(c, []) for period in periods]) for c in (-1, 0)},
+            longest,
+            together([period.finals for period in periods]),
+        )
 
 
 Slot = tuple[str, int]
@@ -1052,8 +1214,7 @@ class Consensus:
         """`record` has the blocks of both chains in that time, from another source."""
         complete = self.accepted and others and self.spoke(others, start, end)
         if not complete or not self.holds(record):
-            nothing = {-1: None, 0: None}
-            return Period(None, 0, 0, dict(nothing), dict(nothing), None)
+            return Period()
         # A block that it did not receive or did not vote for took it longer than any other.
         received, voted = self.received[name], self.voted[name]
         waits = [
@@ -1061,7 +1222,7 @@ class Consensus:
             for slot, at in self.accepted.items()
             if start <= at <= end
         ]
-        interval: dict[int, float | None] = {}
+        between: dict[int, list[float]] = {}
         longest: dict[int, float | None] = {}
         for chain in (-1, 0):
             heights: dict[int, float] = {}
@@ -1071,7 +1232,7 @@ class Consensus:
                     heights[block[1]] = min(at, heights.get(block[1], at))
             times = sorted(heights.values())
             gaps = [b - a for a, b in pairwise([start, *times, end])]
-            interval[chain] = share_of(gaps[1:-1])
+            between[chain] = gaps[1:-1]
             longest[chain] = max(gaps) if times else None
         firsts: dict[Slot, float] = {}
         for times_of_one in self.received.values():
@@ -1083,7 +1244,7 @@ class Consensus:
             if start <= at <= end and slot in firsts
         ]
         led, skipped = self._windows(name, start, end) or (0, 0)
-        return Period(share_of(waits), led, skipped, interval, longest, share_of(finals))
+        return Period(waits, led, skipped, between, longest, finals)
 
 
 def behind(
@@ -1119,6 +1280,20 @@ class Look:
     behind: list[int] | None
     # Of its uplink.
     sent: float
+
+    @staticmethod
+    def read(found: Mapping[str, Any]) -> "Look":
+        return Look(Period.read(found["period"]), found["behind"], found["sent"])
+
+    @staticmethod
+    def of_all(looks: Sequence["Look"]) -> "Look":
+        """All of them as one, from as many networks."""
+        behind = [at for look in looks for at in look.behind or ()]
+        return Look(
+            Period.of_all([look.period for look in looks]),
+            behind if all(look.behind for look in looks) else None,
+            fmean(look.sent for look in looks),
+        )
 
 
 def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
@@ -1176,9 +1351,9 @@ def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
 
 SIGNATURE_LIMIT = 0.01
 # How often the interval may be looked at. Each time it gets its part of the 5 % for being wrong.
-LOOKS = 3
+LOOKS = WAVES
 CONFIDENCE = 1 - 0.05 / LOOKS
-PAIRS_PER_LOOK = 28
+PAIRS_PER_LOOK = NETWORKS * PAIRS_OF_ONE
 MOST_PAIRS = LOOKS * PAIRS_PER_LOOK
 # A masterchain session. The validators change their places with each.
 SIGNATURE_PERIOD = 250
@@ -1318,9 +1493,9 @@ class Interval:
 Pair = tuple[Tally, Tally] | None
 
 
-def signature_loss(pairs: Sequence[Pair]) -> tuple[Interval, Interval] | None:
-    """The loss if what was not found speaks for the validator, and if it speaks against it. None
-    if one of the pairs was not measured: no pair is left out."""
+def differences(pairs: Sequence[Pair]) -> tuple[list[float], list[float]] | None:
+    """The loss in each pair if what was not found speaks for the validator, and if it speaks
+    against it. None if one of the pairs was not measured: no pair is left out."""
     lowest: list[float] = []
     highest: list[float] = []
     for pair in pairs:
@@ -1329,8 +1504,65 @@ def signature_loss(pairs: Sequence[Pair]) -> tuple[Interval, Interval] | None:
         quiet, loaded = pair
         lowest.append(loaded.least - quiet.most)
         highest.append(loaded.most - quiet.least)
-    low, high = Interval.of(lowest), Interval.of(highest)
+    return lowest, highest
+
+
+def signature_loss(pairs: Sequence[Pair]) -> tuple[Interval, Interval] | None:
+    if (found := differences(pairs)) is None:
+        return None
+    low, high = map(Interval.of, found)
     return None if low is None or high is None else (low, high)
+
+
+def loss_of_networks(networks: Sequence[Sequence[Pair]]) -> tuple[Interval, Interval] | None:
+    """The same from several networks, of which each counts once, with the mean of its pairs: those
+    have one key and one place in common, so they are not independent."""
+    means: list[tuple[float, float]] = []
+    for pairs in networks:
+        if not pairs or (found := differences(pairs)) is None:
+            return None
+        means.append((fmean(found[0]), fmean(found[1])))
+    low, high = (Interval.of([mean[i] for mean in means]) for i in (0, 1))
+    return None if low is None or high is None else (low, high)
+
+
+def shown_loss(found: tuple[Interval, Interval] | None) -> str:
+    if found is None:
+        return "not measured"
+    low, high = map(str, found)
+    return low if low == high else f"{low} or {high}, by what the missing certificates hold"
+
+
+def among_the_first(
+    votes: Iterable[Mapping[str, float]], queue: Sequence[tuple[float, float]]
+) -> float | None:
+    """How often the vote of v1 would be among the first three of a store, if nothing but the line
+    held it up. `votes` has for each block when each validator cast its final vote, and `queue`
+    when it was read how many seconds the line of v1 needs for what waits there. A share that was
+    counted and is smaller than this one was lost elsewhere, for instance inside the node."""
+    times = [at for at, _ in queue]
+    found: list[bool] = []
+    for cast in votes:
+        others = [at for name, at in cast.items() if name != "v1"]
+        if "v1" not in cast or len(others) < 3:
+            continue
+        waits = queue[max(0, bisect_right(times, cast["v1"]) - 1)][1] if queue else 0.0
+        # Each store has its own vote, and needs two of the three that come over the network.
+        for i in range(len(others)):
+            found.append(cast["v1"] + waits < max(others[:i] + others[i + 1 :]))
+    return sum(found) / len(found) if found else None
+
+
+def judge_networks(networks: Sequence[Sequence[Pair]]) -> bool | None:
+    """After each wave, as `judge_signatures` does it."""
+    loss = loss_of_networks(networks)
+    whole = all(len(pairs) == PAIRS_OF_ONE for pairs in networks)
+    if loss is None or not whole or len(networks) not in range(NETWORKS, 99, NETWORKS):
+        return None
+    if len(networks) > WAVES * NETWORKS:
+        return None
+    low, high = (interval.good() for interval in loss)
+    return low if low is high else None
 
 
 def judge_signatures(pairs: Sequence[Pair]) -> bool | None:

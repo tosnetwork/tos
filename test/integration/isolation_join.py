@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Joins the results of the groups of runs A and B into one, and says of each row whether it is good.
+"""Joins the results of the groups of one suite into one, and says of each row whether it is good.
 
 A row may have its checks and its red control in different groups. A group without a result leaves
-its rows undecided. The exit status is 0 only if every row is PASS.
+its rows undecided, unless none of its wave has been run. The exit status is 0 only if every row is PASS.
 """
 
 import argparse
@@ -11,11 +11,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from isolation_evidence import GROUPS, Joined
+from isolation_evidence import SUITES, Joined
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=tuple(SUITES), default="ab")
     parser.add_argument("directory", type=Path, nargs="+", help="where a group has run")
     parser.add_argument("--out", type=Path, required=True, help="a new file")
     args = parser.parse_args()
@@ -27,10 +28,12 @@ def main():
             continue
         result = json.loads(path.read_text())
         name = result["run"]
-        if name not in GROUPS or name in results:
-            parser.error(f"{path} is of {name}, which is no group or was there before")
+        if name not in SUITES[args.suite] or name in results:
+            parser.error(
+                f"{path} is of {name}, which is no group of {args.suite} or was there before"
+            )
         results[name] = result
-    joined = Joined(results)
+    joined = Joined(args.suite, results)
     with args.out.open("x") as out:
         _ = out.write(joined.text() + "\n")
     print(joined.text())
