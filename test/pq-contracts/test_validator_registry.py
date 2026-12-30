@@ -1073,6 +1073,12 @@ class Scripts(RegistryTest):
             init = from_boc((Path(tmp) / "registry.init.boc").read_bytes())
             self.assertEqual(init.hash, native.state_init(CODE, table()).hash)
             chain.deploy(REGISTRY, init.refs[0], init.refs[1], 100 * TOS)
+            # val_registry_config_v1#01 contract_address:bits256 = ValRegistryConfig;
+            for salt in (0, 1):
+                _, address = address_of(CODE, table(salt=salt))
+                self.script(tmp, SMARTCONT / "new-validator-registry.fif", salt, f"value-{salt}")
+                value = from_boc((Path(tmp) / f"value-{salt}.param46.boc").read_bytes())
+                self.assertEqual(value.hash, Cell().uint(1, 8).uint(address, 256).hash)
 
             register = SMARTCONT / "validator-registry-register.fif"
             for address, row in (("none", (0, 0)), ("203.0.113.7:30303", (IP, PORT))):

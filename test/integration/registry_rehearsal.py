@@ -2,8 +2,9 @@
 """Run the validator registry through its life on a local network of four validators.
 
 Every validator is a single-nominator pool with an owner and an operator. The owners write
-through the production scripts, the operators through `tosctl registry set-address`, and every
-statement about the registry is read from the nodes themselves.
+through the production scripts, the operators through `tosctl registry set-address`, the validators
+decide on the relays through `tosctl registry relay`, and every statement about the registry is
+read from the nodes themselves. No relay runs here: its entry is a name and an address.
 """
 
 import argparse
@@ -61,11 +62,21 @@ NOT_ALLOWED = 110
 GLOBAL_ID = -879845
 # What tosctl gives an imported wallet.
 SUBWALLET = 42
+# The transport identity of a relay that does not run.
+RELAY = hashlib.sha256(b"a relay that does not run").hexdigest()
 VECTORS = json.loads((ROOT / "crypto/smartcont/validator-registry-vectors.json").read_text())
 
 
 def endpoint(ip, port):
     return f"{socket.inet_ntoa((ip % 2**32).to_bytes(4))}:{port}" if port else "none"
+
+
+def relays_of(answer):
+    """The relays that a node reads in the registry: the address of each, and whether it can use it."""
+    return {
+        bytes(relay.adnl_id).hex(): (endpoint(relay.ip, relay.port), relay.usable)
+        for relay in answer.relays
+    }
 
 
 def parameter_46(registry):
@@ -143,12 +154,15 @@ class Rehearsal:
         self.registry = Address("-1:" + VECTORS["initial_states"][0]["address"])
         self.queries = 1
         self.staked: set[int] = set()
+        self.changes = 0
         self.log = (out / "commands.log").open("w")
         self.private = Path()
         self.config = Path()
         self.env: dict[str, str] = {}
         self._client: ToslibClient | None = None
         self._faucet: WalletV1 | None = None
+        # Of the relays. It operates no validator, and it also sends what the validators sign.
+        self._relay_operator: WalletV1 | None = None
         self._net: Network | None = None
 
     @property
@@ -160,6 +174,11 @@ class Rehearsal:
     def faucet(self) -> WalletV1:
         assert self._faucet is not None
         return self._faucet
+
+    @property
+    def relay_operator(self) -> WalletV1:
+        assert self._relay_operator is not None
+        return self._relay_operator
 
     @property
     def net(self) -> Network:
@@ -269,19 +288,21 @@ class Rehearsal:
         self.config.write_text(json.dumps(document, indent=2) + "\n")
         self.config.chmod(0o600)
 
-    async def command(self, *args, fails=None):
-        """Runs tosctl; `fails` is a text its error must contain."""
+    async def command(self, *args, fails=None, answer=""):
+        """Runs tosctl; `fails` is a text its error must contain, `answer` what it is told when it
+        asks."""
         process = await asyncio.create_subprocess_exec(
             self.tosctl,
             *args,
             "-c",
             self.config,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=self.env,
         )
-        output = (await asyncio.wait_for(process.communicate(), 260))[0].decode(errors="replace")
+        told = process.communicate(answer.encode())
+        output = (await asyncio.wait_for(told, 260))[0].decode(errors="replace")
         self.log.write(f"$ tosctl {' '.join(map(str, args))}\n{output}exit {process.returncode}\n")
         self.log.flush()
         if fails is None:
@@ -327,6 +348,42 @@ class Rehearsal:
     def address(self, seat):
         return f"127.0.0.1:{self.quic_ports[seat]}"
 
+    # The list of relays, on which the validators decide.
+
+    async def propose(self, relay, address):
+        """A file that gives the relay this address, or removes it if there is none."""
+        self.changes += 1
+        path = self.private / f"relay-change-{self.changes}.boc"
+        operator = f"-1:{self.relay_operator.address.hash_part.hex()}"
+        entry = ("--remove",) if address is None else ("--address", address, "--operator", operator)
+        await self.command("registry", "relay", "propose", "--adnl", relay, *entry, "--out", path)
+        return path
+
+    async def sign(self, change, seat):
+        """The signature of a validator, made by its node after somebody has said yes."""
+        path = change.with_name(f"{change.stem}-{seat + 1}.sig")
+        output = await self.command(
+            *("registry", "relay", "sign", change, "--node", f"node-{seat + 1}", "--out", path),
+            answer="y\n",
+        )
+        assert "Sign this change as a validator?" in output, output
+        return path
+
+    async def submit(self, change, signatures, fails=None):
+        return await self.command(
+            *("registry", "relay", "submit", change, *signatures),
+            *("--wallet", "relay-operator", "--yes"),
+            fails=fails,
+        )
+
+    async def set_relay_address(self, relay, address, wallet="relay-operator", fails=None):
+        """By its operator alone, unless another wallet is named."""
+        return await self.command(
+            *("registry", "set-address", "--wallet", wallet, "--relay", relay),
+            *("--address", address, "--yes"),
+            fails=fails,
+        )
+
     # What the nodes say.
 
     async def status(self, node):
@@ -369,7 +426,10 @@ class Rehearsal:
             return answers if len({answer.mc_seqno for answer in answers}) == 1 else None
 
         answers = await eventually(f"{label}: one block", same_block)
-        texts = {str([getattr(answer, name) for name in shared]) for answer in answers}
+        texts = {
+            str([relays_of(answer), *(getattr(answer, name) for name in shared)])
+            for answer in answers
+        }
         assert len(texts) == 1, texts
         assert not any(answer.dial_only for answer in answers), answers
         self.note(f"{label}: four nodes agree at block {answers[0].mc_seqno}")
@@ -540,7 +600,7 @@ class Rehearsal:
         if election and election not in self.staked:
             await self.stake_all(election)
 
-    # The six checks.
+    # The checks.
 
     async def check_registration(self):
         await self.everywhere("no registry", lambda answer: answer.status == "unset")
@@ -566,13 +626,54 @@ class Rehearsal:
         await self.all_registered("check 1, registered")
         output = await self.set_address(0, self.address(0))
         assert "Nothing to do" in output, output
+        await self.show_registry()
+
+    async def show_registry(self):
         console = await asyncio.create_subprocess_shell(
             f"{self.nodes[0].engine_console_cmd} -c show-registry",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
-        self.log.write((await console.communicate())[0].decode(errors="replace"))
+        output = (await console.communicate())[0].decode(errors="replace")
+        self.log.write(output)
         assert console.returncode == 0
+        return output
+
+    async def begin_relays(self):
+        """A change that only two of the four validators have signed: exactly half."""
+        change = await self.propose(RELAY, "127.0.0.1:9")
+        signatures = [await self.sign(change, seat) for seat in range(2)]
+        await self.submit(change, signatures, fails="not enough signatures")
+        return change, signatures
+
+    async def check_relays(self, change, signatures):
+        """The first signatures are from before two elections, and count in the present set."""
+
+        async def listed(label, wanted):
+            await self.everywhere(label, lambda answer: relays_of(answer) == wanted)
+            await self.same_everywhere(label)
+
+        await listed("check 7, no relay", {})
+        await self.submit(change, signatures, fails="not enough signatures")
+        signatures.append(await self.sign(change, 2))
+        assert "Done" in await self.submit(change, signatures)
+        await listed("check 7, a relay is added", {RELAY: ("127.0.0.1:9", True)})
+        assert "Nothing to do" in await self.submit(change, signatures)
+        assert f"relay={RELAY}" in (await self.show_registry()).lower()
+
+        await self.set_relay_address(
+            RELAY, "127.0.0.1:10", wallet="operator-1", fails="may not write this row"
+        )
+        assert "Done" in await self.set_relay_address(RELAY, "127.0.0.1:10")
+        await listed("check 7, its operator moves it", {RELAY: ("127.0.0.1:10", True)})
+
+        removal = await self.propose(RELAY, None)
+        half = [await self.sign(removal, seat) for seat in (2, 3)]
+        await self.submit(removal, half, fails="not enough signatures")
+        assert "Done" in await self.submit(removal, [*half, await self.sign(removal, 0)])
+        await listed("check 7, it is removed", {})
+        await self.submit(change, signatures, fails="has already been carried out")
+        self.note("check 7: the signatures of the first file do not bring it back")
 
     async def check_rotations(self):
         before = (await self.transactions(self.registry))[0].lt
@@ -845,6 +946,9 @@ class Rehearsal:
             await asyncio.wait_for(net.wait_mc_block(4), 120)
             self._client = await self.nodes[0].toslib_client()
             self._faucet = net.zerostate.main_wallet(self.client)
+            relay_operator = WalletV3Blueprint(wallet_code)
+            await self.fund(relay_operator, 100 * TOS)
+            self._relay_operator = relay_operator.materialize(self.client)
             for role, wallets in (("owner", self.owners), ("operator", self.wallets)):
                 for blueprint in blueprints[role]:
                     await self.fund(blueprint, 100 * TOS)
@@ -858,9 +962,12 @@ class Rehearsal:
                 await self.import_operator(f"operator-{seat + 1}", wallet)
                 self.bind(seat, f"operator-{seat + 1}")
             await self.import_operator("successor", self.successor)
+            await self.import_operator("relay-operator", self.relay_operator)
 
             await self.check_registration()
+            first = await self.begin_relays()
             await self.check_rotations()
+            await self.check_relays(*first)
             await self.check_move(options)
             await self.check_other_operator()
             await self.check_restart(options)

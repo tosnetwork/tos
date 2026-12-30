@@ -8,10 +8,22 @@
 #include "tos/tos-shard.h"
 
 #include "isolation-policy.h"
+#ifdef TOS_SHORT_WAITS
+#include "test-waits.h"
+#endif
 
 namespace tos::validator {
 
 namespace {
+
+// The usual wait. In a test build the test can name a shorter one.
+double wait([[maybe_unused]] const char *name, double usual) {
+#ifdef TOS_SHORT_WAITS
+  return test_wait(td::CSlice(name), usual);
+#else
+  return usual;
+#endif
+}
 
 bool is_fresh(td::Timestamp at, td::Timestamp now) {
   return now.at() - at.at() < IsolationPolicy::kFreshSeconds;
@@ -67,7 +79,7 @@ std::optional<std::string> no_member(const IsolationInputs &in) {
   }
   bool next_is_known = in.registry.snapshot->totals_of(RegistrySet::next).members != 0;
   if (next_is_known && !seat(*row, RegistrySet::next) &&
-      in.unix_now + IsolationPolicy::kReturnBeforeEndSeconds >= in.current_set_until) {
+      in.unix_now + wait("before_end", IsolationPolicy::kReturnBeforeEndSeconds) >= in.current_set_until) {
     return "not in the next validator set, which begins soon";
   }
   return std::nullopt;
@@ -333,7 +345,8 @@ void IsolationPolicy::examine(const IsolationInputs &in) {
     holds_since_ = in.now;
   }
   if (state_ == State::open) {
-    double left = holds_since_ ? holds_since_->at() + kSettleSeconds - in.now.at() : kSettleSeconds;
+    double settle = wait("settle", kSettleSeconds);
+    double left = holds_since_ ? holds_since_->at() + settle - in.now.at() : settle;
     if (hold_until_) {
       left = std::max(left, hold_until_->at() - in.now.at());
     }
@@ -373,7 +386,7 @@ IsolationPolicy::Action IsolationPolicy::update(const IsolationInputs &in) {
   }
   if (state_ == State::leaving ? !may_enter() : !may_stay()) {
     if (lag(in)) {
-      hold_until_ = in.now + kHoldSeconds;
+      hold_until_ = in.now + wait("hold", kHoldSeconds);
     }
     return open();
   }

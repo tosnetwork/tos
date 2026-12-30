@@ -18,6 +18,8 @@
 */
 // The stated QUIC addresses of peers, the order in which a dial tries them, and the DHT search a dial
 // that found them all dead may force.
+#include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -30,7 +32,9 @@
 #include "net/scripted-dht.h"
 #include "quic/quic-dial-plan.h"
 #include "td/actor/actor.h"
+#include "td/utils/ScopeGuard.h"
 #include "td/utils/Time.h"
+#include "td/utils/port/Clocks.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
 
@@ -338,6 +342,32 @@ class SearchTest {
     });
     run();
   }
+  // A node of its own, which announces its address in the DHT.
+  void add_self() {
+    auto key = PrivateKey{privkeys::Ed25519::random()};
+    adnl::AdnlAddressList list;
+    list.add_udp_adnl_address(address(7)).ensure();
+    // Without a version the list counts as empty.
+    list.set_version(1);
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(keyring_, &keyring::Keyring::add_key, key, true,
+                              [](td::Result<td::Unit> R) { R.ensure(); });
+      td::actor::send_closure(table_, &adnl::Adnl::add_id, adnl::AdnlNodeIdFull{key.compute_public_key()},
+                              std::move(list), static_cast<td::uint8>(0));
+    });
+  }
+  // Until when the DHT keeps each announcement of that address, once there are `count`.
+  std::vector<td::uint32> announced(size_t count, double timeout = 10.0) {
+    for (auto deadline = td::Timestamp::in(timeout);;) {
+      {
+        std::lock_guard lock(dht->mutex);
+        if (dht->kept_until.size() >= count || deadline.is_in_past()) {
+          return dht->kept_until;
+        }
+      }
+      scheduler_.run(0.01);
+    }
+  }
   // Returns once everything asked for so far has been done. An actor handles its messages in the order
   // they come. So after the first question the table has asked the DHT all it wanted to, after the second
   // the DHT has answered, and after the third the table has passed the answers on.
@@ -367,6 +397,35 @@ class SearchTest {
   td::actor::ActorOwn<adnl::AdnlPeerTableImpl> table_;
   td::actor::ActorOwn<test::ScriptedDht> dht_;
 };
+
+// The variable shortens the life of the address in a test build, and does nothing in any other.
+TEST(AddressAnnouncement, LifeAndRenewal) {
+#ifdef TOS_SHORT_WAITS
+  constexpr double kLife = 120, kRenewal = 30;
+#else
+  constexpr double kLife = 3600, kRenewal = 60;
+#endif
+  for (bool set : {false, true}) {
+    if (set) {
+      ::setenv("TOS_TEST_ISOLATION_WAITS", "settle=600,before_end=600,hold=21600,record=120", 1);
+    }
+    SCOPE_EXIT {
+      ::unsetenv("TOS_TEST_ISOLATION_WAITS");
+    };
+    double life = set ? kLife : 3600, renewal = set ? kRenewal : 60;
+    SearchTest test;
+    auto before = td::Clocks::system();
+    test.add_self();
+    auto first = test.announced(1);
+    ASSERT_EQ(1u, first.size());
+    ASSERT_TRUE(first[0] >= std::floor(before + life) && first[0] <= td::Clocks::system() + life);
+    // It is announced again after one to two times the renewal.
+    td::Time::jump_in_future(td::Time::now() + renewal - 5);
+    ASSERT_EQ(1u, test.announced(2, 0.5).size());
+    td::Time::jump_in_future(td::Time::now() + renewal + 5);
+    ASSERT_EQ(2u, test.announced(2).size());
+  }
+}
 
 // The registry is pushed again with every block, so only a real change is worth telling.
 TEST(QuicEndpointTable, WatchersAreToldOfChangesOnly) {

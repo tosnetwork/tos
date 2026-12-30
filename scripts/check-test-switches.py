@@ -40,6 +40,11 @@ SWITCHES = (
     Switch("TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION", "TOS_TEST_NO_PUBLIC_DOWNLOADS"),
     Switch("TOS_INTERNAL_SOURCE_FAULT_INJECTION", "TOS_TEST_INTERNAL_SOURCES"),
     Switch(
+        "TOS_SHORT_WAITS",
+        "TOS_TEST_ISOLATION_WAITS",
+        ("validator/test-waits.cpp", "validator/test-waits.h"),
+    ),
+    Switch(
         "TOS_ARCHIVE_LOAD_CLIENT",
         "TOS_TEST_ARCHIVE_LOAD",
         ("validator/test-archive-load.cpp", "validator/test-archive-load.h"),
@@ -193,6 +198,12 @@ MUTATIONS = (
         "validator/full-node.cpp",
         "#ifdef TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION",
         "#ifndef TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION",
+    ),
+    (
+        "a wait that production reads",
+        "validator/isolation-policy.cpp",
+        "#ifdef TOS_SHORT_WAITS\n#include",
+        "#if 1\n#include",
     ),
     (
         "a recipe turns it on",

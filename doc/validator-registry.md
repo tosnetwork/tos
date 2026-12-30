@@ -435,7 +435,8 @@ contract, copy the generated file over the checked-in one; every address in it c
 fift -s new-validator-registry.fif <salt> [<filename-base>]
 ```
 
-writes the StateInit and the address. Anyone can deploy it, with the same result.
+writes the StateInit (`.init.boc`), the address (`.addr`) and the value of parameter 46 that names it
+(`.param46.boc`). Anyone can deploy it, with the same result.
 
 Parameter 46 holds one byte `01` and the 256 bits of the address. It is changed by an
 ordinary proposal: more than three quarters of the weight of the validator set, in as many
@@ -625,7 +626,7 @@ A change of the list concerns four roles. One person can have several of them.
 
 | Role | What to do | How to check the result |
 | --- | --- | --- |
-| **Operator** of the relay | Run an own full node, without external masterchain nodes, with a fixed public IPv4 address from which its own connections come too. Start it with `--public-rebroadcast` and `--accept-certs-from '*'`. State its ADNL id (below), its address and a masterchain wallet, the *operator account* | The node's log: `Relays in the internal network by masterchain block <n>: added [...]` |
+| **Operator** of the relay | Run an own full node, without external masterchain nodes, with a fixed public IPv4 address from which its own connections come too. Start it with `--public-rebroadcast` and `--accept-certs-from '*'`. State its ADNL id (below), its address and a masterchain wallet, the *operator account* | The node's log: `Relays in the internal network by masterchain block <n>: added {...}` |
 | **Proposer** | `tosctl registry relay propose --adnl <id> --operator <account> --address <a.b.c.d:port>`. Open an issue in the GitHub repository `tosnetwork/tos`, titled with the relay's id, and attach the file | The command shows what is in the file |
 | **Validator** | Take the file from the issue and check it as described below. `tosctl registry relay sign <file> --node <name>`. Add the signature file to the issue as a comment. This needs no wallet and costs nothing | After the submission `show-registry` has a line `relay=<id>` with `usable=yes` |
 | **Submitter**, anybody | `tosctl registry relay submit <file> <signature files> --wallet <name>`. It says whose signature is missing. The masterchain wallet needs the amount that the command shows and the fees: it attaches 20 percent more than the registry's getter asks for. With 5 signatures of ML-DSA-44 at genesis prices that is 0.2916 TOS for a least value of 0.243 TOS; about 0.03 TOS is used and the rest returns. If the wallet has too little, top it up and repeat the command | The command reads the row back; `tosctl registry relay list` |
@@ -690,6 +691,157 @@ taken it, for example by its number, and send it again only if it has not.
 
 A public node gets blocks again some seconds after the return. One of an older version may need minutes, because it
 keeps asking sources that are gone; a restart ends that.
+
+## Rollout
+
+How a network that runs a release without the registry gets to isolated validators. There are four steps,
+each for all validators before the next one begins. `test/integration/isolation_rollout.py` rehearses them with
+the commands given here, `$console` standing for
+
+```
+validator-engine-console -a <ip>:<console port> -k <client key> -p <server public key> -c "<command>"
+```
+
+which ends with an exit code other than 0 when the node refuses the command or does not know it.
+
+One `tosctl` command at a time can use a vault. A second one ends with `Vault is already open or cannot be locked`
+and has done nothing: wait for the first, and repeat it. A running `tosctl service` keeps its vault all the time.
+Stop it for the commands of steps 2 and 3 that use a wallet of that vault, but not while an election is open in
+which it has not staked yet, and start it again afterwards.
+
+### 1. Upgrade the nodes, one at a time
+
+1. Stop one validator, put the new `validator-engine`, `validator-engine-console` and `tosctl` in place of
+   the old ones, and start it with the same database and the same options, with
+   `--json-rpc-address 127.0.0.1:<port>` for step 2 if it is not among them. Do not give it
+   `--validator-isolation` yet.
+2. Wait until it is in step with the chain and has made a block. Only then begin with the next one. The network
+   needs more than two thirds of the weight of the validators: count those that are already down.
+3. Upgrade the relays and the public nodes too.
+
+The two releases work together, and a change of the validator set may fall between two upgrades. **Going back**
+is possible as long as parameter 46 is not set: stop the node, put the old programs back, start it.
+
+- First take `--validator-isolation` and `--registry-allow-private` out of the start command. The old release does
+  not know them, and does not start with them.
+- The lists `fast_sync_member_certificates` and `fast_sync_overlay_clients` are gone from `config.json` as soon as
+  the new release has written the file. If the old release needs them, keep a copy of the file.
+- The old release reads a `custom-overlays.json` that has the fields `quic_ip` and `quic_port`, but drops them
+  when it next writes the file. Enter them again after the next upgrade.
+- The old release answers `add-custom-overlay` and `del-custom-overlay` with `[Error : -1 : ]` although it has done
+  it. Look with `show-custom-overlays`, and do not repeat the command.
+
+### 2. Deploy the registry and set parameter 46
+
+> **From here on nobody can go back.** As soon as parameter 46 is set, a validator with the old release makes
+> no masterchain blocks and accepts none. Never put the old release back after that, on any validator. The
+> cure for one that was forgotten is the upgrade.
+
+**Before anybody votes, ask every validator** with the new console:
+
+```
+$console "show-registry"
+```
+
+`status=unset` means that this node knows the registry. An old node answers with an error. No tool can do this for
+you: `tosctl` does not know which release a validator runs. It only refuses to propose parameter 46 without
+`--assume-all-validators-upgraded`, with which you say that you have asked all of them.
+
+**Deploy the contract.** Anybody can, from a wallet on the masterchain. Send 60 TOS or more: nobody
+should vote while the contract holds less than 50 TOS.
+
+```
+fift -s new-validator-registry.fif 0 registry
+tosctl wallet send --from <wallet> --to <address> --amount 60 \
+    --state-init-boc "$(base64 -w0 registry.init.boc)"
+```
+
+The script prints the address, in the form `-1:<64 hex characters>`. Anybody can compute it again.
+
+**Propose** the value that the script has written, from a wallet on the masterchain:
+
+```
+tosctl vote offer create --param 46 --value-boc-file registry.param46.boc \
+    --assume-all-validators-upgraded --wallet <wallet>
+```
+
+**Check, before each vote.** Each validator lets its own `tosctl` look at the proposal, and votes only if
+the command succeeds:
+
+```
+tosctl vote offer check --hash <hash> --global-id <network> --format json
+```
+
+It computes the address itself and checks the proposal, the contract there and its balance, as described
+[above](#address-and-deployment). For a proposal with another address, or in another network, it says `do not vote`
+and names the failed checks. If only the node does not have the proposal yet, repeat the command. Keep the
+report.
+
+The endpoint in `chain_rpc` and the control server have to be those of the validator's own node. For the
+first, start the node with `--json-rpc-address 127.0.0.1:<port>`; the restart of step 1 is the time to add it.
+
+**Vote.** The node signs with its consensus key, and any wallet of the operator on the masterchain sends that to the
+configuration contract. Use another wallet than the one that stakes, or wait until the stake is accepted:
+
+```
+$console "create-proposal-vote 0x<hash> vote.boc"
+tosctl wallet send --from <wallet> --to -1:5555555555555555555555555555555555555555555555555555555555555555 \
+    --amount 1 --bounce --body-boc "$(base64 -w0 vote.boc)"
+tosctl vote offer diff --hash <hash>
+```
+
+What is not used comes back. The last command shows the rounds that are won. With two rounds, as at the
+genesis, all vote once, wait until the validator set has changed (parameter 34) and half a minute more, check again
+and vote once more. A vote in the same set counts only once. A vote is signed for the set that the node knows at
+that moment. If the set changes before the vote arrives, the contract refuses it, although the wallet says
+`Transfer sent`. So do not vote in the last minutes of a set. If `Voters` has not grown a minute after your vote and
+the round is not won, vote again.
+
+**Confirm.** Within a minute after the last vote `show-registry` says `status=ok` on every validator, with
+`reason=no_row`, because nobody is registered yet. The chain goes on, and nobody is isolated.
+
+**Going back** is possible until the last vote: nobody votes any more, and the proposal expires. After it, only
+another vote could take the parameter away.
+
+### 3. Register the addresses and the relays
+
+1. The owner of each staking account names the operator ([Registering](#registering)).
+2. Each operator sets the address, one command for each validator, not while an election is open in which it has not
+   staked yet:
+
+   ```
+   tosctl registry set-address --node <name> --address <a.b.c.d:port>
+   ```
+
+3. The validators add at least two relays ([Setting up a relay](#setting-up-a-relay)):
+
+   ```
+   tosctl registry relay propose --adnl <id> --operator <account> --address <a.b.c.d:port> --out <file>
+   tosctl registry relay sign <file> --node <name> --out <signature file>
+   tosctl registry relay submit <file> <signature files> --wallet <name>
+   ```
+
+**Confirm** with `show-registry` on every validator: `reason=none`, no line `not_registered`, and every relay with
+`usable=yes`. **Going back:** `tosctl registry set-address --clear` and a relay change with `--remove`. That
+isolates nobody and stops nothing.
+
+### 4. Turn the isolation on, one validator at a time
+
+1. Look at `isolation-status`. Before the restart only `option` and `waiting` may be missing. Test each relay
+   alone, as described [above](#setting-up-a-relay).
+2. Add `--validator-isolation` to the start command and restart the node.
+3. Wait until it is in step and has made a block. Then go on with the next validator.
+4. Ten minutes after all conditions hold the node leaves the public network by itself, and `isolation-status` says
+   `state=isolated` and `transport=limited`. While something is missing it stays public and says what.
+
+**Going back** needs no restart, no vote and no other validator, and holds also after a restart:
+
+```
+$console "set-isolation off"
+```
+
+The node is public again within seconds. `set-isolation auto` allows the isolation again; the node then waits ten
+minutes as before.
 
 ## Release note (for the release that adds the registry)
 

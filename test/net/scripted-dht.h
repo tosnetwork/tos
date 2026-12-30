@@ -40,6 +40,8 @@ class ScriptedDht final : public dht::Dht {
     std::mutex mutex;
     std::map<PublicKeyHash, adnl::AdnlNode> nodes;
     std::vector<PublicKeyHash> lookups;
+    // Until when each value that was stored is kept, in the order they came.
+    std::vector<td::uint32> kept_until;
     // While set, answers wait in `held`.
     bool hold = false;
     std::vector<td::Promise<td::Unit>> held;
@@ -94,7 +96,11 @@ class ScriptedDht final : public dht::Dht {
   void set_enabled(td::uint64, bool, td::Promise<td::Unit> done) override {
     done.set_value(td::Unit());
   }
-  void set_value(dht::DhtValue, td::Promise<td::Unit> result) override {
+  void set_value(dht::DhtValue value, td::Promise<td::Unit> result) override {
+    {
+      std::lock_guard lock(state_->mutex);
+      state_->kept_until.push_back(value.ttl());
+    }
     result.set_value(td::Unit());
   }
   void get_value_many(dht::DhtKey, std::function<void(dht::DhtValue)>, td::Promise<td::Unit> promise) override {
