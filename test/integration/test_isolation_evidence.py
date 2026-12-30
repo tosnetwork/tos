@@ -563,6 +563,10 @@ class ConsensusOfFour(unittest.TestCase):
                 self.assertEqual(whole.windows_led - rest.windows_led, 1 - skipped)
                 own = [gap[3] for gap in with_them.long if gap[0] == -1]
                 self.assertAlmostEqual(own[0], evidence.shared(spans, start, end))
+        # One of the usual length stays what it is.
+        usual = self.session().period("v1", OTHERS, 10, 190, RECORD, [(50.0, 50.4)], True)
+        self.assertAlmostEqual(usual.interval[-1] or 0, 0.5)
+        self.assertAlmostEqual(min(usual.gaps[-1]), 0.5)
         spans = [(100.0, 110.0)]
         rest = consensus.period("v1", OTHERS, 10, 190, RECORD, spans, True)
         for some, all_of_them in ((rest.votes, whole.votes), (rest.finals, whole.finals)):

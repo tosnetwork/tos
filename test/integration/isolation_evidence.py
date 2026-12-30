@@ -1503,8 +1503,9 @@ class Consensus:
     ) -> Period:
         """`record` has the blocks of both chains in that time, from another source. The disk of the
         host `stood` in these times. `without` them: a block that was on its way in one of them is
-        left out, and of the time between two blocks only the rest counts. That is never left out as
-        a whole: what the load adds to a stall of the host has to stay in it."""
+        left out, and of a long time between two blocks only the rest counts. That is never left out
+        as a whole: what the load adds to a stall of the host has to stay in it. A usual one stays as
+        it is, or the longest usual one would look shorter for a stall that did not lengthen it."""
         complete = self.accepted and others and self.spoke(others, start, end)
         if not complete or not self.holds(record):
             return Period()
@@ -1530,7 +1531,10 @@ class Consensus:
                     heights[block[1]] = min(at, heights.get(block[1], at))
             times = sorted(heights.values())
             spans = list(pairwise([start, *times, end]))
-            gaps = [b - a - (shared(stood, a, b) if without else 0) for a, b in spans]
+            gaps = [
+                b - a - (shared(stood, a, b) if without and b - a > NAMED_GAP else 0)
+                for a, b in spans
+            ]
             long += [
                 [chain, a, b, shared(stood, a, b)] for a, b in spans if times and b - a > NAMED_GAP
             ]
