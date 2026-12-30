@@ -286,6 +286,8 @@ trait Ui: Send {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Attempt {
+    /// The global id of the network it was sent on.
+    network: i32,
     wallet: String,
     registry: String,
     /// What it writes, for a person to read.
@@ -321,9 +323,11 @@ impl Attempt {
     }
 }
 
-/// The last attempt for one row, in a file beside the configuration.
+/// The last attempt for one row on one network, in a file beside the configuration. The same
+/// accounts exist on every network, and another one says nothing about the message.
 #[derive(Debug)]
 struct Journal {
+    network: i32,
     path: PathBuf,
     /// Held for as long as this value lives. The system releases it when the process ends.
     lock: File,
@@ -338,9 +342,9 @@ impl Drop for Journal {
 }
 
 impl Journal {
-    /// Opens the record and keeps every other run for this row out. Without that, a second
+    /// Opens the record of this network and keeps every other run for this row out. Without that, a second
     /// run could read the record before the first one writes it, and pay as well.
-    fn open(config: &Path, key: &[u8; 32]) -> anyhow::Result<Self> {
+    fn open(config: &Path, network: i32, key: &[u8; 32]) -> anyhow::Result<Self> {
         let id = hex::encode(key);
         let name = config.file_name().context("the configuration path names no file")?;
         let beside = |suffix: &str| {
@@ -348,9 +352,18 @@ impl Journal {
             file.push(format!(".registry-{id}.{suffix}"));
             config.with_file_name(file)
         };
-        let path = beside("json");
+        // Whether its message was settled, and where, is not known, whatever it says itself.
+        let unnamed = beside("json");
+        ensure!(
+            !unnamed.try_exists()?,
+            "{} is the record of an earlier version and does not say on which network its message \
+             was sent. That message may still take effect, so nothing is sent. Compare the last \
+             messages of the wallet with the registry in an explorer, then move the file away",
+            unnamed.display()
+        );
+        let path = beside(&format!("network{network}.json"));
         secrets_vault::private_file::prepare_parent(&path)?;
-        let lock_path = beside("lock");
+        let lock_path = beside(&format!("network{network}.lock"));
         let lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -366,7 +379,7 @@ impl Journal {
                  Wait for its result"
             )
         })?;
-        Ok(Self { path, lock })
+        Ok(Self { network, path, lock })
     }
 
     fn load(&self) -> anyhow::Result<Option<Attempt>> {
@@ -374,14 +387,22 @@ impl Journal {
             return Ok(None);
         }
         let text = secrets_vault::private_file::read_regular(&self.path)?;
-        serde_json::from_str(&text).map(Some).with_context(|| {
+        let attempt = serde_json::from_str::<Attempt>(&text).with_context(|| {
             format!(
                 "{} is damaged, so an earlier message may be forgotten. Compare the last \
                      messages of the wallet with the registry in an explorer, then move the file \
                      away",
                 self.path.display()
             )
-        })
+        })?;
+        ensure!(
+            attempt.network == self.network,
+            "{} is about a message on network {}, and this is network {}; nothing is sent",
+            self.path.display(),
+            attempt.network,
+            self.network
+        );
+        Ok(Some(attempt))
     }
 
     fn save(&self, attempt: &Attempt) -> anyhow::Result<()> {
@@ -721,7 +742,7 @@ async fn set_address(
         Some(id) => (id, format!("relay {}", hex::encode(id)), "the validators".to_owned()),
     };
     // Kept until this function returns: over reading, signing, sending and the record.
-    let journal = Journal::open(config, &key)?;
+    let journal = Journal::open(config, chain.network_id().await?, &key)?;
     // First, because it could change the row that is read next.
     let forget = order.forget_earlier;
     let earlier = settle_earlier(chain, &registry, &account.wallet, forget, &journal, ui).await?;
@@ -861,7 +882,7 @@ impl Entry<'_> {
             display_tos(wallet.balance)
         );
 
-        ui.show(&format!("network:  {}", chain.network_id().await?));
+        ui.show(&format!("network:  {}", journal.network));
         ui.show(&format!("registry: {}", self.registry));
         ui.show(&format!("wallet:   {}", self.wallet));
         for line in lines {
@@ -889,6 +910,7 @@ impl Entry<'_> {
             signed.boc.len()
         );
         let mut attempt = Attempt {
+            network: journal.network,
             wallet: self.wallet.to_string(),
             registry: self.registry.to_string(),
             entry: self.name.clone(),

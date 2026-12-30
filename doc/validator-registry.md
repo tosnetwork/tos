@@ -250,7 +250,8 @@ The command never sends a message twice. It notes each one in a file beside the 
 and does not send another while the last one could still arrive, because an old message that
 arrives late would undo the new address. A second run for the same account that starts
 meanwhile stops at once. Both hold only for runs with the same configuration file, so use one
-file per staking account.
+file per staking account. The record belongs to the network of the message, by its global id: a
+configuration that points to another network later has a record of its own there.
 
 **An endpoint that lags.** The endpoints of the configuration take turns, and one of them can be
 behind. The command notes the newest state of the registry and of the wallet that it has seen,

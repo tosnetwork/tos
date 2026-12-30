@@ -41,6 +41,7 @@ enum Next {
 }
 
 struct State {
+    network: i32,
     named: Option<[u8; 32]>,
     row: Option<RegistryRow>,
     seqno: u32,
@@ -110,6 +111,7 @@ impl FakeChain {
         let mut registry_steps = Vec::new();
         append(&mut registry_steps, 90, id(2), vec![], None);
         Self(Mutex::new(State {
+            network: -7,
             named: Some(
                 registry_address(0).unwrap().address().get_bytestring(0).try_into().unwrap(),
             ),
@@ -270,7 +272,7 @@ fn external_hash(payment: &Payment) -> [u8; 32] {
 #[async_trait::async_trait]
 impl RegistryChain for FakeChain {
     async fn network_id(&self) -> anyhow::Result<i32> {
-        Ok(-7)
+        Ok(self.0.lock().unwrap().network)
     }
     async fn named_registry(&self) -> anyhow::Result<Option<[u8; 32]>> {
         Ok(self.0.lock().unwrap().named)
@@ -417,7 +419,7 @@ impl Desk {
     }
 
     fn attempt(&self) -> Option<Attempt> {
-        Journal::open(&self.config, &id(POOL)).unwrap().load().unwrap()
+        Journal::open(&self.config, -7, &id(POOL)).unwrap().load().unwrap()
     }
 
     async fn run(
@@ -675,6 +677,57 @@ async fn an_endpoint_that_lags_does_not_make_it_pay_again() {
     assert_eq!(chain.sent(), 2);
 }
 
+/// The same addresses exist on every network, so another one says nothing about the message.
+#[tokio::test]
+async fn another_network_does_not_settle_a_message() {
+    let first = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = Next::IsOnTheWay);
+    let mut desk = Desk::new();
+    let outcome = desk.run(&first, &pooled(), Some(NEW)).await.unwrap();
+    assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+    // There the wallet still has the old sequence number after the expiry.
+    let second = FakeChain::new(row(WALLET, Some(NEW))).with(|state| {
+        state.network = -8;
+        state.time = NOW + 1000;
+    });
+    assert_eq!(desk.run(&second, &pooled(), Some(NEW)).await.unwrap(), Outcome::NothingToDo);
+    assert_eq!(desk.run(&second, &pooled(), Some(OLD)).await.unwrap(), Outcome::Done);
+    // Back on the first one the message can still arrive.
+    first.change(|state| state.time = NOW + 1000);
+    let error = desk.run(&first, &pooled(), None).await.unwrap_err().to_string();
+    assert!(error.contains("has sent it"), "{error}");
+    assert_eq!((first.sent(), second.sent()), (1, 1));
+}
+
+/// A record of the earlier form, which does not name the network, is left to a person.
+#[tokio::test]
+async fn a_record_without_a_network_settles_nothing() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let mut desk = Desk::new();
+    let name = format!("tosctl-config.json.registry-{}.json", hex::encode(id(POOL)));
+    let record = desk.config.with_file_name(name);
+    for settled in [false, true] {
+        let text = serde_json::json!({
+            "wallet": masterchain(WALLET).to_string(),
+            "registry": registry_address(0).unwrap().to_string(),
+            "entry": format!("address {NEW}"),
+            "seqno": 6,
+            "valid_until": 1,
+            "message_hash": hex::encode(id(1)),
+            "after_lt": 0,
+            "settled": settled,
+        });
+        secrets_vault::private_file::write_private_atomic(&record, text.to_string().as_bytes())
+            .unwrap();
+        let error = desk.run(&chain, &pooled(), Some(NEW)).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("does not say on which network"), "{error}");
+        assert!(error.contains(record.to_str().unwrap()), "{error}");
+        assert!(chain.signed().is_empty());
+    }
+    std::fs::rename(&record, desk.config.with_file_name("looked-at")).unwrap();
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+}
+
 #[tokio::test]
 async fn an_older_state_is_no_success() {
     // An endpoint still shows the address from before the owner took it away.
@@ -761,7 +814,7 @@ async fn a_history_that_is_gone_needs_a_person() {
     assert!(desk.attempt().unwrap().settled);
     let mut attempt = desk.attempt().unwrap();
     attempt.settled = false;
-    Journal::open(&desk.config, &id(POOL)).unwrap().save(&attempt).unwrap();
+    Journal::open(&desk.config, -7, &id(POOL)).unwrap().save(&attempt).unwrap();
 
     // The new message is followed on its own, so the old history is not needed any more.
     desk.ui.refuse = false;
@@ -817,11 +870,12 @@ async fn of_two_runs_at_once_one_pays() {
 #[test]
 fn the_lock_file_is_not_a_link() {
     let desk = Desk::new();
-    let lock = desk
-        .config
-        .with_file_name(format!("tosctl-config.json.registry-{}.lock", hex::encode(id(POOL))));
+    let lock = desk.config.with_file_name(format!(
+        "tosctl-config.json.registry-{}.network-7.lock",
+        hex::encode(id(POOL))
+    ));
     std::os::unix::fs::symlink(desk.config.with_file_name("elsewhere"), &lock).unwrap();
-    assert!(Journal::open(&desk.config, &id(POOL)).is_err());
+    assert!(Journal::open(&desk.config, -7, &id(POOL)).is_err());
     assert!(!desk.config.with_file_name("elsewhere").exists());
 }
 
@@ -1001,11 +1055,11 @@ fn the_account_comes_from_the_configuration() {
 #[test]
 fn a_copy_of_the_lock_in_a_child_process_holds_nobody_out() {
     let desk = Desk::new();
-    let journal = Journal::open(&desk.config, &id(POOL)).unwrap();
+    let journal = Journal::open(&desk.config, -7, &id(POOL)).unwrap();
     // A child has the same open file until it starts its own program.
     let copy = journal.lock.try_clone().unwrap();
-    assert!(Journal::open(&desk.config, &id(POOL)).is_err());
+    assert!(Journal::open(&desk.config, -7, &id(POOL)).is_err());
     drop(journal);
-    assert!(Journal::open(&desk.config, &id(POOL)).is_ok());
+    assert!(Journal::open(&desk.config, -7, &id(POOL)).is_ok());
     drop(copy);
 }

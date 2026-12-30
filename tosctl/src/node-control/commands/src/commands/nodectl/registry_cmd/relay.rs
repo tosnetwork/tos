@@ -564,7 +564,7 @@ pub(super) async fn submit(
     let change = &submission.change;
     let registry = find_registry(chain).await?;
     // Of the relay: also its operator's own change of the address waits for this one.
-    let journal = Journal::open(config, &change.adnl_id)?;
+    let journal = Journal::open(config, chain.network_id().await?, &change.adnl_id)?;
     let forget = submission.forget_earlier;
     let wallet = &submission.wallet;
     let earlier = super::settle_earlier(chain, &registry, wallet, forget, &journal, ui).await?;

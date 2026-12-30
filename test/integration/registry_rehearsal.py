@@ -724,7 +724,8 @@ class Rehearsal:
         await self.ready_to_pay()
         # Another process holds the lock of this account, as a run does that is not finished.
         pool = self.pools[seat].hash_part.hex()
-        with (self.config.parent / f"{self.config.name}.registry-{pool}.lock").open("r+b") as lock:
+        name = f"{self.config.name}.registry-{pool}.network{GLOBAL_ID}.lock"
+        with (self.config.parent / name).open("r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             await self.set_address(seat, self.address(seat), fails="another run of this command")
         # Two runs at once: one pays. The key file admits one process too, so either can stop the
