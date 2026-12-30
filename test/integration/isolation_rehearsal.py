@@ -2303,10 +2303,12 @@ class IsolationRehearsal(Rehearsal):
             self._client = await self.machines["p"].node.toslib_client()
         self._faucet = net.zerostate.main_wallet(self.client)
         await self.until_the_chain_hears()
-        for blueprints, wallets in ((owners, self.owners), (operators, self.wallets)):
-            for blueprint in blueprints:
-                await self.fund(blueprint, 100 * TOS)
-                wallets.append(blueprint.materialize(self.client))
+        for owner in owners:
+            await self.fund(owner, 100 * TOS)
+            self.owners.append(owner.materialize(self.client))
+        for operator in operators:
+            await self.fund(operator, 100 * TOS)
+            self.wallets.append(operator.materialize(self.client))
         self.operators = list(self.wallets)
         relay_operator = WalletV3Blueprint(wallet_code)
         await self.fund(relay_operator, 100 * TOS)

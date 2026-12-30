@@ -14,9 +14,11 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import time
+from collections import Counter
 from pathlib import Path
 from typing import override
 
@@ -56,12 +58,15 @@ from tostester.pq_initial_validator import MLDSA44, make_deterministic_pq_initia
 from tostester.private_dir import make_private_dir
 
 STAKE = 11_000 * TOS
-POOL_FUNDS = 50_000 * TOS
+# For eight elections: no pool takes a stake back.
+POOL_FUNDS = 90_000 * TOS
 QUIC_PORT_OFFSET = 1000
 NOT_ALLOWED = 110
 GLOBAL_ID = -879845
 # What tosctl gives an imported wallet.
 SUBWALLET = 42
+# The seconds for which the wallet accepts a message of tosctl. Those of the driver live shorter.
+LIFETIME = 120
 # The transport identity of a relay that does not run.
 RELAY = hashlib.sha256(b"a relay that does not run").hexdigest()
 VECTORS = json.loads((ROOT / "crypto/smartcont/validator-registry-vectors.json").read_text())
@@ -100,6 +105,13 @@ class WalletV3(WalletV1):
     version has none."""
 
     subwallet: int = SUBWALLET
+    # The messages of the driver itself, such as the stakes.
+    sent: int = 0
+
+    @override
+    async def send(self, message: WalletMessage, seqno: int | None = None):
+        self.sent += 1
+        return await super().send(message, seqno)
 
     @override
     def _parse_state(self, state: Cell) -> WalletState:
@@ -147,14 +159,18 @@ class Rehearsal:
         self.out = out
         self.nodes: list[FullNode] = []
         self.owners: list[WalletV1] = []
-        self.operators: list[WalletV1] = []
-        self.wallets: list[WalletV1] = []
+        self.operators: list[WalletV3] = []
+        self.wallets: list[WalletV3] = []
         self.pools: list[Address] = []
         self.quic_ports: list[int] = []
         self.registry = Address("-1:" + VECTORS["initial_states"][0]["address"])
         self.queries = 1
         self.staked: set[int] = set()
         self.changes = 0
+        # What each command cost the wallet that sent it, in nanotos.
+        self.costs: list[tuple[str, int]] = []
+        # How many commands said that they paid, by the address of the wallet.
+        self.claimed: Counter[str] = Counter()
         self.log = (out / "commands.log").open("w")
         self.private = Path()
         self.config = Path()
@@ -162,7 +178,7 @@ class Rehearsal:
         self._client: ToslibClient | None = None
         self._faucet: WalletV1 | None = None
         # Of the relays. It operates no validator, and it also sends what the validators sign.
-        self._relay_operator: WalletV1 | None = None
+        self._relay_operator: WalletV3 | None = None
         self._net: Network | None = None
 
     @property
@@ -176,7 +192,7 @@ class Rehearsal:
         return self._faucet
 
     @property
-    def relay_operator(self) -> WalletV1:
+    def relay_operator(self) -> WalletV3:
         assert self._relay_operator is not None
         return self._relay_operator
 
@@ -186,7 +202,7 @@ class Rehearsal:
         return self._net
 
     @property
-    def successor(self) -> WalletV1:
+    def successor(self) -> WalletV3:
         """The operator that takes over a pool."""
         return self.wallets[-1]
 
@@ -260,7 +276,8 @@ class Rehearsal:
         self.config.chmod(0o600)
         document = json.loads(self.config.read_text())
         document["chain_rpc"] = {
-            "urls": [f"http://127.0.0.1:{rpc_port}/jsonRPC"],
+            # The reads of a command take turns between two nodes.
+            "urls": [f"http://127.0.0.1:{rpc_port + node}/jsonRPC" for node in range(2)],
             "api_key": None,
         }
         document["master_wallet"] = None
@@ -305,6 +322,10 @@ class Rehearsal:
         output = (await asyncio.wait_for(told, 260))[0].decode(errors="replace")
         self.log.write(f"$ tosctl {' '.join(map(str, args))}\n{output}exit {process.returncode}\n")
         self.log.flush()
+        if re.search("^Done:", output, re.MULTILINE):
+            wallet = re.search(r"^wallet:\s+(\S+)$", output, re.MULTILINE)
+            assert wallet, output
+            self.claimed[wallet[1]] += 1
         if fails is None:
             assert process.returncode == 0, output
         else:
@@ -347,6 +368,78 @@ class Rehearsal:
 
     def address(self, seat):
         return f"127.0.0.1:{self.quic_ports[seat]}"
+
+    async def paid(self, wallet, what, command):
+        """Runs a command of `wallet` and measures what it pays if it says that it is done. That
+        it sends no more than this, and nothing if it does not say so, is for `settle`."""
+        before = await self.client.raw_get_account_state(wallet.address)
+        assert before.last_transaction_id is not None
+        since = before.last_transaction_id.lt
+        output = await command
+
+        async def steps():
+            return [step for step in await self.transactions(wallet.address) if step.lt > since]
+
+        if "Done" not in output:
+            self.note(f"cost: {what}: says nothing of a payment")
+            return output
+
+        async def returned():
+            found = await steps()
+            back = [
+                step
+                for step in found
+                if step.in_msg.is_internal and step.in_msg.info.src == self.registry
+            ]
+            return (found, back) if back else None
+
+        found, back = await eventually(f"{what}: the rest comes back", returned)
+        sent = [step for step in found if step.in_msg.is_external]
+        assert len(sent) == len(back) == 1, found
+        out = sent[0].out_msgs[0].info
+        cost = out.value.tomis + out.fwd_fee + sum(step.total_fees.tomis for step in sent + back)
+        cost -= back[0].in_msg.info.value.tomis
+        after = await self.client.raw_get_account_state(wallet.address)
+        assert after.last_transaction_id is not None
+        if len(found) == 2 and after.last_transaction_id.lt == found[0].lt:
+            assert before.balance - after.balance == cost, (before.balance, after.balance, cost)
+        self.costs.append((what, cost))
+        self.note(f"cost: {what}: one message, {cost / TOS:.9f} TOS")
+        return output
+
+    async def settle(self):
+        """After the last command: every wallet has sent what its commands said and what the driver
+        sent, and nothing else.
+
+        A message that is not on the chain can still arrive until it expires, and a node can lag.
+        So the state that decides is from after the end of every message."""
+        expired = int(time.time()) + LIFETIME
+        for wallet in [*self.wallets, self.relay_operator]:
+
+            async def late_state(address=wallet.address):
+                state = await self.client.raw_get_account_state(address)
+                return state if state.sync_utime > expired else None
+
+            address = f"-1:{wallet.address.hash_part.hex()}"
+            state = await eventually(
+                f"a state of {address} after every message", late_state, LIFETIME + 180
+            )
+            steps = await self.history(wallet.address, state.last_transaction_id)
+            sent = sum(step.in_msg.is_external for step in steps)
+            claimed = self.claimed[address]
+            assert sent == claimed + wallet.sent, (address, sent, claimed, wallet.sent)
+            balance = 0
+            for step in steps:
+                if step.in_msg.is_internal:
+                    balance += step.in_msg.info.value.tomis
+                balance -= step.total_fees.tomis
+                for message in step.out_msgs:
+                    balance -= message.info.value.tomis + message.info.fwd_fee
+            assert state.balance == balance, (address, state.balance, balance)
+            self.note(
+                f"settled: {address} sent {sent} messages, {claimed} by commands that said so and "
+                f"{wallet.sent} by the driver; its balance has no other change"
+            )
 
     # The list of relays, on which the validators decide.
 
@@ -474,6 +567,18 @@ class Rehearsal:
             Transaction.deserialize(Cell.one_from_boc(item.data).begin_parse())
             for item in history.transactions
         ]
+
+    async def history(self, address, last):
+        """Every transaction of an account up to `last`, the newest first."""
+        steps = []
+        while last.lt:
+            page = await self.client.raw_get_transactions(address, last)
+            assert page.transactions and page.previous_transaction_id is not None
+            assert page.transactions[0].transaction_id == last
+            for item in page.transactions:
+                steps.append(Transaction.deserialize(Cell.one_from_boc(item.data).begin_parse()))
+            last = page.previous_transaction_id
+        return steps
 
     async def vote(self, index, value, label):
         current = await read_parameter(self.client, index)
@@ -615,18 +720,42 @@ class Rehearsal:
         await self.vote(46, value, "parameter 46")
         await self.everywhere("an empty registry", lambda answer: answer.reason == "no_row")
         await self.ready_to_pay()
-        await self.set_address(0, self.address(0), fails="has to name")
+        await self.check_no_row()
+        await self.set_address(0, self.address(0), fails="must name")
         for seat in range(4):
             await self.owner_registers(seat, self.operators[seat])
         await self.everywhere("operators named", lambda answer: answer.reason == "no_address")
         for seat in range(4):
             await self.ready_to_pay()
-            output = await self.set_address(seat, self.address(seat))
+            operator = self.operators[seat]
+            once = self.set_address(seat, self.address(seat))
+            output = await self.paid(operator, f"address of seat {seat + 1}", once)
             assert "Done" in output and "advertises" not in output, output
+            again = self.set_address(seat, self.address(seat))
+            output = await self.paid(operator, f"the same again for seat {seat + 1}", again)
+            assert "Nothing to do" in output, output
         await self.all_registered("check 1, registered")
         output = await self.set_address(0, self.address(0))
         assert "Nothing to do" in output, output
         await self.show_registry()
+
+    async def check_no_row(self):
+        """Without a row there is nothing to clear, and only an elected account opens one."""
+        clear = self.set_address(0, None)
+        output = await self.paid(self.operators[0], "--clear for a pool without a row", clear)
+        assert "Nothing to do" in output, output
+        # A wallet that stakes itself has no pool. This one is in no validator set.
+        document = json.loads(self.config.read_text())
+        binding = document["bindings"]["node-1"]
+        binding["wallet"] = "successor"
+        del binding["pool"]
+        self.write_config(document)
+        clear = self.set_address(0, None)
+        output = await self.paid(self.successor, "--clear for a wallet without a row", clear)
+        assert "Nothing to do" in output, output
+        first = self.set_address(0, self.address(0), fails="has no row yet")
+        await self.paid(self.successor, "a first row for an account that is not elected", first)
+        self.bind(0, "operator-1")
 
     async def show_registry(self):
         console = await asyncio.create_subprocess_shell(
@@ -656,21 +785,28 @@ class Rehearsal:
         await listed("check 7, no relay", {})
         await self.submit(change, signatures, fails="not enough signatures")
         signatures.append(await self.sign(change, 2))
-        assert "Done" in await self.submit(change, signatures)
+        sender = self.relay_operator
+        output = await self.paid(sender, "a relay is added", self.submit(change, signatures))
+        assert "Done" in output
+        again = self.submit(change, signatures)
+        assert "Nothing to do" in await self.paid(sender, "the same relay again", again)
         await listed("check 7, a relay is added", {RELAY: ("127.0.0.1:9", True)})
-        assert "Nothing to do" in await self.submit(change, signatures)
         assert f"relay={RELAY}" in (await self.show_registry()).lower()
 
         await self.set_relay_address(
             RELAY, "127.0.0.1:10", wallet="operator-1", fails="may not write this row"
         )
-        assert "Done" in await self.set_relay_address(RELAY, "127.0.0.1:10")
+        for wanted in ("Done", "Nothing to do"):
+            move = self.set_relay_address(RELAY, "127.0.0.1:10")
+            assert wanted in await self.paid(sender, f"address of the relay: {wanted}", move)
         await listed("check 7, its operator moves it", {RELAY: ("127.0.0.1:10", True)})
 
         removal = await self.propose(RELAY, None)
         half = [await self.sign(removal, seat) for seat in (2, 3)]
         await self.submit(removal, half, fails="not enough signatures")
-        assert "Done" in await self.submit(removal, [*half, await self.sign(removal, 0)])
+        enough = [*half, await self.sign(removal, 0)]
+        output = await self.paid(sender, "the relay is removed", self.submit(removal, enough))
+        assert "Done" in output
         await listed("check 7, it is removed", {})
         await self.submit(change, signatures, fails="has already been carried out")
         self.note("check 7: the signatures of the first file do not bring it back")
@@ -793,12 +929,15 @@ class Rehearsal:
         await eventually("the pool has the new operator", changed)
         self.operators[seat] = self.successor
         self.bind(seat, "successor")
-        assert "Done" in await self.set_address(seat, None)
+        for wanted in ("Done", "Nothing to do"):
+            clear = self.set_address(seat, None)
+            assert wanted in await self.paid(self.successor, f"--clear: {wanted}", clear)
         await self.everywhere(
             "the row is cleared", lambda answer: pool.hash_part in map(bytes, answer.not_registered)
         )
         assert (await self.status(self.nodes[seat])).reason == "no_address"
-        assert "Done" in await self.set_address(seat, self.address(seat))
+        write = self.set_address(seat, self.address(seat))
+        assert "Done" in await self.paid(self.successor, "address by the new operator", write)
         await self.all_registered("check 4, the new operator writes the row")
         await self.rotate("check 4, the new operator stakes")
         await self.all_registered("check 4, after its election")
@@ -878,11 +1017,8 @@ class Rehearsal:
             "a contract with rows from the start",
             lambda answer: answer.status == "wrong_contract" == answer.reason,
         )
-        seqno = (await self.operators[0].current).seqno
-        await self.set_address(0, "127.0.0.1:9", fails="not")
-        await asyncio.sleep(5)
-        assert (await self.operators[0].current).seqno == seqno
-        self.note("check 5: wrong_contract on four nodes, and the command paid nothing")
+        await self.set_address(0, "127.0.0.1:9", fails="is not a validator registry")
+        self.note("check 5: wrong_contract on four nodes, and the command refuses")
 
     def code(self, name):
         directory = self.out / f"{name}-code"
@@ -897,10 +1033,8 @@ class Rehearsal:
 
     async def run(self, base_port, rpc_port):
         wallet_code = self.code("wallet3")
-        blueprints = {
-            "owner": [WalletV1Blueprint(-1) for _ in range(4)],
-            "operator": [WalletV3Blueprint(wallet_code) for _ in range(5)],
-        }
+        owners = [WalletV1Blueprint(-1) for _ in range(4)]
+        operators = [WalletV3Blueprint(wallet_code) for _ in range(5)]
         pool_code = Cell.one_from_boc(
             bytes.fromhex(
                 (ROOT / "crypto/smartcont/single-nominator-pool/single-nominator-code.hex")
@@ -910,7 +1044,7 @@ class Rehearsal:
         )
         pools = [
             make_pool_fixture(pool_code, owner.address, operator.address)
-            for owner, operator in zip(blueprints["owner"], blueprints["operator"], strict=False)
+            for owner, operator in zip(owners, operators, strict=False)
         ]
         self.pools = [pool.address for pool in pools]
         options = StartOptions(threads=1, verbosity=3, args=["--registry-allow-private"])
@@ -937,23 +1071,28 @@ class Rehearsal:
                 self.nodes.append(node)
                 self.quic_ports.append(node.transport_ports[0] + QUIC_PORT_OFFSET)
             await dht.run(StartOptions(threads=1, verbosity=3))
-            with_rpc = StartOptions(
-                threads=1,
-                verbosity=3,
-                args=[*options.args, "--json-rpc-address", f"127.0.0.1:{rpc_port}"],
-            )
-            for seat, node in enumerate(self.nodes):
-                await node.run(with_rpc if seat == 0 else options)
+            with_rpc = [
+                StartOptions(
+                    threads=1,
+                    verbosity=3,
+                    args=[*options.args, "--json-rpc-address", f"127.0.0.1:{rpc_port + node}"],
+                )
+                for node in range(2)
+            ]
+            for node, start in zip(self.nodes, [*with_rpc, options, options], strict=True):
+                await node.run(start)
             await asyncio.wait_for(net.wait_mc_block(4), 120)
             self._client = await self.nodes[0].toslib_client()
             self._faucet = net.zerostate.main_wallet(self.client)
             relay_operator = WalletV3Blueprint(wallet_code)
             await self.fund(relay_operator, 100 * TOS)
             self._relay_operator = relay_operator.materialize(self.client)
-            for role, wallets in (("owner", self.owners), ("operator", self.wallets)):
-                for blueprint in blueprints[role]:
-                    await self.fund(blueprint, 100 * TOS)
-                    wallets.append(blueprint.materialize(self.client))
+            for blueprint in owners:
+                await self.fund(blueprint, 100 * TOS)
+                self.owners.append(blueprint.materialize(self.client))
+            for blueprint in operators:
+                await self.fund(blueprint, 100 * TOS)
+                self.wallets.append(blueprint.materialize(self.client))
             self.operators = self.wallets[:4]
             for pool in pools:
                 await self.deploy(pool.state_init, POOL_FUNDS)
@@ -974,6 +1113,10 @@ class Rehearsal:
             await self.check_restart(options)
             # Last, because the parameter must never go back to an earlier registry.
             await self.check_wrong_contract()
+            await self.settle()
+            total = sum(cost for _, cost in self.costs)
+            self.note(f"cost: {len(self.costs)} payments measured, {total / TOS:.9f} TOS")
+            self.note(f"cost: {self.claimed.total()} payments in all")
             self.note("REGISTRY_REHEARSAL_OK")
 
 
