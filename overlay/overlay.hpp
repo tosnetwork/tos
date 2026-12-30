@@ -303,7 +303,9 @@ class OverlayImpl : public Overlay {
 
   void update_peer_err_ctr(adnl::AdnlNodeIdShort peer_id, bool is_fec);
   std::vector<adnl::AdnlNodeIdShort> get_neighbours(td::uint32 max_size = 0) const;
-  std::vector<adnl::AdnlNodeIdShort> get_random_alive_peers(td::uint32 max_size);
+  // At most so many different ones, and all of them if there are fewer, however many others are dead.
+  std::vector<adnl::AdnlNodeIdShort> get_random_alive_peers(
+      size_t max_size, const std::function<bool(const OverlayPeer &)> &wanted = nullptr);
   bool peer_receives_broadcasts(adnl::AdnlNodeIdShort peer_id);
   bool peer_receives_plumtree_broadcasts(adnl::AdnlNodeIdShort peer_id);
   void set_plumtree_eager_mtu_peers(std::vector<adnl::AdnlNodeIdShort> peers);
@@ -480,10 +482,11 @@ class OverlayImpl : public Overlay {
   td::actor::Task<> process_pending_peer(OverlayNode node);
   void del_some_peers();
   void del_peer(const adnl::AdnlNodeIdShort &id);
+  void add_to_neighbour_list(OverlayPeer &peer);
   void del_from_neighbour_list(OverlayPeer *P);
   void del_from_neighbour_list(const adnl::AdnlNodeIdShort &id);
   bool should_remove_peer(const OverlayPeer &peer, double now) const;
-  OverlayPeer *get_random_peer(bool only_alive = false);
+  OverlayPeer *get_random_peer();
   OverlayPeer *get_random_neighbour_peer();
   size_t neighbours_cnt() const;
   void update_peers_mtu();

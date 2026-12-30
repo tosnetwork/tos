@@ -73,6 +73,14 @@ void OverlayImpl::del_peer(const adnl::AdnlNodeIdShort &id) {
   peer_list_.peers_.remove(id);
 }
 
+void OverlayImpl::add_to_neighbour_list(OverlayPeer &peer) {
+  if (!peer.is_neighbour() && peer_list_.neighbours_.size() < max_neighbours() &&
+      !(peer.get_node()->flags() & OverlayMemberFlags::DoNotReceiveBroadcasts) && peer.get_id() != local_id_) {
+    peer_list_.neighbours_.push_back(peer.get_id());
+    peer.set_neighbour(true);
+  }
+}
+
 void OverlayImpl::del_from_neighbour_list(OverlayPeer *P) {
   CHECK(P);
   if (!P->is_neighbour()) {
@@ -184,11 +192,8 @@ void OverlayImpl::add_peer(OverlayNode node, bool verified, bool checked_signatu
     peer_list_.peers_.insert(id, std::move(peer));
     peer_list_.pending_peers_.remove(id);
     del_some_peers();
-    auto X = peer_list_.peers_.get(id);
-    if (X != nullptr && !X->is_neighbour() && peer_list_.neighbours_.size() < max_neighbours() &&
-        !(X->get_node()->flags() & OverlayMemberFlags::DoNotReceiveBroadcasts) && X->get_id() != local_id_) {
-      peer_list_.neighbours_.push_back(X->get_id());
-      X->set_neighbour(true);
+    if (auto *added = peer_list_.peers_.get(id)) {
+      add_to_neighbour_list(*added);
     }
 
     update_neighbours(0);
@@ -331,20 +336,26 @@ void OverlayImpl::on_ping_result(adnl::AdnlNodeIdShort peer, bool success, doubl
   if (OverlayPeer *p = peer_list_.peers_.get(peer)) {
     // This node may be a member in its own list, and reaches itself always.
     peer_list_.answers_ += success && peer != local_id_;
+    const bool was_alive = p->is_alive();
     p->on_ping_result(success, peer_list_.answers_);
     if (store_ping_time >= 0.0 && success) {
       p->last_ping_at = td::Timestamp::now();
       p->last_ping_time = store_ping_time;
     }
     if (p->is_alive()) {
+      if (!was_alive) {
+        // Among many dead ones update_neighbours may not come across it for long.
+        add_to_neighbour_list(*p);
+      }
       return;
     }
     // A dead member that is named in the member list stays, and is asked as often as the others until it answers. Any
     // other peer leaves, with all that is kept of it, and comes back through a new probe when it is heard of again. But
     // it stays too as long as nobody else answers: then this node may be the one that is cut off, and without its peers
-    // it would have nobody to ask when it is back.
+    // it would have nobody to ask when it is back. No dead peer keeps a place among those that get broadcasts.
     if (p->is_permanent_member() || !p->is_gone()) {
       del_from_neighbour_list(p);
+      broadcasts_plumtree_.remove_peer(this, peer);
     } else {
       del_peer(peer);
     }
@@ -376,21 +387,10 @@ void OverlayImpl::send_random_peers_cont(adnl::AdnlNodeIdShort src, OverlayNode 
     vec.emplace_back(node.tl());
   }
 
-  std::vector<adnl::AdnlNodeIdShort> sent_peers;
-  td::uint32 max_iterations = nodes_to_send() + 100;
-  for (td::uint32 i = 0; i < max_iterations && vec.size() < nodes_to_send(); i++) {
-    auto P = get_random_peer(true);
-    if (P) {
-      if (P->has_full_id() && !P->is_permanent_member()) {
-        if (std::find(sent_peers.begin(), sent_peers.end(), P->get_id()) != sent_peers.end()) {
-          continue;
-        }
-        sent_peers.push_back(P->get_id());
-        vec.emplace_back(P->get_node()->tl());
-      }
-    } else {
-      break;
-    }
+  auto to_tell = [](const OverlayPeer &peer) { return peer.has_full_id() && !peer.is_permanent_member(); };
+  const size_t room = nodes_to_send() > vec.size() ? nodes_to_send() - vec.size() : 0;
+  for (const auto &id : get_random_alive_peers(room, to_tell)) {
+    vec.emplace_back(peer_list_.peers_.get(id)->get_node()->tl());
   }
 
   if (promise) {
@@ -502,7 +502,7 @@ bool OverlayImpl::should_remove_peer(const OverlayPeer &peer, double now) const 
 
 static constexpr size_t peer_sampling_extra_attempts = 16;
 
-OverlayPeer *OverlayImpl::get_random_peer(bool only_alive) {
+OverlayPeer *OverlayImpl::get_random_peer() {
   auto now = td::Clocks::system();
   OverlayPeer *result = nullptr;
   bool removed_peer = false;
@@ -516,7 +516,7 @@ OverlayPeer *OverlayImpl::get_random_peer(bool only_alive) {
       VLOG(OVERLAY_INFO) << this << ": deleting outdated peer " << peer_id;
       del_peer(peer_id);
       removed_peer = true;
-    } else if (!only_alive || peer->is_alive()) {
+    } else {
       result = peer;
     }
   }
@@ -534,32 +534,37 @@ OverlayPeer *OverlayImpl::get_random_neighbour_peer() {
   return peer_list_.peers_.get(neighbours[td::Random::fast(0, static_cast<td::int32>(neighbours.size()) - 1)]);
 }
 
-std::vector<adnl::AdnlNodeIdShort> OverlayImpl::get_random_alive_peers(td::uint32 max_size) {
+std::vector<adnl::AdnlNodeIdShort> OverlayImpl::get_random_alive_peers(
+    size_t max_size, const std::function<bool(const OverlayPeer &)> &wanted) {
   std::vector<adnl::AdnlNodeIdShort> result;
   bool removed_peer = false;
   auto now = td::Clocks::system();
-  auto max_iterations = static_cast<size_t>(max_size) + peer_sampling_extra_attempts;
-  // Among a few peers independent draws miss one now and then although there is room for it, and nobody else may
-  // offer it the part. So these are all looked at, in random order.
-  std::vector<adnl::AdnlNodeIdShort> all;
-  if (peer_list_.peers_.size() <= max_iterations) {
+  auto look_at = [&](OverlayPeer &peer) {
+    auto peer_id = peer.get_id();
+    if (should_remove_peer(peer, now)) {
+      del_peer(peer_id);
+      removed_peer = true;
+    } else if (peer_id != local_id_ && peer.is_alive() && (!wanted || wanted(peer)) &&
+               std::find(result.begin(), result.end(), peer_id) == result.end()) {
+      result.push_back(peer_id);
+    }
+  };
+  // In a long list whose peers are mostly alive a few draws are enough.
+  const size_t draws = max_size + peer_sampling_extra_attempts;
+  for (size_t i = 0; i < draws && peer_list_.peers_.size() > draws && result.size() < max_size; ++i) {
+    look_at(*peer_list_.peers_.get_random());
+  }
+  // Independent draws miss some although there is room for them, all the more if most peers are dead, and nobody else
+  // may offer them the part. So in the end all are looked at, in random order.
+  if (result.size() < max_size) {
+    std::vector<adnl::AdnlNodeIdShort> all;
     peer_list_.peers_.iterate([&](const adnl::AdnlNodeIdShort &id, const OverlayPeer &) { all.push_back(id); });
     td::Random::Fast random;
     td::random_shuffle(td::MutableSpan<adnl::AdnlNodeIdShort>(all), random);
-    max_iterations = all.size();
-  }
-  for (size_t i = 0; i < max_iterations && result.size() < max_size; ++i) {
-    auto *peer = all.empty() ? peer_list_.peers_.get_random() : peer_list_.peers_.get(all[i]);
-    if (!peer) {
-      break;
-    }
-    auto peer_id = peer->get_id();
-    if (should_remove_peer(*peer, now)) {
-      del_peer(peer_id);
-      removed_peer = true;
-    } else if (peer_id != local_id_ && peer->is_alive() &&
-               std::find(result.begin(), result.end(), peer_id) == result.end()) {
-      result.push_back(peer_id);
+    for (size_t i = 0; i < all.size() && result.size() < max_size; ++i) {
+      if (auto *peer = peer_list_.peers_.get(all[i])) {
+        look_at(*peer);
+      }
     }
   }
   if (removed_peer) {

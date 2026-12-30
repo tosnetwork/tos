@@ -55,9 +55,10 @@ a peer that lies about it. Peers at an address already known to be full are not
 probed. A removed peer frees its place. A peer that no longer answers is removed
 once three queries to it failed while other peers answered. If nobody answers,
 the node may be cut off itself: it keeps its peers, within the same limits, and
-goes on asking them. Descriptions that become older than ten minutes meanwhile
-are removed as always, and the node then depends on discovery. A peer whose connection has no IPv4
-address is not admitted.
+goes on asking them, but sends them no broadcasts. Descriptions that become
+older than ten minutes meanwhile are removed as always, and the node then
+depends on discovery. A peer whose connection has no IPv4 address is not
+admitted.
 Broadcasts are pushed only to admitted peers. With more than eleven nodes behind
 one address, or on one host, a node that joins late may be admitted by none of
 the others there. It then receives few or no broadcasts from them and follows by

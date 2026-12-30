@@ -15,6 +15,7 @@
 #include "keyring/keyring.h"
 #include "overlay/overlay-manager.h"
 #include "overlay/overlay.hpp"
+#include "td/utils/crypto.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
 #include "test/plumtree/scheduler.h"
@@ -32,6 +33,10 @@ struct Network {
   std::map<adnl::AdnlNodeIdShort, size_t> asked;
   std::map<adnl::AdnlNodeIdShort, size_t> probed;
   std::map<adnl::AdnlNodeIdShort, size_t> offered;
+  // Of these, the ones of the tree for small broadcasts.
+  std::map<adnl::AdnlNodeIdShort, size_t> offered_small;
+  // Small broadcasts that were sent whole and without a question.
+  std::map<adnl::AdnlNodeIdShort, size_t> sent;
 };
 
 class Transport : public OverlayManager {
@@ -56,7 +61,11 @@ class Transport : public OverlayManager {
     }
   }
   void send_message(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort, OverlayIdShort, td::BufferSlice data) override {
-    network_->offered[dst] += fetch_tl_object<tos_api::overlay_broadcastPlumtreeIHave>(data, true).is_ok();
+    if (auto offer = fetch_tl_object<tos_api::overlay_broadcastPlumtreeIHave>(data, true); offer.is_ok()) {
+      ++network_->offered[dst];
+      network_->offered_small[dst] += offer.ok()->tree_index_ == 0;
+    }
+    network_->sent[dst] += fetch_tl_object<tos_api::overlay_broadcastPlumtreeSimple>(data, true).is_ok();
   }
 
   td::BufferSlice description(adnl::AdnlNodeIdShort id) {
@@ -119,6 +128,13 @@ class OverlayImplPeerCleanupTest : public OverlayImpl {
     next_dht_store_query_ = td::Timestamp::never();
     finish_dht_query();
     return next_dht_query_.in();
+  }
+  // As one that has asked for a small broadcast.
+  void make_eager(adnl::AdnlNodeIdShort id) {
+    broadcasts_plumtree_.add_peer_state_for_test(id);
+  }
+  bool is_eager(adnl::AdnlNodeIdShort id) {
+    return broadcasts_plumtree_.is_eager_peer(id);
   }
   size_t neighbours_listed() {
     return peer_list_.neighbours_.size();
@@ -233,6 +249,19 @@ class Fixture {
     }
     ASSERT_EQ(relays.size(), living() - members.size());
   }
+  // The first so many peers miss three queries, and nobody else answers meanwhile.
+  void fail_all(size_t count) {
+    td::Time::jump_in_future(td::Time::now() + 20.0);
+    look([&](TestOverlay &overlay) {
+      for (int misses = 0; misses < 3; misses++) {
+        for (size_t i = 0; i < count; i++) {
+          overlay.on_ping_result(relay(i), false);
+        }
+      }
+      return true;
+    });
+    ASSERT_EQ(0u, living());
+  }
   size_t living() {
     return look([](TestOverlay &overlay) { return overlay.living(); });
   }
@@ -254,17 +283,25 @@ class Fixture {
     settle();
   }
   // What the overlay is asked by a member that looks for peers.
-  void asks_us(adnl::AdnlNodeIdShort id) {
+  std::set<adnl::AdnlNodeIdShort> asks_us(adnl::AdnlNodeIdShort id) {
     bool answered = false;
+    std::set<adnl::AdnlNodeIdShort> told;
     scheduler_.run_in_context([&] {
       auto mine = fetch_tl_object<tos_api::overlay_nodes>(transport_.get_actor_unsafe().description(id), true);
-      td::actor::send_closure(
-          overlay_, &TestOverlay::receive_query, id,
-          create_serialize_tl_object<tos_api::overlay_getRandomPeers>(mine.move_as_ok()),
-          td::Promise<adnl::AdnlQueryAnswer>{[&](td::Result<adnl::AdnlQueryAnswer> R) { answered = R.is_ok(); }});
+      td::actor::send_closure(overlay_, &TestOverlay::receive_query, id,
+                              create_serialize_tl_object<tos_api::overlay_getRandomPeers>(mine.move_as_ok()),
+                              td::Promise<adnl::AdnlQueryAnswer>{[&](td::Result<adnl::AdnlQueryAnswer> R) {
+                                answered = R.is_ok();
+                                auto nodes =
+                                    fetch_tl_object<tos_api::overlay_nodes>(R.move_as_ok().data, true).move_as_ok();
+                                for (auto &node : nodes->nodes_) {
+                                  told.insert(OverlayNode::create(node).move_as_ok().adnl_id_short());
+                                }
+                              }});
     });
     settle();
     ASSERT_TRUE(answered);
+    return told;
   }
   // How many seconds it takes until the condition holds.
   size_t seconds_until(
@@ -278,6 +315,15 @@ class Fixture {
     }
     LOG_CHECK(condition()) << "not after " << at_most << " seconds";
     return at_most;
+  }
+  void broadcast_small(char fill) {
+    scheduler_.run_in_context([&] {
+      td::BufferSlice data(100);
+      data.as_slice().fill(fill);
+      const auto id = td::sha256_bits256(data.as_slice());
+      td::actor::send_closure(overlay_, &TestOverlay::send_broadcast_plumtree, own_, 0, id, std::move(data));
+    });
+    settle();
   }
   void broadcast(char fill) {
     scheduler_.run_in_context([&] {
@@ -543,4 +589,88 @@ TEST(ReturningPeers, OnlyLivingPeersMakeTheDhtWait) {
   f.seconds(60);
   ASSERT_EQ(2u, f.peers());
   ASSERT_TRUE(next() < 11);
+}
+
+// A dead peer that is kept gets no broadcasts: it leaves those that are sent them unasked, and does not use up how often
+// one may be sent, so that a living one is offered it, and gets the next ones once it has asked.
+TEST(ReturningPeers, DeadPeersAreNotSentBroadcasts) {
+  constexpr size_t kDead = 12;
+  Fixture f{OverlayType::Public, 0, kDead + 1};
+  f.look([&](TestOverlay &overlay) {
+    for (size_t i = 0; i < kDead; i++) {
+      overlay.admit(f.node_of(f.relays[i]), static_cast<td::uint32>(i + 1));
+      overlay.make_eager(f.relay(i));
+    }
+    return true;
+  });
+  f.broadcast_small('a');
+  size_t before = 0;
+  for (size_t i = 0; i < kDead; i++) {
+    before += f.network->sent[f.relay(i)];
+  }
+  ASSERT_TRUE(before > 0);
+  f.fail_all(kDead);
+  ASSERT_EQ(kDead, f.peers());
+  f.network->sent.clear();
+  const auto living = f.relay(kDead);
+  f.comes_up(kDead);
+  f.look([&](TestOverlay &overlay) { return overlay.admit(f.node_of(f.relays[kDead]), 1000), true; });
+  f.broadcast_small('b');
+  ASSERT_TRUE(f.network->offered_small[living] > 0);
+  f.look([&](TestOverlay &overlay) { return overlay.make_eager(living), true; });
+  f.broadcast_small('c');
+  ASSERT_TRUE(f.network->sent[living] > 0);
+  for (size_t i = 0; i < kDead; i++) {
+    ASSERT_EQ(0u, f.network->sent[f.relay(i)]);
+    ASSERT_TRUE(!f.look([&](TestOverlay &overlay) { return overlay.is_eager(f.relay(i)); }));
+  }
+}
+
+// One living peer among many dead ones is found by everything that looks for living peers, all the time until the dead
+// ones are gone, and one that answers again gets broadcasts at once.
+TEST(ReturningPeers, ALivingPeerAmongManyDeadOnesIsFound) {
+  constexpr size_t kDead = 299;
+  Fixture f{OverlayType::Public, 0, kDead + 1};
+  f.look([&](TestOverlay &overlay) {
+    for (size_t i = 0; i < kDead; i++) {
+      overlay.admit(f.node_of(f.relays[i]), static_cast<td::uint32>(1 + i / 10));
+    }
+    return true;
+  });
+  f.fail_all(kDead);
+  const auto living = f.relay(kDead);
+  f.comes_up(kDead);
+  f.look([&](TestOverlay &overlay) { return overlay.admit(f.node_of(f.relays[kDead]), 1000), true; });
+  ASSERT_EQ(kDead + 1, f.peers());
+  ASSERT_EQ(1u, f.living());
+  size_t parts = 0;
+  for (char fill = 'a'; fill < 'k'; fill++) {
+    f.look([&](TestOverlay &overlay) {
+      for (int i = 0; i < 100; i++) {
+        ASSERT_TRUE(overlay.draw(5) == std::vector{living});
+      }
+      return true;
+    });
+    ASSERT_TRUE(f.asks_us(f.relay(0)).contains(living));
+    const auto offered = f.network->offered[living];
+    f.broadcast(fill);
+    const auto now = f.network->offered[living] - offered;
+    // Every part of every broadcast.
+    parts = parts ? parts : now;
+    ASSERT_EQ(parts, now);
+    f.seconds(20);
+  }
+  LOG_CHECK(parts > 40) << parts;
+  ASSERT_TRUE(f.peers() > kDead / 2);
+
+  const auto again = f.relay(kDead - 1);
+  f.look([&](TestOverlay &overlay) {
+    if (!overlay.is_known(again)) {
+      return true;
+    }
+    ASSERT_TRUE(!overlay.is_listed_as_neighbour(again));
+    overlay.on_ping_result(again, true);
+    ASSERT_TRUE(overlay.is_listed_as_neighbour(again));
+    return true;
+  });
 }
