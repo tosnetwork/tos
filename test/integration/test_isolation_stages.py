@@ -2141,6 +2141,55 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             told = next(c.measured for c in row.checks if c.what == "where they wait with load")
             self.assertIn("cast: 1.0000, and with the wait in the line: 0.0000", told)
 
+    async def test_who_is_behind_is_seen_in_every_run_with_load(self):
+        for kind, wanted in (("c", True), ("d", True), ("a", False)):
+            driver = self.driver(kind, {"v1": Node()})
+            driver.machines["v1"].running = True
+            driver.looks = []
+            driver.read_progress = mock.AsyncMock(return_value=evidence.Progress(7.0, 12, 11))
+            watching = asyncio.create_task(driver.watch_progress("v1"))
+            await asyncio.sleep(0.05)
+            _ = watching.cancel()
+            _ = await asyncio.gather(watching, return_exceptions=True)
+            self.assertEqual(driver.looks, [(7.0, "v1", 11)] if wanted else [], kind)
+
+    async def test_a_whole_run_judges_its_own_pairs(self):
+        """By the limits of the many networks, and not by its signatures."""
+        cast = {1: {"v1": 10.0, "v2": 10.0, "v3": 10.01, "v4": 10.02}}
+        seen = rehearsal.Seen(0, 5, 0.1, [1], [1], set(), [0.0], cast)
+        for slow in (1.0, 1.3):
+            driver = self.driver("d", {"v1": Node()})
+            driver.group, driver.seen, driver.queue = None, [], [(10, 0.05)]
+            driver.pair_looks, driver.certificates = {}, {}
+            row = driver.rows_by_name["D1"] = evidence.Row("D1", "")
+
+            async def pairs(order: Sequence[bool], driver: Any = driver, slow: float = slow) -> str:
+                self.assertEqual(len(order), evidence.PAIRS_OF_RUN)
+                gaps = {-1: [0.4], 0: [0.4]}
+                longest: dict[int, float | None] = {-1: 1.0, 0: 1.0}
+                for number in range(1, len(order) + 1):
+                    driver.seen.append((seen, seen))
+                    driver.pair_looks[number] = [
+                        evidence.Look(
+                            evidence.Period([0.1], 100, 1, gaps, longest, [0.1 * times]), [0], 0.9
+                        )
+                        for times in (1.0, slow)
+                    ]
+                # Not one certificate has the signature of v1.
+                driver.certificates = {name: {1: ["v2"]} for name in rehearsal.OTHER_THREE}
+                return ""
+
+            driver.d_pairs = pairs
+            nothing = mock.Mock(return_value=evidence.Returns([], True))
+            room = mock.Mock(return_value=True)
+            with mock.patch.multiple(driver, meanwhile=mock.Mock(), leavers=nothing, room_for=room):
+                await driver.d_signatures()
+            row.finished = True
+            bad = [check.what for check in row.checks if check.good is False]
+            whole = "the whole network, from a candidate to the final certificate, p95"
+            self.assertEqual(bad, [] if slow == 1.0 else [whole])
+            self.assertEqual(row.part_verdict(), "FAIL" if bad else "PASS")
+
     @staticmethod
     @contextmanager
     def patched_time(clock: Clock) -> Generator[None]:
