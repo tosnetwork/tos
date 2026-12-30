@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hold the tosctl Nix package's inputs to their one list, assembly/nix/tosctl/inputs.json.
 
-Three checks, all fail-closed:
+Four checks, all fail-closed:
 
 1. The CI workflow's trigger paths are exactly the ones inputs.json implies: the Nix files,
    every source entry (directories as "dir/**"), the shielded material directories, the
@@ -12,11 +12,17 @@ Three checks, all fail-closed:
    concat!(env!("CARGO_MANIFEST_DIR"), "...") is resolved; any other expression is an error.
    A test-only include of a crate whose tests the package does not run must be listed in
    inputs.json "test_only_includes" with a reason; the list is checked for stale entries.
-3. material.sha256 lists exactly the files under the shielded material directories, each
+3. Every repository path that a build script of those crates, or a file it includes, names in a
+   string literal is inside the package source. A path put together from several literals, or
+   by a library that the build script calls, is not seen; the package build is the proof there.
+4. material.sha256 lists exactly the files under the shielded material directories, each
    with the digest the checkout holds, so the material derivation that checks against it
    ships what the repository commits and nothing else.
 
-usage: check-inputs.py [REPOSITORY_ROOT]
+With --red-control it takes the directory that only a shared build script file names out of the
+list and requires the third check to refuse that.
+
+usage: check-inputs.py [REPOSITORY_ROOT | --red-control]
 """
 
 import hashlib
@@ -26,7 +32,10 @@ import sys
 import tomllib
 from pathlib import Path
 
-ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parents[3]).resolve()
+RED_CONTROL = sys.argv[1:] == ["--red-control"]
+ROOT = Path(
+    sys.argv[1] if len(sys.argv) > 1 and not RED_CONTROL else Path(__file__).resolve().parents[3]
+).resolve()
 INPUTS = ROOT / "assembly/nix/tosctl/inputs.json"
 MATERIAL_MANIFEST = ROOT / "assembly/nix/tosctl/material.sha256"
 WORKFLOW = ROOT / ".github/workflows/tosctl-nixos.yml"
@@ -36,6 +45,7 @@ WORKSPACE = ROOT / "tosctl/src"
 INCLUDE = re.compile(r"\binclude(?:_str|_bytes)?!\s*\(")
 PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*"((?:[^"\\]|\\.)*)"\s*\]')
 LITERAL = re.compile(r'\s*"((?:[^"\\]|\\.)*)"\s*\)')
+PATH_LITERAL = re.compile(r'"([^"\\\n]*/[^"\\\n]*)"')
 MANIFEST = re.compile(
     r'\s*concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*"((?:[^"\\]|\\.)*)"\s*\)\s*\)'
 )
@@ -147,6 +157,7 @@ def packages():
 
         found[manifest["package"]["name"]] = {
             "directory": directory,
+            "script": (directory / (manifest["package"].get("build") or "build.rs")).resolve(),
             # Optional path dependencies are kept: over-approximating the closure only adds
             # files to check, it cannot let one escape.
             "normal": local("dependencies") | local("build-dependencies"),
@@ -172,9 +183,8 @@ def closure(found, tested):
 
 def sources(package, tested):
     directory = package["directory"]
-    targets = ["src", "build.rs"] + (["tests", "examples", "benches"] if tested else [])
-    for target in targets:
-        path = directory / target
+    targets = ["src"] + (["tests", "examples", "benches"] if tested else [])
+    for path in [package["script"], *(directory / target for target in targets)]:
         if path.is_file():
             yield path
         elif path.is_dir():
@@ -200,6 +210,26 @@ def includes(path):
             yield line, None, manifest.group(1)
         else:
             yield line, False
+
+
+def named_paths(script, directory):
+    """(file, line, path) for every existing repository path that a build script, or a Rust file
+    it takes in, names in a string literal, seen from the crate or from the repository root."""
+    queue, visited = [script], set()
+    while queue:
+        source = queue.pop()
+        if source in visited or not source.is_file():
+            continue
+        visited.add(source)
+        queue += [target[0] for _, *target in includes(source) if target[0]]
+        for number, line in enumerate(source.read_text().splitlines(), 1):
+            if line.lstrip().startswith("//"):
+                continue
+            for literal in PATH_LITERAL.findall(line):
+                for base in (directory, ROOT):
+                    path = (base / literal.lstrip("/")).resolve()
+                    if path.is_relative_to(ROOT) and path.exists():
+                        yield source, number, path
 
 
 def inside_cfg_test_block(path, line):
@@ -281,6 +311,15 @@ def check_includes(inputs):
             covered(manifest, inputs),
             f"local dependency manifest {manifest.relative_to(ROOT)} is not in the package source",
         )
+        for source, line, path in named_paths(package["script"], package["directory"]):
+            # A directory above listed files is only a base that the script joins more to.
+            if not covered(path, inputs) and not any(
+                (ROOT / entry).is_relative_to(path) for entry in inputs["source"]
+            ):
+                failures.append(
+                    f"{source.relative_to(ROOT)}:{line}: {path.relative_to(ROOT)}, named by the "
+                    f"build script of {name}, is not in the package source"
+                )
         queue, visited = list(sources(package, name in tested)), set()
         while queue:
             source = queue.pop(0).resolve()
@@ -316,7 +355,7 @@ def check_includes(inputs):
             failures.append(f"{where}: allow-listed include is not test-only code")
     stale = sorted(set(allowed) - used)
     require(not stale, f"test_only_includes entries no longer needed: {stale}")
-    require(not failures, "uncovered embedded files:\n  " + "\n  ".join(failures))
+    require(not failures, "uncovered files:\n  " + "\n  ".join(failures))
     return len(built), count
 
 
@@ -347,9 +386,24 @@ def check_material(inputs):
     return len(listed)
 
 
+def red_control(inputs):
+    missing = "third-party/bitcoin-sha256"
+    inputs["source"].remove(missing)
+    try:
+        check_includes(inputs)
+    except Failure as error:
+        if f"{missing}, named by the build script of tos_vm," in str(error):
+            print(f"TOSCTL_NIX_INPUTS_RED_CONTROL_OK: a source without {missing} is refused")
+            return 0
+        raise
+    raise Failure(f"a source without {missing} passed")
+
+
 def main():
     inputs = json.loads(INPUTS.read_text())
     try:
+        if RED_CONTROL:
+            return red_control(inputs)
         paths = check_workflow(inputs)
         crates, count = check_includes(inputs)
         files = check_material(inputs)
