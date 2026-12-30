@@ -3483,9 +3483,7 @@ void ValidatorEngine::issue_shard_overlay_certificates() {
       validator_manager_, &tos::validator::ValidatorManagerInterface::get_registry_report,
       [SelfId = actor_id(this), targets = auto_sign_adnls_](td::Result<tos::validator::RegistryReport> R) mutable {
         if (R.is_ok()) {
-          for (const auto &relay : R.ok().snapshot->relays) {
-            targets.insert(relay.adnl_id);
-          }
+          targets = tos::validator::certificate_targets(std::move(targets), *R.ok().snapshot);
         }
         td::actor::send_closure(SelfId, &ValidatorEngine::issue_shard_overlay_certificates_to, std::move(targets));
       });
