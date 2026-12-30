@@ -247,7 +247,7 @@ TEST(ShardQueryAdmission, WithoutALimiterEverythingIsRefused) {
 
 TEST(ShardQueryAdmission, LimitsThatRefuseMandatoryRequestsAreRejected) {
   // The defaults are accepted.
-  ASSERT_TRUE(check_full_node_rate_limits(full_node_rate_limits(1.0, 96, 64, 72)).is_ok());
+  ASSERT_TRUE(check_full_node_rate_limits(full_node_rate_limits(1.0, 96, k_default_ratelimit_heavy, 72)).is_ok());
   // A zero state costs 8 units, so global and heavy need 29 for one source.
   ASSERT_TRUE(check_full_node_rate_limits(full_node_rate_limits(1.0, 29, 29, 1)).is_ok());
   ASSERT_TRUE(check_full_node_rate_limits(full_node_rate_limits(1.0, 29, 28, 1)).is_error());
