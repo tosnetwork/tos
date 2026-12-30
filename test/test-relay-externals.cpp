@@ -1118,14 +1118,18 @@ TEST(Relays, TheListAdmits) {
     ASSERT_TRUE(f.wait([&] { return f.times_checked(kValidator, sent) == 1; }));
     ASSERT_TRUE(f.wait([&] { return f.times_checked(kOtherValidator, sent) == 1; }));
   }
+  // The relay goes on sending parts of the large message for a while after everybody has it. They would count
+  // as refused once it is no longer listed, and an overlay must not be replaced while it works on one: these
+  // schedulers have no thread for what is then cancelled.
+  const auto without_parts = [](auto, auto, td::Slice data) { return !part_number(data).has_value(); };
+  f.set_filter(without_parts);
+  f.settle();
   // The list is there from the start of an overlay.
   f.replace_overlay(kValidator);
   f.hold_back(kOtherValidator, kValidator);
   f.submit(kRelay, "directly after a start");
   ASSERT_EQ(1u, f.times_checked(kValidator, "directly after a start"));
-  // The relay goes on sending parts of the large message for a while after everybody has it. They would
-  // count as refused once it is no longer listed.
-  f.set_filter([](auto, auto, td::Slice data) { return !part_number(data).has_value(); });
+  f.set_filter(without_parts);
   expect({});
   expect({kSecondRelay});
   expect({kRelay, kSecondRelay});
