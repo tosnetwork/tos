@@ -65,6 +65,7 @@
 #include "td/utils/port/path.h"
 #include "tl-utils/tl-utils.hpp"
 #include "tos/tos-tl.hpp"
+#include "validator/downloaders/wait-block-state.hpp"
 #include "validator/fabric.h"
 #include "validator/full-node-shard-admission.h"
 #include "validator/full-node-shard.hpp"
@@ -469,6 +470,16 @@ class Manager : public ValidatorManagerImpl {
                             td::Promise<td::BufferSlice> promise) override {
     promise.set_error(td::Status::Error(ErrorCode::notready, "not stored"));
   }
+  void try_get_static_file(FileHash, td::Promise<td::BufferSlice> promise) override {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "no such file"));
+  }
+  // Every peer refuses.
+  void send_get_zero_state_request(BlockIdExt, td::uint32, td::Promise<DownloadedPersistentState> promise) override {
+    zero_state_requests++;
+    promise.set_error(td::Status::Error(ErrorCode::failure, "stream closed"));
+  }
+  std::atomic<int> zero_state_requests{0};
+
   void register_stats_provider(
       td::uint64, std::string,
       std::function<void(td::Promise<std::vector<std::pair<std::string, std::string>>>)>) override {
@@ -580,6 +591,12 @@ class Harness {
 
   td::actor::ActorId<ValidatorManagerInterface> manager() {
     return manager_.get();
+  }
+  td::actor::ActorId<ValidatorManager> validator_manager() {
+    return manager_.get();
+  }
+  Manager &manager_unsafe() {
+    return manager_.get_actor_unsafe();
   }
   // A directory downloads may write their temporary files into.
   const std::string &root() const {
@@ -2036,6 +2053,23 @@ void resumed_state_over_quic(Harness &h) {
   std::printf("  ok: a state download over QUIC resumes after a refused slice\n");
 }
 
+// A node without its zero state asks again after a pause when a peer refuses.
+void refused_zero_state(Harness &h) {
+  BlockIdExt id{masterchainId, shardIdAll, 0, fill(0x61), fill(0x62)};
+  auto outcome = std::make_shared<Outcome<td::Ref<ShardState>>>();
+  h.run([&] {
+    td::actor::create_actor<WaitBlockState>(
+        "waitstate", create_empty_block_handle(id), 0, td::Ref<ValidatorManagerOptions>{}, td::Ref<MasterchainState>{},
+        h.validator_manager(), td::Timestamp::in(1.0), td::Promise<td::Ref<ShardState>>{}, outcome->promise(outcome))
+        .release();
+  });
+  h.wait_until([&] { return outcome->done(); }, "the wait for a refused zero state did not end");
+  require_error(*outcome->result, ErrorCode::timeout, "refused zero state");
+  int requests = h.manager_unsafe().zero_state_requests;
+  require(requests >= 2 && requests <= 11, "a refused zero state was requested " + std::to_string(requests) + " times");
+  std::printf("  ok: a refused zero state is requested again after a pause\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2046,6 +2080,7 @@ int main() {
   late_capabilities_reply();
   Harness harness;
   resumed_state_over_quic(harness);
+  refused_zero_state(harness);
   archive_retry_round_trip(harness);
   exhausted_archive_probes(harness, true, true);
   exhausted_archive_probes(harness, false, true);

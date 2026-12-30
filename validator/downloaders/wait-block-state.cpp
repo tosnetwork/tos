@@ -637,7 +637,9 @@ void WaitBlockState::failed_to_get_state_from_net(td::Status reason) {
     LOG(WARNING) << "failed to download state for " << handle_->id() << " from net: " << reason;
   }
 
-  start();
+  // A refusal comes at once.
+  delay_action([SelfId = actor_id(this)]() { td::actor::send_closure(SelfId, &WaitBlockState::start); },
+               td::Timestamp::in(0.1));
 }
 
 }  // namespace validator
