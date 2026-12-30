@@ -302,6 +302,12 @@ class Fixture {
     // A ban for a bad signature may still wait for its end. With its overlay
     // gone, the scheduler would have nowhere to take it up.
     drain_scheduler(scheduler_);
+    // The network keeps a query that nobody has answered yet, and with it its
+    // overlay, longer than the scheduler lives. So it gives them up first.
+    while (!network_->events.empty()) {
+      scheduler_.run_in_context([&] { auto dropped = std::exchange(network_->events, {}); });
+      drain_scheduler(scheduler_);
+    }
     scheduler_.run_in_context([&] {
       owed_->clear();
       manager_.reset();
