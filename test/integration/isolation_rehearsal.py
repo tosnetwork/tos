@@ -128,6 +128,7 @@ from isolation_evidence import (
     describe,
     digest_of_plan,
     end_by_signals_again,
+    got_nothing,
     grown,
     how_long,
     in_time,
@@ -294,8 +295,18 @@ STREAMERS = 48
 CHANGES = 3
 # After a validator says that it has a new list, a packet may still be judged by the old one.
 HANDED_OVER = 1
-# How long the packets of a relay that does not know of its removal are waited for.
+# A validator that reaches nobody has applied all blocks of its own database so long after its start.
+OWN_BLOCKS = 60
+# So long after a block all have told it.
+LAST_TOLD = 2
+# How long the packets of a relay that does not know of its removal are waited for. Meanwhile it gets
+# so little from each node that the blocks it missed do not come through: small packets, and of the
+# others a burst that is enough to set up connections, and then so many bytes a second. Some 100
+# blocks tell it of its removal, of 30 kB each.
 STILL_SENDS = 120
+SMALL_PACKET = 400
+SLOW_BURST = "64 kbytes"
+SLOW_RATE = "2 kbytes/second"
 # Without a relay: a message through each public node every so many seconds, for a minute after the
 # moment from which on they have to arrive.
 EVERY = 5
@@ -622,6 +633,32 @@ table inet block {{
 
 def unblock(name: str):
     sh(*inside(name, "nft", "delete", "table", "inet", "block"))
+
+
+@contextmanager
+def slow_line(name: str) -> Generator[None]:
+    """What it sends goes out as always. Of what comes, large packets are dropped above the rate."""
+    ruleset = f"""
+table inet slow {{
+  set senders {{
+    type ipv4_addr
+    flags dynamic
+    size 256
+  }}
+  chain received {{
+    type filter hook input priority -5; policy accept;
+    iifname "lo" accept
+    ip saddr {DRIVER} accept
+    meta length <= {SMALL_PACKET} accept
+    update @senders {{ ip saddr limit rate over {SLOW_RATE} burst {SLOW_BURST} }} counter drop
+  }}
+}}
+"""
+    sh(*inside(name, "nft", "-f", "-"), text=ruleset)
+    try:
+        yield
+    finally:
+        sh(*inside(name, "nft", "delete", "table", "inet", "slow"))
 
 
 # What is recorded.
@@ -2815,46 +2852,85 @@ class IsolationRehearsal(Rehearsal):
 
     async def a15_last_relay_removed(self):
         """Nobody can stay without a relay. The one that was removed before still does not know of
-        that. Its packets now reach the internal overlays, because the validators are public."""
+        that. Its packets now reach the internal overlays, because the validators are public. It
+        asks two of its neighbours in each second, by chance, until it has loaded the blocks that it
+        missed. With a slow line it does not get them, and everybody has its turn."""
         row, names, last = self.row("A15"), self.genesis_seats, self.others_of(REMOVED)[0]
         begun = time.time()
         _ = self.meanwhile(row, (), begun)
-        address = self.relay_address(last)
+        address, key = self.relay_address(last), self.relay_id(REMOVED)
         change = await self.signed(last, None)
         await self.until_all_know()
-        written = time.time()
-        # The public node may see the end of it only when the validators are back.
-        submitting = asyncio.create_task(self.submit_signed(last, None, *change))
-        try:
-            backs = await self.returns_in_time(
-                *(row, names, written, lambda: NOBODY_LEFT + LOOK),
-                *("{}, from the submission to its return", lambda: written, 0, NOBODY_LEFT),
-                *(lambda reason: reason.startswith("relay"), "relay"),
-            )
-            await submitting
-        finally:
-            await ended(submitting)
-        row.red_in("with the other relay left nobody returned", "A14", "returns with")
-        await self.check_the_list(row, "then until the list of all is empty", time.time())
-        since = {name: back[0] for name, back in backs.items() if back}
-        key = self.relay_id(REMOVED)
+        with slow_line(REMOVED):
+            written = time.time()
+            # The public node may see the end of it only when the validators are back.
+            submitting = asyncio.create_task(self.submit_signed(last, None, *change))
+            try:
+                backs = await self.returns_in_time(
+                    *(row, names, written, lambda: NOBODY_LEFT + LOOK),
+                    *("{}, from the submission to its return", lambda: written, 0, NOBODY_LEFT),
+                    *(lambda reason: reason.startswith("relay"), "relay"),
+                )
+                await submitting
+            finally:
+                await ended(submitting)
+            row.red_in("with the other relay left nobody returned", "A14", "returns with")
+            await self.check_the_list(row, "then until the list of all is empty", time.time())
+            since = {name: back[0] for name, back in backs.items() if back}
 
-        def counts() -> dict[str, int | None]:
-            return {name: self.machines[name].refused(key, at) for name, at in since.items()}
+            def counts() -> dict[str, int | None]:
+                return {name: self.machines[name].refused(key, at) for name, at in since.items()}
 
-        until = max(since.values(), default=time.time()) + STILL_SENDS
-        while not all_sent(counts().values()) and time.time() < until:
-            await asyncio.sleep(1)
-        # That there was none says only that none came.
-        good = (len(since) == len(names) and all_sent(counts().values())) or None
-        what = f"packets of {REMOVED} refused by the internal overlays after the return"
-        row.check(what, counts(), "above 0 for each", good)
+            until = max(since.values(), default=time.time()) + STILL_SENDS
+            while not all_sent(counts().values()) and time.time() < until:
+                await asyncio.sleep(1)
+            refused = counts()
+            # That there was none says only that none came.
+            good = (len(since) == len(names) and all_sent(refused.values())) or None
+            what = f"packets of {REMOVED} refused by the internal overlays after the return"
+            row.check(what, refused, "above 0 for each", good)
+            waited = time.time()
+        await self.learns_of_its_removal(row, key, written, waited)
+
+        # Beside that: the node says whom its overlays let in.
+        def let_in(start: Mapping[str, float]) -> dict[str, int | None]:
+            return {
+                name: len(self.machines[name].changed(key, at, there=True))
+                if self.machines[name].relays_known
+                else None
+                for name, at in start.items()
+            }
+
+        after, ever = let_in(since), let_in(dict.fromkeys(names, 0))
+        good = none_sent(after.values()) if len(since) == len(names) else None
+        what = f"how often the internal overlays let {REMOVED} in after the return"
+        row.check(what, after, "0 for each", good)
+        row.red("the same count since the beginning of the run", ever, all_sent(ever.values()))
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
         unblock(REMOVED)
         added = time.time()
         await self.sign_and_submit(last, address)
         await self.isolated(row, names, added, self.waits.settle + 300)
+
+    async def learns_of_its_removal(self, row: Row, key: str, written: float, line_back: float):
+        """The removed relay has its line again, loads the blocks and puts itself out."""
+        machine = self.machines[REMOVED]
+        while not (at := machine.changed(key, written, there=False)):
+            if time.time() > line_back + STILL_SENDS:
+                break
+            await asyncio.sleep(1)
+        took = at[0] - line_back if at else None
+        early = took is not None and took < 0
+        row.tell(f"whether {REMOVED} learned of its removal already before that", early)
+        # A line that is found by a late look counts by when it was written.
+        if took is None:
+            good = False if machine.relays_known else None
+        else:
+            good = took <= STILL_SENDS
+        shown = "never" if took is None else seconds(took)
+        what = f"from the end of the slow line until {REMOVED} knows of its removal"
+        row.check(what, shown, f"at most {STILL_SENDS} s", good)
 
     async def a12_sources(self):
         row, others = self.row("A12"), self.others("v4")
@@ -3301,14 +3377,15 @@ class IsolationRehearsal(Rehearsal):
         if self.with_red:
             block_all_but(name, ())
             since = await self.start(name)
-            await self.until(since + 30)
+            # It first looks for the others, for half a minute, and then applies what it has itself.
+            await self.until(since + OWN_BLOCKS)
             low = machine.fresh_progress()
             await self.until(since + 150)
             high = machine.fresh_progress()
-            still = None
-            if low is not None and high is not None:
-                still = (low.masterchain, low.shards) == (high.masterchain, high.shards)
-            row.red("with everybody blocked nothing more is applied", (low, high), still)
+            # The others told the last block before its stop only a moment after it.
+            top = self.chain.top_by(stopped + LAST_TOLD)
+            what = "with everybody blocked it applies nothing that came after its stop"
+            row.red(what, f"stopped at {top}, then {low}, {high}", got_nothing(top, low, high))
             self.check_missed(row, high)
         if allowed is not None:
             block_all_but(name, allowed)

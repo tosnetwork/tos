@@ -693,6 +693,15 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("for another reason", (8, 9), "in-step: 60 s", 20, "FAIL"),
             ("nothing is refused", (8, 9), "relay: none in the registry", None, "NOT DECIDED"),
             ("only before", (8, 9), "relay: none in the registry", 5, "NOT DECIDED"),
+            ("only one gets some", (8, 9), "relay: none in the registry", 20, "NOT DECIDED"),
+            ("it never learns", (8, 9), "relay: none in the registry", 20, "FAIL"),
+            ("it learns just in time", (8, 9), "relay: none in the registry", 20, "PASS"),
+            ("it learns too late", (8, 9), "relay: none in the registry", 20, "FAIL"),
+            ("it knew before", (8, 9), "relay: none in the registry", 20, "PASS"),
+            ("nobody knows whether", (8, 9), "relay: none in the registry", 20, "NOT DECIDED"),
+            ("one lets it in", (8, 9), "relay: none in the registry", 20, "FAIL"),
+            ("a log is cut", (8, 9), "relay: none in the registry", 20, "NOT DECIDED"),
+            ("it was never let in", (8, 9), "relay: none in the registry", 20, "FAIL"),
         ]
         for name, backs, why, refused, wanted in cases:
             clock = SharedClock()
@@ -703,7 +712,39 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             }
             for node in nodes.values():
                 node.refusals = {"r1": [] if refused is None else [begun + refused]}
+                # It was there before, which says nothing.
+                node.lists = {("r1", True): [begun - 50] * (name != "it was never let in")}
+            if name == "only one gets some":
+                nodes["v2"].refusals = {}
+            elif name == "one lets it in":
+                nodes["v2"].lists["r1", True].append(begun + 30)
+            elif name == "a log is cut":
+                nodes["v2"].log_complete = False
+            relay = Node(log_complete=name != "nobody knows whether")
+            lines: list[str] = []
+
+            @contextmanager
+            def slow(
+                who: str,
+                relay: Any = relay,
+                clock: Any = clock,
+                lines: Any = lines,
+                learns: float | None = {
+                    "it never learns": None,
+                    "nobody knows whether": None,
+                    "it learns just in time": 120,
+                    "it learns too late": 120.5,
+                    "it knew before": -3,
+                }.get(name, 7),
+            ):
+                lines.append(f"{who} slow")
+                yield
+                lines.append(f"{who} as before")
+                if learns is not None:
+                    relay.lists["r1", False] = [clock.now + learns]
+
             driver: Any = self.driver("a", nodes)
+            driver.genesis_seats, driver.machines = list(nodes), {**nodes, "r1": relay}
             driver.relays, driver.listed = ["r1", "r2"], {"r2": "there"}
             row = driver.rows_by_name["A15"] = evidence.Row("A15", "")
             earlier = driver.rows_by_name["A14"] = evidence.Row("A14", "")
@@ -714,11 +755,15 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             async def submit(relay: str, at: str | None, *_: object, changes: Any = changes):
                 changes.append((relay, at))
 
+            async def check_the_list(*_: object, clock: Any = clock):
+                await clock.sleep(5)
+
             with (
                 self.subTest(name),
                 mock.patch.object(rehearsal, "time", clock),
                 mock.patch.object(asyncio, "sleep", clock.sleep),
                 mock.patch.object(rehearsal, "unblock"),
+                mock.patch.object(rehearsal, "slow_line", slow),
                 mock.patch.multiple(
                     driver,
                     relay_id=str,
@@ -727,7 +772,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                     submit_signed=submit,
                     sign_and_submit=submit,
                     until_all_know=mock.AsyncMock(),
-                    check_the_list=mock.AsyncMock(),
+                    check_the_list=check_the_list,
                     isolated=mock.AsyncMock(),
                 ),
             ):
@@ -737,6 +782,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
                 # In the end there is one again.
                 self.assertEqual(changes, [("r2", None), ("r2", "there")])
+                self.assertEqual(lines, ["r1 slow", "r1 as before"])
 
     async def test_the_public_nodes_with_one_relay(self):
         """The validators have a block in each second. When the relay stopped with them, after it
@@ -1733,6 +1779,63 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ):
                 await driver.check_hold(row, {"v1": (clock.now - ago, "in-step")})
             self.assertIs(row.checks[0].good, wanted)
+
+    async def test_the_control_of_catching_up(self):
+        """v1 is stopped when the chain has block 200, and is up again but reaches nobody. What it
+        has at the two looks, and at which moments the driver looks."""
+
+        class Enough(Exception):
+            pass
+
+        for name, low, high, wanted in (
+            ("the last one from its own database", 200, 200, True),
+            ("one told late", 201, 201, True),
+            ("one that came later", 210, 210, False),
+            ("it goes on", 199, 200, False),
+        ):
+            clock = Clock()
+            driver: Any = self.driver("b", {"v1": Node(), "v2": Node()})
+            driver.with_red = True
+            stopped, looks, started = clock.now, iter((low, high)), [0.0]
+            # A block a second, the last one before its stop told a second after it.
+            for at in range(-20, 1200):
+                driver.chain.seen(stopped + at + 0.5, 200 + at, str(at).encode(), 200 + at)
+            times: list[float] = []
+
+            def progress(times: Any = times, looks: Any = looks, clock: Any = clock):
+                times.append(clock.now)
+                return evidence.Progress(clock.now, *[next(looks)] * 2)
+
+            async def start(_: str, started: Any = started, clock: Any = clock) -> float:
+                started[0] = clock.now
+                return clock.now
+
+            async def until(at: float, clock: Any = clock):
+                clock.now = max(clock.now, at)
+
+            driver.machines["v1"].fresh_progress = progress
+            row = evidence.Row("B4", "")
+            with (
+                self.subTest(name),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(rehearsal, "block_all_but") as block,
+                mock.patch.multiple(
+                    driver,
+                    others=lambda _: ["v2"],
+                    meanwhile=mock.Mock(),
+                    halt=mock.AsyncMock(return_value=stopped),
+                    start=start,
+                    until=until,
+                    check_missed=mock.Mock(side_effect=Enough),
+                ),
+                self.assertRaises(Enough),
+            ):
+                await driver.catch_up(row, "v1", None)
+            block.assert_called_once_with("v1", ())
+            self.assertIs(row.checks[0].good, wanted, row.checks)
+            self.assertTrue(row.checks[0].red)
+            self.assertEqual([at - started[0] for at in times], [60, 150])
+            self.assertEqual(started[0] - stopped, 750)
 
     async def test_how_far_behind_a_validator_is(self):
         """The chain has block 100 since 300 s ago, and one more every ten seconds."""

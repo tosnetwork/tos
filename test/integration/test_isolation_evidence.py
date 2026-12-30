@@ -774,6 +774,35 @@ class HeightsAndVotes(unittest.TestCase):
         self.assertEqual(chain.heights(-1, 2.5, 8.6), range(103, 109))
         self.assertEqual(chain.heights(-1, 15, 20), range(111, 111))
 
+    def test_the_top_at_a_time(self):
+        chain = self.chain()
+        self.assertEqual(chain.top_by(8.6), 108)
+        self.assertEqual(chain.top_by(8), 107)
+        # Nobody looked for a while before, or ever.
+        self.assertIsNone(chain.top_by(40))
+        self.assertIsNone(evidence.Chain().top_by(5))
+
+    def test_what_a_node_without_a_way_to_anybody_applies(self):
+        """It was stopped when the chain had block 292."""
+        cases: list[tuple[str, int | None, int | None, int | None, bool | None]] = [
+            ("it stands", 292, 290, 290, True),
+            ("it had the last one itself", 292, 292, 292, True),
+            ("one that came after its stop", 292, 293, 293, False),
+            ("many", 292, 300, 1900, False),
+            ("it still goes on", 292, 291, 292, False),
+            ("its first look is missing", 292, None, 292, None),
+            ("and it is too high", 292, None, 293, False),
+            ("its last look is missing", 292, 292, None, None),
+            ("nobody saw the chain", None, 292, 292, None),
+            ("but it goes on", None, 291, 292, False),
+        ]
+        for name, top, low, high, wanted in cases:
+            before, after = (evidence.Progress(0, n, n) if n else None for n in (low, high))
+            with self.subTest(name):
+                self.assertIs(evidence.got_nothing(top, before, after), wanted)
+        shards = evidence.Progress(0, 292, 290), evidence.Progress(1, 292, 291)
+        self.assertIs(evidence.got_nothing(292, *shards), False)
+
     def test_an_edge_that_nobody_saw(self):
         chain = self.chain()
         self.assertIsNone(chain.heights(-1, 0.2, 8))
