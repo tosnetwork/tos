@@ -432,7 +432,8 @@ class Town(rollout.Rollout):
         if what == "set-isolation":
             host.off = more[0] == "off"
         if what == "isolation-status":
-            unmet = "".join(f"unmet={one}: see x=y\n" for one in sorted(host.unmet()))
+            unsaid = {"relay"} if "wordless" in self.wrong else set[str]()
+            unmet = "".join(f"unmet={one}: see x=y\n" for one in sorted(host.unmet() - unsaid))
             return True, f"state={'isolated' if host.isolated else 'public'}\ntransport=x\n{unmet}"
         if what == "show-registry":
             return True, self.registry_of(name)
@@ -670,6 +671,7 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             # The registrations and the isolation.
             "forgotten": ("R6", "all validators are registered"),
             "early": ("R7", "has the option, and `relay` is not met"),
+            "wordless": ("R7", "has the option, and `relay` is not met"),
             "unasked": ("R7", "has the option, and `registered` is not met"),
             "hasty": ("R7", "v3, from the last condition to leaving"),
             "late": ("R7", "v3, from the last condition to leaving"),
