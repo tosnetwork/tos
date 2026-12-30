@@ -52,7 +52,11 @@ class Node:
 
     def refused(self, relay: str, since: float, until: float = math.inf) -> int | None:
         count = sum(since <= at < until for at in self.refusals.get(relay, ()))
-        return count or (0 if self.log_complete else None)
+        return count or (0 if self.relays_known else None)
+
+    @property
+    def relays_known(self) -> bool:
+        return self.log_complete
 
 
 class Clock:
@@ -922,6 +926,38 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 ),
             ):
                 self.assertEqual(await driver.only_through("r1", [mock.Mock()], []), [wanted])
+
+    def test_a_line_about_the_relays_that_cannot_be_read(self):
+        one = "lg6CGngq9+tULhEka4xQ62Dln6hbrkXHPzIiwvlY6kY="
+        two = "8n+K9Lc+w2td5Esd07+AwrNeD9Jdvs5HRXxNNI+EdjE="
+        relay = base64.b64decode(one).hex()
+        change = "Relays in the internal network by masterchain block 7: added {}, removed {}"
+        refusal = "[overlay x@y]: received query in private overlay from unknown source {}"
+        good = [change.format("{" + one + ", " + two + "}", "{}"), refusal.format(two)]
+        cases: list[tuple[str, str, int | None]] = [
+            ("nothing else", "something else", 0),
+            ("a damaged id", refusal.format(one[:20]), None),
+            ("an id that goes on", refusal.format(one + "x"), None),
+            ("half a list", change.format("{" + one + ", " + two[:20] + "}", "{}"), None),
+            ("a list without an end", change.format("{}", "{" + one), None),
+            ("a refusal that can be read", refusal.format(one), 1),
+        ]
+        for number, (name, bad, wanted) in enumerate(cases):
+            path = self.out / f"log-{number}"
+            head = "\x1b[1;33m[ 2][t 1][2026-12-29 10:00:00.250000000][a.cpp:1][!x]\t{}\x1b[0m\n"
+            _ = path.write_text("".join(head.format(line) for line in (*good, bad)))
+            node: Any = mock.Mock(log_path=path, session_log_path=self.out / "session")
+            machine = rehearsal.Machine("v1", node)
+            self.addCleanup(machine.log.close)
+            with self.subTest(name):
+                self.assertEqual(machine.refused(relay, 0), wanted)
+                # What was read still counts.
+                self.assertEqual(machine.refused(base64.b64decode(two).hex(), 0), 1)
+                self.assertEqual(len(machine.changed(relay, 0, True)), 1)
+                self.assertEqual(
+                    [bad in line for line in machine.unread], [True] * (wanted is None)
+                )
+                self.assertIs(machine.relays_known, wanted is not None)
 
     def test_what_a_validator_says_of_the_relays(self):
         path = self.out / "log"

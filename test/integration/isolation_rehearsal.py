@@ -491,6 +491,9 @@ class Machine:
         # when it refused a packet, by the node that had sent it.
         self.lists: list[tuple[float, set[str], set[str]]] = []
         self.refusals: dict[str, list[float]] = {}
+        # Lines about one of the two that could not be read.
+        self.unread: list[str] = []
+        self.told: bool = False
         self.collated: list[tuple[float, int, int, int, bytes]] = []
         self.states: list[tuple[float, str, str, frozenset[str]]] = []
         self.watch: Watch = Watch()
@@ -510,14 +513,18 @@ class Machine:
     )
     STAMP: re.Pattern[bytes] = re.compile(rb"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6})\d*\]")
 
-    # The log has ids in base64, and a list of them in braces.
+    # The log has ids in base64, and a list of them in braces. The words before the ids are looked for
+    # by themselves: a line with them that cannot be read is not passed over.
     KEY: str = r"[0-9A-Za-z+/]{43}="
+    KEYS: str = rf"\{{((?:{KEY}(?:, {KEY})*)?)\}}"
+    CHANGE: bytes = b"Relays in the internal network by"
+    REFUSAL: bytes = b"in private overlay from unknown source"
     RELAYS: re.Pattern[bytes] = re.compile(
-        rb"Relays in the internal network by masterchain block \d+: "
-        rb"added (\{[^}]*\}), removed (\{[^}]*\})"
+        rb"%b masterchain block \d+: added %b, removed %b(?=\s|\x1b|$)"
+        % (CHANGE, KEYS.encode(), KEYS.encode())
     )
     REFUSED: re.Pattern[bytes] = re.compile(
-        rb": received (?:query|message) in private overlay from unknown source (%b)" % KEY.encode()
+        rb": received (?:query|message) %b (%b)(?=\s|\x1b|$)" % (REFUSAL, KEY.encode())
     )
 
     def read_logs(self):
@@ -527,19 +534,21 @@ class Machine:
                     (self.written(match[1]), match[2].decode(errors="replace").strip())
                 )
                 continue
-            if b"Relays in" not in line and b"unknown source" not in line:
+            if self.CHANGE not in line and self.REFUSAL not in line:
                 continue
-            if (stamp := self.STAMP.search(line)) is None:
-                continue
-            at = self.written(stamp[1])
-            if match := self.RELAYS.search(line):
+            stamp = self.STAMP.search(line)
+            change, refusal = self.RELAYS.search(line), self.REFUSED.search(line)
+            if stamp and change:
                 added, removed = (
-                    {base64.b64decode(key).hex() for key in re.findall(self.KEY.encode(), keys)}
-                    for keys in match.groups()
+                    {base64.b64decode(key).hex() for key in keys.split(b", ") if key}
+                    for keys in change.groups()
                 )
-                self.lists.append((at, added, removed))
-            elif match := self.REFUSED.search(line):
-                self.refusals.setdefault(base64.b64decode(match[1]).hex(), []).append(at)
+                self.lists.append((self.written(stamp[1]), added, removed))
+            elif stamp and refusal:
+                relay = base64.b64decode(refusal[1]).hex()
+                self.refusals.setdefault(relay, []).append(self.written(stamp[1]))
+            else:
+                self.unread.append(line.decode(errors="replace").strip())
         for line in self.sessions.lines():
             if self.consensus is not None:
                 self.consensus.read(self.name, line)
@@ -573,10 +582,10 @@ class Machine:
 
     def refused(self, relay: str, since: float, until: float = math.inf) -> int | None:
         """How many packets of this node the internal network refused. That there was none says only
-        a whole log."""
+        a whole log of which every line about that was read."""
         self.read_logs()
         count = sum(since <= at < until for at in self.refusals.get(relay, ()))
-        return count or (0 if self.log_complete else None)
+        return count or (0 if self.relays_known else None)
 
     def at(self, what: str, since: float) -> tuple[float, str] | None:
         """The first line of the log since then that says so."""
@@ -594,6 +603,11 @@ class Machine:
     def returned(self, since: float) -> tuple[float, str] | None:
         line = self.at("back to the public network", since)
         return line and (line[0], line[1].split("network, ", 1)[-1])
+
+    @property
+    def relays_known(self) -> bool:
+        """Whether something about the relays that was not found was not in the log."""
+        return self.log_complete and not self.unread
 
     @property
     def log_complete(self) -> bool:
@@ -911,6 +925,13 @@ class IsolationRehearsal(Rehearsal):
 
     def judge_the_watch(self, rows: Iterable[str], start: float, end: float):
         """The states are watched all the time; with a hole in it nothing follows from that."""
+        for name in self.seats:
+            machine = self.machines[name]
+            if machine.unread and not machine.told:
+                machine.told = True
+                self.note(
+                    f"{name} has a line about the relays that is unreadable: {machine.unread[0]}"
+                )
         gap = max(self.machines[name].watch.longest_gap(start, end) for name in self.seats)
         for name in rows:
             self.row(name).check(
@@ -2188,7 +2209,7 @@ class IsolationRehearsal(Rehearsal):
             machine = self.machines[name]
             removed, added = (len(machine.changed(key, since, there)) for there in (False, True))
             found[name] = f"{removed}, {added}"
-            whole = machine.log_complete
+            whole = machine.relays_known
             good.append((removed, added) == (count, count) or (False if whole else None))
         what = f"how often its internal overlays put {relay} out, and let it in"
         row.check(what, found, f"{count}, {count} for each", all_there(good))
