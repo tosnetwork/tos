@@ -723,7 +723,7 @@ void QuicSender::start_up() {
                             });
   }
   next_memory_diagnostics_ = td::Timestamp::now();
-  next_dial_backoff_gc_ = td::Timestamp::in(kDialBackoffGcPeriod);
+  next_gc_ = td::Timestamp::in(kGcPeriod);
   update_alarm();
 }
 
@@ -753,9 +753,10 @@ void QuicSender::alarm() {
   if (log_memory) {
     next_memory_diagnostics_ = td::Timestamp::in(60.0);
   }
-  if (next_dial_backoff_gc_.is_in_past(now)) {
+  if (next_gc_.is_in_past(now)) {
     dial_backoff_.gc(now.at());
-    next_dial_backoff_gc_ = td::Timestamp::in(kDialBackoffGcPeriod);
+    forget_old_proofs(now);
+    next_gc_ = td::Timestamp::in(kGcPeriod);
   }
   if (next_replacement_at_ && next_replacement_at_.is_in_past(now)) {
     update_replacements();
@@ -771,7 +772,7 @@ void QuicSender::alarm() {
 
 void QuicSender::update_alarm() {
   auto next = next_memory_diagnostics_;
-  next.relax(next_dial_backoff_gc_);
+  next.relax(next_gc_);
   next.relax(next_replacement_at_);
   if (!waiter_timeouts_.empty() && waiter_timeouts_.top_key() < next) {
     next = waiter_timeouts_.top_key();
@@ -1279,6 +1280,13 @@ td::actor::Task<td::Unit> QuicSender::replace_connection(AdnlPath path, std::sha
   }
   update_replacements();
   co_return td::Unit{};
+}
+
+void QuicSender::forget_old_proofs(td::Timestamp now) {
+  auto is_old = [&](const std::optional<PathProof> &proof) {
+    return !proof || now.at() - proof->at.at() >= PathProof::kLifetime;
+  };
+  std::erase_if(path_proofs_, [&](const auto &entry) { return is_old(entry.second.out) && is_old(entry.second.in); });
 }
 
 void QuicSender::record_answer(const Connection &connection) {

@@ -25,6 +25,9 @@ double wait([[maybe_unused]] const char *name, double usual) {
 #endif
 }
 
+// The sender must not forget a proof that still counts here.
+static_assert(quic::QuicSender::PathProof::kLifetime >= IsolationPolicy::kFreshSeconds);
+
 bool is_fresh(td::Timestamp at, td::Timestamp now) {
   return now.at() - at.at() < IsolationPolicy::kFreshSeconds;
 }

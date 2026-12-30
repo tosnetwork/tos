@@ -634,6 +634,46 @@ TEST(ReturningPeers, SilentPeersKeepToTheLimits) {
   ASSERT_TRUE(f.is_alive(f.relay(kSilent)));
 }
 
+// A list full of peers that get broadcasts unasked, which are not deleted to make room, takes nobody else in.
+TEST(ReturningPeers, AFullListOfEagerPeersKeepsToTheLimit) {
+  constexpr size_t kMost = 300, kTrials = 20;
+  constexpr td::uint32 kNewcomersAddress = 1000;
+  Fixture f{OverlayType::Public, 0, kMost + kTrials};
+  f.look([&](TestOverlay &overlay) {
+    for (size_t i = 0; i < kMost; i++) {
+      overlay.admit(f.node_of(f.relays[i]), static_cast<td::uint32>(1 + i / 10));
+      overlay.make_eager(f.relay(i));
+    }
+    return true;
+  });
+  ASSERT_EQ(kMost, f.peers());
+  size_t over = 0, charged = 0, listed = 0;
+  for (size_t i = kMost; i < kMost + kTrials; i++) {
+    f.look([&](TestOverlay &overlay) {
+      overlay.admit(f.node_of(f.relays[i]), kNewcomersAddress);
+      over += overlay.peers() > kMost;
+      charged += overlay.admitted_at(kNewcomersAddress);
+      listed += overlay.is_listed_as_neighbour(f.relay(i));
+      overlay.forget_peer(f.relay(i));
+      return true;
+    });
+  }
+  LOG_CHECK(over == 0 && charged == 0 && listed == 0)
+      << over << " of " << kTrials << " above the limit, " << charged << " charged, " << listed << " listed";
+  f.look([&](TestOverlay &overlay) {
+    for (size_t i = 0; i < kMost; i++) {
+      ASSERT_TRUE(overlay.is_known(f.relay(i)));
+    }
+    // One place is enough for the next one.
+    overlay.forget_peer(f.relay(0));
+    overlay.admit(f.node_of(f.relays[kMost]), kNewcomersAddress);
+    ASSERT_TRUE(overlay.is_known(f.relay(kMost)));
+    ASSERT_EQ(kMost, overlay.peers());
+    ASSERT_EQ(1u, overlay.admitted_at(kNewcomersAddress));
+    return true;
+  });
+}
+
 // Dead peers that are kept are no reason to ask the DHT less often.
 TEST(ReturningPeers, OnlyLivingPeersMakeTheDhtWait) {
   Fixture f{OverlayType::Public, 0, 2};

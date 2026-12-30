@@ -54,6 +54,9 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   };
   // The last proof that a pair of identities can reach each other in one direction.
   struct PathProof {
+    // At this age it is of no use to anybody. A pair of which no younger one is left is forgotten.
+    static constexpr double kLifetime = 60.0;
+
     // Which address of the peer it is about, see version_of and version_of_source of
     // adnl::QuicEndpoints. 0: not one its entry states.
     td::uint64 version;
@@ -196,8 +199,9 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   // Bounded by kDialBackoffMaxEntries; entries are erased by a completed
   // handshake with the peer or by the periodic collection below.
   DialBackoff<AdnlPath> dial_backoff_;
-  static constexpr double kDialBackoffGcPeriod = 60.0;
-  td::Timestamp next_dial_backoff_gc_;
+  // Collects old dial backoffs and old path proofs.
+  static constexpr double kGcPeriod = 60.0;
+  td::Timestamp next_gc_;
 
   // The stated addresses of peers, as the peer table last told them.
   adnl::QuicEndpointMap endpoints_;
@@ -205,7 +209,8 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     std::optional<PathProof> out;
     std::optional<PathProof> in;
   };
-  // Only for peers in endpoints_.
+  // Only for peers in endpoints_, and only while one of the two is young: nobody says when a local
+  // identity is out of service.
   std::map<AdnlPath, PathProofs> path_proofs_;
 
   // A live outbound connection that does not go to the peer's current address stays in use until a
@@ -261,6 +266,7 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   // than the current one, which has usually just failed then: it is dialled later, not now.
   void update_replacements(const Connection* just_dialled = nullptr);
   td::actor::Task<td::Unit> replace_connection(AdnlPath path, std::shared_ptr<Connection> fresh, td::IPAddress address);
+  void forget_old_proofs(td::Timestamp now);
   void record_answer(const Connection& connection);
   void record_query(const AdnlPath& path, const td::IPAddress& from);
   void finish_connection_init(const std::shared_ptr<Connection>& connection, td::Result<td::Unit> result);

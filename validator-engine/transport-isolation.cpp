@@ -55,7 +55,8 @@ std::string describe(const TransportIsolationStatus &status) {
       wait_for(PSTRING() << "ADNL port " << port.port);
     }
   }
-  if (status.dht_enabled == status.enabled) {
+  // Its last state alone may be the wanted one from before the switch was turned back halfway.
+  if (status.dht_confirmed_generation != status.generation) {
     wait_for("DHT");
   }
   std::string state = status.enabled ? "limited" : "open";
@@ -100,9 +101,13 @@ void TransportIsolationSwitch::confirmed(TransportParts::Part part, td::uint64 c
   advance(false);
 }
 
-bool TransportIsolationSwitch::is_confirmed(TransportParts::Part part) const {
+td::uint64 TransportIsolationSwitch::confirmed_generation(TransportParts::Part part) const {
   auto it = progress_.find(part);
-  return (it == progress_.end() ? 0 : it->second.confirmed) == generation();
+  return it == progress_.end() ? 0 : it->second.confirmed;
+}
+
+bool TransportIsolationSwitch::is_confirmed(TransportParts::Part part) const {
+  return confirmed_generation(part) == generation();
 }
 
 void TransportIsolationSwitch::ask(TransportParts::Part part, bool again) {
