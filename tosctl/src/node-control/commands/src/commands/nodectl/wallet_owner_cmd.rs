@@ -65,6 +65,10 @@ use contracts::{
         self, Authority, Control, PaymentRole, Policy, Profile, WalletState, key_fingerprint,
     },
 };
+use daily_key::{
+    ExportDailyKeyCmd, ImportDailyKeyCmd, export_daily_key, export_lines, import_daily_key,
+    import_lines, passphrase_at_terminal,
+};
 use secrets_vault::{
     private_file::write_private_atomic, vault::SecretVault, vault_builder::SecretVaultBuilder,
 };
@@ -164,6 +168,12 @@ enum OwnerAction {
     Submit(SubmitCmd),
     /// Offline: make the two keys that a migration will install
     NewKeys(NewKeysCmd),
+    /// Offline, on the machine that made the keys: write the daily key alone into a file
+    /// sealed under a passphrase, for the signing machine. The rescue key is never written
+    ExportDailyKey(ExportDailyKeyCmd),
+    /// Offline, on the signing machine: store the daily key of such a file in this
+    /// machine's vault. Takes no 24 words and never a rescue key
+    ImportDailyKey(ImportDailyKeyCmd),
     /// Online: write the wallet's present state to a file, to restore the account with
     /// if it is ever frozen
     KeepState(KeepStateCmd),
@@ -1531,6 +1541,8 @@ impl OwnerCmd {
             | OwnerAction::Sign(_)
             | OwnerAction::Submit(_)
             | OwnerAction::NewKeys(_)
+            | OwnerAction::ExportDailyKey(_)
+            | OwnerAction::ImportDailyKey(_)
             | OwnerAction::KeepState(_)
             | OwnerAction::RestoreState(_) => false,
         }
@@ -1569,6 +1581,20 @@ impl OwnerCmd {
             OwnerAction::NewKeys(cmd) => {
                 let url = url.context("VAULT_URL is not set")?;
                 new_keys(cmd, &url).await
+            }
+            OwnerAction::ExportDailyKey(cmd) => {
+                let url = url.context("VAULT_URL is not set")?;
+                let exported = export_daily_key(cmd, &url, passphrase_at_terminal).await?;
+                export_lines(&exported)
+                    .iter()
+                    .try_for_each(|line| write_line(std::io::stdout().lock(), line))
+            }
+            OwnerAction::ImportDailyKey(cmd) => {
+                let url = url.context("VAULT_URL is not set")?;
+                let imported = import_daily_key(cmd, &url, passphrase_at_terminal).await?;
+                import_lines(&imported)
+                    .iter()
+                    .try_for_each(|line| write_line(std::io::stdout().lock(), line))
             }
             OwnerAction::KeepState(cmd) => keep_state(cmd, system_clock()).await,
             OwnerAction::RestoreState(cmd) => restore_state(cmd, system_clock()).await,
@@ -3238,6 +3264,9 @@ async fn credit_only_receipt(
     let (verdict, amounts) = credit_only_step(built, sent, arrival.transaction())?;
     Ok((verdict, Some(Amounts::CreditOnly(amounts))))
 }
+
+#[path = "wallet_owner_daily_key.rs"]
+mod daily_key;
 
 #[cfg(all(test, feature = "owner-order-tests"))]
 #[path = "wallet_owner_cmd_tests.rs"]

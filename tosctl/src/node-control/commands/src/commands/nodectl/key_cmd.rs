@@ -142,11 +142,40 @@ fn truncate(s: &str, max_len: usize) -> String {
     if s.len() <= max_len { s.to_string() } else { format!("{}...", &s[..max_len - 3]) }
 }
 
+/// The tag that names the algorithm of a wallet seed record, and its value for a rescue
+/// key. A seed record has no algorithm of the vault's own: the tag is what tells the daily
+/// key of a wallet from its rescue key.
+const SEED_ROLE_TAG: &str = "tos-wallet-pq-seed-role";
+const RESCUE_SEED_ROLE: &str = "slh-dsa-sha2-128s";
+/// The names of the key records of a self-pay wallet begin with this.
+const WALLET_RECORD_PREFIX: &str = "self-pay:";
+
+/// The algorithm and the role of a record, as the listing shows them. A wallet seed
+/// record shows the algorithm of its tag, and a record of a self-pay wallet shows which
+/// of the wallet's two keys it is.
+fn algorithm_and_role(metadata: &Metadata, name: &str) -> (String, &'static str) {
+    match metadata.get_tag(SEED_ROLE_TAG) {
+        Some(tag) if name.starts_with(WALLET_RECORD_PREFIX) => {
+            (tag.to_owned(), if tag == RESCUE_SEED_ROLE { "rescue" } else { "daily" })
+        }
+        Some(tag) => (tag.to_owned(), "-"),
+        None => (metadata.algorithm.to_string(), "-"),
+    }
+}
+
+/// The full name of a seed record, for the line under its row: the row cuts a long name
+/// before the part that tells one key of a wallet from another.
+fn full_wallet_name(metadata: &Metadata, name: &str) -> Option<String> {
+    let cut = metadata.get_tag(SEED_ROLE_TAG).is_some() && name.len() > 30;
+    cut.then(|| format!("      record {name}"))
+}
+
 fn print_header() {
     println!(
-        "  {:<30} {:<12} {:<12} {:<20} {}",
+        "  {:<30} {:<18} {:<8} {:<12} {:<20} {}",
         "Name".cyan().bold(),
         "Algorithm".cyan().bold(),
+        "Role".cyan().bold(),
         "Extractable".cyan().bold(),
         "Created".cyan().bold(),
         "Public Key".cyan().bold(),
@@ -161,10 +190,13 @@ async fn print_secret(secret: &Secret) -> anyhow::Result<()> {
     let public_key =
         if let Secret::KeyPair { keypair } = secret { keypair.public_key().await? } else { None };
 
+    let name = secret_id.to_string();
+    let (algorithm, role) = algorithm_and_role(metadata, &name);
     println!(
-        "  {:<30} {:<12} {:<12} {:<20} {}",
-        truncate(&secret_id.to_string(), 30),
-        metadata.algorithm.to_string(),
+        "  {:<30} {:<18} {:<8} {:<12} {:<20} {}",
+        truncate(&name, 30),
+        algorithm,
+        role,
         if metadata.extractable { "Yes".green() } else { "No".red() },
         metadata.created_at.format("%Y-%m-%d %H:%M"),
         if let Some(pk) = public_key {
@@ -173,6 +205,9 @@ async fn print_secret(secret: &Secret) -> anyhow::Result<()> {
             "".to_string()
         }
     );
+    if let Some(line) = full_wallet_name(metadata, &name) {
+        println!("{line}");
+    }
 
     Ok(())
 }
@@ -275,6 +310,7 @@ impl KeyRmCmd {
 mod tests {
     use super::*;
     use clap::Parser;
+    use secrets_vault::types::secret_id::SecretId;
     use std::{io::Write, os::unix::fs::PermissionsExt};
 
     #[derive(Parser)]
@@ -332,6 +368,51 @@ mod tests {
         let cmd = import(&["--private-key-file", path.to_str().expect("utf8")]);
         let text = format!("{:#}", cmd.private_key.read().expect_err("invalid"));
         assert_eq!(text, "private key is not valid base64");
+    }
+
+    #[test]
+    fn the_listing_names_the_role_of_each_wallet_key() {
+        let address = format!("0:{}", "ab".repeat(32));
+        let seed = |name: &str, tag: &str| {
+            let id = SecretId::new(name);
+            let metadata = Metadata::new(Some(&id), Algorithm::None, true)
+                .with_tag("tos-wallet-pq-seed-profile", "quantum-seed-v1")
+                .with_tag(SEED_ROLE_TAG, tag);
+            (algorithm_and_role(&metadata, name), full_wallet_name(&metadata, name))
+        };
+        for tag in ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] {
+            let name = format!("self-pay:{address}:{tag}");
+            let (shown, full) = seed(&name, tag);
+            assert_eq!(shown, (tag.to_owned(), "daily"));
+            assert_eq!(full, Some(format!("      record {name}")));
+        }
+        // A later key of a wallet has the start of its fingerprint after the algorithm.
+        let later = format!("self-pay:{address}:ml-dsa-87:{}", "0f".repeat(16));
+        assert_eq!(seed(&later, "ml-dsa-87").0, ("ml-dsa-87".to_owned(), "daily"));
+        let rescue = format!("self-pay:{address}:{RESCUE_SEED_ROLE}");
+        let (shown, full) = seed(&rescue, RESCUE_SEED_ROLE);
+        assert_eq!(shown, (RESCUE_SEED_ROLE.to_owned(), "rescue"));
+        assert!(full.is_some_and(|line| line.ends_with(RESCUE_SEED_ROLE)));
+        // The same kind of record of something that is no wallet has no wallet role.
+        assert_eq!(seed("controller", "ml-dsa-44"), (("ml-dsa-44".to_owned(), "-"), None));
+        // Any other record is shown as before.
+        let id = SecretId::new("console");
+        let metadata = Metadata::new(Some(&id), Algorithm::Ed25519, true);
+        assert_eq!(algorithm_and_role(&metadata, "console"), (Algorithm::Ed25519.to_string(), "-"));
+        assert_eq!(full_wallet_name(&metadata, "console"), None);
+    }
+
+    /// The listing reads the tag by a name of its own, because the signer is not part of
+    /// every build. This holds the two together.
+    #[cfg(feature = "pq-wallet")]
+    #[test]
+    fn the_listing_reads_the_tag_that_the_wallet_signer_writes() {
+        use wallet_pq_signer::{Role, vault};
+        assert_eq!(SEED_ROLE_TAG, vault::ROLE_TAG);
+        assert_eq!(RESCUE_SEED_ROLE, vault::role_tag(Role::Rescue));
+        for role in [Role::Primary, Role::Primary65, Role::Primary87] {
+            assert_ne!(vault::role_tag(role), RESCUE_SEED_ROLE);
+        }
     }
 
     #[test]
