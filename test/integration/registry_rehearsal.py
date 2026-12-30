@@ -155,6 +155,8 @@ class Rehearsal:
         self.queries = 1
         self.staked: set[int] = set()
         self.changes = 0
+        # What each command cost the wallet that sent it, in nanotos.
+        self.costs: list[tuple[str, int]] = []
         self.log = (out / "commands.log").open("w")
         self.private = Path()
         self.config = Path()
@@ -260,7 +262,8 @@ class Rehearsal:
         self.config.chmod(0o600)
         document = json.loads(self.config.read_text())
         document["chain_rpc"] = {
-            "urls": [f"http://127.0.0.1:{rpc_port}/jsonRPC"],
+            # The reads of a command take turns between two nodes.
+            "urls": [f"http://127.0.0.1:{rpc_port + node}/jsonRPC" for node in range(2)],
             "api_key": None,
         }
         document["master_wallet"] = None
@@ -347,6 +350,50 @@ class Rehearsal:
 
     def address(self, seat):
         return f"127.0.0.1:{self.quic_ports[seat]}"
+
+    async def paid(self, wallet, what, command):
+        """Runs a command of `wallet`. It pays once if it says that it is done, and else nothing;
+        what the wallet and the registry have on the chain decides."""
+        before = await self.client.raw_get_account_state(wallet.address)
+        last = await self.client.raw_get_account_state(self.registry)
+        assert before.last_transaction_id is not None
+        since = before.last_transaction_id.lt
+        output = await command
+
+        async def steps():
+            return [step for step in await self.transactions(wallet.address) if step.lt > since]
+
+        if "Done" not in output:
+            # Longer than a message needs to the wallet and on to the registry.
+            await asyncio.sleep(10)
+            assert not [step for step in await steps() if step.in_msg.is_external], output
+            after = await self.client.raw_get_account_state(self.registry)
+            assert after.last_transaction_id == last.last_transaction_id
+            self.note(f"cost: {what}: nothing sent, nothing paid")
+            return output
+
+        async def returned():
+            found = await steps()
+            back = [
+                step
+                for step in found
+                if step.in_msg.is_internal and step.in_msg.info.src == self.registry
+            ]
+            return (found, back) if back else None
+
+        found, back = await eventually(f"{what}: the rest comes back", returned)
+        sent = [step for step in found if step.in_msg.is_external]
+        assert len(sent) == len(back) == 1, found
+        out = sent[0].out_msgs[0].info
+        cost = out.value.tomis + out.fwd_fee + sum(step.total_fees.tomis for step in sent + back)
+        cost -= back[0].in_msg.info.value.tomis
+        after = await self.client.raw_get_account_state(wallet.address)
+        assert after.last_transaction_id is not None
+        if len(found) == 2 and after.last_transaction_id.lt == found[0].lt:
+            assert before.balance - after.balance == cost, (before.balance, after.balance, cost)
+        self.costs.append((what, cost))
+        self.note(f"cost: {what}: one message, {cost / TOS:.9f} TOS")
+        return output
 
     # The list of relays, on which the validators decide.
 
@@ -615,18 +662,42 @@ class Rehearsal:
         await self.vote(46, value, "parameter 46")
         await self.everywhere("an empty registry", lambda answer: answer.reason == "no_row")
         await self.ready_to_pay()
+        await self.check_no_row()
         await self.set_address(0, self.address(0), fails="has to name")
         for seat in range(4):
             await self.owner_registers(seat, self.operators[seat])
         await self.everywhere("operators named", lambda answer: answer.reason == "no_address")
         for seat in range(4):
             await self.ready_to_pay()
-            output = await self.set_address(seat, self.address(seat))
+            operator = self.operators[seat]
+            once = self.set_address(seat, self.address(seat))
+            output = await self.paid(operator, f"address of seat {seat + 1}", once)
             assert "Done" in output and "advertises" not in output, output
+            again = self.set_address(seat, self.address(seat))
+            output = await self.paid(operator, f"the same again for seat {seat + 1}", again)
+            assert "Nothing to do" in output, output
         await self.all_registered("check 1, registered")
         output = await self.set_address(0, self.address(0))
         assert "Nothing to do" in output, output
         await self.show_registry()
+
+    async def check_no_row(self):
+        """Without a row there is nothing to clear, and only an elected account opens one."""
+        clear = self.set_address(0, None)
+        output = await self.paid(self.operators[0], "--clear for a pool without a row", clear)
+        assert "Nothing to do" in output, output
+        # A wallet that stakes itself has no pool. This one is in no validator set.
+        document = json.loads(self.config.read_text())
+        binding = document["bindings"]["node-1"]
+        binding["wallet"] = "successor"
+        del binding["pool"]
+        self.write_config(document)
+        clear = self.set_address(0, None)
+        output = await self.paid(self.successor, "--clear for a wallet without a row", clear)
+        assert "Nothing to do" in output, output
+        first = self.set_address(0, self.address(0), fails="has no row yet")
+        await self.paid(self.successor, "a first row for an account that is not elected", first)
+        self.bind(0, "operator-1")
 
     async def show_registry(self):
         console = await asyncio.create_subprocess_shell(
@@ -656,21 +727,28 @@ class Rehearsal:
         await listed("check 7, no relay", {})
         await self.submit(change, signatures, fails="not enough signatures")
         signatures.append(await self.sign(change, 2))
-        assert "Done" in await self.submit(change, signatures)
+        sender = self.relay_operator
+        output = await self.paid(sender, "a relay is added", self.submit(change, signatures))
+        assert "Done" in output
+        again = self.submit(change, signatures)
+        assert "Nothing to do" in await self.paid(sender, "the same relay again", again)
         await listed("check 7, a relay is added", {RELAY: ("127.0.0.1:9", True)})
-        assert "Nothing to do" in await self.submit(change, signatures)
         assert f"relay={RELAY}" in (await self.show_registry()).lower()
 
         await self.set_relay_address(
             RELAY, "127.0.0.1:10", wallet="operator-1", fails="may not write this row"
         )
-        assert "Done" in await self.set_relay_address(RELAY, "127.0.0.1:10")
+        for wanted in ("Done", "Nothing to do"):
+            move = self.set_relay_address(RELAY, "127.0.0.1:10")
+            assert wanted in await self.paid(sender, f"address of the relay: {wanted}", move)
         await listed("check 7, its operator moves it", {RELAY: ("127.0.0.1:10", True)})
 
         removal = await self.propose(RELAY, None)
         half = [await self.sign(removal, seat) for seat in (2, 3)]
         await self.submit(removal, half, fails="not enough signatures")
-        assert "Done" in await self.submit(removal, [*half, await self.sign(removal, 0)])
+        enough = [*half, await self.sign(removal, 0)]
+        output = await self.paid(sender, "the relay is removed", self.submit(removal, enough))
+        assert "Done" in output
         await listed("check 7, it is removed", {})
         await self.submit(change, signatures, fails="has already been carried out")
         self.note("check 7: the signatures of the first file do not bring it back")
@@ -793,12 +871,15 @@ class Rehearsal:
         await eventually("the pool has the new operator", changed)
         self.operators[seat] = self.successor
         self.bind(seat, "successor")
-        assert "Done" in await self.set_address(seat, None)
+        for wanted in ("Done", "Nothing to do"):
+            clear = self.set_address(seat, None)
+            assert wanted in await self.paid(self.successor, f"--clear: {wanted}", clear)
         await self.everywhere(
             "the row is cleared", lambda answer: pool.hash_part in map(bytes, answer.not_registered)
         )
         assert (await self.status(self.nodes[seat])).reason == "no_address"
-        assert "Done" in await self.set_address(seat, self.address(seat))
+        write = self.set_address(seat, self.address(seat))
+        assert "Done" in await self.paid(self.successor, "address by the new operator", write)
         await self.all_registered("check 4, the new operator writes the row")
         await self.rotate("check 4, the new operator stakes")
         await self.all_registered("check 4, after its election")
@@ -937,13 +1018,16 @@ class Rehearsal:
                 self.nodes.append(node)
                 self.quic_ports.append(node.transport_ports[0] + QUIC_PORT_OFFSET)
             await dht.run(StartOptions(threads=1, verbosity=3))
-            with_rpc = StartOptions(
-                threads=1,
-                verbosity=3,
-                args=[*options.args, "--json-rpc-address", f"127.0.0.1:{rpc_port}"],
-            )
-            for seat, node in enumerate(self.nodes):
-                await node.run(with_rpc if seat == 0 else options)
+            with_rpc = [
+                StartOptions(
+                    threads=1,
+                    verbosity=3,
+                    args=[*options.args, "--json-rpc-address", f"127.0.0.1:{rpc_port + node}"],
+                )
+                for node in range(2)
+            ]
+            for node, start in zip(self.nodes, [*with_rpc, options, options], strict=True):
+                await node.run(start)
             await asyncio.wait_for(net.wait_mc_block(4), 120)
             self._client = await self.nodes[0].toslib_client()
             self._faucet = net.zerostate.main_wallet(self.client)
@@ -974,6 +1058,8 @@ class Rehearsal:
             await self.check_restart(options)
             # Last, because the parameter must never go back to an earlier registry.
             await self.check_wrong_contract()
+            total = sum(cost for _, cost in self.costs)
+            self.note(f"cost: {len(self.costs)} payments, together {total / TOS:.9f} TOS")
             self.note("REGISTRY_REHEARSAL_OK")
 
 
