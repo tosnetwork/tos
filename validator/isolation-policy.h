@@ -71,7 +71,7 @@ struct IsolationInputs {
   std::map<PublicKeyHash, std::optional<double>> relays;
   // The addresses of the members of custom overlays.
   adnl::QuicEndpointTable::Addresses custom_addresses;
-  // What is known about the way from this node's identities to the other members and back.
+  // What is known about the way from this node's identities to the other members and the relays, and back.
   std::vector<quic::QuicSender::PathRecord> paths;
 };
 
