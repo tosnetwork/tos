@@ -493,12 +493,14 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         alone: tuple[float | None, float | None] = (3, math.inf),
         came: int | None = 7,
         grew: tuple[int, int] = (3, 3),
+        public: bool = True,
     ) -> tuple[str, evidence.Row, list[str]]:
         """Row A13 or A14 with two validators. `packets` says what one of them sent to the relay,
         before and after the change of the registry. v2 goes back `back` seconds after the start,
         and both limit their transport again `new_list` seconds after the change. In A14, how long a
         message took that only r1 was given, before and after the change, how many packets came from
-        it afterwards, and how many messages of relays each validator got."""
+        it afterwards, and how many messages of relays each validator got. `public` says whether the
+        public nodes kept up with one relay."""
         clock = SharedClock()
         begun = clock.now
         changed = math.inf
@@ -563,12 +565,21 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 return 1.0
 
         driver.chain = Steady()
+
+        @contextmanager
+        def public_keeps_up(row: evidence.Row, relay: str) -> Generator[None]:
+            done.append(f"{relay} alone")
+            yield
+            done.append("until here")
+            row.check("the public nodes", "", "", public)
+
         with (
             mock.patch.object(rehearsal, "time", clock),
             mock.patch.object(asyncio, "sleep", clock.sleep),
             mock.patch.object(asyncio, "timeout", clock.timeout),
             mock.patch.multiple(
                 driver,
+                public_keeps_up=public_keeps_up,
                 halt=lambda *names: when(f"stop {' '.join(names)}"),
                 start=lambda *names: when(f"start {' '.join(names)}"),
                 move=lambda name: done.append(f"move {name}"),
@@ -606,6 +617,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("they did before", {}, "FAIL"),
             ("no readings", {"packets": lambda *_: None}, "NOT DECIDED"),
             ("one returns", {"packets": only_after, "back": 200}, "FAIL"),
+            ("the public stands", {"packets": only_after, "public": False}, "FAIL"),
         ]
         for name, case, wanted in cases:
             with self.subTest(name):
@@ -613,7 +625,8 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(verdict, wanted, row.checks)
                 # At the end the moved one is alone, and that is when the messages are sent.
                 first = ["stop r2", "move r2", "start r2", "r2 is at new"]
-                self.assertEqual(done, [*first, "stop r1", "messages", "start r1"])
+                last = ["stop r1", "r2 alone", "messages", "until here", "start r1"]
+                self.assertEqual(done, [*first, *last])
 
     async def test_a_relay_is_removed(self):
         def only_before(_: str, after: bool) -> int:
@@ -628,6 +641,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("no new list of addresses", {"packets": only_before, "new_list": None}, "FAIL"),
             ("it came too late", {"packets": only_before, "new_list": 61}, "FAIL"),
             ("one returns", {"packets": only_before, "back": 100}, "FAIL"),
+            ("the public stands", {"packets": only_before, "public": False}, "FAIL"),
             ("its message arrives", {"packets": only_before, "alone": (3, 5)}, "FAIL"),
             ("it did not take one", {"packets": only_before, "alone": (3, None)}, "NOT DECIDED"),
             ("nor before", {"packets": only_before, "alone": (None, math.inf)}, "NOT DECIDED"),
@@ -643,8 +657,9 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     done,
                     [
-                        *("r1 has only ['v1', 'v2']", "4 through r1", "r1 stands", "r2 sends"),
-                        *("r1 is at None", "r1 goes on", "4 through r1", "messages"),
+                        *("r1 has only ['v1', 'v2']", "r2 alone", "4 through r1", "r1 stands"),
+                        *("r2 sends", "r1 is at None", "r1 goes on", "4 through r1", "messages"),
+                        "until here",
                     ],
                 )
 
@@ -702,6 +717,51 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 # In the end there is one again.
                 self.assertEqual(changes, [("r2", None), ("r2", "there")])
 
+    async def test_the_public_nodes_with_one_relay(self):
+        """The validators have a block in each second. When the relay stopped with them, after it
+        was alone, and when it went on."""
+        cases: list[tuple[str, str, float, float, bool, str]] = [
+            ("as it has to be", "p", 999, 999, False, "PASS"),
+            ("not seen for 40 s", "p", 999, 999, False, "PASS"),
+            ("not seen for 70 s", "p", 999, 999, False, "NOT DECIDED"),
+            ("never seen", "p", 999, 999, False, "NOT DECIDED"),
+            ("one stands", "p2", 5, 999, False, "FAIL"),
+            ("the relay itself", "r2", 5, 999, False, "FAIL"),
+            ("it recovers too late", "p", 5, 80, False, "FAIL"),
+            ("it recovers in time", "p", 5, 60, False, "PASS"),
+            ("and the run ends", "p", 5, 999, True, "FAIL"),
+        ]
+        for name, who, stands, goes_on, stopped, wanted in cases:
+            driver: Any = self.driver("a", {})
+            clock = Clock()
+            begun = clock.now
+            row = evidence.Row("A13", "")
+            for second in range(-10, 150):
+                driver.chain.seen(begun + second, 100 + second, b"%d" % second, 0)
+            driver.machines = {}
+            for node in ("r2", "p", "p2"):
+                looks: list[tuple[float, int]] = []
+                for second in range(-10, 150):
+                    still = node == who and stands < second < goes_on
+                    looks.append((begun + second + 0.5, 100 + int(stands if still else second)))
+                driver.machines[node] = mock.Mock(looks=looks)
+            silent = {"not seen for 40 s": 80, "not seen for 70 s": 110, "never seen": 999}
+            if until := silent.get(name):
+                since = -99 if until == 999 else 40
+                quiet = driver.machines["p"]
+                quiet.looks = [look for look in quiet.looks if not since < look[0] - begun < until]
+            with self.subTest(name), mock.patch.object(rehearsal, "time", clock):
+                try:
+                    with driver.public_keeps_up(row, "r2"):
+                        clock.now += 149
+                        if stopped:
+                            raise Stopped("over")
+                except Stopped:
+                    driver.judge_so_far()
+                row.finished = True
+                row.red("see A14", "", True)
+                self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
+
     async def test_a_relay_comes_and_goes(self):
         for name, times, whole, wanted in (
             ("each time", 3, True, "PASS"),
@@ -717,6 +777,13 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             row = driver.rows_by_name["A16"] = evidence.Row("A16", "")
             row.red("see A14", "", True)
             driver.chain = mock.Mock(interval=lambda *_: 1.0)
+            alone: list[Any] = []
+
+            @contextmanager
+            def public_keeps_up(_: object, *of: str, alone: Any = alone) -> Generator[None]:
+                yield
+                alone.append(of)
+
             asked: list[str | None] = []
 
             async def submit(_: str, at: str | None, asked: Any = asked):
@@ -736,10 +803,12 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                     sign_and_submit=submit,
                     check_the_list=mock.AsyncMock(),
                     steady=steady,
+                    public_keeps_up=public_keeps_up,
                 ),
             ):
                 await driver.a16_steady()
             row.finished = True
+            self.assertEqual(alone, [("r2", "r1")])
             self.assertEqual(asked, [None, "there"] * 3)
             self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
 

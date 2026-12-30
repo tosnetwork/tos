@@ -128,6 +128,7 @@ from isolation_evidence import (
     read_answers,
     read_downloads,
     read_parent,
+    seconds,
     share_of,
     signature_loss,
     slowest,
@@ -214,6 +215,10 @@ LOOK = 10
 TAKEN_OVER = 60
 SEEN_AGAIN = 120
 LAST_PACKETS = 10
+# With one relay left, so long after the other one has gone, no public node may be further behind the
+# validators than this. In two trials the furthest was 11 s, and 149 s where they stood.
+ALONE_AFTER = 30
+KEEPS_UP = 60
 # Until the last validator is back in the public network after no relay is left: the time to take over
 # the change, and the time for which a relay counts as seen.
 NOBODY_LEFT = TAKEN_OVER + FRESH
@@ -501,6 +506,8 @@ class Machine:
         self.packets_lock: asyncio.Lock = asyncio.Lock()
         self.consensus: Consensus | None = None
         self.height: tuple[float, int, int] | None = None
+        # Of the masterchain, all that it told.
+        self.looks: list[tuple[float, int]] = []
         self.progress: Progress | None = None
         self.starts: int = 0
         # Of the last search for a block of its own: until when there was certainly none, and
@@ -871,6 +878,7 @@ class IsolationRehearsal(Rehearsal):
                         shards = (await client.get_shards(head)).shards
                         shard = min((s.seqno for s in shards), default=0)
                     machine.height = (time.time(), head.seqno, shard)
+                    machine.looks.append((time.time(), head.seqno))
                     self.heights.write(f"{time.time():.3f} {name} {head.seqno} {shard}\n")
                     try:
                         self.chain.seen(time.time(), head.seqno, head.root_hash, shard)
@@ -2079,14 +2087,38 @@ class IsolationRehearsal(Rehearsal):
         row.check("packets to its new address", sent, "above 0 for each", all_sent(sent.values()))
         # Whoever does not see it at its new address by now has no relay any more in a minute.
         stopped = await self.halt(*self.others_of(RELAY_MOVER))
-        await self.until(stopped + 90)
-        await self.check_messages(row, 1)
-        await self.until(stopped + 150)
+        with self.public_keeps_up(row, RELAY_MOVER):
+            await self.until(stopped + 90)
+            await self.check_messages(row, 1)
+            await self.until(stopped + 150)
         gone = self.leavers(names, begun)
         row.check("returns, at last with this relay alone", gone, "none", gone.none)
         await self.start(*self.others_of(RELAY_MOVER))
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
+
+    @contextmanager
+    def public_keeps_up(self, row: Row, relay: str, *more: str) -> Generator[None]:
+        """From now on only this relay has the blocks from the validators. The public nodes have to
+        go on with it alone. The nodes that tell their heights are itself, `more`, and the clients."""
+        names, since = [relay, *more, "p", "p2"], time.time()
+
+        def judge(row: Row):
+            start, end = since + ALONE_AFTER, time.time()
+            took = {
+                name: self.chain.behind(self.machines[name].looks, start, end, KEEPS_UP)
+                for name in names
+            }
+            row.check(
+                f"the public nodes behind the validators, with {relay} as the only relay",
+                {name: seconds(late) for name, late in took.items()},
+                f"at most {KEEPS_UP} s for each",
+                all_there(in_time(late, KEEPS_UP) for late in took.values()),
+            )
+
+        with self.if_stopped(row, judge):
+            yield
+        judge(row)
 
     def others_of(self, relay: str) -> list[str]:
         return [name for name in self.relays if name != relay]
@@ -2187,18 +2219,23 @@ class IsolationRehearsal(Rehearsal):
         def changes() -> list[float | None]:
             return self.moments(names, REMOVED, begun, CHANGES, CHANGES)
 
-        async with self.steady(row, relay, names, changes):
-            for number in range(1, CHANGES + 1):
-                for what, at in (("removed", None), ("added again", address)):
-                    await self.sign_and_submit(REMOVED, at)
-                    what = f"until all have read that it is {what}, {number}"
-                    await self.check_the_list(row, what, time.time())
+        # The one that comes and goes is a public node all the time, and may get no blocks elsewhere.
+        with self.public_keeps_up(row, relay, REMOVED):
+            async with self.steady(row, relay, names, changes):
+                await self.come_and_go(row, address)
 
         self.check_changes(row, names, REMOVED, begun, CHANGES)
         gone = self.leavers(names, begun)
         row.check("returns", gone, "none", gone.none)
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
+
+    async def come_and_go(self, row: Row, address: str):
+        for number in range(1, CHANGES + 1):
+            for what, at in (("removed", None), ("added again", address)):
+                await self.sign_and_submit(REMOVED, at)
+                what = f"until all have read that it is {what}, {number}"
+                await self.check_the_list(row, what, time.time())
 
     def check_changes(self, row: Row, names: Iterable[str], relay: str, since: float, count: int):
         """Whether the internal network of each validator took over every one of the changes."""
@@ -2221,54 +2258,57 @@ class IsolationRehearsal(Rehearsal):
         begun = await self.counted(*names)
         _ = self.meanwhile(row, names, begun)
         block_all_but(REMOVED, [self.ip(name) for name in names])
-        if self.with_red:
-            took = await self.only_through(REMOVED, self.users[:4], [])
-            what = "messages given only to it while it is in the list"
-            row.red(what, arrivals(took), all_arrived(took))
-            await self.until(begun + 60)
-            sent = await self.sent("removed", dict.fromkeys(names, begun))
-            row.red("packets to it before that", sent, all_sent(sent.values()))
-            # It has to know the last messages of these users before it stands.
-            await asyncio.sleep(LAST_PACKETS)
-        with self.standing(REMOVED):
-            before = await self.relayed_to_all(names)
-            written = time.time()
+        with self.public_keeps_up(row, other):
+            if self.with_red:
+                took = await self.only_through(REMOVED, self.users[:4], [])
+                what = "messages given only to it while it is in the list"
+                row.red(what, arrivals(took), all_arrived(took))
+                await self.until(begun + 60)
+                sent = await self.sent("removed", dict.fromkeys(names, begun))
+                row.red("packets to it before that", sent, all_sent(sent.values()))
+                # It has to know the last messages of these users before it stands.
+                await asyncio.sleep(LAST_PACKETS)
+            with self.standing(REMOVED):
+                before = await self.relayed_to_all(names)
+                written = time.time()
 
-            def changes() -> list[float | None]:
-                return self.moments(names, REMOVED, written, 1, 0)
+                def changes() -> list[float | None]:
+                    return self.moments(names, REMOVED, written, 1, 0)
 
-            async with self.steady(row, other, names, changes):
-                await self.sign_and_submit(REMOVED, None)
-                done = time.time()
-                await self.check_the_list(row, "until it is in the list of none", done)
-                what = "until all let in only the addresses of a new list"
-                last = await self.check_new_lists(row, what, names, written, done)
-            after = await self.relayed_to_all(names)
-            grew = {name: after[name] - before[name] for name in names}
-            row.tell("messages from relays that each counted, duplicates and others too", grew)
-            await self.until(last + LAST_PACKETS)
-        since = await self.counted(*names)
-        took: list[float | None] = []
+                async with self.steady(row, other, names, changes):
+                    await self.sign_and_submit(REMOVED, None)
+                    done = time.time()
+                    await self.check_the_list(row, "until it is in the list of none", done)
+                    what = "until all let in only the addresses of a new list"
+                    last = await self.check_new_lists(row, what, names, written, done)
+                after = await self.relayed_to_all(names)
+                grew = {name: after[name] - before[name] for name in names}
+                row.tell("messages from relays that each counted, duplicates and others too", grew)
+                await self.until(last + LAST_PACKETS)
+            since = await self.counted(*names)
+            took: list[float | None] = []
 
-        def judge(row: Row):
-            what = "messages given only to it afterwards, on chain"
-            row.check(what, arrivals(took), "none", none_arrived(took) if took else None)
+            def judge(row: Row):
+                what = "messages given only to it afterwards, on chain"
+                row.check(what, arrivals(took), "none", none_arrived(took) if took else None)
 
-        with self.if_stopped(row, judge):
-            _ = await self.only_through(REMOVED, self.users[4:8], took)
-        judge(row)
-        what = "messages given only to a relay that was removed (A14)"
-        self.row("A16").red(what, arrivals(took), none_arrived(took))
-        await self.until(since + 60)
-        came = await self.sent("from_removed", dict.fromkeys(names, since))
-        # Without any there was nothing to refuse.
-        good = all_sent(came.values()) or None
-        row.check("packets from it afterwards, before anybody decides", came, "above 0", good)
-        sent = await self.sent("removed", dict.fromkeys(names, since))
-        row.check("packets to it afterwards", sent, "0 for each", none_sent(sent.values()))
-        counts = {n: self.machines[n].refused(self.relay_id(REMOVED), written) for n in names}
-        row.tell("packets that came as far as the internal overlays and were refused there", counts)
-        await self.check_messages(row, 1)
+            with self.if_stopped(row, judge):
+                _ = await self.only_through(REMOVED, self.users[4:8], took)
+            judge(row)
+            what = "messages given only to a relay that was removed (A14)"
+            self.row("A16").red(what, arrivals(took), none_arrived(took))
+            await self.until(since + 60)
+            came = await self.sent("from_removed", dict.fromkeys(names, since))
+            # Without any there was nothing to refuse.
+            good = all_sent(came.values()) or None
+            row.check("packets from it afterwards, before anybody decides", came, "above 0", good)
+            sent = await self.sent("removed", dict.fromkeys(names, since))
+            row.check("packets to it afterwards", sent, "0 for each", none_sent(sent.values()))
+            counts = {n: self.machines[n].refused(self.relay_id(REMOVED), written) for n in names}
+            row.tell(
+                "packets that came as far as the internal overlays and were refused there", counts
+            )
+            await self.check_messages(row, 1)
         gone = self.leavers(names, begun)
         row.check("returns with the other relay", gone, "none", gone.none)
         interval = self.chain.interval(begun, time.time())

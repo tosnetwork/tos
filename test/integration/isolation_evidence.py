@@ -656,6 +656,29 @@ class Chain:
         )
         return None if holes and worst <= INTERVAL else worst
 
+    def behind(
+        self, looks: Sequence[tuple[float, int]], start: float, end: float, limit: float
+    ) -> float | None:
+        """How long the masterchain already had a block that this node did not have yet, at most.
+        `looks` are the heights that it told, and when. Between two of them it may have been as far
+        behind as with the height of the first one until the second. None if that is above the limit
+        and what was seen is not."""
+
+        def late(at: float, height: int) -> float:
+            place = bisect_right(self.tops[-1], height)
+            return max(0, at - self.grew[-1][place]) if place < len(self.grew[-1]) else 0
+
+        first, last = (bisect_right(looks, at, key=lambda look: look[0]) for at in (start, end))
+        inside = looks[max(0, first - 1) : last]
+        seen = max((late(at, height) for at, height in looks[first:last]), default=0)
+        if seen > limit:
+            return seen
+        if not first or start >= end:
+            return None
+        ends = [*(at for at, _ in inside[1:]), end]
+        most = max(late(at, look[1]) for at, look in zip(ends, inside, strict=True))
+        return seen if most <= limit else None
+
     def watched(self, start: float, end: float) -> bool:
         """Whether somebody read the heights all the time, also just before and at the end."""
         first = bisect_right(self.asked, start)

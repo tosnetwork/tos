@@ -776,6 +776,7 @@ class HeightsAndVotes(unittest.TestCase):
         for late in (32.5, 40):
             self.assertIsNone(chain.heights(-1, 5, late))
         self.assertIsNone(evidence.Chain().heights(-1, 5, 8))
+        self.assertIsNone(evidence.Chain().behind([], 5, 8, 60))
         holed = evidence.Chain()
         for at in range(30):
             if at not in (3, 4, 5):
