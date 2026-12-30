@@ -210,7 +210,7 @@ fn end(created_at: u32) -> u64 {
 
 pub(super) async fn list(chain: &dyn RegistryChain, ui: &mut dyn Ui) -> anyhow::Result<()> {
     let registry = find_registry(chain).await?;
-    let view = read_registry(chain, &registry, 0, 0).await?;
+    let view = read_registry(chain, &registry, &mut 0, 0).await?;
     let (now, rows) = (view.time, relay_rows(view.data)?);
     let in_use = rows.values().filter(|row| row.operator.is_some()).count();
     ui.show(&format!("registry: {registry}"));
@@ -246,9 +246,8 @@ async fn examine(
         "the change is for the registry -1:{}, and the one of this network is {registry}",
         hex::encode(change.registry)
     );
-    let view = read_registry(chain, registry, *known, OLDER_ANSWERS).await;
+    let view = read_registry(chain, registry, known, OLDER_ANSWERS).await;
     let view = view.context(NOTHING_SENT)?;
-    *known = view.last_lt;
     let now = view.time;
     let (written, end) = (u64::from(change.created_at), end(change.created_at));
     ensure!(now < end, "the change has expired: it was good until {}", format_ts(end));
@@ -338,8 +337,8 @@ pub(super) async fn propose(
 ) -> anyhow::Result<RelayChange> {
     let registry = find_registry(chain).await?;
     // The time of the chain: a wrong clock of this machine must not spoil the signatures.
-    let view = read_registry(chain, &registry, 0, 0).await?;
-    let mut known = view.last_lt;
+    let mut known = 0;
+    let view = read_registry(chain, &registry, &mut known, 0).await?;
     let change = RelayChange {
         registry: registry.address().get_bytestring(0).as_slice().try_into()?,
         created_at: u32::try_from(view.time).context("the time of the chain does not fit")?,
@@ -572,7 +571,9 @@ pub(super) async fn submit(
         return Ok(Outcome::Cancelled);
     };
     // The registry accepts no change from the future at all.
-    let (mut lines, row) = examine(chain, &registry, change, 0, &mut seen.registry).await?;
+    let examined = examine(chain, &registry, change, 0, &mut seen.registry).await;
+    journal.note(&registry, seen.registry)?;
+    let (mut lines, row) = examined?;
     if row == Some(row_after(change)) {
         return Ok(Outcome::NothingToDo);
     }

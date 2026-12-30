@@ -61,6 +61,8 @@ struct State {
     signed: Vec<Payment>,
     sent: usize,
     pauses: usize,
+    /// Another message reaches the registry at this time, right after the one of the wallet.
+    change_after: Option<u64>,
     /// The real contract, for the tests that need its rules.
     contract: Option<tos_sandbox::Blockchain>,
     /// The validators, and those that follow them once the node has signed.
@@ -131,6 +133,7 @@ impl FakeChain {
             signed: Vec::new(),
             sent: 0,
             pauses: 0,
+            change_after: None,
             contract: None,
             validators: Default::default(),
             next_validators: None,
@@ -250,6 +253,9 @@ impl State {
                     _ => None,
                 };
                 append(&mut self.registry_steps, lt + 1, order, vec![], failure);
+                if let Some(lt) = self.change_after.take() {
+                    append(&mut self.registry_steps, lt, id(3), vec![], None);
+                }
                 if self.next == Next::Executes {
                     let mut body = chain_block::SliceData::load_cell(payment.body).unwrap();
                     body.move_by(32 + 64 + 256).unwrap();
@@ -766,6 +772,58 @@ async fn an_older_state_is_no_success() {
     assert!(matches!(&outcome, Outcome::Unknown(why) if why.contains(OLD)), "{outcome:?}");
 }
 
+/// The table with the wanted row, as it was right after the message of [`Next::IsUndone`].
+fn right_after_the_message() -> (Vec<u8>, Position) {
+    (FakeChain::table(row(WALLET, Some(NEW))), Position { lt: 1002, hash: id(4) })
+}
+
+/// Somebody changes the row right after the message, and an endpoint does not know that yet.
+#[tokio::test]
+async fn a_newer_state_counts_against_an_older_one_that_matches() {
+    // The older state comes after a look at the row, or only after the search for the message.
+    for current in [4, 2] {
+        let chain = FakeChain::new(row(WALLET, Some(OLD)));
+        chain.change(|state| {
+            state.next = Next::IsUndone;
+            state.change_after = Some(2000);
+        });
+        chain.show_later(current, 1, &right_after_the_message());
+        let mut desk = Desk::new();
+        let outcome = desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+        assert!(matches!(&outcome, Outcome::Unknown(why) if why.contains(OLD)), "{outcome:?}");
+        assert_eq!(desk.attempt().unwrap().registry_lt, 2000);
+        // The next run knows it too, and writes the address again.
+        chain.change(|state| state.next = Next::Executes);
+        chain.show_later(1, 1, &right_after_the_message());
+        assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+        assert_eq!(chain.sent(), 2);
+    }
+}
+
+/// Also what a run sees that sends nothing, or that is told to wait.
+#[tokio::test]
+async fn what_a_run_has_seen_counts_for_the_next_one() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let mut desk = Desk::new();
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+    let before = chain.registry_now();
+    chain.change(|state| {
+        state.row = row(WALLET, Some(OLD));
+        append(&mut state.registry_steps, 2000, id(3), vec![], None);
+    });
+    assert_eq!(desk.run(&chain, &pooled(), Some(OLD)).await.unwrap(), Outcome::NothingToDo);
+    chain.show_later(0, 1, &before);
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+    assert_eq!(chain.sent(), 2);
+
+    chain.change(|state| state.next = Next::IsOnTheWay);
+    let outcome = desk.run(&chain, &pooled(), Some(OLD)).await.unwrap();
+    assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+    chain.change(|state| append(&mut state.registry_steps, 5000, id(5), vec![], None));
+    desk.run(&chain, &pooled(), Some(OLD)).await.unwrap_err();
+    assert_eq!(desk.attempt().unwrap().registry_lt, 5000);
+}
+
 #[tokio::test]
 async fn an_older_state_of_the_wallet_makes_no_message() {
     let chain = FakeChain::new(row(WALLET, Some(OLD)));
@@ -904,9 +962,9 @@ fn the_lock_file_is_not_a_link() {
 #[tokio::test]
 async fn a_search_from_an_older_state_decides_nothing() {
     let chain = FakeChain::new(row(WALLET, Some(OLD)));
-    let step = find(&chain, &masterchain(WALLET), 0, 101, |_| false).await;
+    let step = find(&chain, &masterchain(WALLET), 0, &mut 101, |_| false).await;
     assert!(step.unwrap_err().to_string().contains("older state"));
-    assert!(find(&chain, &masterchain(WALLET), 0, 100, |_| false).await.unwrap().is_none());
+    assert!(find(&chain, &masterchain(WALLET), 0, &mut 100, |_| false).await.unwrap().is_none());
 }
 
 #[tokio::test]

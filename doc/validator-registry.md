@@ -259,7 +259,7 @@ endpoint that does not answer is named in a warning and is not used by this run,
 reading nor for sending.
 
 **An endpoint that lags.** The endpoints of the configuration take turns, and one of them can be
-behind. The command notes the newest state of the registry and of the wallet that it has seen,
+behind. The command notes the newest state of the registry and of the wallet at every read,
 and neither pays nor reports success by an older one. It asks again for about half a minute, and
 then stops with `nothing is sent` and `older state`: repeat it later, or take the endpoint that
 lags out of the configuration.

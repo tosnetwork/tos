@@ -783,6 +783,28 @@ async fn a_change_is_not_submitted_again_when_an_endpoint_lags() {
     assert_eq!(chain.sent(), 2);
 }
 
+/// Somebody else removes the relay again, and an endpoint does not know that yet.
+#[tokio::test]
+async fn a_removed_relay_is_not_taken_for_present() {
+    let voters = four();
+    let chain = network(&voters);
+    let (mut desk, mut other) = (Desk::new(), Desk::new());
+    let change = addition(&chain, RELAY).await;
+    let signatures = desk.signed_by(&chain, &change, &voters).await;
+    assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
+    let before = chain.registry_now();
+    chain.change(|state| state.time += 10);
+    let removal = removal(&chain, RELAY).await;
+    let removed = other.signed_by(&chain, &removal, &voters).await;
+    assert_eq!(other.submit(&chain, &removal, &removed).await.unwrap(), Outcome::Done);
+    for late in [0, 1] {
+        chain.show_later(0, late, &before);
+        let error = desk.submit(&chain, &change, &signatures).await.unwrap_err();
+        assert!(format!("{error:#}").contains("already been carried out"), "{error:#}");
+    }
+    assert_eq!(chain.sent(), 2);
+}
+
 #[tokio::test]
 async fn only_its_operator_moves_a_relay() {
     let voters = four();

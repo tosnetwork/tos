@@ -406,6 +406,20 @@ impl Journal {
         Ok(Some(attempt))
     }
 
+    /// Keeps the newest state of the registry with the record, also of a run that sends nothing.
+    /// Without a record nothing was sent that an older state could hide.
+    fn note(&self, registry: &MsgAddressInt, last_lt: u64) -> anyhow::Result<()> {
+        match self.load()? {
+            Some(mut attempt)
+                if attempt.registry == registry.to_string() && attempt.registry_lt < last_lt =>
+            {
+                attempt.registry_lt = last_lt;
+                self.save(&attempt)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn save(&self, attempt: &Attempt) -> anyhow::Result<()> {
         let text = serde_json::to_vec_pretty(attempt)?;
         secrets_vault::private_file::write_private_atomic(&self.path, &text)
@@ -454,18 +468,18 @@ impl Outcome {
     }
 }
 
-/// The transaction that `matches`, going back from the newest one, which is not older than
-/// `at_least`, down to `after_lt`.
+/// The transaction that `matches`, going back from the newest one down to `after_lt`. The newest
+/// one is not older than `known`, which becomes its time.
 async fn find(
     chain: &dyn RegistryChain,
     address: &MsgAddressInt,
     after_lt: u64,
-    at_least: u64,
+    known: &mut u64,
     matches: impl Fn(&Step) -> bool + Send,
 ) -> anyhow::Result<Option<Step>> {
     let mut next = chain.account(address).await?.last;
     // An older state would hide the transaction, and the search would miss it in silence.
-    ensure!(next.lt >= at_least, "an older state of {address} was read than before");
+    not_older(address, next.lt, known)?;
     for _ in 0..HISTORY_PAGES {
         if next.lt <= after_lt {
             return Ok(None);
@@ -487,15 +501,15 @@ async fn find(
     anyhow::bail!("the history of {address} is too long to search")
 }
 
-/// Also notes the states that show the result, for every later decision.
+/// Also notes every state that it reads, for all later decisions.
 async fn fate(chain: &dyn RegistryChain, attempt: &mut Attempt) -> anyhow::Result<Fate> {
     let address = attempt.wallet.parse::<MsgAddressInt>()?;
     let wallet = chain.wallet(&address).await?;
     ensure!(
-        wallet.seqno >= attempt.seqno && wallet.last_lt >= attempt.wallet_lt,
+        wallet.seqno >= attempt.seqno,
         "the wallet has a lower sequence number than before; this may be an old state"
     );
-    attempt.wallet_lt = wallet.last_lt;
+    not_older(&address, wallet.last_lt, &mut attempt.wallet_lt)?;
     if wallet.seqno == attempt.seqno {
         // Both are of the same block, so the wallet has refused the message from here on.
         let expired = wallet.time > u64::from(attempt.valid_until);
@@ -506,7 +520,7 @@ async fn fate(chain: &dyn RegistryChain, attempt: &mut Attempt) -> anyhow::Resul
         });
     }
     let hash = &attempt.message_hash;
-    let sent = find(chain, &address, attempt.after_lt, wallet.last_lt, |step| {
+    let sent = find(chain, &address, attempt.after_lt, &mut attempt.wallet_lt, |step| {
         step.inbound.is_some_and(|inbound| hex::encode(inbound) == *hash)
     })
     .await?;
@@ -520,11 +534,9 @@ async fn fate(chain: &dyn RegistryChain, attempt: &mut Attempt) -> anyhow::Resul
         return Ok(Fate::NotSent("the wallet accepted the message but did not pay for it"));
     };
     let registry = attempt.registry.parse::<MsgAddressInt>()?;
+    let known = &mut attempt.registry_lt;
     let received =
-        find(chain, &registry, sent.position.lt, 0, |step| step.inbound == Some(order)).await?;
-    if let Some(received) = &received {
-        attempt.registry_lt = attempt.registry_lt.max(received.position.lt);
-    }
+        find(chain, &registry, sent.position.lt, known, |step| step.inbound == Some(order)).await?;
     Ok(match received {
         None => Fate::OnTheWay,
         Some(Step { failure: None, .. }) => Fate::Executed,
@@ -551,8 +563,15 @@ async fn settle_earlier(
     }
     let undecided = "an earlier message of this command may still take effect, and its result \
                      cannot be read; nothing is sent";
-    let now = chain.wallet(wallet).await.context(undecided)?.time;
-    let (reason, waiting) = match fate(chain, &mut attempt).await {
+    let mut known = attempt.seen(registry, wallet).wallet;
+    let now = read_wallet(chain, wallet, &mut known).await.context(undecided)?.time;
+    if attempt.wallet == wallet.to_string() {
+        attempt.wallet_lt = known;
+    }
+    let fate = fate(chain, &mut attempt).await;
+    // Also without a result.
+    journal.save(&attempt)?;
+    let (reason, waiting) = match fate {
         Ok(Fate::Executed | Fate::Refused(_) | Fate::NotSent(_)) => {
             attempt.settled = true;
             journal.save(&attempt)?;
@@ -610,16 +629,20 @@ struct RegistryView {
     data: Cell,
     /// The time of the block.
     time: u64,
-    last_lt: u64,
 }
 
-/// Why an answer decides nothing.
-fn older(account: &MsgAddressInt, shown: u64, known: u64) -> String {
-    format!(
+/// Every state of the registry and of the wallet passes here before anything is decided on it.
+/// `known` is the newest one so far. An older one is refused; a newer one takes its place, also
+/// when it then shows something else than what is wanted.
+fn not_older(account: &MsgAddressInt, shown: u64, known: &mut u64) -> anyhow::Result<()> {
+    ensure!(
+        shown >= *known,
         "the RPC endpoints show an older state of {account} than this command has seen before: \
          its last transaction there has the logical time {shown}, and {known} is known. Repeat \
          the command later, or take the endpoint that lags out of the configuration"
-    )
+    );
+    *known = shown;
+    Ok(())
 }
 
 /// The registry's data. An answer from before `known` is asked for again, `again` times: the
@@ -627,38 +650,38 @@ fn older(account: &MsgAddressInt, shown: u64, known: u64) -> String {
 async fn read_registry(
     chain: &dyn RegistryChain,
     registry: &MsgAddressInt,
-    known: u64,
+    known: &mut u64,
     again: usize,
 ) -> anyhow::Result<RegistryView> {
     let mut view = chain.account(registry).await?;
     for _ in 0..again {
-        if view.last.lt >= known {
+        if view.last.lt >= *known {
             break;
         }
         chain.pause().await;
         view = chain.account(registry).await?;
     }
-    ensure!(view.last.lt >= known, "{}", older(registry, view.last.lt, known));
+    not_older(registry, view.last.lt, known)?;
     ensure!(view.active, "the validator registry {registry} is not deployed, or is frozen");
     let data = registry_data(&view.code, &view.data)?;
-    Ok(RegistryView { data, time: view.time, last_lt: view.last.lt })
+    Ok(RegistryView { data, time: view.time })
 }
 
 /// The wallet, not older than `known`: an older one shows a sequence number that is used up.
 async fn read_wallet(
     chain: &dyn RegistryChain,
     address: &MsgAddressInt,
-    known: u64,
+    known: &mut u64,
 ) -> anyhow::Result<WalletView> {
     let mut wallet = chain.wallet(address).await?;
     for _ in 0..OLDER_ANSWERS {
-        if wallet.last_lt >= known {
+        if wallet.last_lt >= *known {
             break;
         }
         chain.pause().await;
         wallet = chain.wallet(address).await?;
     }
-    ensure!(wallet.last_lt >= known, "{}", older(address, wallet.last_lt, known));
+    not_older(address, wallet.last_lt, known)?;
     Ok(wallet)
 }
 
@@ -752,9 +775,9 @@ async fn set_address(
     };
 
     let direct = order.relay.is_none() && account.validator_id == account.wallet;
-    let view = read_registry(chain, &registry, seen.registry, OLDER_ANSWERS).await;
+    let view = read_registry(chain, &registry, &mut seen.registry, OLDER_ANSWERS).await;
+    journal.note(&registry, seen.registry)?;
     let view = view.context(NOTHING_SENT)?;
-    seen.registry = view.last_lt;
     let row = row_of(view.data, account, order)?;
     // Nothing to clear. A message would only open an empty row and pay for it.
     if order.relay.is_none() && row.is_none() && order.address.is_none() {
@@ -868,7 +891,8 @@ impl Entry<'_> {
         ui: &mut dyn Ui,
     ) -> anyhow::Result<Outcome> {
         let value = attached_value(self.price)?;
-        let wallet = read_wallet(chain, self.wallet, self.seen.wallet).await;
+        let mut known = self.seen.wallet;
+        let wallet = read_wallet(chain, self.wallet, &mut known).await;
         let wallet = wallet.context(NOTHING_SENT)?;
         // The time of the chain: a wrong clock of this machine must not make a message that lives
         // long.
@@ -924,7 +948,7 @@ impl Entry<'_> {
             message_hash: hex::encode(signed.hash),
             after_lt: wallet.last_lt,
             registry_lt: self.seen.registry,
-            wallet_lt: wallet.last_lt,
+            wallet_lt: known,
             settled: false,
         };
         // Written before it is sent: afterwards a crash must not forget it.
@@ -942,14 +966,11 @@ impl Entry<'_> {
                 Ok(Fate::NotSent(why)) => Outcome::NotSent(why),
                 Ok(Fate::Executed) => {
                     // This loop asks again by itself.
-                    let known = attempt.registry_lt;
+                    let known = &mut attempt.registry_lt;
                     let view = read_registry(chain, self.registry, known, 0).await;
-                    match view.and_then(|view| Ok((view.last_lt, (self.missing)(view.data)?))) {
-                        Ok((last_lt, None)) => {
-                            attempt.registry_lt = last_lt;
-                            Outcome::Done
-                        }
-                        Ok((_, Some(found))) => {
+                    match view.and_then(|view| (self.missing)(view.data)) {
+                        Ok(None) => Outcome::Done,
+                        Ok(Some(found)) => {
                             last = format!("the registry accepted the message, but shows {found}");
                             continue;
                         }
