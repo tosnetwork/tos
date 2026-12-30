@@ -247,15 +247,13 @@ RegistryTable RegistryReader::decode(const Source &source) const {
       return table;
     }
     auto set = unpacked.move_as_ok();
-    table.totals[i].total = set->total_weight;
     table.totals[i].members = static_cast<td::uint32>(set->list.size());
     for (const auto &member : set->list) {
       auto &row = members[member.validator_id];
       row.validator_id = member.validator_id;
       // A descriptor without a transport identity is reached by the identity of its key.
-      row.seats[i] =
-          RegistrySeat{adnl::AdnlNodeIdShort{member.adnl_addr.is_zero() ? member.validator_id.value : member.adnl_addr},
-                       member.weight};
+      row.seats[i] = RegistrySeat{
+          adnl::AdnlNodeIdShort{member.adnl_addr.is_zero() ? member.validator_id.value : member.adnl_addr}};
     }
   }
 
@@ -294,16 +292,6 @@ RegistryTable RegistryReader::decode(const Source &source) const {
       row.operator_id.set_zero();
       row.endpoint.reset();
     }
-    return table;
-  }
-  for (const auto &row : table.rows) {
-    for (std::size_t i = 0; i < kRegistrySets; i++) {
-      if (row.seats[i] && row.state == RegistryRow::State::ok) {
-        // At most `total`, which the unpacking has checked for overflow.
-        table.totals[i].registered += row.seats[i]->weight;
-        table.totals[i].registered_members++;
-      }
-    }
   }
   return table;
 }
@@ -341,22 +329,17 @@ void RegistryReader::refresh(const block::Config &config, vm::AugmentedDictionar
   inputs_ = inputs;
 }
 
-RegistrySnapshot RegistryReader::publish(const BlockIdExt &block, UnixTime time, bool dial_only, td::Timestamp now) {
-  if (!confirmed_at_ || block_ != block) {
-    block_ = block;
-    confirmed_at_ = now;
-  }
+RegistrySnapshot RegistryReader::publish(const BlockIdExt &block, UnixTime time, bool dial_only) const {
   RegistrySnapshot snapshot;
   static_cast<RegistryTable &>(snapshot) = table_;
   snapshot.mc_block = block;
   snapshot.mc_time = time;
-  snapshot.confirmed_at = confirmed_at_;
   snapshot.dial_only = dial_only;
   return snapshot;
 }
 
 RegistrySnapshot RegistryReader::read(const block::Config &config, vm::AugmentedDictionary &accounts,
-                                      const BlockIdExt &block, UnixTime time, bool dial_only, td::Timestamp now) {
+                                      const BlockIdExt &block, UnixTime time, bool dial_only) {
   auto unreadable = [&] {
     inputs_.reset();
     table_ = RegistryTable{};
@@ -370,11 +353,11 @@ RegistrySnapshot RegistryReader::read(const block::Config &config, vm::Augmented
   } catch (vm::VmVirtError &) {
     unreadable();
   }
-  return publish(block, time, dial_only, now);
+  return publish(block, time, dial_only);
 }
 
 RegistrySnapshot RegistryReader::read(td::Ref<vm::Cell> state_root, const BlockIdExt &block, UnixTime time,
-                                      bool dial_only, td::Timestamp now) {
+                                      bool dial_only) {
   try {
     block::gen::ShardStateUnsplit::Record state;
     td::Result<std::unique_ptr<block::Config>> config;
@@ -384,7 +367,7 @@ RegistrySnapshot RegistryReader::read(td::Ref<vm::Cell> state_root, const BlockI
     if (config.is_ok()) {
       vm::AugmentedDictionary accounts{vm::load_cell_slice_ref(std::move(state.accounts)), 256,
                                        block::tlb::aug_ShardAccounts};
-      return read(*config.ok(), accounts, block, time, dial_only, now);
+      return read(*config.ok(), accounts, block, time, dial_only);
     }
   } catch (vm::VmError &) {
     LOG(DEBUG) << "registry: the masterchain state " << block.to_str() << " cannot be decoded";
@@ -393,7 +376,7 @@ RegistrySnapshot RegistryReader::read(td::Ref<vm::Cell> state_root, const BlockI
   }
   inputs_.reset();
   table_ = RegistryTable{};
-  return publish(block, time, dial_only, now);
+  return publish(block, time, dial_only);
 }
 
 }  // namespace tos::validator

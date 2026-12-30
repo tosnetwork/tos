@@ -637,7 +637,10 @@ six hours do not apply.
 
 **When every relay is gone**, the validators return to the public network after a minute. Until then
 user messages are lost, though the node that took them has answered well: a node hands on a message
-once. Send them again after the return.
+once. In the first ten seconds or so after the return a message can still get lost, and the public
+node may answer with a timeout. A timeout says nothing: the message can be on chain a few seconds
+later, or never. So look first whether the account has taken the message, for example by its number,
+and send it again only if it has not.
 
 A public node that knew the validators before they were isolated, and has run ever since, needs some
 time after the return until it gets blocks again. In a test with six validators, isolated for eleven

@@ -89,8 +89,6 @@ class AdnlNetworkManager : public td::actor::Actor {
     };
     td::uint16 port;
     State state;
-    // Attempts to open it that failed since it should be open.
-    td::uint32 failed_attempts;
   };
 
   // Turns native ADNL traffic off or on, see NumberedSetting for the generation. It is on from the

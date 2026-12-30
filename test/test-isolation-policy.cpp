@@ -80,7 +80,7 @@ struct Net {
     row.state = RegistryRow::State::ok;
     row.endpoint = address(n + 1);
     for (auto set : sets) {
-      row.seats[set] = RegistrySeat{adnl_id(n), 1};
+      row.seats[set] = RegistrySeat{adnl_id(n)};
       table.totals[set].members++;
     }
     table.rows.push_back(row);
@@ -90,7 +90,7 @@ struct Net {
     for (size_t i = 0; i < table.rows.size(); i++) {
       table.rows[i].seats[kNext].reset();
       if (members.contains(i)) {
-        table.rows[i].seats[kNext] = RegistrySeat{adnl_id(static_cast<td::uint32>(i)), 1};
+        table.rows[i].seats[kNext] = RegistrySeat{adnl_id(static_cast<td::uint32>(i))};
       }
     }
   }

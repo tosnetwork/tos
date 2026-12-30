@@ -72,9 +72,9 @@ class TransportParts {
 
 // Takes the parts through the switch in order. It runs inside the actor that owns it.
 //
-// On:  QUIC has the list -> `quic_done` -> the DHT is off -> the ADNL ports are closed -> `all_done`.
-// Off: QUIC is open to all -> `quic_done`; at the same time the ADNL ports open, then the DHT is on and
-//      the addresses are published; after both -> `all_done`.
+// On:  QUIC has the list -> the DHT is off -> the ADNL ports are closed -> `done`.
+// Off: QUIC is open to all; at the same time the ADNL ports open, then the DHT is on and the addresses
+//      are published; after both -> `done`.
 //
 // Every part ignores a request older than its last one, and a confirmation of an older request is
 // ignored here. So a new request may come at any point and simply goes through all of its own steps.
@@ -86,8 +86,8 @@ class TransportIsolationSwitch {
   }
 
   // See NumberedSetting for the generation. Repeating the request in force asks every part that has not
-  // confirmed it again. There is no timeout: a port in use by another program keeps `all_done` waiting.
-  void set(TransportIsolation want, td::Promise<td::Unit> quic_done, td::Promise<td::Unit> all_done);
+  // confirmed it again. There is no timeout: a port in use by another program keeps `done` waiting.
+  void set(TransportIsolation want, td::Promise<td::Unit> done);
   void confirmed(TransportParts::Part part, td::uint64 generation);
 
   td::uint64 generation() const {
@@ -120,8 +120,7 @@ class TransportIsolationSwitch {
   NumberedSetting<bool> dht_setting_{true};
   bool dht_enabled_ = true;
   std::map<TransportParts::Part, Progress> progress_;
-  GenerationWaiters quic_waiters_;
-  GenerationWaiters all_waiters_;
+  GenerationWaiters waiters_;
 };
 
 // The parts of a running node.
@@ -132,9 +131,6 @@ class NodeTransportParts final : public TransportParts {
 
   void start(td::actor::ActorId<quic::QuicSender> quic, td::actor::ActorId<adnl::AdnlNetworkManager> adnl_ports,
              td::actor::ActorId<adnl::AdnlPeerTable> adnl, Confirm confirm);
-  bool is_started() const {
-    return static_cast<bool>(confirm_);
-  }
   void add_dht_node(td::actor::ActorId<dht::Dht> node);
   void del_dht_node(td::actor::ActorId<dht::Dht> node);
   // The node addresses are published through. There may be none.
