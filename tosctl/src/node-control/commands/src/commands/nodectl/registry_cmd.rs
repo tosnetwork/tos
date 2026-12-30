@@ -253,6 +253,9 @@ trait RegistryChain: Sync {
     ) -> anyhow::Result<u64>;
     /// Parameter 34 with the hash of its cell, which is what a vote names it by.
     async fn validators(&self) -> anyhow::Result<(UInt256, ValidatorSet)>;
+    /// Parameter 36, empty when it is absent: only between an election and the change of the set
+    /// is there a next one.
+    async fn next_validators(&self) -> anyhow::Result<Option<ValidatorSet>>;
     /// The most bytes an external message may have, from parameter 43.
     async fn message_limit(&self) -> anyhow::Result<usize>;
     /// Lets the node vote for a hash. Returns the identity of its validator and the vote.
@@ -567,6 +570,30 @@ fn row_of(data: Cell, account: &Account, order: &Order) -> anyhow::Result<Option
     Ok(row.and_then(|row| Some(RegistryRow { address: row.address, operator: row.operator? })))
 }
 
+/// The rule of the contract for a row that does not exist yet: its account is in the current or
+/// the next validator set. Otherwise the message would be refused after the wallet has paid.
+async fn ensure_elected(
+    chain: &dyn RegistryChain,
+    validator_id: &MsgAddressInt,
+) -> anyhow::Result<()> {
+    let unread = "cannot read the validator sets (configuration parameters 34 and 36), so it is \
+                  unknown whether the registry would accept a first row; nothing is sent";
+    let (_, present) = chain.validators().await.context(unread)?;
+    let next = chain.next_validators().await.context(unread)?;
+    let id = validator_id.address().get_bytestring(0);
+    for validator in present.list().iter().chain(next.iter().flat_map(|set| set.list())) {
+        if validator.validator_id().context(unread)?.as_slice()[..] == id[..] {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "{validator_id} has no row yet, and the registry opens one only for an account in the \
+         current or the next validator set. It is in neither (configuration parameters 34 and \
+         36). Nothing is sent. Repeat the command once an election has chosen it: it is in the \
+         next set from the end of that election on"
+    )
+}
+
 /// A fifth more than the contract asks for, because prices can change before it arrives.
 fn attached_value(min_value: u64) -> anyhow::Result<u64> {
     let value = min_value
@@ -642,6 +669,9 @@ async fn set_address(
     if is_operator && current == order.address {
         return Ok(Outcome::NothingToDo);
     }
+    if row.is_none() {
+        ensure_elected(chain, &account.validator_id).await?;
+    }
 
     let election = chain.open_election().await?;
     if let (None, Some(staked)) = (order.relay, &election) {
@@ -658,6 +688,14 @@ async fn set_address(
         format!("account:  {name}"),
         format!("address:  {} -> {}", shown(current), shown(order.address)),
     ];
+    // Also with an unchanged address: the staking account takes its row back.
+    if let (Some(row), false) = (row, is_operator) {
+        lines.push(format!(
+            "operator: -1:{} -> -1:{}",
+            hex::encode(row.operator),
+            hex::encode(account.wallet_id())
+        ));
+    }
     if order.relay.is_some() && election.is_some() {
         lines.push(relay::ELECTION_WARNING.to_owned());
     }

@@ -275,6 +275,11 @@ impl RegistryChain for FakeChain {
     async fn validators(&self) -> anyhow::Result<(UInt256, ValidatorSet)> {
         Ok(self.0.lock().unwrap().validators.clone())
     }
+    async fn next_validators(&self) -> anyhow::Result<Option<ValidatorSet>> {
+        let state = self.0.lock().unwrap();
+        ensure!(!state.next_set_unreadable, "no answer");
+        Ok(state.next_set.clone())
+    }
     async fn message_limit(&self) -> anyhow::Result<usize> {
         Ok(self.0.lock().unwrap().message_limit)
     }

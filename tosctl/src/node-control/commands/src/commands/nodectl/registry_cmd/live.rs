@@ -171,6 +171,14 @@ impl RegistryChain for LiveChain {
         Ok((cell.repr_hash(), ValidatorSet::construct_from_cell(cell)?))
     }
 
+    async fn next_validators(&self) -> anyhow::Result<Option<ValidatorSet>> {
+        match self.rpc.get_optional_config_param(36).await? {
+            None => Ok(None),
+            Some(ConfigParamEnum::ConfigParam36(set)) => Ok(Some(set.next_validators)),
+            Some(other) => anyhow::bail!("configuration parameter 36 is unexpected: {other:?}"),
+        }
+    }
+
     async fn message_limit(&self) -> anyhow::Result<usize> {
         let limits = match self.rpc.get_optional_config_param(43).await? {
             None => SizeLimitsConfig::default(),

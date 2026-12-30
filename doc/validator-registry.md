@@ -226,9 +226,18 @@ tosctl registry set-address --node <name> --address <a.b.c.d:port>
 when the node itself advertises another one, asks, and sends one message with about 0.04 TOS,
 of which the unused part returns. `--yes` skips the question.
 
-It sends nothing when the row already holds the address, when the owner has not named this
-wallet, when parameter 46 is not a known deployment, and while an election is open in which
-the account has not staked: both messages would use the same sequence number of the wallet.
+It sends nothing when the row already holds the address and names this wallet, when the owner
+has not named this wallet, when parameter 46 is not a known deployment, and while an election
+is open in which the account has not staked: both messages would use the same sequence number
+of the wallet.
+
+A wallet that stakes itself, without a pool, owns its row. Two things follow:
+
+- It opens the row with this command. The registry takes a first row only from an account in
+  the current or the next validator set, so before that the command stops without sending.
+  Repeat it once an election has chosen the account.
+- It takes the row back from an operator it had named. The command then sends a message also
+  when the address is unchanged, and shows `operator: -1:<old> -> -1:<new>` before it asks.
 
 | Result | What to do |
 | --- | --- |
