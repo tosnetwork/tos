@@ -869,15 +869,16 @@ class NodeHarness {
   }
 
  public:
-  // The node lives as long as its process, and catching up never ends: a node
-  // that goes away before that is a fatal error.
+  // Catching up never ends, and a node that goes away before that is a fatal error. So a node is stopped at the end of
+  // its test, and not destroyed.
   static NodeHarness &create(double initial_sync_delay, std::vector<adnl::AdnlNodeIdShort> peers = {},
                              std::map<adnl::AdnlNodeIdShort, std::string> capabilities = {},
                              bool with_external_master = false) {
     return *new NodeHarness(initial_sync_delay, std::move(peers), std::move(capabilities), with_external_master);
   }
-  // What the node stored is not read again.
+  // Ends the threads of the node. Otherwise it goes on beside the tests that follow, and while the process ends.
   void finish() {
+    scheduler_.stop();
     td::rmrf(directory_).ignore();
   }
 
