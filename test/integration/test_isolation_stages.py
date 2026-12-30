@@ -1570,7 +1570,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 drivers = [self.driver("d", {}) for _ in names]
 
                 async def begins(i: int, late: int = late, drivers: Any = drivers) -> float:
-                    await clock.sleep(late if i == 3 else i)
+                    await clock.sleep(late if i == 3 else 1.3 * i)
                     return await drivers[i].wave_begins()
 
                 for driver, name in zip(drivers, names, strict=True):

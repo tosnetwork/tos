@@ -1537,6 +1537,10 @@ class ManyNetworks(unittest.TestCase):
             self.assertEqual(self.verdicts(results, 2)[0], "PASS")
             results["d2-05"]["began"] = began
             self.assertEqual(self.verdicts(results, 2), ("NOT DECIDED", {}))
+        # Not one of them says when.
+        for name in evidence.wave_of("d2-05"):
+            results[name]["began"] = None
+        self.assertEqual(self.verdicts(results, 2), ("NOT DECIDED", {}))
 
     def test_results_of_another_driver(self):
         for change in ({"commit": "b" * 40}, {"plan": "q"}, {"commit": "a" * 40 + "-dirty"}):
