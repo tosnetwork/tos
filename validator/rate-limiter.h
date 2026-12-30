@@ -176,6 +176,9 @@ class UsageWindow {
 // protection, not a service guarantee: enough distinct identities on the
 // public overlay can still fill the shared half of every window.
 //
+// Without shares only the aggregate windows count. That is enough where every
+// source is a known member.
+//
 // A query that cannot be parsed is charged once against its source's own
 // small-request and global allowances and against the aggregate global window
 // only, so malformed traffic neither escapes accounting nor consumes the
@@ -185,8 +188,8 @@ class SourceAwareRateLimiter {
  public:
   SourceAwareRateLimiter(RateLimit global_limit, RateLimit heavy_limit, std::set<RequestID> heavy_requests,
                          RateLimit medium_limit, std::set<RequestID> medium_requests, RateLimit small_limit,
-                         std::set<RequestID> small_requests)
-      : limits_{global_limit, heavy_limit, medium_limit, small_limit} {
+                         std::set<RequestID> small_requests, bool with_shares = true)
+      : limits_{global_limit, heavy_limit, medium_limit, small_limit}, with_shares_(with_shares) {
     for (size_t w = 0; w < kWindows; w++) {
       aggregate_[w] = UsageWindow{limits_[w].window_size};
       shared_[w] = UsageWindow{limits_[w].window_size};
@@ -334,7 +337,7 @@ class SourceAwareRateLimiter {
   // The reserved part is half of the window rounded down; each registered
   // shard owns an equal whole-unit slice of it and the rest is shared.
   size_t reserved_total(size_t w) const {
-    return limits_[w].window_limit / 2;
+    return with_shares_ ? limits_[w].window_limit / 2 : 0;
   }
   size_t shard_share(size_t w) const {
     return shards_.empty() ? 0 : reserved_total(w) / shards_.size();
@@ -362,7 +365,7 @@ class SourceAwareRateLimiter {
       size_t limit = limits_[w].window_limit;
       if (charge.source[w]) {
         td::uint64 used = source_it == sources_.end() ? 0 : source_it->second.windows[w].used(time);
-        if (!fits(used, cost, per_source_limit(limit))) {
+        if (!fits(used, cost, with_shares_ ? per_source_limit(limit) : limit)) {
           return false;
         }
       }
@@ -455,6 +458,7 @@ class SourceAwareRateLimiter {
   }
 
   RateLimit limits_[kWindows];
+  bool with_shares_;
   UsageWindow aggregate_[kWindows];
   UsageWindow shared_[kWindows];
   std::map<RequestID, size_t> request_windows_;

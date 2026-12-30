@@ -36,11 +36,12 @@ class KeyBlockDiscovery {
       retried_ = false;
       return Step::Advance;
     }
-    // A capacity refusal can arrive as a missing proof or a silent timeout.
+    // A capacity refusal can arrive as a missing proof, as a reset stream or
+    // as a silent timeout.
     // Allow one fresh peer selection at this cursor before considering a
     // recent key block the tip. Only progress resets the cutoff.
     const auto code = reply.error().code();
-    if (!retried_ && (code == ErrorCode::notready || code == ErrorCode::timeout)) {
+    if (!retried_ && (code == ErrorCode::notready || code == ErrorCode::failure || code == ErrorCode::timeout)) {
       retried_ = true;
       return Step::Retry;
     }

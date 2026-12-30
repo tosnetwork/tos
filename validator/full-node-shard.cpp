@@ -423,48 +423,6 @@ void FullNodeShardImpl::send_block_finality_broadcast(BlockFinalityBroadcast fin
                           overlay::Overlays::BroadcastFlagAnySender(), broadcast_id, std::move(payload));
 }
 
-void FullNodeShardImpl::download_next_blocks(BlockHandle handle, td::Promise<BlockHandle> promise) {
-  route_.download_next_blocks(std::move(handle), std::move(promise));
-}
-
-void FullNodeShardImpl::download_block(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
-                                       td::Promise<ReceivedBlock> promise) {
-  route_.download_block(id, priority, timeout, std::move(promise));
-}
-
-void FullNodeShardImpl::download_zero_state(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
-                                            td::Promise<DownloadedPersistentState> promise) {
-  route_.download_zero_state(id, priority, timeout, std::move(promise));
-}
-
-void FullNodeShardImpl::download_persistent_state(BlockIdExt id, BlockIdExt masterchain_block_id,
-                                                  PersistentStateType type, td::uint32 priority, td::Timestamp timeout,
-                                                  td::Promise<DownloadedPersistentState> promise) {
-  route_.download_persistent_state(id, masterchain_block_id, type, priority, timeout, std::move(promise));
-}
-
-void FullNodeShardImpl::download_block_proof(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
-                                             td::Promise<td::BufferSlice> promise) {
-  route_.download_block_proof(block_id, priority, timeout, std::move(promise));
-}
-
-void FullNodeShardImpl::download_block_proof_link(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
-                                                  td::Promise<td::BufferSlice> promise) {
-  route_.download_block_proof_link(block_id, priority, timeout, std::move(promise));
-}
-
-void FullNodeShardImpl::get_next_key_blocks(BlockIdExt block_id, td::Timestamp timeout,
-                                            td::Promise<std::vector<BlockIdExt>> promise) {
-  route_.get_next_key_blocks(block_id, timeout, std::move(promise));
-}
-
-void FullNodeShardImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix,
-                                         ArchiveDownloadDir tmp_dir, td::Timestamp timeout, td::uint32 window,
-                                         bool speculative, td::Promise<std::string> promise) {
-  route_.download_archive(masterchain_seqno, shard_prefix, std::move(tmp_dir), timeout, window, speculative,
-                          std::move(promise));
-}
-
 void FullNodeShardImpl::probe_next_masterchain_block(BlockIdExt prev, td::Timestamp deadline, td::uint32 probe_budget,
                                                      td::Promise<startup_catchup::RoundResult> promise) {
   if (!shard_.is_masterchain()) {
@@ -472,12 +430,6 @@ void FullNodeShardImpl::probe_next_masterchain_block(BlockIdExt prev, td::Timest
     return;
   }
   route_.probe_next_masterchain_block(prev, deadline, probe_budget, std::move(promise));
-}
-
-void FullNodeShardImpl::download_out_msg_queue_proof(ShardIdFull dst_shard, std::vector<BlockIdExt> blocks,
-                                                     block::ImportedMsgQueueLimits limits, td::Timestamp timeout,
-                                                     td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise) {
-  route_.download_out_msg_queue_proof(dst_shard, std::move(blocks), limits, timeout, std::move(promise));
 }
 
 void FullNodeShardImpl::alarm() {

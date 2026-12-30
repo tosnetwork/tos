@@ -269,6 +269,33 @@ and until it dials the new one it can only answer what the moved node asks it. U
 conditions below hold, count the moved node as missing, although it runs: when a second node of
 a set of four was stopped in that state, the chain stopped.
 
+**Change three things, in this order**, for a validator and for a relay:
+
+1. **The node's own configuration** (`addrs` in `config.json`). The option `--ip` only counts when that file is
+   first made. While the node still runs, use `validator-engine-console`, with the node's UDP port and with the
+   categories that `get-config` shows for the old entry:
+
+   ```
+   add-addr <new a.b.c.d:port> [ 0 1 2 3 ] [ ]
+   del-addr <old a.b.c.d:port> [ 0 1 2 3 ] [ ]
+   ```
+
+   The node writes the file itself. Where `get-config` shows an `engine.quicAddr`, change that too, with
+   `add-quic-addr` and `del-quic-addr`; an `engine.addrProxy` is added with `add-proxy-addr`. If the node no longer
+   runs, edit the file, and only then: a running node replaces it with what it has in memory. `ip` in it is a
+   signed number:
+   `python3 -c 'import ipaddress as i; n=int(i.IPv4Address("<a.b.c.d>")); print(n-(n>>31<<32))'`.
+2. **The node's place.** Stop it, move it, and start it at the new address.
+3. **The registry**, with `tosctl registry set-address`.
+
+With only the registry changed the node looks healthy, because the validators reach it. But it announces the old
+address to everybody who finds it by its ADNL id or in the DHT, its own queries get no answer, and a relay is cut
+off from the public.
+
+To see that it is right: for a validator, `set-address` gives no `warning: the node itself advertises ...`, and
+afterwards `show-registry` says `reason=none` and shows the new address as `configured`. For a relay neither
+compares the two: look at `addrs` in `get-config`, which must hold the new address and not the old one.
+
 **Restart the node after every change of its address**, also when the change itself needs no
 restart, and only once the old address no longer leads to it. A connection from before the
 change says nothing about the new address, and the log does not show which address the other
@@ -522,7 +549,7 @@ to it:
 state=public
 transport=open
 unmet=option: not enabled at the start
-unmet=reachable: ...
+unmet=reachable: 3 of 7 members are proven, this node included; 5 are needed; missing: ...
 unmet=waiting: ...
 ```
 
@@ -544,8 +571,12 @@ An answer that is missing counts as a condition that is not met:
 | `in-step` | The newest masterchain block, the newest block of every shard and the block this node has fully applied are less than 60 seconds old |
 | `relay` | A [relay in the registry](#setting-up-a-relay) with a usable address has been seen within 60 seconds |
 | `internal-sources` | In the internal overlay of the masterchain and of every shard, a member has answered a ping sent within the last 60 seconds |
-| `reachable` | This node and every other member of the current set have reached each other at the registered addresses within 60 seconds. Asked for only before the node leaves |
+| `reachable` | This node and other members of the current set have reached each other at the registered addresses within 60 seconds: with this node, at least two thirds of the members by count. Asked for only before the node leaves |
 | `waiting` | All of this has held for ten minutes, and for six hours after a node returned because it was not `in-step` |
+
+A member that is down keeps no other node public. A member without a registered address keeps
+all of them public, so register before you are elected. Isolated nodes cannot reach a member that is
+registered with a wrong address.
 
 A node started with `-M` (`--not-all-shards`) stays public. It follows only some of the shards, and
 to make a block it also needs the outgoing messages of the neighbouring ones. It can only ask
@@ -608,7 +639,8 @@ the weight, removing more than half. There are 16 relays at most. After a change
 
 **Another address.** The operator of the relay sets it alone, with the operator account: `tosctl registry
 set-address --wallet <name> --relay <id> --address <a.b.c.d:port>`. An isolated validator then lets in the
-new address and no longer the old one, so another relay has to work meanwhile.
+new address and no longer the old one, so another relay has to work meanwhile. This is the last of three steps:
+first change the relay's own configuration and start it at the new address, as in [Moving nodes](#moving-nodes).
 
 **Removing a relay** goes the same way, with `propose --adnl <id> --remove`. From that block on, the validators
 take nothing more from it; what they had accepted is finished. It stays out: only a new signed change lets it in

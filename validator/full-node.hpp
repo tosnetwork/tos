@@ -47,6 +47,13 @@ namespace validator {
 
 namespace fullnode {
 
+// Where a download can go. A side that the node does not have is empty.
+struct DownloadSides {
+  td::actor::ActorId<FullNodeFastSyncOverlay> own;
+  bool own_first = false;
+  td::actor::ActorId<FullNodeShard> shard;
+};
+
 class FullNodeImpl : public FullNode {
   friend struct FastSyncSelectionTest;
 
@@ -239,17 +246,12 @@ class FullNodeImpl : public FullNode {
   void finish_leaving();
   bool has_validator_registry_ = false;
 
-  // Each download takes one way for all of its time, chosen anew for every
-  // download: through the public overlay, or, if the shard asked for has none,
-  // through an own one. An empty answer is the public one.
-  // A relay that is no validator asks for small things, that is for blocks,
-  // proofs and key blocks, in its own overlay also beside a public one, and
-  // takes the public one after it in the same download. So neither network can
-  // hold it up. States and archives stay public: they are what costs the
-  // validators most, and a relay follows the chain without them.
-  td::actor::ActorId<FullNodeShard> get_public_shard(ShardIdFull shard, bool historical = false);
-  td::actor::ActorId<FullNodeFastSyncOverlay> choose_own_overlay(ShardIdFull shard, bool no_public_overlay);
-  td::actor::ActorId<FullNodeFastSyncOverlay> choose_own_overlay_for_small(ShardIdFull shard, bool no_public_overlay);
+  // One rule for every download and every node: first inside while enough
+  // validators answer there, and first in public otherwise. If that brings
+  // nothing, the other side follows in the same download, so that neither
+  // network can hold a node up. An isolated node has no public side.
+  // Everything goes to the external master if there is one.
+  DownloadSides get_download_sides(ShardIdFull shard, bool historical = false);
   std::set<adnl::AdnlNodeIdShort> local_adnl_ids() const;
   int wc_monitor_min_split_ = 0;
 
@@ -387,16 +389,18 @@ class FullNodeImpl : public FullNode {
   td::actor::ActorOwn<TokenManager> out_msg_queue_query_token_manager_ =
       td::actor::create_actor<TokenManager>("tokens", /* max_tokens = */ 1);
 
-  // One for the node: the public overlays and the validators' own overlays spend
-  // the same allowances, so serving on the latter adds nothing to what this
-  // node may be made to read and send.
-  std::shared_ptr<FullNodeRateLimiter> limiter_;
-  // Shared by the same actors, like the limiter, so the answers to its
-  // refusals are bounded once for the node. Its counts are exported.
+  // The public overlays and the validators' own overlays have separate
+  // allowances of the same size, so what the public asks for is not missing for
+  // a validator that is behind. Only in public, where anyone may ask, the
+  // allowance is divided among the sources and shards.
+  std::shared_ptr<FullNodeRateLimiter> public_limiter_;
+  std::shared_ptr<FullNodeRateLimiter> internal_limiter_;
+  // Shared by the actors of both, so the answers to refusals are bounded once
+  // for the node. Its counts are exported.
   std::shared_ptr<RefusalAnswerBudget> refusal_answers_ = std::make_shared<RefusalAnswerBudget>(
       default_refusal_answer_limits(), td::Timestamp::now(), &health::node_state.refusal_answers);
 
-  decltype(limiter_) make_limiter(const FullNodeOptions& opts);
+  static std::shared_ptr<FullNodeRateLimiter> make_limiter(const FullNodeOptions& opts, bool with_shares);
 };
 
 }  // namespace fullnode

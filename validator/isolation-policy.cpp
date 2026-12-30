@@ -109,6 +109,8 @@ std::optional<std::string> no_relay(const IsolationInputs &in) {
   return names.empty() ? "none in the registry" : list(names);
 }
 
+// Whether this node's own network works, so members are counted and not their weight. One that is down
+// keeps nobody else public.
 std::optional<std::string> not_reachable(const IsolationInputs &in) {
   auto self = seat(*in.registry.row, RegistrySet::current)->adnl_id;
   // The answer about the paths may be older than the snapshot. So a proof has to be of the address that is
@@ -118,9 +120,14 @@ std::optional<std::string> not_reachable(const IsolationInputs &in) {
            proof->remote.get_ipv4() == row.endpoint->get_ipv4();
   };
   std::vector<std::string> names;
+  size_t members = 0;
   for (const auto &row : in.registry.snapshot->rows) {
     const auto &member = seat(row, RegistrySet::current);
-    if (!member || row.validator_id == in.registry.row->validator_id) {
+    if (!member) {
+      continue;
+    }
+    members++;
+    if (row.validator_id == in.registry.row->validator_id) {
       continue;
     }
     auto record = std::ranges::find_if(
@@ -132,7 +139,13 @@ std::optional<std::string> not_reachable(const IsolationInputs &in) {
       names.push_back(name(row) + (out ? " (inbound)" : back ? " (outbound)" : ""));
     }
   }
-  return names.empty() ? std::nullopt : std::optional{list(names)};
+  size_t proven = members - names.size();
+  size_t needed = (2 * members + 2) / 3;
+  if (members != 0 && proven >= needed) {
+    return std::nullopt;
+  }
+  return PSTRING() << proven << " of " << members << " members are proven, this node included; " << needed
+                   << " are needed; missing: " << list(names);
 }
 
 }  // namespace

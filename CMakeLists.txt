@@ -716,7 +716,7 @@ target_link_libraries(test-adnl adnl adnltest dht tl_api)
 add_executable(test-adnl-peer-pair-cap test/test-adnl-peer-pair-cap.cpp)
 target_link_libraries(test-adnl-peer-pair-cap adnl adnltest dht tl_api)
 add_executable(test-adnl-peer-pair-hardening test/test-td-main.cpp test/test-adnl-peer-pair-hardening.cpp)
-target_link_libraries(test-adnl-peer-pair-hardening adnl dht tl_api tdutils)
+target_link_libraries(test-adnl-peer-pair-hardening adnl adnltest dht keyring tl_api tdutils)
 add_executable(test-adnl-network-manager test/test-td-main.cpp test/test-adnl-network-manager.cpp)
 target_link_libraries(test-adnl-network-manager adnl dht tl_api tdutils)
 add_executable(test-dht test/test-dht.cpp)
@@ -2767,6 +2767,8 @@ add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
   -p 9000 -d tmp-dir-test-quic-response-timeouts -f ResponseTimeout)
 add_test(NAME quic-sender-response-size-limit COMMAND test-quic-sender
   -p 17000 -d tmp-dir-test-quic-response-size-limit -f ResponseSizeLimitIsNotATimeout)
+add_test(NAME quic-sender-refused-query COMMAND test-quic-sender
+  -p 19000 -d tmp-dir-test-quic-refused-query -f QuicRefusedQuery)
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
 add_test(NAME quic-sender-known-peer-address COMMAND test-quic-sender
@@ -2816,6 +2818,7 @@ set_tests_properties(
   quic-sender-tls-key-mismatch
   quic-sender-response-timeouts
   quic-sender-response-size-limit
+  quic-sender-refused-query
   quic-sender-restart
   quic-sender-dial-backoff
   quic-sender-dialed-addresses
@@ -2826,6 +2829,7 @@ set_tests_properties(
   quic-dial
   quic-replace
   quic-path-record
+  test-download-refusal-answers
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
   test-adnl-network-manager
@@ -2837,6 +2841,7 @@ set_tests_properties(
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
   test-overlay-instances
+  test-overlay-peer-cleanup
   test-overlay-returning-peers
   test-relay-externals
   test-http-server-limits
@@ -2850,7 +2855,8 @@ set_tests_properties(
   test-full-node-downloads
   test-rldp-http-tunnel
   PROPERTIES LABELS "network-safety")
-set_property(TEST test-adnl-ext-output-backpressure test-adnl-ext-refusal-close APPEND PROPERTY LABELS "network-safety")
+set_property(TEST test-adnl-ext-output-backpressure test-adnl-ext-refusal-close test-full-node-shard-admission
+             APPEND PROPERTY LABELS "network-safety")
 
 add_subdirectory(test)
 endif()

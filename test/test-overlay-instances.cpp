@@ -88,6 +88,13 @@ struct FastSyncSelectionTest {
     }
     return keys;
   }
+  static td::actor::ActorId<FullNodeShard> public_actor(const FullNodeImpl &node, ShardIdFull shard) {
+    return node.shards_.at(shard).actor.get();
+  }
+  static td::actor::ActorId<FullNodeFastSyncOverlay> internal_actor(const FullNodeImpl &node,
+                                                                    adnl::AdnlNodeIdShort local_id, ShardIdFull shard) {
+    return node.fast_sync_overlays_.id_to_overlays_.at(local_id).overlays_.at(shard).get();
+  }
   static std::size_t shard_actors(const FullNodeImpl &node) {
     return node.shard_actors_.size();
   }
@@ -610,6 +617,38 @@ class Fixture {
   FullNodeImpl &node() {
     return node_.get_actor_unsafe();
   }
+  void add_validator_adnl_id(adnl::AdnlNodeIdShort id) {
+    scheduler_.run_in_context([&] { td::actor::send_closure(node_, &FullNodeImpl::add_validator_adnl_id, id); });
+    settle();
+  }
+  // Sends queries from one peer to the masterchain's public overlay actor of the node, or to the
+  // internal one of an identity. Returns how many were admitted. They cannot be parsed: each takes
+  // one unit, and one that is admitted ends there.
+  std::size_t query_node(std::optional<adnl::AdnlNodeIdShort> internal, adnl::AdnlNodeIdShort from, std::size_t count) {
+    auto admitted = std::make_shared<std::size_t>(0);
+    auto answered = std::make_shared<std::size_t>(0);
+    const ShardIdFull shard{masterchainId};
+    scheduler_.run_in_context([&] {
+      for (std::size_t i = 0; i < count; i++) {
+        td::Promise<adnl::AdnlQueryAnswer> promise = [admitted, answered](td::Result<adnl::AdnlQueryAnswer> R) {
+          ++*answered;
+          *admitted += R.error().message() == td::Slice("cannot parse tosnode query");
+        };
+        td::BufferSlice query{"no query"};
+        if (internal) {
+          td::actor::send_closure(FastSyncSelectionTest::internal_actor(node(), *internal, shard),
+                                  &FullNodeFastSyncOverlay::receive_query, from, std::move(query), std::move(promise));
+        } else {
+          td::actor::send_closure(
+              td::actor::actor_dynamic_cast<FullNodeShardImpl>(FastSyncSelectionTest::public_actor(node(), shard)),
+              &FullNodeShardImpl::receive_query, from, std::move(query), std::move(promise));
+        }
+      }
+    });
+    settle();
+    CHECK(*answered == count);
+    return *admitted;
+  }
   // Everything the node does with the public overlays apart from a new block.
   // Returns the error code of the download, or 0 while it has no answer.
   int use_public_overlays() {
@@ -1051,6 +1090,27 @@ TEST(InternalOverlaySwitch, NodeNumbersItsActors) {
   f.update_internal(overlays, state, {seat});
   ASSERT_EQ(2u, FastSyncSelectionTest::last_number(overlays));
   f.update_internal(overlays, state, {});
+}
+
+// The public and the internal overlays have allowances of their own: what the public has spent is
+// not missing for a validator that is behind. In the internal overlay one member may use all of it.
+TEST(InternalOverlaySwitch, QueriesHaveTheirOwnAllowance) {
+  auto validators = Fixture::genesis()->get_total_validator_set(0)->export_vector();
+  const adnl::AdnlNodeIdShort seat{validator_transport_root(validators.at(0))};
+  const adnl::AdnlNodeIdShort member{validator_transport_root(validators.at(1))};
+  Fixture f;
+  f.start_node();
+  f.add_validator_adnl_id(seat);
+  f.node_shards({ShardIdFull{masterchainId}});
+
+  std::size_t admitted = 0;
+  for (td::uint64 peer = 1; peer <= 8; peer++) {
+    const auto of_peer = f.query_node(std::nullopt, adnl::AdnlNodeIdShort{bits(peer)}, k_default_ratelimit_global);
+    ASSERT_TRUE(of_peer <= k_default_ratelimit_global / 4);
+    admitted += of_peer;
+  }
+  ASSERT_TRUE(admitted >= k_default_ratelimit_global);
+  ASSERT_EQ(k_default_ratelimit_global, f.query_node(seat, member, k_default_ratelimit_global + 10));
 }
 
 const std::set<ShardIdFull> kBothShards{ShardIdFull{masterchainId}, ShardIdFull{basechainId}};
