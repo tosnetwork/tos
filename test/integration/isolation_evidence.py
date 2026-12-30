@@ -76,7 +76,8 @@ class Waits:
 
 
 USUAL = Waits()
-SHORT = Waits(settle=60, before_end=60, hold=180, record=300)
+# The hold is so long that its rest can still be told from the usual wait when a halted chain goes on.
+SHORT = Waits(settle=60, before_end=60, hold=300, record=300)
 
 
 @dataclass(frozen=True)
@@ -336,6 +337,9 @@ class Joined:
         self.comparable: bool = len(same) == 1
         if not self.comparable:
             self.lines.append("the groups did not run with the same waits and the same programs")
+        for name, result in results.items():
+            waits = " ".join(f"{what}={value}" for what, value in result["waits"].items())
+            self.lines.append(f"{name} ran with the waits {waits}")
         for group, plan in GROUPS.items():
             result = results.get(group)
             if result is None:

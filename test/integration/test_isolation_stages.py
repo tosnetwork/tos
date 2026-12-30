@@ -3,12 +3,15 @@
 The driver is the real one, with made-up nodes. Needs the bindings, but no node and no right.
 """
 
+import ast
 import asyncio
 import base64
+import inspect
 import json
 import math
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from collections import Counter
@@ -1429,6 +1432,41 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                     parts |= set(group.rows)
         self.assertEqual(parts, whole | {"A0"})
 
+    async def test_a_control_in_another_row_is_there(self):
+        """The driver names a row and how its checks begin. The stage of that row has to write one
+        that begins so, or the control could never be decided."""
+        stages = {
+            name: stage
+            for kind in ("a", "b")
+            for stage, rows in self.driver(kind, {}).whole_plan()
+            for name in rows
+        }
+        source = Path(rehearsal.__file__).read_text()
+        called = [
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "red_in"
+        ]
+        found: list[str] = []
+        for call in called:
+            _, row, begins = (ast.literal_eval(argument) for argument in call.args)
+            stage = ast.parse(textwrap.dedent(inspect.getsource(stages[row])))
+            written = [
+                str(ast.literal_eval(node.args[0]))
+                for node in ast.walk(stage)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "check"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+            ]
+            with self.subTest(row=row, begins=begins):
+                self.assertTrue(any(what.startswith(begins) for what in written), written)
+            found.append(row)
+        self.assertEqual(sorted(found), ["A14", "A7", "B6"])
+
     async def test_a_node_that_waits_otherwise(self):
         """The line of each start has to be there, and the last one has to have the waits."""
 
@@ -1436,7 +1474,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await look())
 
         short = str(evidence.SHORT)
-        self.assertEqual(short, "before_end=60 hold=180 record=300 settle=60")
+        self.assertEqual(short, "before_end=60 hold=300 record=300 settle=60")
         for told, starts, wanted in (
             ([short], 1, None),
             ([str(evidence.USUAL), short], 2, None),
@@ -1461,10 +1499,10 @@ class Stages(unittest.IsolatedAsyncioTestCase):
     async def test_the_rest_of_the_long_wait(self):
         """From the return on. If no more than the usual wait is left of it, it does not show."""
         for ago, left, wanted in (
-            (20, "161 s", True),
+            (20, "281 s", True),
             (20, "60 s", False),
             (20, None, False),
-            (130, "60 s", None),
+            (250, "60 s", None),
         ):
             clock = Clock()
             driver = self.driver("a", {"v1": Node()})
