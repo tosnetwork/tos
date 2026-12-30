@@ -175,6 +175,8 @@ class UserWallet(Wallet):
 class Stages(unittest.IsolatedAsyncioTestCase):
     IN_TIME: Mapping[str, float] = dict.fromkeys(("v1", "v2", "v3", "v4"), 600.0)
     out: Path = Path()
+    # Of row B10: how long after the relay was let out its messages counted.
+    quiet_for: float = 0
 
     @override
     def setUp(self):
@@ -928,16 +930,40 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(asked, [None, "there"] * 3)
             self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
 
-    async def third_relay(self, two_sets: bool, refused: float, arrives: bool) -> str:
-        """Row B10. The validators have the third relay 10 s after the submission."""
+    async def third_relay(
+        self,
+        two_sets: bool,
+        refused: float,
+        arrives: bool,
+        takes: int = 0,
+        first: float | None = None,
+        shards: Callable[[float], int] = lambda _: 5,
+    ) -> str:
+        """Row B10. The validators have the third relay 10 s after the submission. It takes no message
+        in the first `takes` tries, and has so many `shards` blocks so long after it is let out.
+        `first` is what became of the first message."""
         clock = SharedClock()
+        let_out: list[float] = []
+        tries = 0
+
+        async def only_through(*_: Any) -> list[float | None]:
+            nonlocal tries
+            tries += 1
+            number = tries
+            await clock.sleep(1)
+            if number == 1 and first is not None:
+                return [first]
+            return [None if number <= 4 * takes else 1.0 if arrives else math.inf]
+
+        async def read_progress(_: str) -> evidence.Progress:
+            return evidence.Progress(clock.now, 5, shards(clock.now - let_out[0]))
+
         node = Node()
         driver: Any = self.driver("b", {"v1": Node(), "v2": node})
         driver.with_red, driver.relays, driver.users = True, ["r1", "r2", "r3"], [0] * 4
-        driver.machines["r3"] = mock.Mock(fresh_height=lambda: (clock.now, 5, 5))
         row = driver.rows_by_name["B10"] = evidence.Row("B10", "")
         driver.rows_by_name["B11"] = evidence.Row("B11", "")
-        driver.chain = mock.Mock(interval=lambda *_: 1.0, best={-1: 5})
+        driver.chain = mock.Mock(interval=lambda *_: 1.0, best={-1: 5 + rehearsal.IN_STEP})
         driver.third = "change", ["2", "3", "4"], 1
         submitted: list[Any] = []
         knows: list[Any] = []
@@ -953,6 +979,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
         @asynccontextmanager
         async def steady(*of: Any) -> AsyncGenerator[None]:
+            self.quiet_for = clock.now - let_out[0]
             knows.append(of[4]("v2"))
             self.assertEqual(of[3](), [None, None])
             yield
@@ -964,15 +991,20 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch.object(rehearsal, "time", clock),
             mock.patch.object(asyncio, "sleep", clock.sleep),
-            mock.patch.multiple(rehearsal, block_all_but=mock.Mock(), unblock=mock.Mock()),
+            mock.patch.multiple(
+                rehearsal,
+                block_all_but=mock.Mock(),
+                unblock=lambda _: let_out.append(clock.now),
+            ),
             mock.patch.multiple(
                 driver,
+                read_progress=read_progress,
                 seat=lambda name: int(name[1:]),
                 ip=str,
                 relay_id=str,
                 relay_address=lambda _: "there",
                 isolated=mock.AsyncMock(),
-                only_through=mock.AsyncMock(return_value=[1.0 if arrives else math.inf]),
+                only_through=only_through,
                 sign=mock.AsyncMock(side_effect=lambda _, seat: str(seat)),
                 active_set=mock.AsyncMock(return_value={"since": 1 + two_sets}),
                 until_all_know=mock.AsyncMock(),
@@ -1001,6 +1033,25 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(two_sets=two_sets, refused=refused, arrives=arrives):
                 self.assertEqual(await self.third_relay(two_sets, refused, arrives), wanted)
+
+    async def test_a_relay_that_takes_no_message_at_first(self):
+        """While it is cut off it may lack the shard. Only a message that it took is a control."""
+        self.assertEqual(await self.third_relay(True, 0.1, False, takes=2), "PASS")
+        self.assertEqual(await self.third_relay(True, 0.1, True, takes=2), "FAIL")
+        self.assertEqual(await self.third_relay(True, 0.1, False, takes=10**6), "NOT DECIDED")
+        # What one message has shown is not lost because others have to be given again.
+        self.assertEqual(await self.third_relay(True, 0.1, False, takes=2, first=1.0), "FAIL")
+
+    async def test_a_relay_that_catches_up_in_leaps(self):
+        """It is given messages that count only when it has been in step for a while."""
+        _ = await self.third_relay(True, 0.1, False)
+        self.assertGreaterEqual(self.quiet_for, rehearsal.STAYS_IN_STEP)
+        # Its shard is there after 5 s, stands from 10 s on and is back after 25.
+        found = await self.third_relay(
+            True, 0.1, False, shards=lambda at: 5 if 5 < at < 10 or at > 25 else 4
+        )
+        self.assertEqual(found, "PASS")
+        self.assertGreaterEqual(self.quiet_for, 25 + rehearsal.STAYS_IN_STEP)
 
     async def sends_all_the_time(
         self,

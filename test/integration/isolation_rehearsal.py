@@ -257,6 +257,10 @@ LASTS = 60
 # blocks behind still is.
 CATCH_UP = 300
 IN_STEP = 10
+# How long a relay that was cut off has to be in step before the messages that it is given count.
+STAYS_IN_STEP = 20
+# How long one that is cut off is given new messages, until it has taken all of them.
+TO_BE_TAKEN = 240
 # After the key block with a new set, isolated validators were seen to refuse their relays from
 # 0.39 s to 0.68 s. A message that is sent later says nothing about that.
 GAP = 0.65
@@ -3241,17 +3245,41 @@ class IsolationRehearsal(Rehearsal):
         _ = self.meanwhile(row, names, begun)
         if self.with_red:
             block_all_but(THIRD, [self.ip(name) for name in self.seats])
-            took = await self.only_through(THIRD, self.users[:4], [])
+            # Cut off, it lacks the shard now and then, and takes no message until it has it. One
+            # that it never took says nothing, so it is given another one.
+            took: list[float | None] = [None] * 4
+            until = time.time() + TO_BE_TAKEN
+            while None in took and time.time() < until:
+                left = [i for i, one in enumerate(took) if one is None]
+                more = await asyncio.gather(
+                    *(self.only_through(THIRD, [self.users[i]], []) for i in left)
+                )
+                for i, one in zip(left, more, strict=True):
+                    took[i] = one[0]
             unblock(THIRD)
             what = f"messages given only to {THIRD} before it is in the list"
             row.red(what, arrivals(took), none_arrived(took))
             self.row("B11").red(f"{what} (B10)", arrivals(took), none_arrived(took))
 
-            async def in_step(_: str) -> bool | None:
-                height = self.machines[THIRD].fresh_height()
-                return height and height[1] >= self.chain.best[-1] - IN_STEP
+            # It gets there in leaps, and stands between them. While it lacks the shard its lite
+            # server takes no message. So it has to have both chains, and for a while.
+            since: float | None = None
 
-            what = f"until {THIRD} is in step again"
+            async def in_step(_: str) -> bool | None:
+                nonlocal since
+                # It is no validator, whose progress is read all the time.
+                progress = await self.read_progress(THIRD)
+                if progress is None:
+                    since = None
+                    return None
+                least = min(progress.masterchain, progress.shards)
+                if least < self.chain.best[-1] - IN_STEP:
+                    since = None
+                    return False
+                since = since or progress.at
+                return progress.at - since >= STAYS_IN_STEP
+
+            what = f"until {THIRD} has been in step for {STAYS_IN_STEP} s"
             await self.needed(row, what, [THIRD], in_step, time.time(), CATCH_UP)
         signatures = [*signatures, *[await self.sign(change, self.seat(n)) for n in ("v5", "v6")]]
         sets = signed_in, (await self.active_set())["since"]
