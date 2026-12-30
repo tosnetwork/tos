@@ -200,8 +200,9 @@ class FullNodeFastSyncOverlays {
       ShardIdFull shard, bool require_validator = true);
   td::actor::ActorId<FullNodeFastSyncOverlay> get_masterchain_overlay_for(adnl::AdnlNodeIdShort adnl_id);
   // Where to download from, for this shard or its nearest parent: an overlay of
-  // any local identity in which a member answers.
-  td::actor::ActorId<FullNodeFastSyncOverlay> choose_download_overlay(ShardIdFull shard);
+  // any local identity in which a member answers, and whether enough of them do
+  // for it to be asked before the public overlay.
+  std::pair<td::actor::ActorId<FullNodeFastSyncOverlay>, bool> choose_download_overlay(ShardIdFull shard);
   // The sources of one local identity, by the shards of its overlays. A shard
   // of the chain may be served by the overlay of a parent.
   void get_sources(adnl::AdnlNodeIdShort local_id,
@@ -220,9 +221,6 @@ class FullNodeFastSyncOverlays {
   // Whether the key is the transport key of a validator of the previous, the
   // current or the next set. The overlays let these send without a check.
   bool is_validator(PublicKeyHash key) const;
-  // Whether this node is in the internal network as a relay in the registry, and with no identity as a validator of
-  // these sets.
-  bool is_only_relay() const;
   // The relays in the validator registry, of the same masterchain state as the validators above.
   const std::set<adnl::AdnlNodeIdShort>& relays() const {
     return relays_;

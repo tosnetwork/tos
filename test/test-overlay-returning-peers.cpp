@@ -165,6 +165,7 @@ class Fixture {
     settle();
   }
   ~Fixture() {
+    plumtree_sim::drain_scheduler(scheduler_);
     scheduler_.run_in_context([&] {
       overlay_.reset();
       transport_.reset();

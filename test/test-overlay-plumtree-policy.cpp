@@ -360,10 +360,11 @@ TEST(Overlay, PublicPlumtreeSourcesAndObserver) {
   scheduler.run_in_context([&] { td::actor::send_closure(actors[0], &PolicyOverlay::run_periodic_work); });
   pump_scheduler(scheduler, 64);
   CHECK(network->next_event_time());
+  // The callbacks of undelivered queries refer to the overlays, and the network outlives the
+  // scheduler: drop them while the scheduler still runs, and let the overlays take the failures.
+  scheduler.run_in_context([&] { network->pop_due_events(std::numeric_limits<double>::infinity()); });
+  drain_scheduler(scheduler);
   scheduler.run_in_context([&] {
-    // The callbacks of undelivered queries refer to the overlays, and the network outlives the
-    // scheduler: drop them while the scheduler still runs.
-    network->pop_due_events(std::numeric_limits<double>::infinity());
     manager.reset();
     sender.reset();
     adnl.reset();
@@ -530,6 +531,7 @@ TEST(Overlay, PublicPeersPerAddressAreCountedAtTheConnection) {
   // A peer whose connection has no address is not admitted.
   learn(2, "undefined", false);
   check(13, 19);
+  plumtree_sim::drain_scheduler(scheduler);
   scheduler.run_in_context([&] {
     manager.reset();
     sender.reset();
