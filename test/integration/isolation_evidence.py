@@ -1104,6 +1104,8 @@ class Session:
     leaders: int = 0
     slots_per_window: int = 0
     places: dict[str, int] = field(default_factory=dict)
+    # When each validator began it.
+    began: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -1204,6 +1206,7 @@ class Consensus:
             known.leaders = int(event["total_validators"])
             known.slots_per_window = int(event["slots_per_leader_window"])
             known.places[name] = int(event["idx"])
+            known.began[name] = min(at, known.began.get(name, at))
         elif kind == "consensus.stats.candidateReceived":
             slot = event["id"]["slot"]
             first(self.received[name], slot)
@@ -1220,6 +1223,20 @@ class Consensus:
         elif kind == "consensus.simplex.stats.certObserved":
             if event["vote"]["@type"] == "consensus.simplex.finalizeVote":
                 first(self.final, event["vote"]["id"]["slot"])
+
+    def changes(self, chain: int, start: float, end: float) -> list[float]:
+        """When the chain got a new session in that time, by the first validator that began it."""
+        known = [s for s in self.sessions.values() if s.chain == chain and s.began]
+        return sorted(at for s in known if start < (at := min(s.began.values())) < end)
+
+    def made_up_for(self, name: str, chain: int, start: float, end: float) -> int:
+        """How many of the slots of that time, in which this validator stood, it has accepted all
+        the same. It can only have done that afterwards, in the session itself."""
+        return sum(
+            start < at < end and self.sessions[slot[0]].chain == chain
+            for slot, at in self.accepted.items()
+            if slot in self.accepted_by[name]
+        )
 
     def slots(self, chain: int) -> dict[int, Slot]:
         """Where the consensus agreed on each block of the chain, as far as the logs say it."""
@@ -1888,11 +1905,13 @@ def chain_of(block: str) -> str:
     return "masterchain" if block.startswith("(-1,") else "shard"
 
 
+BLOCK = -1542780418
 # How long a node waits for the answer to one request, in seconds, by the number of the function: for
-# a block, for the next one or the next ones, and for what there is of a proof and the proof itself.
-# A block has the ten seconds of the whole download. Of others the rehearsal takes the member's word.
+# a block, for the next one or the next ones, for what there is of a proof and the proof itself, and
+# for the next key blocks. A block has the ten seconds of the whole download, but only half of them
+# if the public network can be asked after the members.
 ASKER_WAITS = {
-    -1542780418: 10,
+    BLOCK: 10,
     -2018703481: 5,
     -136149440: 5,
     451077272: 1,
@@ -1901,7 +1920,15 @@ ASKER_WAITS = {
     1335222815: 3,
     184689807: 3,
     -1052954302: 3,
+    734223138: 1,
 }
+BLOCK_WITH_TWO_NETWORKS = 5
+
+
+def next_change(now: float, lifetime: int) -> float:
+    """When the validators begin new sessions: with the first block of each new period of that
+    length, counted from the beginning of the unix time."""
+    return float((math.floor(now / lifetime) + 1) * lifetime)
 
 
 @dataclass(frozen=True)
@@ -1931,12 +1958,20 @@ class Answer:
         return self.outcome in ("served", "announced") and not self.applied
 
     @property
-    def open_until(self) -> float:
-        """Until when the validator waited for it. An answer that the rehearsal holds back ends for
-        the member long after the validator has given it up."""
+    def unknown_wait(self) -> bool:
+        """The answer was held back, and how long the validator waited for it is not known."""
+        return self.applied == "late" and self.function not in ASKER_WAITS
+
+    def open_until(self, back: float | None = None) -> float:
+        """Until when the validator waited for it, at least. `back` is when it returned to the public
+        network. An answer that the rehearsal holds back ends for the member long after the validator
+        has given it up."""
         if self.applied != "late":
             return self.done
-        return min(self.done, self.asked + ASKER_WAITS.get(self.function, math.inf))
+        wait = ASKER_WAITS.get(self.function, 0)
+        if self.function == BLOCK and back is not None and self.asked >= back:
+            wait = BLOCK_WITH_TWO_NETWORKS
+        return min(self.done, self.asked + wait)
 
 
 def lines_of(text: str) -> list[dict[str, Any]] | None:
@@ -2041,11 +2076,11 @@ def came_from(download: Download, answer: Answer) -> bool:
     return download.chain == answer.chain and 1 <= ahead <= 10
 
 
-def most_at_once(answers: Iterable[Answer]) -> int:
+def most_at_once(answers: Iterable[Answer], back: float | None = None) -> int:
     """How many of these requests were open at the same time. One that ends when the next one
     begins is not open with it."""
     # A refusal can end in the microsecond in which it began. It was open all the same.
-    ends = ((a.asked, max(a.open_until, a.asked + 1e-6)) for a in answers)
+    ends = ((a.asked, max(a.open_until(back), a.asked + 1e-6)) for a in answers)
     edges = sorted(edge for begin, end in ends for edge in ((begin, 1), (end, -1)))
     now = most = 0
     for _, change in edges:
@@ -2096,7 +2131,9 @@ def asked_after(
     return asked, True if asked else None if now < back + 20 else False
 
 
-def items(answers: Iterable[Answer], downloads: Sequence[Download] = ()) -> list[Item]:
+def items(
+    answers: Iterable[Answer], downloads: Sequence[Download] = (), back: float | None = None
+) -> list[Item]:
     by_item: dict[tuple[str, int], list[Answer]] = defaultdict(list)
     for answer in answers:
         by_item[answer.block, answer.function].append(answer)
@@ -2116,7 +2153,7 @@ def items(answers: Iterable[Answer], downloads: Sequence[Download] = ()) -> list
             Item(
                 found[0].chain,
                 len(found),
-                most_at_once(found),
+                most_at_once(found, back),
                 refused,
                 None if served is None else served - first,
                 None if applied is None else applied - first,

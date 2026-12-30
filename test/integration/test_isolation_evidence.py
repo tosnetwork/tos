@@ -443,6 +443,43 @@ class ConsensusOfFour(unittest.TestCase):
             consensus.read(name, json.dumps(line, separators=(",", ":")).encode())
         return consensus
 
+    def test_when_a_session_began(self):
+        consensus = evidence.Consensus()
+
+        def event(name: str, session: str, at: float, chain: int):
+            told = {
+                "@type": "consensus.stats.id",
+                "workchain": chain,
+                "idx": 0,
+                "total_validators": 4,
+                "slots_per_leader_window": 2,
+            }
+            line = {
+                "@type": "consensus.stats.events",
+                "id": session,
+                "events": [{"ts": at, "event": told}],
+            }
+            consensus.read(name, json.dumps(line, separators=(",", ":")).encode())
+
+        event("v2", "old", 100, 0)
+        event("v2", "new", 350.5, 0)
+        event("v3", "new", 350.4, 0)
+        # The one that stood begins it later, and once more after a new start.
+        event("v1", "new", 365, 0)
+        event("v3", "new", 370, 0)
+        event("v2", "other", 351, -1)
+        self.assertEqual(consensus.changes(0, 335, 366), [350.4])
+        self.assertEqual(consensus.changes(-1, 335, 366), [351])
+        self.assertEqual(consensus.changes(0, 351, 380), [])
+        self.assertEqual(consensus.changes(0, 300, 350.4), [])
+
+    def test_what_a_validator_accepted_of_the_time_in_which_it_stood(self):
+        consensus = self.session()
+        self.assertEqual(consensus.made_up_for("v1", -1, 10, 20), 20)
+        self.assertEqual(consensus.made_up_for("v1", 0, 10, 20), 0)
+        consensus.accepted_by["v1"] = {("s", slot) for slot in range(30)}
+        self.assertEqual(consensus.made_up_for("v1", -1, 10, 20), 10)
+
     @staticmethod
     def look(period: evidence.Period) -> evidence.Look:
         return evidence.Look(period, [0, 0, 1], 0.9)
@@ -1166,11 +1203,45 @@ class AnswersOfMembers(unittest.TestCase):
         # So many at the same moment are too many, whatever is done to the answers.
         for function in (next_ones, block, 7):
             self.assertEqual(late((0, 0, 0), function), 3)
-        # Of others, and of answers that were not held back, the member's end counts.
-        self.assertEqual(late((0, 5, 10), 7), 3)
+        # Of others only the beginning is known, and of answers that were not held back the end.
+        self.assertEqual(late((0, 5, 10), 7), 1)
         self.assertEqual(late((0, 5, 10), next_ones, applied=""), 3)
         # One that ended sooner is not open for longer.
-        self.assertEqual(self.answer(0, 2, "failed", applied="late", function=block).open_until, 2)
+        self.assertEqual(
+            self.answer(0, 2, "failed", applied="late", function=block).open_until(), 2
+        )
+
+    def test_a_block_has_half_the_time_with_two_networks(self):
+        block, key_blocks = evidence.BLOCK, 734223138
+
+        def late(back: float | None, *times: float, function: int = block) -> int:
+            held = [
+                self.answer(a, a + 12, "served", applied="late", function=function) for a in times
+            ]
+            (item,) = evidence.items(held, back=back)
+            self.assertEqual(evidence.most_at_once(held, back), item.at_once)
+            return item.at_once
+
+        # Members get five seconds, then the public network is asked.
+        self.assertEqual(late(100, 100, 107.1, 114.2), 1)
+        self.assertEqual(late(None, 100, 107.1, 114.2), 2)
+        self.assertEqual(late(100, 100, 104.9), 2)
+        # One that went out before the return keeps its time.
+        self.assertEqual(late(100, 99, 107.1), 2)
+        # Those for the next key blocks end after a second, before and after it.
+        self.assertEqual(late(100, 90, 93.1, 96.7, 100.2, 103.3, function=key_blocks), 1)
+        self.assertEqual(late(100, 100, 100.9, function=key_blocks), 2)
+
+    def test_an_unknown_wait(self):
+        self.assertTrue(self.answer(0, 12, "served", applied="late").unknown_wait)
+        self.assertFalse(self.answer(0, 12, "served").unknown_wait)
+        known = self.answer(0, 12, "served", applied="late", function=evidence.BLOCK)
+        self.assertFalse(known.unknown_wait)
+
+    def test_the_next_change_of_the_sessions(self):
+        self.assertEqual(evidence.next_change(1000, 250), 1250)
+        self.assertEqual(evidence.next_change(1249.9, 250), 1250)
+        self.assertEqual(evidence.next_change(1250.1, 250), 1500)
 
     def test_the_numbers_of_the_functions(self):
         """They are the checksums of the lines in the scheme."""
@@ -1185,6 +1256,7 @@ class AnswersOfMembers(unittest.TestCase):
             "downloadKeyBlockProof": 3,
             "downloadBlockProofLink": 3,
             "downloadKeyBlockProofLink": 3,
+            "getNextKeyBlockIds": 1,
         }
         scheme = Path(__file__).parents[2] / "tl/generate/scheme/tos_api.tl"
         for line in scheme.read_text().splitlines():

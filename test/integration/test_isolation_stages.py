@@ -28,6 +28,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2]))
 import isolation_evidence as evidence  # noqa: E402
 import isolation_rehearsal as rehearsal  # noqa: E402
 from isolation_evidence import NoEvidence, Stopped  # noqa: E402
+from pytosiq_core import begin_cell  # noqa: E402
 from tosapi import toslib_api  # noqa: E402
 from toslib.toslibjson import ToslibError  # noqa: E402
 
@@ -2787,6 +2788,249 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
             with self.subTest(whole):
                 self.assertEqual(await self.end(driver, "B0", stage(), 0.2), wanted)
+
+    async def pings_only(
+        self,
+        chain: str,
+        returns: bool = True,
+        level_after: float = 4,
+        changes: bool = True,
+        made_up: bool = False,
+        slow_orders: float = 0,
+        whole: bool = True,
+        function: int = evidence.BLOCK,
+    ) -> tuple[evidence.Row, list[float], Clock]:
+        """The stage with made-up validators, whose shard gets a new session every 250 s. One that
+        stood either returns a minute after it stopped and is level 5 s later, or it is level so
+        long after the pause without a return. The row, when each of the four stood, and the clock."""
+        clock = Clock()
+        consensus = evidence.Consensus()
+        stood: list[float] = []
+        names = ("v1", "v2", "v3", "v4")
+
+        class Standing(Node):
+            name: str = ""
+            sessions: Any = mock.Mock(complete=whole)
+
+            def begun(self) -> float:
+                mine = [at for i, at in enumerate(stood) if names[i % 4] == self.name]
+                return mine[-1] if mine else math.inf
+
+            @override
+            def returned(self, since: float) -> tuple[float, str] | None:
+                at = self.begun() + 60
+                there = returns and since <= at <= clock.now
+                return (at, "in-step: the shard client is behind") if there else None
+
+            def fresh_progress(self) -> evidence.Progress:
+                level = self.begun() + (65 if returns else 30 + level_after)
+                behind = 50 if self.begun() <= clock.now < level else 0
+                return evidence.Progress(clock.now, 1000 - behind, 1000 - behind)
+
+        nodes = {name: Standing() for name in names}
+        for name, node in nodes.items():
+            node.name = name
+        driver = self.driver("e", nodes)
+        driver.consensus, driver.let_in, driver.waits = consensus, {}, evidence.SHORT
+        driver.in_force = 1
+
+        async def nothing(*_: object, **__: object):
+            await clock.sleep(0)
+
+        async def order(*_: object):
+            await clock.sleep(slow_orders)
+
+        async def paused(name: str, seconds: float) -> tuple[float, float]:
+            begun = clock.now
+            stood.append(begun)
+            await clock.sleep(seconds)
+            number = -1 if chain == "masterchain" else 0
+            session = f"s{len(stood)}"
+            consensus.sessions[session].chain = number
+            for i in range(10):
+                slot = (session, i)
+                consensus.accepted[slot] = begun + 1 + i
+                consensus.accepted_by["v2" if name != "v2" else "v3"].add(slot)
+                if made_up:
+                    consensus.accepted_by[name].add(slot)
+            at = evidence.next_change(begun, 250)
+            if changes and at < clock.now:
+                new = consensus.sessions[f"n{len(stood)}"]
+                new.chain, new.began = 0, {"v2" if name != "v2" else "v3": at}
+            return begun, clock.now
+
+        async def answers(asker: str) -> list[evidence.Answer]:
+            fault = rehearsal.FAULTS[names.index(asker)]
+            block = f"({-1 if chain == 'masterchain' else 0},8000000000000000,7)"
+            back = stood[-1] + 60
+            # Asked again after the members' five seconds and two of the public network.
+            times = (back + 1, back + 8, back + 15)
+            held = 12 if fault == "late" else 0.1
+            return [
+                evidence.Answer("v", at, at + held, function, block, False, fault, fault, "served")
+                for at in times
+            ]
+
+        def downloads(_: str) -> list[evidence.Download]:
+            block = f"({-1 if chain == 'masterchain' else 0},8000000000000000,7)"
+            return [evidence.Download(block, "public", clock.now, clock.now)]
+
+        async def lifetime() -> int:
+            return 250
+
+        async def peers(*_: object) -> dict[str, str]:
+            return {}
+
+        with (
+            mock.patch.multiple(
+                driver,
+                isolated=nothing,
+                order_answers=order,
+                paused=paused,
+                new_answers=answers,
+                downloads_of=downloads,
+                shard_session_lifetime=lifetime,
+                public_peers=peers,
+                let_in_again=nothing,
+                forget_most_memory=lambda _: 0,
+                most_memory=lambda _: 0,
+                running_others=lambda name: [nodes[n] for n in names if n != name],
+                leavers=lambda *_: rehearsal.Returns([], True),
+                by_the_log=lambda _name, at, since, _limit: at - since,
+            ),
+            mock.patch.object(rehearsal, "time", clock),
+            mock.patch.object(rehearsal.asyncio, "sleep", clock.sleep),
+        ):
+            row = driver.rows_by_name["E4"] = evidence.Row("E4", "")
+            await driver.e_pings_only("E4", chain)
+        self.assertEqual(len(stood), 4)
+        return row, stood, clock
+
+    @staticmethod
+    def of(row: evidence.Row, what: str) -> list[tuple[str, bool | None]]:
+        return [(c.measured, c.good) for c in row.checks if c.what.endswith(what)]
+
+    async def test_a_validator_stands_while_the_session_changes(self):
+        row, stood, clock = await self.pings_only("shard")
+        # Fifteen seconds before a change, and each before the next one.
+        self.assertEqual([at % 250 for at in stood], [235] * 4)
+        self.assertEqual([b - a for a, b in pairwise(stood)], [250] * 3)
+        self.assertLess(clock.now - stood[-1], 200)
+        self.assertEqual({c.good for c in row.checks}, {True}, row.checks)
+        seen = self.of(row, "a new session in the pause")
+        self.assertEqual(seen, [("15.0 s after its beginning", True)] * 4)
+        # After the return the members get only five of the ten seconds for a block.
+        self.assertEqual(self.of(row, "most of them at once"), [("1", True)] * 4)
+
+    async def test_the_masterchain_waits_for_no_session(self):
+        row, stood, _ = await self.pings_only("masterchain", changes=False)
+        self.assertLess(stood[-1] - stood[0], 500)
+        self.assertEqual({c.good for c in row.checks}, {True}, row.checks)
+        self.assertEqual(self.of(row, "a new session in the pause"), [])
+
+    async def test_a_validator_that_caught_up_through_the_consensus(self):
+        row, _, _ = await self.pings_only("shard", returns=False, changes=False, made_up=True)
+        self.assertEqual(self.of(row, "a new session in the pause"), [("none seen", None)] * 4)
+        for shown, good in self.of(row, ": the return"):
+            self.assertIsNone(good)
+            self.assertRegex(
+                shown, r"^none, level 4\.\d s .*: caught up through the consensus, 10 blocks$"
+            )
+        self.assertNotIn(False, {c.good for c in row.checks})
+        # It was not waited for any longer.
+        self.assertEqual(self.of(row, "until it is level, shards"), [])
+
+    async def test_a_validator_that_caught_up_nobody_knows_how(self):
+        row, _, _ = await self.pings_only("shard", returns=False)
+        for shown, good in self.of(row, ": the return"):
+            self.assertIsNone(good)
+            self.assertIn("caught up in another way", shown)
+
+    async def test_a_validator_that_stays_behind_and_does_not_return(self):
+        row, _, _ = await self.pings_only("shard", returns=False, level_after=200)
+        self.assertEqual(self.of(row, ": the return"), [("none", None)] * 4)
+        self.assertEqual({good for _, good in self.of(row, "until it is level, shards")}, {False})
+
+    async def test_a_return_whose_line_is_read_only_when_the_validator_is_level(self):
+        for read_after, wanted in ((2, "back"), (5, "level")):
+            clock, node = Clock(), Node()
+            begun, resumed = clock.now - 30, clock.now
+            line = (clock.now - 1, "in-step")
+
+            def returned(
+                _: float,
+                clock: Clock = clock,
+                at: float = resumed + read_after,
+                line: tuple[float, str] = line,
+            ) -> tuple[float, str] | None:
+                return line if clock.now >= at else None
+
+            cast(Any, node).returned = returned
+            driver = self.driver("e", {"v1": node})
+            cast(Any, node).fresh_progress = lambda clock=clock: evidence.Progress(
+                clock.now + 0.1, 100, 100
+            )
+            with (
+                self.subTest(read_after=read_after),
+                mock.patch.object(driver, "running_others", lambda _, node=node: [node]),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(rehearsal.asyncio, "sleep", clock.sleep),
+            ):
+                back, level = await driver.return_or_level("v1", begun, resumed, 90)
+                self.assertEqual(back, line if wanted == "back" else None)
+                self.assertEqual(level, None if wanted == "back" else resumed + 0.1)
+
+    async def test_a_return_without_a_new_session_in_the_pause(self):
+        """The orders took so long that the validator stood too late."""
+        row, _, _ = await self.pings_only("shard", slow_orders=26)
+        self.assertEqual(self.of(row, "a new session in the pause"), [("none seen", None)] * 4)
+        # Or the logs do not say it.
+        row, _, _ = await self.pings_only("shard", changes=False, whole=False)
+        wanted = [("none seen, a session log has a hole", None)] * 4
+        self.assertEqual(self.of(row, "a new session in the pause"), wanted)
+
+    async def test_an_answer_held_back_of_which_the_wait_is_unknown(self):
+        row, _, _ = await self.pings_only("shard", function=7)
+        last = self.of(row, "most of them at once")[-1]
+        self.assertEqual(last, ("1 or more, unknown wait of functions [7]", None))
+        self.assertEqual(self.of(row, "most of them at once")[0], ("1", True))
+        driver, row = self.driver("e", {}), evidence.Row("E4", "")
+        many = [
+            evidence.Answer(
+                "v", 1, 13, 7, "(0,8000000000000000,7)", False, "late", "late", "served"
+            )
+        ] * 3
+        driver.check_cost(row, "v4", many, 0)
+        self.assertIs(self.of(row, "most of them at once")[0][1], False)
+
+    async def test_the_length_of_a_session_of_the_shard(self):
+        driver = self.driver("e", {})
+        for tag, flags, lifetime, wanted in (
+            (0xC1, (), 250, 250),
+            (0xC2, (1,), 300, 300),
+            (0xC2, (1,), 0, None),
+            (0xC3, (), 250, None),
+            (None, (), 250, None),
+        ):
+            cell = begin_cell().store_uint(tag or 0, 8)
+            for flag in flags:
+                cell = cell.store_uint(flag, 8)
+            cell = cell.store_uint(77, 32).store_uint(lifetime, 32).store_uint(5, 32).end_cell()
+
+            async def read(_: object, index: int, cell: Any = cell, tag: int | None = tag) -> Any:
+                self.assertEqual(index, 28)
+                return cell if tag is not None else None
+
+            with (
+                self.subTest(tag=tag, lifetime=lifetime),
+                mock.patch.object(rehearsal, "read_parameter", read),
+                mock.patch.object(rehearsal.IsolationRehearsal, "client", None),
+            ):
+                if wanted is None:
+                    with self.assertRaises(Stopped):
+                        _ = await driver.shard_session_lifetime()
+                else:
+                    self.assertEqual(await driver.shard_session_lifetime(), wanted)
 
     async def test_blocks_that_came_too_late_for_one_chain(self):
         # When it was seen behind, and when level; the shards are never known.

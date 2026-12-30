@@ -144,6 +144,7 @@ from isolation_evidence import (
     look_up,
     most_at_once,
     namespaces,
+    next_change,
     none_arrived,
     none_sent,
     numbers,
@@ -374,6 +375,11 @@ WAVE_LIST = "wave.json"
 # Of run E. How long a validator stands, so that it misses blocks and has half a minute to get them.
 MISSED = 30
 FAULTS = ("refused", "missing", "wrong", "late")
+# What a validator missed of a shard it also gets from the members in the consensus, as long as the
+# session is there in which the blocks were made. So it has to stand while a new one begins, and that
+# in the middle of the time. The members get their orders a little before.
+CHANGE_AFTER = MISSED / 2
+ORDERED_BEFORE = 10
 # It asks for a thing again a tenth of a second after a failure, until it returns after a minute.
 MOST_REQUESTS = 650
 # A refusal ends an attempt at once. One that brings nothing ends by itself, and the next one may
@@ -2167,7 +2173,7 @@ class IsolationRehearsal(Rehearsal):
                 self.space.engines[name] = self.test_engine
             for name in (*self.seats, *self.outsiders):
                 self.space.delay(name, *(("rate", "1gbit") if name in self.seats else ()))
-            for name in self.seats if self.kind != "e" else ():
+            for name in self.seats:
                 self.machines[name].consensus = self.consensus
             for name in OTHER_THREE:
                 self.stores[name] = Growing(self.machines[name].node.directory)
@@ -3739,7 +3745,7 @@ class IsolationRehearsal(Rehearsal):
     ) -> float | None:
         """Whether it is level with the others in time, in each of the two. If it is not, although
         that can be read of all, it is a failure and not a hole. The time when it was, in both."""
-        parts = [Looks([part], since, limit) for part in ("masterchain", "shards")]
+        parts = self.no_looks_yet(since, limit)
 
         def judge(row: Row):
             for looks in parts:
@@ -3749,18 +3755,47 @@ class IsolationRehearsal(Rehearsal):
         latest = since + max(limit, 60) + LONGEST_GAP
         with self.if_stopped(row, judge):
             while time.time() < latest and any(looks.open for looks in parts):
-                own = self.machines[name].fresh_progress()
-                others = [machine.fresh_progress() for machine in self.running_others(name)]
-                level = level_with(own, others, since)
-                for looks in parts:
-                    for part in looks.names:
-                        good = level[part]
-                        if own is not None and good is not None:
-                            looks.add(part, own.at, good)
+                self.look_at_level(name, parts)
                 await asyncio.sleep(0.3)
         judge(row)
+        return self.level_since(parts)
+
+    @staticmethod
+    def no_looks_yet(since: float, limit: float) -> list[Looks]:
+        return [Looks([part], since, limit) for part in ("masterchain", "shards")]
+
+    def look_at_level(self, name: str, parts: Iterable[Looks]):
+        own = self.machines[name].fresh_progress()
+        others = [machine.fresh_progress() for machine in self.running_others(name)]
+        for looks in parts:
+            level = level_with(own, others, looks.since)
+            for part in looks.names:
+                good = level[part]
+                if own is not None and good is not None:
+                    looks.add(part, own.at, good)
+
+    @staticmethod
+    def level_since(parts: Sequence[Looks]) -> float | None:
+        """When it was level in all of them, if it was."""
         reached = [at for looks in parts for at in looks.came.values()]
         return max(reached) if len(reached) == len(parts) else None
+
+    async def return_or_level(
+        self, name: str, begun: float, resumed: float, timeout: float
+    ) -> tuple[tuple[float, str] | None, float | None]:
+        """Waits until a validator that stood goes back to the public network, or is level with the
+        others and has no reason to. The return, and otherwise when it was level."""
+        parts = self.no_looks_yet(resumed, timeout)
+        while time.time() < resumed + timeout:
+            if back := self.machines[name].returned(begun):
+                return back, None
+            self.look_at_level(name, parts)
+            if (level := self.level_since(parts)) is not None:
+                # The line about a return may not be read yet.
+                back = await self.return_of(name, begun, 3)
+                return back, None if back else level
+            await asyncio.sleep(0.3)
+        return self.machines[name].returned(begun), None
 
     async def b2_b3_pause(self):
         b2, b3, rest = self.row("B2"), self.row("B3"), self.others("v4")
@@ -3882,6 +3917,22 @@ class IsolationRehearsal(Rehearsal):
     async def active_set(self) -> dict[str, int]:
         value = decode_validator_set(await read_parameter(self.client, 34))
         return {"since": value["utime_since"], "until": value["utime_until"]}
+
+    async def shard_session_lifetime(self) -> int:
+        """In seconds, from the network's configuration."""
+        cell = await read_parameter(self.client, 28)
+        if cell is None:
+            raise Stopped("the network says nothing about the sessions")
+        value = cell.begin_parse()
+        tag = value.load_uint(8)
+        if tag == 0xC2:
+            _ = value.load_uint(8)
+        elif tag != 0xC1:
+            raise Stopped(f"what the network says about the sessions has the unknown tag {tag:x}")
+        _ = value.load_uint(32)
+        if not (lifetime := value.load_uint(32)):
+            raise Stopped("the network says that a session of a shard lasts no time")
+        return lifetime
 
     async def change_the_set(self, seats: Sequence[int]) -> tuple[int, int]:
         """Votes a set in. Its beginning, and the end of the one before."""
@@ -4818,18 +4869,32 @@ class IsolationRehearsal(Rehearsal):
             raise Stopped(f"the memory of {name} cannot be read")
         return int(found[1]) * 1024
 
-    def check_cost(self, row: Row, what: str, answers: Sequence[Answer] | None, memory: int):
-        """What the missing blocks cost the one that asked and those that were asked."""
-        found = None if answers is None else items(answers)
+    def check_cost(
+        self,
+        row: Row,
+        what: str,
+        answers: Sequence[Answer] | None,
+        memory: int,
+        back: float | None = None,
+    ):
+        """What the missing blocks cost the one that asked and those that were asked. `back` is when
+        it returned to the public network, if it did."""
+        found = None if answers is None else items(answers, back=back)
         requests = max((i.requests for i in found), default=0) if found is not None else None
         good = None if requests is None else requests <= MOST_REQUESTS
         row.check(f"{what}: most requests for one item", requests, f"at most {MOST_REQUESTS}", good)
         once = max((i.at_once for i in found), default=0) if found is not None else None
-        good = None if once is None else once <= MOST_AT_ONCE
-        row.check(f"{what}: most of them at once", once, f"at most {MOST_AT_ONCE}", good)
+        # Of a function that is not in the table only the beginning of a request is known. That can
+        # still be too many, but never few enough.
+        unknown = sorted({a.function for a in answers or () if a.unknown_wait})
+        good = None if once is None or unknown and once <= MOST_AT_ONCE else once <= MOST_AT_ONCE
+        shown = f"{once} or more, unknown wait of functions {unknown}" if unknown else once
+        row.check(f"{what}: most of them at once", shown, f"at most {MOST_AT_ONCE}", good)
         row.tell(
             f"{what}: requests in all, items, most at once",
-            None if answers is None else (len(answers), len(found or ()), most_at_once(answers)),
+            None
+            if answers is None
+            else (len(answers), len(found or ()), most_at_once(answers, back)),
         )
         # There is no growing pause between two attempts, so this is what a refusal costs.
         again = sorted(i.requests for i in found or () if i.not_at_once)
@@ -4994,8 +5059,9 @@ class IsolationRehearsal(Rehearsal):
     async def e_pings_only(self, name: str, chain: str):
         """The members answer pings and go on with the consensus, but one validator cannot use
         what they say about one chain. Another one each time: each needs ten minutes to be let in
-        again."""
+        again. For the shard each stands while the next session begins."""
         row = self.row(name)
+        lifetime = await self.shard_session_lifetime() if chain == "shard" else None
         turn = 0 if chain == "masterchain" else len(FAULTS)
         for i, fault in enumerate(FAULTS, turn):
             one = self.seats[i % len(self.seats)]
@@ -5003,7 +5069,13 @@ class IsolationRehearsal(Rehearsal):
             _ = await self.isolated(row, [one], self.let_in.get(one, 0), self.waits.settle + 300)
             others_stay = self.meanwhile(row, rest, time.time(), interval=False)
             what = f"{one}, {fault}"
+            begin = time.time()
+            if lifetime is not None:
+                soonest = begin + ORDERED_BEFORE + CHANGE_AFTER
+                begin = next_change(soonest, lifetime) - CHANGE_AFTER
+                await self.until(begin - ORDERED_BEFORE)
             await self.order_answers(one, {member: {chain: fault} for member in rest})
+            await self.until(begin)
             before, first = self.forget_most_memory(one), self.in_force
 
             def after_it(
@@ -5020,7 +5092,8 @@ class IsolationRehearsal(Rehearsal):
                     # asked is seen in what the validator applied.
                     asked, good = asked_after(answers, back[0], time.time())
                     row.check(f"{what}: requests to members after it", asked, "above 0", good)
-                self.check_cost(row, what, answers, self.most_memory(one) - before)
+                since = back[0] if back else None
+                self.check_cost(row, what, answers, self.most_memory(one) - before, since)
 
             begun = time.time()
 
@@ -5035,22 +5108,24 @@ class IsolationRehearsal(Rehearsal):
 
             with self.if_stopped(row, known):
                 begun, resumed = await self.paused(one, MISSED)
-                back = await self.return_of(one, begun, 90)
-                if back is None:
-                    # It may have got the blocks in another way. That would prove nothing. If it is
-                    # still behind, the row fails below.
-                    row.check(f"{what}: the return", "none", "one", None)
-                else:
+                back, level = await self.return_or_level(one, begun, resumed, 90)
+                if back is not None:
                     took = self.by_the_log(one, back[0], begun, FRESH + 10)
                     row.within(f"{what}: from the pause to the return", took, FRESH - 5, FRESH + 10)
                     good = back[1].startswith("in-step")
                     row.check(f"{what}: reason", back[1], "in-step", good)
                 # What the members do stays as it is: the rest has to come from the public network,
                 # which is asked for each block after the members have failed.
-                since = back[0] if back else resumed
-                _ = await self.after_the_return(row, what, one, since, (chain,))
+                since = back[0] if back else level or resumed
+                if level is None:
+                    # If it neither returned nor became level, the row fails here.
+                    _ = await self.after_the_return(row, what, one, since, (chain,))
                 await self.until(since + 20)
                 answers = await self.new_answers(one)
+            if back is None:
+                self.tell_no_return(row, what, one, chain, begun, resumed, level)
+            if lifetime is not None:
+                self.check_change(row, what, rest, begun, resumed)
             about = [answer for answer in answers or () if answer.chain == chain]
             touched = sum(answer.applied == fault for answer in about)
             shown = None if answers is None else touched
@@ -5071,6 +5146,39 @@ class IsolationRehearsal(Rehearsal):
             self.so_far.remove(others_stay)
         if self.with_red:
             row.red_in("the same pause while all serve", "E1", "returns")
+
+    def tell_no_return(
+        self,
+        row: Row,
+        what: str,
+        name: str,
+        chain: str,
+        begun: float,
+        resumed: float,
+        level: float | None,
+    ):
+        """It got the blocks in another way and had no reason to return. That proves nothing."""
+        shown = "none"
+        if level is not None:
+            number = -1 if chain == "masterchain" else 0
+            made_up = self.consensus.made_up_for(name, number, begun, resumed)
+            how = f"through the consensus, {made_up} blocks" if made_up else "in another way"
+            shown = f"none, level {level - resumed:.1f} s after the pause: caught up {how}"
+        row.check(f"{what}: the return", shown, "one", None)
+
+    def check_change(
+        self, row: Row, what: str, others: Iterable[str], begun: float, resumed: float
+    ):
+        """Whether a session of the shard began while the validator stood, by the logs of the others.
+        If none did, it could catch up through the consensus."""
+        changes = self.consensus.changes(0, begun, resumed)
+        shown = (
+            ", ".join(f"{at - begun:.1f} s after its beginning" for at in changes) or "none seen"
+        )
+        whole = all(self.machines[name].sessions.complete for name in others)
+        if not whole or self.consensus.unread:
+            shown += ", a session log has a hole"
+        row.check(f"{what}: a new session in the pause", shown, "one", bool(changes) or None)
 
     async def e5_off(self):
         row, one = self.row("E5"), "v1"
