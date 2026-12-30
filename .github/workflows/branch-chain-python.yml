@@ -548,6 +548,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # A failed step stops the job before these removals, so a failing network
+      # always stays for the log collector.
+      - name: Remove the finished pool network
+        run: rm -rf build/retained-nominator-pool
+
       - name: Exercise local bench signing and delivery on four validators
         timeout-minutes: 12
         run: |
@@ -1083,6 +1088,13 @@ jobs:
             build/retained-stage-a/*/artifacts/f01-finality/capture-manifest.json
             build/retained-stage-a/*/artifacts/pq-round-*-validator-*-elector-input-transaction.boc
             build/retained-stage-a/*/artifacts/pq-round-*-validator-*-pool-order.boc
+
+      - name: Remove the finished networks
+        run: |
+          rm -rf build/simplex2-release build/bench-mixed-v17 build/retained-stage-a \
+            build/explorer-rpc-*-v16 build/json-rpc-without-wallet-index \
+            build/node-sync-init-block build/node-store-native-reopen \
+            test/integration/.network test/integration/.*-e2e test/integration/.pq-*-ci
 
       - name: Report disk use before the wallet networks
         shell: bash
