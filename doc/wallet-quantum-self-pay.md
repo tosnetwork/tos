@@ -81,7 +81,10 @@ version 17 for external payments.
 Creation derives the address offline. Verify your target chain meets the v17
 payment prerequisites before funding it. The command derives a separate
 SLH-DSA rescue key, prints the public wallet address, and saves both secret
-roles in the vault. Keep the 24-word backup offline. Keep the original public
+roles in the vault unless `--only` is given (below). A wallet that owns a
+staking pool is not made this way: see
+[The two keys on two machines](#the-two-keys-on-two-machines).
+Keep the 24-word backup offline. Keep the original public
 identity with it, including the public keys and the network and subwallet IDs
 that reproduce the same address. Protect the backup from other users and
 processes. The command saves it to a new private file.
@@ -107,8 +110,10 @@ never replaces or removes a record that is already in the vault.
 
 `wallet create` and `self-pay-restore` store both keys unless `--only daily`
 or `--only rescue` is given. With it the vault receives that one key; the
-other exists in the 24 words alone until it is restored somewhere. Use this
-to keep the daily key and the rescue key on different machines:
+other exists in the 24 words alone until it is restored somewhere. Both keys
+follow from the same 24 words: `--only` decides what a vault holds, not what
+the words can restore. Use this to keep the daily key and the rescue key on
+different machines:
 
 ```sh
 # On the daily signing machine.
@@ -196,7 +201,9 @@ A self-pay wallet can own a single-nominator pool. The pool knows only the owner
 address: whoever holds the wallet's daily key can withdraw the principal, name another
 operator and replace the pool's code. Use a separate wallet for this purpose. Do not pay
 everyday bills with it, do not install it on a phone, and keep its daily key only on a
-signing machine that has no network and an encrypted disk. Keep the 24 words on paper.
+signing machine that has no network and an encrypted disk. Keep the rescue key off that
+machine and the 24 words on paper; see
+[The two keys on two machines](#the-two-keys-on-two-machines).
 
 A new owner wallet needs no step of its own to become active. Send it funds; its first
 owner order carries the wallet's code and deploys it. Do not use `self-pay-send` to
@@ -216,6 +223,72 @@ masterchain, or to another self-pay wallet named by its identity file; see
 [Pay an account or another wallet](#pay-an-account-or-another-wallet)). Three more
 operations change the wallet itself: `pause`, `lock` and `migrate`. They go the same way;
 see [Pause, lock and new keys](#pause-lock-and-new-keys).
+
+### The two keys on two machines
+
+The daily key signs the orders. The rescue key pauses, locks and migrates the wallet, and
+signs orders when the daily key must not. A vault that holds both gives whoever gets it
+both powers, so an owner wallet has two offline machines: the daily signing machine holds
+the daily key only, and a second machine holds the rescue key only, or is given it from
+the paper when it is needed.
+
+Make the wallet on the daily signing machine with `--only daily`:
+
+```sh
+"$wallet_tosctl" wallet create --name my-owner-wallet --type quantum --algorithm mldsa87 \
+  --quantum-global-id "$GLOBAL_ID" --quantum-namespace "$AUTH_NAMESPACE_HEX" \
+  --quantum-identity wallet-identity.json \
+  --mnemonic-backup-file "$WORDS_DIRECTORY/wallet-words.txt" --only daily
+```
+
+The command writes the 24 words to that file and never to the screen. Whoever has the
+words has both keys, so the file does not stay on the machine:
+
+1. Let `WORDS_DIRECTORY` be a new directory of your user alone on a filesystem that lives
+   in memory, for example `mkdir -m 700 /dev/shm/owner-words`. A words file that was
+   written to a disk can outlive its deletion.
+2. Write the words on paper by hand, twice, and keep the two papers apart from each other
+   and from both machines.
+3. Prove a paper before you fund the wallet. On the second offline machine, with the public
+   identity file, type the words into a file of mode 0600 in such a directory and run:
+
+   ```sh
+   "$wallet_tosctl" wallet self-pay-restore --quantum-identity wallet-identity.json \
+     --mnemonic-backup-file "$WORDS_DIRECTORY/wallet-words.txt" --only rescue
+   ```
+
+   It answers `restored the wallet's first keys`. Words that do not derive both keys of
+   the identity file are refused, so the answer covers the daily key as well.
+4. Destroy the words files on both machines.
+5. Leave the rescue key in the second machine's vault and keep that machine offline,
+   switched off and locked away; or destroy that vault file and repeat step 3 when the
+   rescue key is needed. Keep that machine's signing ledger in both cases. Never restore
+   the rescue key on the daily signing machine, and never the daily key on the second.
+
+The tools have no command that names the role of each key in a vault. To check what a
+vault holds:
+
+- `"$wallet_tosctl" key ls` prints `Keys: (N)` and one line per record. A record of the
+  wallet begins `self-pay:<address>`; the listing cuts the name after 30 characters, so it
+  does not say which key a record is. A new vault made with `--only` shows one record, a
+  vault made without it two. The commands never remove a key, so a vault that received
+  new keys in a migration shows more.
+- On the daily signing machine, `wallet owner new-keys` with two new file names must be
+  refused with `this vault does not hold the wallet's current rescue key. ... nothing was
+  written`. Do not try this on the machine that holds the rescue key: there it succeeds,
+  and adds two unused keys to the vault.
+- The first `sign` on a machine, for a wallet that has been used, says after the words
+  `new ledger` for which key the answer is recorded: `for the daily key only: this vault
+  does not hold the rescue key`, or `for the rescue key only: this vault does not hold the
+  daily key`.
+- `sign` for a request of the key that the vault does not hold shows the order, asks for
+  the operation name, and then ends with `this machine's vault does not hold the wallet's
+  current rescue key` (or `daily key`). Nothing is signed.
+
+Each machine has an owner configuration and a signing ledger of its own. What follows from
+two ledgers is described under [the signing ledger](#the-signing-ledger); what a
+migration does to the two vaults under
+[Machines and keys after a migration](#machines-and-keys-after-a-migration).
 
 ### Files to provision
 
@@ -757,7 +830,23 @@ doubt it, treat it as lost and follow the steps below.
 These rules hold within one ledger. A second signing machine, a replacement machine or an
 old copy of the ledger does not know what the first machine signed. If the daily key signs a
 payment on one machine and the rescue key signs the same payment on another, both can be
-executed. So use one signing machine for both keys of a wallet. When you must change it:
+executed. So use one signing machine for each key, and never two machines for the same
+key.
+
+An owner wallet keeps its two keys on two machines
+([The two keys on two machines](#the-two-keys-on-two-machines)), so it has two ledgers, and
+the rule that neither ledger can enforce is yours. Sign a payment with the rescue key only
+while the daily key is paused, or after every request of the daily key for the same
+business has shown its result or expired. A pause, a lock and a migration pay nothing;
+they need no such wait, and the first one of them on the rescue machine may start its
+ledger with `--new-ledger` at once. Once one of them is confirmed, a request of the daily
+key that has not been executed can no longer be executed, but nothing is proved about a
+request that was executed before it. So a payment that takes the place of one the daily
+key may already have made is signed only after you have checked on the chain whether the
+first one was executed, also while the wallet is paused and after a migration: a result of
+`unknown` is not "not paid", and an expired request does not undo a payment.
+
+When you must change a signing machine:
 
 1. Copy the current ledger file to the new machine, and stop using the old machine.
 2. If the current ledger is lost, wait until the deadline of every earlier signature has
@@ -897,8 +986,8 @@ does not refuse, so that a pause is always possible; read the result of that req
 `submit` first when there is time.
 
 ```sh
-# Offline, once per migration: 24 new words, both new keys in this machine's vault, and
-# a public file that names them.
+# Offline, on the machine whose vault holds the rescue key, once per migration: 24 new
+# words, both new keys in this machine's vault, and a public file that names them.
 "$wallet_tosctl" wallet owner new-keys --quantum-identity wallet-identity.json \
   --mnemonic-backup-file new-words.txt --output new-keys.json
 ```
