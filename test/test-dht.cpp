@@ -445,6 +445,20 @@ int main() {
     CHECK(stale_store_rejected);
     LOG(ERROR) << "aged overlay republish refused without terminating DHT actor";
 
+    // This member knows no other node, as one that nobody has answered for some minutes. The caller hears that nothing
+    // was stored: an overlay waits for that before it asks the DHT again.
+    std::atomic<bool> lonely_store_done{false};
+    bool lonely_store_failed = false;
+    scheduler.run_in_context([&] {
+      td::actor::send_closure(retry_dht, &tos::dht::DhtMember::set_value, dht_value.clone(),
+                              [&](td::Result<td::Unit> result) {
+                                lonely_store_failed = result.is_error();
+                                lonely_store_done = true;
+                              });
+    });
+    wait_for(lonely_store_done, "the result of a store without other nodes");
+    CHECK(lonely_store_failed);
+
     obj->nodes_[0]->flags_ = 2;
     auto policy_sign = tos::create_serialize_tl_object<tos::tos_api::overlay_node_toSign>(
         tos::adnl::AdnlNodeIdShort{pub.compute_short_id()}.tl(), overlay_short_id.tl(), 2, date);

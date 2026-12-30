@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "adnl/adnl.h"
+#include "dht/dht.hpp"
 #include "keyring/keyring.h"
 #include "overlay/overlay-manager.h"
 #include "overlay/overlay.hpp"
@@ -80,6 +81,43 @@ class Transport : public OverlayManager {
   std::shared_ptr<Network> network_;
 };
 
+// The production DHT in a node that knows no other one. Counts how often it is asked for a value.
+class LonelyDht final : public dht::Dht {
+ public:
+  LonelyDht(adnl::AdnlNodeIdShort id, td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl)
+      : id_(id), member_(dht::DhtMember::create(id, "", keyring, adnl, -1, 3, 3, /* client_only = */ true)) {
+  }
+  size_t lookups = 0;
+
+  adnl::AdnlNodeIdShort get_id() const override {
+    return id_;
+  }
+  void set_value(dht::DhtValue value, td::Promise<td::Unit> promise) override {
+    td::actor::send_closure(member_, &dht::Dht::set_value, std::move(value), std::move(promise));
+  }
+  void get_value(dht::DhtKey key, td::Promise<dht::DhtValue> promise) override {
+    td::actor::send_closure(member_, &dht::Dht::get_value, std::move(key), std::move(promise));
+  }
+  void get_value_many(dht::DhtKey key, std::function<void(dht::DhtValue)> callback,
+                      td::Promise<td::Unit> promise) override {
+    lookups++;
+    td::actor::send_closure(member_, &dht::Dht::get_value_many, std::move(key), std::move(callback),
+                            std::move(promise));
+  }
+  void register_reverse_connection(adnl::AdnlNodeIdFull, td::Promise<td::Unit> promise) override {
+    promise.set_error(td::Status::Error("not used in this test"));
+  }
+  void request_reverse_ping(adnl::AdnlNode, adnl::AdnlNodeIdShort, td::Promise<td::Unit> promise) override {
+    promise.set_error(td::Status::Error("not used in this test"));
+  }
+  void dump(td::StringBuilder &) const override {
+  }
+
+ private:
+  adnl::AdnlNodeIdShort id_;
+  td::actor::ActorOwn<dht::DhtMember> member_;
+};
+
 }  // namespace
 
 class OverlayImplPeerCleanupTest : public OverlayImpl {
@@ -91,11 +129,16 @@ class OverlayImplPeerCleanupTest : public OverlayImpl {
   void alarm() override {
   }
   void periodic_work() {
-    // There is neither a DHT nor a database here.
-    next_dht_query_ = td::Timestamp::never();
+    // There is no database here, and a DHT only if the test has one.
+    if (dht_node_.empty()) {
+      next_dht_query_ = td::Timestamp::never();
+    }
     update_db_at_ = td::Timestamp::in(60.0);
     OverlayImpl::alarm();
     alarm_timestamp() = td::Timestamp::never();
+  }
+  void use_dht(td::actor::ActorId<dht::Dht> dht) {
+    dht_node_ = dht;
   }
   void admit(OverlayNode node, td::uint32 ipv4 = 1) {
     add_peer(std::move(node), /* verified = */ true, /* checked_signature = */ false, ipv4);
@@ -202,6 +245,7 @@ class Fixture {
     plumtree_sim::drain_scheduler(scheduler_);
     scheduler_.run_in_context([&] {
       overlay_.reset();
+      dht_.reset();
       transport_.reset();
       sender_.reset();
       adnl_.reset();
@@ -261,6 +305,17 @@ class Fixture {
       return true;
     });
     ASSERT_EQ(0u, living());
+  }
+  void with_lonely_dht() {
+    scheduler_.run_in_context([&] {
+      dht_ = td::actor::create_actor<LonelyDht>("dht", own(), keyring_.get(), adnl_.get());
+      td::actor::send_closure(overlay_, &TestOverlay::use_dht, dht_.get());
+    });
+    settle();
+  }
+  size_t dht_lookups() {
+    settle();
+    return dht_.get_actor_unsafe().lookups;
   }
   size_t living() {
     return look([](TestOverlay &overlay) { return overlay.living(); });
@@ -347,6 +402,7 @@ class Fixture {
   td::actor::ActorOwn<adnl::Adnl> adnl_;
   td::actor::ActorOwn<plumtree_sim::SimulatedSender> sender_;
   td::actor::ActorOwn<Transport> transport_;
+  td::actor::ActorOwn<LonelyDht> dht_;
   td::actor::ActorOwn<TestOverlay> overlay_;
 };
 
@@ -589,6 +645,19 @@ TEST(ReturningPeers, OnlyLivingPeersMakeTheDhtWait) {
   f.seconds(60);
   ASSERT_EQ(2u, f.peers());
   ASSERT_TRUE(next() < 11);
+}
+
+// When no node of the DHT has answered for some minutes, there is none left to store this node's description at. The
+// overlay goes on asking all the same. It would never find a peer again if it stopped.
+TEST(ReturningPeers, ADhtWithoutNodesIsAskedAgain) {
+  Fixture f{OverlayType::Public, 0, 0};
+  f.with_lonely_dht();
+  f.seconds(10);
+  ASSERT_EQ(1u, f.dht_lookups());
+  f.seconds(310);
+  // One in 60 to 100 seconds.
+  const auto lookups = f.dht_lookups();
+  LOG_CHECK(lookups >= 4 && lookups <= 7) << lookups;
 }
 
 // A dead peer that is kept gets no broadcasts: it leaves those that are sent them unasked, and does not use up how often
