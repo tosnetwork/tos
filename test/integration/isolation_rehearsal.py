@@ -1761,8 +1761,9 @@ class IsolationRehearsal(Rehearsal):
 
     async def first_block(
         self, row: Row, what: str, name: str, since: float, limit: float, timeout: float
-    ):
-        """Whether it makes one in time, also if the run is stopped while it is waited for."""
+    ) -> float | None:
+        """Whether it makes one in time, also if the run is stopped while it is waited for. When it
+        made it: that is known only some blocks later."""
         made: float | None = None
 
         def judge(row: Row):
@@ -1771,6 +1772,7 @@ class IsolationRehearsal(Rehearsal):
         with self.if_stopped(row, judge):
             made = await self.own_block(name, since, timeout)
         judge(row)
+        return made
 
     def no_block(self, name: str, made: float | None) -> bool | None:
         """Whether it is certain that a validator made no block."""

@@ -363,8 +363,13 @@ class Town(rollout.Rollout):
         while True:
             made = next((at for at, n in self.made_up.blocks if n == name and at >= since), None)
             if made is not None or self.clock.now >= end:
-                return made
+                break
             await self.go(1)
+        if "late-word" in self.wrong and name == "v2" and self.away[name][-1][1] == math.inf:
+            # It stands after its block, and is level again before anybody has found the block.
+            self.hosts[name].stands_until = self.clock.now + 8
+            await self.go(20)
+        return made
 
     @override
     def block_after(
@@ -730,6 +735,7 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             "other-bytes": ("R1", "v1, which is new, got from old nodes and applied: 0 of the"),
             "lagging": ("R1", "fell behind while others were changed, first half: {'v3':"),
             "passing": ("R1", "fell behind while others were changed, first half: {'v3':"),
+            "late-word": ("R1", "fell behind while others were changed, first half: {'v2':"),
             "lagging-then": ("R1", "fell behind while others were changed, second half: {'v3':"),
             "lagging-back": ("R2", "fell behind while others were changed, back and forth: {'v3':"),
             "stuck": ("R1", "until v2 is in step"),
@@ -873,6 +879,21 @@ class Rows(unittest.IsolatedAsyncioTestCase):
     async def test_a_stall_counts_if_the_run_is_stopped_after_it(self):
         self.assertEqual((await self.verdicts("r-rollout", "passing", "stuck"))["R1"], "FAIL")
         self.assertIn("before the stop: validators that fell behind", self.failed())
+
+    async def test_an_absence_ends_with_the_block_itself(self):
+        """If it ended when the block is found in the chain, what is between would be hidden."""
+        closes = rollout.Rollout.first_block
+
+        async def when_found(town: Town, *args: Any) -> float | None:
+            made = await closes(town, *args)
+            absences = town.away[args[2]]
+            if absences and absences[-1][1] == made:
+                absences[-1] = (absences[-1][0], town.clock.now)
+            return made
+
+        self.assertEqual((await self.verdicts("r-rollout", "late-word"))["R1"], "FAIL")
+        with mock.patch.object(Town, "first_block", when_found):
+            self.assertEqual((await self.verdicts("r-rollout", "late-word"))["R1"], "PASS")
 
     async def test_the_driver_asks_with_the_new_library(self):
         """The library of the old release refuses the question for the height of a node. The rest of

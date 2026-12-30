@@ -373,10 +373,12 @@ class Rollout(IsolationRehearsal):
     @override
     async def first_block(
         self, row: Row, what: str, name: str, since: float, limit: float, timeout: float
-    ):
-        await super().first_block(row, what, name, since, limit, timeout)
-        if self.away[name] and self.away[name][-1][1] == math.inf:
-            self.away[name][-1] = (self.away[name][-1][0], time.time())
+    ) -> float | None:
+        made = await super().first_block(row, what, name, since, limit, timeout)
+        if made is not None and self.away[name] and self.away[name][-1][1] == math.inf:
+            # From the block itself on, and not from when it was found in the chain.
+            self.away[name][-1] = (self.away[name][-1][0], made)
+        return made
 
     # The elections go on all the time.
 
