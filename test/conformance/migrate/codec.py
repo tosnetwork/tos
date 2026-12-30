@@ -13,7 +13,7 @@ codec.py check --vectors VECTORS --varuint-driver BIN --gas-driver BIN
                --storage-encoding-driver BIN --tl-driver BIN --work-dir DIR
     Require each migrated family's frozen effects to equal, row for row, both the original driver's
     output and the frozen file or authored rows it was checked against: varuint-codec (330),
-    storage-encoding (284), gas-purchase (6,602), storage-fee-vectors and tl-cli-fixtures (100).
+    storage-encoding (284), gas-purchase (6,602), storage-fee-vectors and tl-cli-fixtures (102).
 codec.py rtos-compare --vectors VECTORS --rtos-git REPO --rtos-commit SHA
     Informational: count where the refilled rtos-* effects agree with the verdicts recorded in the
     RTOS files. Those verdicts are not expectations here; disagreements are listed for review.
