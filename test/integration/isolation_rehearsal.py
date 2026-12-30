@@ -11,7 +11,8 @@ pings.
 
 The runs can also be run in groups of rows, each on a network of its own and many at the same time
 (`--run a-moves` and so on). A suite is what is joined: `ab`, `e`, `cd`, and two short looks at the
-signatures, `look` and `less`. Except in `cd` their nodes are of the engine for tests and wait
+signatures, `look` and `less`. The suite `more` has rows that no whole run has: wrong addresses in the
+registry, and starts without the DHT. Except in `cd` their nodes are of the engine for tests and wait
 shorter, which the limits follow. No row is left out, but it may have its red control in another
 group: only isolation_join.py says what the results of all groups mean. `--run usual` lets the ordinary engine
 enter with the usual waits, stay for ten minutes and leave.
@@ -230,6 +231,13 @@ REMOVED = "r1"
 # In run B this one is added only after the set has changed.
 THIRD = "r3"
 MOVED_TO = {MOVER: f"{SUBNET}.33", RELAY_MOVER: f"{SUBNET}.34"}
+# Of the further rows. The operators of this validator and of this relay register wrong addresses. No
+# node has the address of nobody.
+MISTAKEN = "v6"
+WRONG_RELAY = "r2"
+NOBODY = f"{SUBNET}.44"
+# A public node that is started for the first time while all validators are isolated.
+NEWCOMER = "p3"
 METRICS_PORT = 9100
 RPC_PORT = 9200
 # The network counts as started when each node has this masterchain block.
@@ -315,6 +323,22 @@ LASTS = 60
 # blocks behind still is.
 CATCH_UP = 300
 IN_STEP = 10
+# The same for one that knows nobody when the DHT comes back.
+FIRST_CATCH_UP = 360
+# How long a validator that the others have cut off is watched for a block of its own, and how long a
+# network that finds nobody.
+CUT_OFF = 60
+FINDS_NOBODY = 120
+# How long a validator that went back to the public network may need until it is level again.
+BACK_IN_STEP = 120
+# So long one that has gone in again is watched, whether it stays there.
+STAYS_IN = 30
+# So long the wrong address of a relay is in the registry while another relay works.
+UNNOTICED = 150
+# How a validator names a relay that asks it from another address than the registered one.
+ELSEWHERE = "seen, but not at its registered address"
+# How long a relay that was cut off is given until the public validators see it again.
+ASKS_AGAIN = 120
 # How long a relay that was cut off has to be in step before the messages that it is given count.
 STAYS_IN_STEP = 20
 # How long one that is cut off is given new messages, until it has taken all of them.
@@ -948,6 +972,8 @@ class IsolationRehearsal(Rehearsal):
         self.outsiders: list[str] = [*self.relays, *self.clients]
         # The public nodes. Row A8 stops the first and starts it again after the validators are back.
         self.public: list[str] = ["p2", "p"] if run == "a" else ["p"]
+        if self.group and "N3" in self.group.rows:
+            self.public.append(NEWCOMER)
         self.space: Namespaces = Namespaces(
             ["d1", "d2", *self.seats, *self.outsiders, *self.public]
         )
@@ -974,6 +1000,8 @@ class IsolationRehearsal(Rehearsal):
         # Of run B: the change that adds the third one, its first signatures, and the set they are of.
         self.third: tuple[Path, list[Path], int] | None = None
         self.refused: int = 0
+        # Whether tosctl said that the node itself has another address than the registered one.
+        self.warned: bool = False
         self.watchers: list[asyncio.Task[None]] = []
         self.last_unmet: dict[str, list[str]] = {}
         self.entered: dict[str, float] = {}
@@ -1054,6 +1082,11 @@ class IsolationRehearsal(Rehearsal):
         return [name for name in self.genesis_seats if name not in names]
 
     # Starting and stopping.
+
+    @property
+    def first_nodes(self) -> list[str]:
+        """All that the network begins with."""
+        return [name for name in self.machines if name != NEWCOMER]
 
     def options(self, name: str) -> StartOptions:
         args = ["--registry-allow-private"]
@@ -1790,8 +1823,8 @@ class IsolationRehearsal(Rehearsal):
 
         _ = await self.wait_for(row, what, names, look, since, limit, judge)
 
-    async def relayed(self, name: str) -> float:
-        """User messages this validator got from relays since its start, not before now."""
+    async def counted_by(self, name: str, metric: str) -> float:
+        """What this validator has in this metric, not before now."""
 
         def fetch() -> tuple[str | None, str]:
             with urllib.request.urlopen(
@@ -1814,10 +1847,14 @@ class IsolationRehearsal(Rehearsal):
             return text if generation != old else None
 
         text = await eventually(f"a new count of {name}", new)
-        values = re.findall(r"^\S*externals_from_relays_total\S* (\S+)", text, re.MULTILINE)
+        values = re.findall(rf"^\S*{metric}\S* (\S+)", text, re.MULTILINE)
         if len(values) != 1:
-            raise Stopped(f"{name} does not count the messages of relays")
+            raise Stopped(f"{name} has no {metric}")
         return float(values[0])
+
+    async def relayed(self, name: str) -> float:
+        """User messages this validator got from relays since its start."""
+        return await self.counted_by(name, "externals_from_relays_total")
 
     async def relayed_to_all(self, names: Sequence[str] | None = None) -> dict[str, float]:
         names = self.genesis_seats if names is None else names
@@ -1987,7 +2024,7 @@ class IsolationRehearsal(Rehearsal):
     async def until_all_answer(self, height: int, limit: float = 180):
         """The network waits for its first full node only. Any other may still be at the zero block
         then, and cannot answer for it: a read through its lite server would end the run."""
-        late: dict[str, str] = dict.fromkeys(self.machines, "not asked yet")
+        late: dict[str, str] = dict.fromkeys(self.first_nodes, "not asked yet")
 
         async def answers(name: str):
             machine = self.machines[name]
@@ -2137,7 +2174,7 @@ class IsolationRehearsal(Rehearsal):
 
         for dht in self.dhts.values():
             await dht.run(StartOptions(threads=1, verbosity=1))
-        await self.start(*self.machines)
+        await self.start(*self.first_nodes)
         await asyncio.wait_for(net.wait_mc_block(FIRST_HEIGHT), 180)
         await self.until_all_answer(FIRST_HEIGHT)
         self.watching_since = time.time()
@@ -3247,6 +3284,386 @@ class IsolationRehearsal(Rehearsal):
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
 
+    # The further rows. An operator registers a wrong address.
+
+    async def registers(self, address: str) -> float:
+        """The operator of `MISTAKEN` registers this address, through its own node."""
+        written = await self.counted(*self.others(MISTAKEN))
+        self.tosctl = self.beside(MISTAKEN, self.plain_tosctl)
+        try:
+            output = await self.set_address(self.seat(MISTAKEN), address)
+        finally:
+            self.tosctl = self.wrapper
+        self.warned = "not this address" in output
+        if "Done" not in output:
+            raise Stopped(f"{MISTAKEN} could not register {address}")
+        return written
+
+    async def sees_its_mistake(self, row: Row, what: str, since: float):
+        async def mismatch(_: str) -> bool:
+            return (await self.status(self.machines[MISTAKEN].node)).reason == "mismatch"
+
+        _ = await self.wait_for(row, what, [MISTAKEN], mismatch, since, TAKEN_OVER)
+
+    async def without_blocks(self, rows: Sequence[Row], what: str, since: float):
+        """The control of the rows in which it makes blocks: it makes none while the others have cut
+        it off. What it made just before that may still get into the chain."""
+        since += LAST_PACKETS
+        await self.until(since + CUT_OFF)
+        made = await self.own_block(MISTAKEN, since, 1)
+        for row in rows:
+            row.red(what, made or "none", self.no_block(MISTAKEN, made))
+
+    def check_the_others(self, row: Row, since: float):
+        gone = self.leavers(self.others(MISTAKEN), since)
+        row.check("returns of the others", gone, "none", gone.none)
+        interval = self.chain.interval(since, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+
+    async def w1_wrong_address(self):
+        row, others = self.row("W1"), self.others(MISTAKEN)
+        begun = time.time()
+        _ = self.meanwhile(row, others, begun)
+        # From here on its operator asks nobody else.
+        self.more_options[MISTAKEN] = ["--json-rpc-address", f"127.0.0.1:{RPC_PORT}"]
+        await self.halt(MISTAKEN)
+        await self.start(MISTAKEN)
+        # A node that has just started may not have what the command asks for.
+        await self.in_step_again(row, MISTAKEN, time.time(), 180)
+        written = await self.registers(f"{NOBODY}:{self.quic_ports[self.seat(MISTAKEN)]}")
+        row.check("the command warns of the address", self.warned, "yes", self.warned)
+        await self.sees_its_mistake(row, f"until {MISTAKEN} says mismatch", written)
+        await self.halt(MISTAKEN)
+        started = await self.start(MISTAKEN)
+        await self.first_block(
+            row, f"until {MISTAKEN} makes a block in the public network", MISTAKEN, started, 60, 180
+        )
+        wrong = await self.counted_by(MISTAKEN, "registry_own_mismatch")
+        row.check("the metric registry_own_mismatch", wrong, "1", wrong == 1)
+
+        since, settle = await self.set_isolation(True, *self.genesis_seats), self.waits.settle
+        times = await self.entered_in_time(
+            *(row, since, dict.fromkeys(others, since), "{}, from auto to leaving"),
+            *(settle - 5, settle + 5, settle + 300),
+        )
+        last = max(at for _, at in times.values())
+        await self.without_blocks(
+            [row, self.row("W2")], f"blocks of {MISTAKEN} after the others are isolated", last
+        )
+        status = await self.isolation(MISTAKEN)
+        why = {u.condition: u.detail for u in status.unmet}
+        good = status.state == "public" and "mismatch" in why.get("registered", "")
+        shown = f"{status.state}, {why}"
+        row.check(f"{MISTAKEN} stays public and says why", shown, "registered: mismatch", good)
+        left = self.entries([MISTAKEN], since) or "none"
+        row.check(f"entries of {MISTAKEN}", left, "none", self.none_entered([MISTAKEN], since))
+        self.check_the_others(row, begun)
+
+    async def in_step_again(self, row: Row, name: str, since: float, limit: float):
+        """Whether a node is close to the head of the chain in time."""
+
+        async def in_step(name: str) -> tuple[float, bool] | None:
+            height = self.machines[name].fresh_height()
+            return (height[0], height[1] >= self.chain.best[-1] - IN_STEP) if height else None
+
+        await self.needed(row, f"until {name} is in step", [name], in_step, since, limit)
+
+    async def corrected(self, row: Row):
+        """Its operator registers the right address."""
+        others = self.others(MISTAKEN)
+        written = await self.registers(self.address(self.seat(MISTAKEN)))
+        what = "from the right address until all others have a new list"
+        _ = await self.check_new_lists(row, what, others, written, written)
+        what = f"until {MISTAKEN} makes blocks again"
+        await self.first_block(row, what, MISTAKEN, written, 180, 180)
+        _ = await self.isolated(row, [MISTAKEN], written, self.waits.settle + 300)
+        await self.until(time.time() + STAYS_IN)
+        gone = self.leavers([MISTAKEN], written)
+        row.check(f"returns of {MISTAKEN} with the right address", gone, "none", gone.none)
+
+    async def w2_corrected(self):
+        row, begun = self.row("W2"), time.time()
+        _ = self.meanwhile(row, self.others(MISTAKEN), begun)
+        await self.corrected(row)
+        self.check_the_others(row, begun)
+
+    async def w3_w4_mistyped(self):
+        """The wrong port comes before the address of another one: so each change is also one of the
+        list of addresses, and the others show when they have it."""
+        w3, w4, others = self.row("W3"), self.row("W4"), self.others(MISTAKEN)
+        begun, seat = time.time(), self.seat(MISTAKEN)
+        for row in (w3, w4):
+            _ = self.meanwhile(row, others, begun)
+        lists = "from the command until all others have a new list"
+
+        written = await self.registers(f"{NOBODY}:{self.quic_ports[seat]}")
+        backs = await self.returns_in_time(
+            *(w3, [MISTAKEN], written, lambda: 120, "{}, from the command to its return"),
+            *(lambda: written, 0, TAKEN_OVER),
+            *(lambda reason: reason.startswith("registered"), "registered"),
+        )
+        listed = await self.check_new_lists(w3, lists, others, written, written)
+        back = backs[MISTAKEN]
+        if back is None:
+            raise Stopped(f"{MISTAKEN} did not return")
+        what = f"until {MISTAKEN} is level with the others, as a public node"
+        _ = await self.check_level(w3, what, MISTAKEN, back[0], BACK_IN_STEP)
+        what = f"blocks of {MISTAKEN} with the address of nobody"
+        await self.without_blocks([w3], what, max(listed, back[0]))
+
+        for wrong, address, let_in in (
+            ("a wrong port", f"{self.ip(MISTAKEN)}:{self.quic_ports[seat] + 1}", True),
+            ("the address of v5", self.address(self.seat("v5")), False),
+        ):
+            written = await self.registers(address)
+            listed = await self.check_new_lists(w4, f"{wrong}: {lists}", others, written, written)
+            what = f"{wrong}: until {MISTAKEN} says mismatch"
+            await self.sees_its_mistake(w4, what, written)
+            if let_in:
+                await self.until(listed + CUT_OFF)
+                made = await self.own_block(MISTAKEN, listed, 1)
+                w4.tell(f"{wrong}: a block of {MISTAKEN}", "yes" if made else "none")
+            else:
+                what = f"{wrong}: blocks of {MISTAKEN}"
+                await self.without_blocks([w4], what, listed)
+            what = f"{wrong}: until v5 makes a block"
+            await self.first_block(w4, what, "v5", listed, 60, 60)
+
+        await self.corrected(w3)
+        for row in (w3, w4):
+            self.check_the_others(row, begun)
+
+    async def relay_reasons(self, names: Iterable[str]) -> dict[str, str]:
+        """What each of them says of the relays, in lower case, as the driver writes the ids."""
+        found: dict[str, str] = {}
+        for name in names:
+            unmet = {u.condition: u.detail for u in (await self.isolation(name)).unmet}
+            found[name] = unmet.get("relay", "met").lower()
+        return found
+
+    async def w5_wrong_relay(self):
+        """While another relay works nobody notices. Without that one all are public, and have to
+        stay so: isolated they would have no relay."""
+        row, names, settle = self.row("W5"), self.genesis_seats, self.waits.settle
+        begun, relay = time.time(), self.relay_id(WRONG_RELAY)
+        right = self.relay_address(WRONG_RELAY)
+        wrong = f"{NOBODY}:{right.rsplit(':', 1)[1]}"
+        goes_on = self.meanwhile(row, names, begun)
+        written = await self.counted(*names)
+        output = await self.set_relay_address(relay, wrong)
+        assert "Done" in output, output
+        self.listed[WRONG_RELAY] = wrong
+        await self.check_the_list(row, "until all have the wrong address", written)
+        usable = relays_of(await self.status(self.machines["v1"].node))[relay][1]
+        row.tell("the list calls the relay usable", usable)
+        await self.check_messages(row, 1)
+        await self.until(written + UNNOTICED)
+        gone = self.leavers(names, begun)
+        row.check("returns while the other relay works", gone, "none", gone.none)
+        self.so_far.remove(goes_on)
+
+        _ = self.meanwhile(row, (), begun)
+        others = self.others_of(WRONG_RELAY)
+        stopped = await self.halt(*others)
+        backs = await self.returns_in_time(
+            *(row, names, stopped, lambda: 120, "{}, from the stop to its return"),
+            *(lambda: stopped, 50, 63),
+            *(
+                lambda reason: reason.startswith("relay") and relay in reason.lower(),
+                "relay, its id",
+            ),
+        )
+        back = max((at[0] for at in backs.values() if at), default=time.time())
+        reasons = {name: at[1] if at else "none" for name, at in backs.items()}
+        row.red("without the other relay nobody stays", reasons, self.returned_all(backs))
+
+        async def names_it(name: str) -> bool:
+            return f"{relay} {ELSEWHERE} {wrong}" in (await self.relay_reasons([name]))[name]
+
+        what = "until all name the relay and its wrong address"
+        _ = await self.wait_for(row, what, names, names_it, back, ASKS_AGAIN)
+        # Whoever would go in for that relay would do so in this time.
+        await self.until(max(time.time(), back + ASKS_AGAIN) + settle + 30)
+        entered = self.entries(names, back)
+        row.check(
+            "entries with this relay alone",
+            entered or "none",
+            "none",
+            self.none_entered(names, back),
+        )
+        shown = await self.relay_reasons(names)
+        good = all(f"{relay} {ELSEWHERE}" in said for said in shown.values())
+        row.check("what they say of the relays then", shown, "the same of all", good)
+
+        written = await self.counted(*names)
+        output = await self.set_relay_address(relay, right)
+        assert "Done" in output, output
+        self.listed[WRONG_RELAY] = right
+        await self.check_the_list(row, "until all have the right address", written)
+        times = await self.isolated(row, names, written, settle + 300)
+        entered = max(at for _, at in times.values())
+        # Longer than a relay counts as seen.
+        await self.until(entered + FRESH + 30)
+        gone = self.leavers(names, written)
+        row.check("returns with this relay alone, at its right address", gone, "none", gone.none)
+        await self.start(*others)
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+
+    def entries(self, names: Iterable[str], since: float) -> list[str]:
+        """Who has left the public network since then."""
+        return [name for name in names if self.machines[name].left_for_isolation(since) is not None]
+
+    def none_entered(self, names: Sequence[str], since: float) -> bool | None:
+        if self.entries(names, since):
+            return False
+        return all(self.machines[name].log_complete for name in names) or None
+
+    # Without the DHT, and without what the nodes had written down of each other.
+
+    def forget(self, name: str):
+        """A node that is down loses the addresses it had stored. They stay in the run directory."""
+        machine = self.machines[name]
+        directory = machine.node.directory
+        found = [directory / "adnl", directory / "overlays", *directory.glob("dht-*")]
+        found = [path for path in found if path.exists()]
+        if not any(path.name.startswith("dht-") for path in found):
+            raise Stopped(f"{name} has no database of the DHT to lose")
+        for path in found:
+            path.rename(path.with_name(f"gone-{machine.starts}-{path.name}"))
+
+    async def all_down(self) -> float:
+        """Every validator, every relay and the DHT, and all that they knew of the others."""
+        names = [*self.seats, *self.relays]
+        self.halt_limit = 3 * HALT
+        halted = await self.halt(*names)
+        await asyncio.gather(*(dht.stop() for dht in self.dhts.values()))
+        for name in names:
+            self.forget(name)
+        return halted
+
+    async def dht_again(self) -> float:
+        for dht in self.dhts.values():
+            await dht.run(StartOptions(threads=1, verbosity=1))
+        self.note("the DHT is back")
+        return time.time()
+
+    async def chain_goes_on(self, row: Row, what: str, since: float) -> float:
+        """Waits until the masterchain and the shard have new blocks, and says since when they do."""
+        before = dict(self.chain.best)
+
+        async def grows(_: str) -> tuple[float, bool]:
+            good = all(self.chain.best[chain] > height + 5 for chain, height in before.items())
+            return self.chain.asked[-1], good
+
+        await self.needed(row, what, ["the chain"], grows, since, HALT)
+        return time.time()
+
+    async def n1_without_addresses(self):
+        """The control: with an empty registry nobody finds another one, until the DHT is back. The
+        public nodes keep running for the driver, and nobody else can ask them for addresses."""
+        row, public = self.row("N1"), ("p", "p2")
+        for name in public:
+            block_all_but(name, ())
+        _ = await self.all_down()
+        started = await self.start(*self.seats, *self.relays)
+        # The last block before the stop is known by now.
+        await self.until(started + 10)
+        height, since = self.chain.best[-1], time.time()
+        await self.until(since + FINDS_NOBODY)
+        grew = self.chain.best[-1] - height
+        still = grew == 0
+        if still and not self.chain.watched(since, time.time()):
+            still = None
+        row.red("blocks without the DHT and without addresses in the registry", grew, still)
+        again = await self.dht_again()
+        _ = await self.chain_goes_on(row, "until blocks come again with the DHT", again)
+        self.halt_limit = HALT
+        for name in public:
+            unblock(name)
+        unblocked = time.time()
+        for name in public:
+            await self.in_step_again(row, name, unblocked, CATCH_UP)
+        await self.until_the_chain_hears()
+
+    async def n1_all_again(self):
+        """From here on the DHT is away until row N3, and so are the public nodes, which still know
+        the addresses."""
+        row, names, settle = self.row("N1"), self.genesis_seats, self.waits.settle
+        await self.halt("p", "p2")
+        self.forget("p")
+        self.forget("p2")
+        _ = await self.all_down()
+        started = await self.start(*self.seats, *self.relays)
+        what = "until blocks come again without the DHT"
+        since = await self.chain_goes_on(row, what, started)
+        self.halt_limit = HALT
+        # From here on, and not only once they are isolated.
+        _ = self.meanwhile(row, names, since)
+        times = await self.entered_in_time(
+            *(row, started, dict.fromkeys(names, since), "{}, from the first blocks to leaving"),
+            *(settle - 15, settle + 60, settle + 300),
+        )
+        await self.until(max(at for _, at in times.values()) + 60)
+        gone = self.leavers(names, started)
+        row.check("returns", gone, "none", gone.none)
+        interval = self.chain.interval(since, time.time())
+        row.at_most("longest time without a new block after that", interval, INTERVAL)
+
+    async def n2_one_again(self):
+        await self.restarts(self.row("N2"), self.forget, STAYS_IN)
+
+    async def height_of(self, name: str) -> int | None:
+        """The masterchain block that a node has. One that has none after the zero state says that it
+        is not ready. None if it does not answer."""
+        machine = self.machines[name]
+        try:
+            async with machine.client_lock, asyncio.timeout(LOOK):
+                client = await machine.node.toslib_client()
+                last = (await client.get_masterchain_info()).last
+        except ToslibError as error:
+            return 0 if str(error).startswith("LITE_SERVER_NOTREADY") else None
+        except TimeoutError:
+            return None
+        return last and last.seqno
+
+    async def n3_newcomer(self):
+        row, names, begun = self.row("N3"), self.genesis_seats, time.time()
+        goes_on = self.meanwhile(row, names, begun)
+        started = await self.start(NEWCOMER)
+        if self.with_red:
+            await self.until(started + FINDS_NOBODY)
+            height = await self.height_of(NEWCOMER)
+            caught = None if height is None else height == 0
+            row.red(f"the height of {NEWCOMER} without the DHT", height, caught)
+        again = await self.dht_again()
+        await self.start("p", "p2")
+        await self.in_step_again(row, NEWCOMER, again, FIRST_CATCH_UP)
+        if self.with_red:
+
+            async def missing(name: str) -> bool | None:
+                found = (await self.in_dht([name]))[name]
+                return None if found is None else not found
+
+            def judge(row: Row, took: float | None):
+                caught = in_time(took, 60)
+                row.red("the address of v1 in the DHT while it is isolated", caught, caught)
+
+            _ = await self.wait_for(row, "", ["v1"], missing, time.time(), 60, judge)
+        gone = self.leavers(names, begun)
+        row.check("returns", gone, "none", gone.none)
+        self.so_far.remove(goes_on)
+        _ = self.meanwhile(row, self.others("v1"), begun)
+        off = time.time()
+        await self.turn_off(row, "v1")
+        await self.check_addresses(
+            row, "the address of v1 in the DHT within 3 min", ["v1"], off, 180
+        )
+        gone = self.leavers(self.others("v1"), begun)
+        row.check("returns of the others", gone, "none", gone.none)
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+
     # Run B.
 
     async def b0_enter(self):
@@ -3254,11 +3671,19 @@ class IsolationRehearsal(Rehearsal):
         await self.enter_together(self.row("B0"), self.seats)
 
     async def b1_restart(self):
-        row, rest = self.row("B1"), self.others("v2")
+        await self.restarts(self.row("B1"))
+
+    async def restarts(
+        self, row: Row, prepare: Callable[[str], None] = lambda _: None, watched: float = 0
+    ):
+        """v2 alone, while the others are isolated. `prepare` is called each time when it is down.
+        For the time `watched` after it has gone in all of them have to stay there."""
+        rest = self.others("v2")
         begun = time.time()
         _ = self.meanwhile(row, rest, begun)
         if self.with_red:
             await self.halt("v2")
+            prepare("v2")
             others = [name for name in self.seats if name != "v2"]
             keep = [self.space.ip(name) for name in self.space.names if name not in others]
             block_all_but("v2", keep)
@@ -3271,12 +3696,17 @@ class IsolationRehearsal(Rehearsal):
             what = "until v2 makes blocks once it may"
             await self.first_block(row, what, "v2", since, 180, 180)
         await self.halt("v2")
+        prepare("v2")
         started = await self.start("v2")
         await self.first_block(row, "from its start to its first block", "v2", started, 60, 180)
         _ = await self.entered_in_time(
             *(row, started, {"v2": started}, "{}, from its start to leaving"),
             *(self.waits.settle, self.waits.settle + 60, self.waits.settle + 300),
         )
+        if watched:
+            await self.until(time.time() + watched)
+            gone = self.leavers(["v2"], begun)
+            row.check("returns of v2", gone, "none", gone.none)
         gone = self.leavers(rest, begun)
         row.check("returns of the others", gone, "none", gone.none)
         interval = self.chain.interval(begun, time.time())
@@ -4679,12 +5109,27 @@ class IsolationRehearsal(Rehearsal):
             (self.a0_enter, {"A0": "all isolated, for the rows after it"}),
             (self.a19_stay, {"A19": "ten minutes isolated"}),
             (self.c5_tenfold, {"C5": "ten times the allowance"}),
+            (self.w1_wrong_address, {"W1": "one has a wrong address, and the others go in"}),
+            (self.w2_corrected, {"W2": "its address is corrected, and it goes in"}),
+            (
+                self.w3_w4_mistyped,
+                {
+                    "W3": "an isolated validator gets a wrong address, and later the right one",
+                    "W4": "it gets a wrong port, and then the address of another validator",
+                },
+            ),
+            (self.w5_wrong_relay, {"W5": "a relay with a wrong address, alone at last"}),
+            (self.n1_all_again, {"N1": "all start again without the DHT and without their caches"}),
+            (self.n2_one_again, {"N2": "one starts again without them"}),
+            (self.n3_newcomer, {"N3": "a new public node, while all are isolated"}),
         ]
         for name in self.group.rows:
             if name in done:
                 continue
             if name == "B6" and "B10" in self.group.rows:
                 chosen.append((self.b10_first_signatures, {}))
+            if name == "A1" and "N1" in self.group.rows and self.with_red:
+                chosen.append((self.n1_without_addresses, {}))
             stage, rows = next(s for s in (*self.whole_plan(), *more) if name in s[1])
             chosen.append((stage, rows))
             done |= rows.keys()

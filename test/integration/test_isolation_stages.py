@@ -178,6 +178,520 @@ class UserWallet(Wallet):
         """What the public node says to a message."""
 
 
+Address = tuple[str, int]
+
+
+class Peer:
+    """A made-up node. A validator goes in and out by the rules of the real one."""
+
+    def __init__(self, world: "World", name: str, address: Address):
+        self.world: World = world
+        self.name: str = name
+        self.address: Address = address
+        self.node: str = name
+        self.running: bool = True
+        self.console_lock: asyncio.Lock = asyncio.Lock()
+        self.height: int = 0
+        self.grew: float = world.now
+        self.isolated: bool = False
+        self.off: bool = True
+        self.good_since: float | None = None
+        self.unmet: dict[str, str] = {}
+        # When each relay was seen.
+        self.seen: dict[str, float] = {}
+        self.lefts: list[float] = []
+        self.lists: list[float] = []
+        self.backs: list[tuple[float, str]] = []
+        self.allowed: set[str] = set()
+        self.made: list[float] = []
+        self.log_complete: bool = not (name == "v6" and "cut" in world.faults)
+        # Whether it went back at once after an entry, since its start or since it had a reason to.
+        self.turned: bool = False
+        self.sessions: Any = mock.Mock(complete=True)
+        self.unasked: bool = False
+        self.none_until: float | None = None
+
+    @property
+    def validator(self) -> bool:
+        return self.name.startswith("v")
+
+    def left_for_isolation(self, since: float) -> float | None:
+        return next((at for at in self.lefts if at >= since), None)
+
+    def limited(self, since: float) -> float | None:
+        return next((at for at in self.lists if at >= since), None)
+
+    def returned(self, since: float) -> tuple[float, str] | None:
+        return next((back for back in self.backs if back[0] >= since), None)
+
+    def state(self) -> str:
+        return "isolated" if self.isolated else "public"
+
+    @property
+    def states(self) -> list[tuple[float, str, str, frozenset[str]]]:
+        transport = "limited" if self.isolated else "open"
+        return [(self.world.now, self.state(), transport, frozenset(self.unmet))]
+
+    def fresh_height(self) -> tuple[float, int, int] | None:
+        return (self.world.now, self.height, self.height) if self.running and self.height else None
+
+    def fresh_progress(self) -> evidence.Progress | None:
+        return evidence.Progress(self.world.now, self.height, self.height) if self.running else None
+
+    def admits(self, other: "Peer") -> bool:
+        blocked = self.world.blocked.get(self.name)
+        if blocked is not None and other.address[0] not in blocked:
+            return False
+        limited = self.isolated and "open" not in self.world.faults
+        return not limited or other.address[0] in self.allowed
+
+    def finds(self, other: "Peer") -> bool:
+        """By the registry, or as public nodes find each other."""
+        world = self.world
+        # A node without a block cannot read the registry.
+        reads = self.height and "no-registry" not in world.faults
+        if reads and world.table.get(other.name) == other.address:
+            return True
+        if self.isolated or other.isolated:
+            return False
+        remembered = not {self.name, other.name} & world.lost or "remembers" in world.faults
+        return world.dht or remembered
+
+    def reaches(self, other: "Peer") -> bool:
+        return (
+            self.running
+            and other.running
+            and self.admits(other)
+            and other.admits(self)
+            and (self.finds(other) or other.finds(self))
+        )
+
+
+class World(Clock):
+    """Six validators, two relays and the public nodes, on one clock. Every second they see what
+    they can reach. `faults` says what is wrong with the nodes, or with the network of the test."""
+
+    SETTLE: int = evidence.SHORT.settle
+
+    def __init__(self, faults: tuple[str, ...] = ()):
+        super().__init__()
+        self.faults: tuple[str, ...] = faults
+        names = [*(f"v{i}" for i in range(1, 7)), "r1", "r2", "p", "p2", "p3"]
+        self.peers: dict[str, Peer] = {
+            name: Peer(self, name, (f"10.77.0.{number}", 1000 + number))
+            for number, name in enumerate(names, 1)
+        }
+        self.peers["p3"].running = False
+        self.registry: dict[str, Address] = {}
+        # What the nodes have read of it: a little later.
+        self.table: dict[str, Address] = {}
+        self.pending: list[tuple[float, dict[str, Address]]] = []
+        self.blocked: dict[str, set[str]] = {}
+        self.dht: bool = True
+        # Those that have no address of any other node.
+        self.lost: set[str] = {"p3"}
+        self.chain: evidence.Chain = evidence.Chain()
+        self.next: float = self.now
+        # When the first block came without the DHT.
+        self.resumed: float | None = None
+
+    def since_the_last(self) -> float:
+        """How long ago one validator went in, if it was making blocks and the others were isolated
+        long before."""
+        ages = {v.name: self.now - v.lefts[-1] if v.lefts else math.inf for v in self.validators}
+        last, before = sorted(ages, key=lambda name: ages[name])[:2]
+        entry = self.now - ages[last]
+        works = any(entry - 5 <= at <= entry for at in self.peers[last].made)
+        return ages[last] if works and ages[last] + 10 < ages[before] < math.inf else math.inf
+
+    @property
+    def validators(self) -> list[Peer]:
+        return [peer for peer in self.peers.values() if peer.validator]
+
+    @override
+    async def sleep(self, seconds: float):
+        end = self.now + seconds
+        while self.next <= end:
+            self.now = self.next
+            self.second()
+            self.next += 1
+        self.now = end
+        await self.real_sleep(0)
+
+    def register(self, name: str, address: Address):
+        self.registry[name] = address
+        self.pending.append((self.now + (70 if "slow" in self.faults else 3), dict(self.registry)))
+
+    def second(self):
+        while self.pending and self.pending[0][0] <= self.now:
+            self.table = self.pending.pop(0)[1]
+        up = [v for v in self.validators if v.running]
+        makers = [v for v in up if sum(v.reaches(other) for other in up if other is not v) >= 3]
+        chain = self.chain
+        if up:
+            chain.asked.append(self.now)
+        height = chain.best[-1]
+        stands = False
+        if len(makers) >= 4 and self.table and not self.dht:
+            self.resumed = self.resumed or self.now
+            stands = "stands" in self.faults and 20 <= self.now - self.resumed < 40
+        if "late-stands" in self.faults and 3 <= self.since_the_last() < 15:
+            stands = True
+        if len(makers) >= 4 and not stands:
+            height += 1
+            for number in (-1, 0):
+                chain.best[number] = height
+                chain.grew[number].append(self.now)
+                chain.tops[number].append(height)
+            for maker in makers:
+                maker.made.append(self.now)
+        for peer in self.peers.values():
+            # A relay gets the blocks from the validators, and all others from the public nodes.
+            has = any(
+                peer.reaches(o) and o.height and (not o.isolated or peer.name in self.table)
+                for o in self.peers.values()
+            )
+            if peer in makers or (peer.running and not peer.isolated and has):
+                peer.grew = self.now if height > peer.height else peer.grew
+                peer.height = height
+        for validator in up:
+            self.decide(validator)
+
+    def decide(self, v: Peer):
+        relays = [
+            r for name, r in self.peers.items() if name.startswith("r") and name in self.table
+        ]
+        for relay in relays:
+            if relay.reaches(v):
+                v.seen[relay.name] = self.now
+        unmet: dict[str, str] = {}
+        if v.off:
+            unmet["not-off"] = ""
+        missing = [o.name for o in self.validators if o.name not in self.table]
+        if missing:
+            unmet["registered"] = "without an address"
+        elif self.table[v.name] != v.address and "blind" not in self.faults:
+            unmet["registered"] = "this node: mismatch"
+        elif "strict" in self.faults and any(
+            self.table[o.name] != o.address for o in self.validators
+        ):
+            unmet["registered"] = "another one"
+        if self.now - v.grew >= 60:
+            unmet["in-step"] = "no new block"
+        why: list[str] = []
+        for relay in relays:
+            ip, port = self.table[relay.name]
+            seen = self.now - v.seen.get(relay.name, -math.inf) < 60
+            there = v.isolated or relay.address[0] == ip or "loop" in self.faults
+            if seen and there:
+                why.clear()
+                break
+            said = f"seen, but not at its registered address {ip}:{port}" if seen else "not seen"
+            why.append(f"{identity(relay.name).hex().upper()} {said}")
+        else:
+            why = why or ["none in the registry"]
+        if why:
+            unmet["relay"] = ", ".join(why)
+        v.unmet = unmet
+        allowed = {ip for ip, _ in self.table.values()}
+        if v.isolated and unmet:
+            v.isolated = v.turned = False
+            v.backs.append((self.now, ": ".join(next(iter(unmet.items())))))
+        elif (
+            v.isolated
+            and "late-return" in self.faults
+            and v.name == "v3"
+            and self.now - v.lefts[-1] > 30
+            and 3 <= self.since_the_last() < 15
+        ):
+            v.isolated = False
+            v.backs.append((self.now, "in-step: for a moment"))
+        elif v.isolated and "turns" in self.faults and not v.turned:
+            v.isolated, v.turned = False, True
+            v.backs.append((self.now, "in-step: for a moment"))
+        elif v.isolated and allowed != v.allowed:
+            v.allowed = allowed
+            v.lists.append(self.now)
+        if unmet or v.isolated:
+            v.good_since = None
+            return
+        v.good_since = v.good_since or self.now
+        if self.now - v.good_since >= self.SETTLE:
+            v.isolated, v.allowed = True, allowed
+            v.lefts.append(self.now)
+            v.lists.append(self.now)
+
+
+def identity(name: str) -> bytes:
+    return name.encode().ljust(32, b"\xaa")
+
+
+class FurtherRows(unittest.IsolatedAsyncioTestCase):
+    """The rows with wrong addresses and without the DHT, on made-up nodes."""
+
+    told: Mapping[str, list[str]] = {}
+
+    def rehearsal(self, world: World, group: str) -> Any:
+        new: Any = rehearsal.IsolationRehearsal.__new__(rehearsal.IsolationRehearsal)
+        new.group, new.name, new.kind, new.with_red = evidence.GROUPS[group], group, "a", True
+        new.waits, new.chain, new.machines = evidence.SHORT, world.chain, world.peers
+        new.seats = new.genesis_seats = [v.name for v in world.validators]
+        new.relays, new.listed, new.users = ["r1", "r2"], {}, []
+        new.rows_by_name, new.for_others, new.so_far = {}, {}, []
+        new.quic_ports = [v.address[1] for v in world.validators]
+        new.more_options, new.warned, new.halt_limit = {}, False, rehearsal.HALT
+        new.plain_tosctl = new.wrapper = new.tosctl = Path("tosctl")
+        new.note = lambda _: None
+        peers = world.peers
+        new.space = mock.Mock(names=list(peers), ip=lambda name: peers[name].address[0])
+
+        async def start(*names: str) -> float:
+            for name in names:
+                peer = peers[name]
+                peer.running, peer.isolated, peer.good_since = True, False, None
+                peer.turned = False
+                peer.grew = world.now
+                peer.seen.clear()
+            begun = world.now
+            await world.sleep(2)
+            return begun
+
+        async def halt(*names: str) -> float:
+            for name in names:
+                peers[name].running = False
+            await world.sleep(1)
+            return world.now
+
+        async def set_isolation(allowed: bool, *names: str) -> float:
+            for name in names:
+                peer = peers[name]
+                peer.off = not allowed
+                if peer.off:
+                    peer.isolated = False
+                    peer.unmet["not-off"] = ""
+            return world.now
+
+        async def isolation(name: str) -> Any:
+            peer = peers[name]
+            unmet = [mock.Mock(condition=c, detail=d) for c, d in peer.unmet.items()]
+            return mock.Mock(state=peer.state(), unmet=unmet)
+
+        async def status(name: str) -> Any:
+            peer = peers[name]
+            wrong = peer.validator and world.table[name] != peer.address
+            relays: list[Any] = []
+            for relay in ("r1", "r2"):
+                ip, port = world.table.get(relay, ("0.0.0.0", 0))
+                one = mock.Mock(adnl_id=identity(relay), port=port, usable=True)
+                one.ip = int.from_bytes(bytes(map(int, ip.split("."))))
+                relays.append(one)
+            return mock.Mock(reason="mismatch" if wrong else "", relays=relays)
+
+        def split(address: str) -> Address:
+            ip, port = address.split(":")
+            return ip, int(port)
+
+        async def set_address(seat: int, address: str) -> str:
+            name = new.seats[seat]
+            world.register(name, split(address))
+            quiet = "quiet" in world.faults or split(address) == peers[name].address
+            return ("" if quiet else "warning: the node advertises x, not this address\n") + "Done"
+
+        async def set_relay_address(relay: str, address: str) -> str:
+            name = next(name for name in peers if identity(name).hex() == relay)
+            world.register(name, split(address))
+            return "Done"
+
+        async def own_block(name: str, since: float, timeout: float = 60) -> float | None:
+            peer = peers[name]
+            until = world.now + timeout
+            while True:
+                if made := next((at for at in peer.made if at >= since), None):
+                    return made
+                peer.none_until = world.now
+                if world.now >= until:
+                    return None
+                await world.sleep(0.5)
+
+        async def counted_by(name: str, _: str) -> float:
+            return float(world.table[name] != peers[name].address)
+
+        async def in_dht(names: list[str]) -> dict[str, bool | None]:
+            if not world.dht or not peers["p"].running:
+                return dict.fromkeys(names)
+            always = "announces" in world.faults
+            return {name: always or not peers[name].isolated for name in names}
+
+        async def dht_run(_: object):
+            world.dht = True
+            world.lost = {name for name in world.lost if not peers[name].running}
+
+        async def dht_stop():
+            world.dht = False
+
+        def forget(name: str):
+            self.assertFalse(peers[name].running)
+            world.lost.add(name)
+
+        async def height_of(name: str) -> int | None:
+            return peers[name].height
+
+        new.dhts = {"d1": mock.Mock(run=dht_run, stop=dht_stop)}
+        for name, does in {
+            "start": start,
+            "halt": halt,
+            "set_isolation": set_isolation,
+            "isolation": isolation,
+            "status": status,
+            "set_address": set_address,
+            "set_relay_address": set_relay_address,
+            "own_block": own_block,
+            "counted_by": counted_by,
+            "in_dht": in_dht,
+            "forget": forget,
+            "height_of": height_of,
+            "counted": mock.AsyncMock(side_effect=lambda *_: world.now),
+            "beside": lambda *_: Path("tosctl"),
+            "check_messages": mock.AsyncMock(),
+            "until_the_chain_hears": mock.AsyncMock(),
+            "relay_id": lambda name: identity(name).hex(),
+            "relay_address": lambda name: "{}:{}".format(*peers[name].address),
+            "address": lambda seat: "{}:{}".format(*peers[new.seats[seat]].address),
+            "ip": lambda name: peers[name].address[0],
+        }.items():
+            setattr(new, name, does)
+        return new
+
+    async def verdicts(self, group: str, *faults: str) -> dict[str, str]:
+        """Runs the rows of a group after A1, up to one that ends it."""
+        world = World(faults)
+        driver = self.rehearsal(world, group)
+        plan = driver.plan()
+        for _, rows in plan:
+            driver.rows_by_name |= {name: evidence.Row(name, title) for name, title in rows.items()}
+
+        async def ready():
+            for name, peer in world.peers.items():
+                if name[0] in "vr":
+                    world.register(name, peer.address)
+                if name[0] == "r":
+                    driver.listed[name] = "{}:{}".format(*peer.address)
+            await world.sleep(80 if "slow" in faults else 10)
+
+        def block(name: str, allowed: Any):
+            world.blocked[name] = set(allowed)
+
+        with (
+            mock.patch.object(rehearsal, "time", world),
+            mock.patch.object(asyncio, "sleep", world.sleep),
+            mock.patch.object(rehearsal, "block_all_but", block),
+            mock.patch.object(rehearsal, "unblock", world.blocked.pop),
+        ):
+            await world.sleep(20)
+            for stage, rows in plan:
+                driver.so_far.clear()
+                try:
+                    await (ready() if "A1" in rows else stage())
+                except Stopped:
+                    break
+                for name in rows:
+                    driver.row(name).finished = True
+        self.assertEqual(world.blocked if not faults else {}, {})
+        rows = [row for name, row in driver.rows_by_name.items() if name[0] in "WN"]
+        self.told = {row.name: evidence.describe(row) for row in rows}
+        return {row.name: row.verdict(with_red=True) for row in rows}
+
+    async def check(self, group: str, wanted: dict[tuple[str, ...], set[str]]):
+        """Without a fault all rows are good, and with one exactly these are not."""
+        for faults, bad in {(): set[str](), **wanted}.items():
+            with self.subTest(faults=faults):
+                verdicts = await self.verdicts(group, *faults)
+                found = {name for name, verdict in verdicts.items() if verdict != "PASS"}
+                self.assertEqual(found, bad, self.told)
+
+    async def test_a_validator_with_a_wrong_address(self):
+        await self.check(
+            "a-wrong",
+            {
+                # It does not see that its own row is wrong.
+                ("blind",): {"W1", "W3"},
+                # The others go back because of it.
+                ("strict",): {"W1", "W2", "W3", "W4"},
+                # The isolation shuts nobody out, and the controls notice that.
+                ("open",): {"W1", "W2", "W3", "W4"},
+                ("quiet",): {"W1"},
+                # The log of v6 is cut: that it never left or returned is not known then.
+                ("cut",): {"W1", "W2", "W3"},
+                # Each goes back once, before the last one is isolated.
+                ("turns",): {"W1", "W2", "W3"},
+                # After one has gone in as the last one, and is still watched.
+                ("late-stands",): {"W2", "W3", "W4"},
+                ("late-return",): {"W2", "W3", "W4"},
+                ("slow",): {"W1", "W2", "W3", "W4"},
+            },
+        )
+
+    async def test_a_relay_with_a_wrong_address(self):
+        faults = ("loop", "open", "slow", "cut", "turns")
+        await self.check("a-wrong-relay", {(fault,): {"W5"} for fault in faults})
+
+    async def test_without_the_dht(self):
+        await self.check(
+            "a-no-dht",
+            {
+                ("no-registry",): {"N1", "N2", "N3"},
+                ("remembers",): {"N1", "N3"},
+                ("announces",): {"N3"},
+                # For 20 s, after the blocks have come again and before anybody is isolated.
+                ("stands",): {"N1"},
+                ("cut",): {"N1", "N2", "N3"},
+                ("turns",): {"N1", "N2"},
+                ("late-stands",): {"N2"},
+                ("late-return",): {"N2"},
+            },
+        )
+
+    async def test_what_a_node_forgets(self):
+        for there, wanted in (
+            (
+                ("adnl", "overlays", "dht-x", "state"),
+                ["gone-2-adnl", "gone-2-dht-x", "gone-2-overlays", "state"],
+            ),
+            (("adnl", "state"), None),
+        ):
+            with self.subTest(there=there), tempfile.TemporaryDirectory() as directory:
+                at = Path(directory)
+                for name in there:
+                    (at / name).mkdir()
+                driver: Any = rehearsal.IsolationRehearsal.__new__(rehearsal.IsolationRehearsal)
+                driver.machines = {"v2": mock.Mock(starts=2, node=mock.Mock(directory=at))}
+                if wanted is None:
+                    with self.assertRaisesRegex(Stopped, "no database of the DHT"):
+                        driver.forget("v2")
+                    continue
+                driver.forget("v2")
+                self.assertEqual(sorted(path.name for path in at.iterdir()), wanted)
+
+    async def test_whether_a_node_has_a_block(self):
+        async def answer(seqno: int | None, error: str) -> Any:
+            if error:
+                raise ToslibError(toslib_api.Error(code=500, message=error))
+            return mock.Mock(last=mock.Mock(seqno=seqno))
+
+        for seqno, error, wanted in (
+            (7, "", 7),
+            (0, "", 0),
+            (None, "LITE_SERVER_NOTREADY: x", 0),
+            (None, "LITE_SERVER_NETWORK: x", None),
+        ):
+            client = mock.Mock(get_masterchain_info=mock.Mock(return_value=answer(seqno, error)))
+            node = mock.Mock(toslib_client=mock.AsyncMock(return_value=client))
+            driver: Any = rehearsal.IsolationRehearsal.__new__(rehearsal.IsolationRehearsal)
+            driver.machines = {"p3": mock.Mock(client_lock=asyncio.Lock(), node=node)}
+            with self.subTest(seqno=seqno, error=error):
+                self.assertEqual(await driver.height_of("p3"), wanted)
+
+
 class Stages(unittest.IsolatedAsyncioTestCase):
     IN_TIME: Mapping[str, float] = dict.fromkeys(("v1", "v2", "v3", "v4"), 600.0)
     out: Path = Path()
@@ -1524,9 +2038,11 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([row for _, rows in plan for row in rows], list(group.rows))
                 signs = any(stage == driver.b10_first_signatures for stage, _ in plan)
                 self.assertIs(signs, "B10" in group.rows)
-                if name in evidence.GROUPS:
+                if name in evidence.GROUPS and evidence.suite_of(name) != "more":
                     parts |= set(group.rows)
         self.assertEqual(parts, whole | {"A0"})
+        more = {row for group in evidence.SUITES["more"].values() for row in group.rows}
+        self.assertEqual(more & parts, {"A0", "A1"})
 
     async def test_what_the_engine_of_a_group_has_to_understand(self):
         for name, wanted in {

@@ -1668,11 +1668,11 @@ class Groups(unittest.TestCase):
     ) -> dict[str, Any]:
         return {"what": what, "measured": "m", "limit": "l", "good": good, "red": red, "see": see}
 
-    def results(self) -> dict[str, Any]:
+    def results(self, suite: str = "ab") -> dict[str, Any]:
         """Every row has a good check in its groups, and a red control in one of them."""
         done: set[str] = set()
         results: dict[str, Any] = {}
-        for name, group in evidence.SUITES["ab"].items():
+        for name, group in evidence.SUITES[suite].items():
             rows: list[dict[str, Any]] = []
             for row in group.rows:
                 checks = [self.check(), *([] if row in done else [self.check(red=True)])]
@@ -1705,6 +1705,37 @@ class Groups(unittest.TestCase):
         results = self.results()
         del results["b-inside"]
         self.assertEqual(self.verdicts(results), ("NOT DECIDED", {"B0", "B4"}))
+
+    def test_the_further_rows_have_a_result_of_their_own(self):
+        results = self.results("more")
+        joined = evidence.Joined("more", results)
+        self.assertEqual(joined.verdict(), "PASS")
+        self.assertEqual({"W1", "W5", "N1", "N3"} - joined.rows.keys(), set())
+        self.assertTrue(joined.text().startswith("more, "))
+        self.row(results, "a-wrong-relay", "W5")["checks"][0]["good"] = False
+        self.assertEqual(evidence.Joined("more", results).verdict(), "FAIL")
+        del results["a-wrong-relay"]
+        self.assertEqual(evidence.Joined("more", results).verdict(), "NOT DECIDED")
+
+    def test_the_results_of_another_suite_are_refused(self):
+        """The further rows say nothing about a whole run, and a whole run nothing about them."""
+        for suite, group in (("ab", "a-wrong"), ("more", "a-halts")):
+            with self.subTest(suite=suite), tempfile.TemporaryDirectory() as directory:
+                at = Path(directory)
+                (at / "result.json").write_text(json.dumps({"run": group}))
+                command = [
+                    sys.executable,
+                    str(HERE / "isolation_join.py"),
+                    "--suite",
+                    suite,
+                    directory,
+                ]
+                done = subprocess.run(
+                    [*command, "--out", str(at / "joined.txt")], capture_output=True, text=True
+                )
+                self.assertEqual(done.returncode, 2)
+                self.assertIn(f"{group}, which is no group of {suite}", done.stderr)
+                self.assertFalse((at / "joined.txt").exists())
 
     def test_a_group_that_stopped(self):
         """Its last row did not end. Whether that is a failure says the reason."""

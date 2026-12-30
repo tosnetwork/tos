@@ -181,6 +181,13 @@ for _wave in range(1, WAVES + 1):
     SUITES["cd"] |= of_run_d(
         f"d{_wave}", WAVE_SEED + _wave, NETWORKS, PAIRS_OF_ONE, waits=USUAL, wave=_wave
     )
+# What goes wrong at the hands of an operator, and a network without its directory of addresses. No
+# whole run has these rows.
+SUITES["more"] = {
+    "a-wrong": Group("a", ("A1", "W1", "W2", "W3", "W4")),
+    "a-wrong-relay": Group("a", ("A1", "A0", "W5")),
+    "a-no-dht": Group("a", ("A1", "A0", "N1", "N2", "N3")),
+}
 GROUPS = {name: group for suite in SUITES.values() for name, group in suite.items()}
 
 
