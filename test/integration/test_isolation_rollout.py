@@ -25,6 +25,13 @@ from pytosiq_core import begin_cell  # noqa: E402
 from test_isolation_stages import Clock  # noqa: E402
 
 SETTLE = evidence.SHORT.settle
+# With these the driver looks at what a node keeps when it goes back.
+OF_THE_DRIVER = {
+    "set-state-serializer-enabled",
+    "add-custom-overlay",
+    "show-custom-overlays",
+    "del-custom-overlay",
+}
 
 
 class Host:
@@ -135,7 +142,8 @@ class Town(rollout.Rollout):
     genesis: float = 0
     made_up: MadeUpChain = cast(Any, None)
     owed: float = 0
-    told: list[str] = []
+    # The commands of the operators, by their names and options.
+    used: set[str] = set()
 
     def make(self, name: str, out: Path, wrong: tuple[str, ...]) -> "Town":
         self.name, self.out, self.private, self.wrong = name, out, out, wrong
@@ -144,7 +152,7 @@ class Town(rollout.Rollout):
         self.elections, self.with_red = group.elections, True
         self.seats = self.genesis_seats = [f"v{i}" for i in range(1, 7)]
         self.relays, self.public = ["r1", "r2"], ["p2", "p"]
-        self.clock, self.told = Clock(), []
+        self.clock, self.used = Clock(), set()
         self.genesis = self.clock.now
         self.old, self.with_option, self.may_end = set(), set(), set()
         self.verbosity, self.first_on, self.made = {}, 0, True
@@ -210,7 +218,7 @@ class Town(rollout.Rollout):
 
     @override
     def note(self, text: str):
-        self.told.append(text)
+        """Nobody reads it."""
 
     @override
     async def halt(self, *names: str) -> float:
@@ -325,6 +333,8 @@ class Town(rollout.Rollout):
         await self.go(0)
         host = self.hosts[name]
         what, *more = command.split()
+        if not before:
+            self.used.add(what)
         if not host.running:
             return False, "no connection"
         if what in ("show-registry", "isolation-status", "set-isolation") and host.old:
@@ -380,6 +390,8 @@ class Town(rollout.Rollout):
     async def command(self, *args: Any, fails: str | None = None, answer: str = "") -> str:
         await self.go(1)
         words = [str(a) for a in args]
+        name = " ".join(words[: 3 if words[0] == "vote" else 2])
+        self.used |= {f"tosctl {name}", *(word for word in words if word.startswith("--"))}
         if words[:3] == ["vote", "offer", "create"]:
             output = self.new_offer(words)
         elif words[:3] == ["vote", "offer", "ls"]:
@@ -474,6 +486,7 @@ class Town(rollout.Rollout):
 class Rows(unittest.IsolatedAsyncioTestCase):
     out: Path = Path()
     lines: list[str] = []
+    used: set[str] = set()
     gave: str = ""
 
     @override
@@ -522,6 +535,7 @@ class Rows(unittest.IsolatedAsyncioTestCase):
                 for n in rows:
                     town.rows_by_name[n].finished = True
         evidence.look_up(town.rows_by_name)
+        self.used = town.used
         every = town.rows_by_name.values()
         self.lines = [line for row in every for line in evidence.describe(row)]
         return {row.name: row.verdict(with_red=True) for row in every}
@@ -530,11 +544,18 @@ class Rows(unittest.IsolatedAsyncioTestCase):
         return "\n".join([*(line for line in self.lines if " ok: " not in line), self.gave])
 
     async def test_all_goes_well(self):
+        document = (Path(__file__).resolve().parents[2] / "doc/validator-registry.md").read_text()
+        document = document.split("\n## Rollout\n")[1].split("\n## ")[0]
         for name in evidence.SUITES["rollout"]:
             with self.subTest(group=name):
                 shown = await self.verdicts(name)
                 self.assertEqual(set(shown.values()), {"PASS"}, self.failed())
                 self.assertEqual(sorted(shown), sorted(evidence.GROUPS[name].rows))
+                # An operator who follows the document does the same. What is not in it is there to
+                # look at the files of the node, and to answer a question of the tool.
+                missing = {one for one in self.used if one not in document}
+                self.assertLessEqual(missing, {*OF_THE_DRIVER, "--yes"})
+                self.assertGreater(len(self.used - missing), 9)
 
     async def test_what_is_wrong_is_found(self):
         """Each fault, the first row that has to see it, and what that one says."""
