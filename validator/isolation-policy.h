@@ -35,7 +35,7 @@ enum class IsolationCondition {
   in_step,           // neither the chain, nor a shard, nor this node lags
   relay,             // a relay that can be dialled has been seen
   internal_sources,  // somebody to download from for every shard
-  reachable,         // this node and every other member have reached each other
+  reachable,         // two thirds of the members, this node included, have reached each other
   waiting,           // all of this for kSettleSeconds, and kHoldSeconds after a lag
 };
 

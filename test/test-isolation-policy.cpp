@@ -259,8 +259,59 @@ TEST(IsolationPolicy, EveryConditionIsNeeded) {
   }
 }
 
+// Two thirds of the current set by count, this node included.
+void check_border(td::uint32 members, td::uint32 needed) {
+  auto with_paths = [members](size_t paths) {
+    auto net = std::make_unique<Net>();
+    for (auto i = static_cast<td::uint32>(kMembers); i < members; i++) {
+      net->add_member(i, {kCurrent});
+    }
+    net->change = [paths](Net &n) { n.in.paths.resize(paths); };
+    return net;
+  };
+  with_paths(needed - 1)->isolate();
+
+  auto open = with_paths(needed - 2);
+  ASSERT_EQ(1300.0, open->run(1300));
+  ASSERT_TRUE(open->lacks(Condition::reachable));
+  std::string missing;
+  for (auto i = needed - 1; i < members; i++) {
+    missing += (missing.empty() ? "" : ", ") + ValidatorId{number(i + 1)}.value.to_hex();
+  }
+  ASSERT_EQ(PSTRING() << needed - 1 << " of " << members << " members are proven, this node included; " << needed
+                      << " are needed; missing: " << missing,
+            open->policy.unmet().front().detail);
+}
+
+TEST(IsolationPolicy, FourOfSixAreReached) {
+  check_border(6, 4);
+}
+
+TEST(IsolationPolicy, FiveOfSevenAreReached) {
+  check_border(7, 5);
+}
+
+TEST(IsolationPolicy, FourteenOfTwentyOneAreReached) {
+  check_border(21, 14);
+}
+
+// The ones that are proven do not count when this node is in no set, or when no set is known.
+TEST(IsolationPolicy, ReachesNobodyWithoutASet) {
+  Net outside;
+  outside.table.rows[0].seats[kCurrent].reset();
+  ASSERT_EQ(1300.0, outside.run(1300));
+  ASSERT_TRUE(outside.lacks(Condition::member));
+  Net empty;
+  for (auto &row : empty.table.rows) {
+    row.seats[kCurrent].reset();
+  }
+  empty.table.totals[kCurrent].members = 0;
+  ASSERT_EQ(1300.0, empty.run(1300));
+  ASSERT_TRUE(empty.policy.state() == State::open);
+}
+
 TEST(IsolationPolicy, ReachabilityIsNeededToEnterOnly) {
-  auto lost = [](Net &net) { net.in.paths.pop_back(); };
+  auto lost = [](Net &net) { net.in.paths.resize(2); };
   Net open;
   open.change = lost;
   ASSERT_EQ(1300.0, open.run(1300));
@@ -270,7 +321,7 @@ TEST(IsolationPolicy, ReachabilityIsNeededToEnterOnly) {
   leaving.change = lost;
   ASSERT_EQ(1.0, leaving.run(5));
   ASSERT_TRUE(leaving.last() == Action::open);
-  // Another member restarts.
+  // Other members restart.
   Net isolated;
   isolated.isolate();
   isolated.change = lost;
@@ -297,12 +348,19 @@ TEST(IsolationPolicy, WhatProvesReachability) {
   for (const auto &[name, spoil] : insufficient) {
     LOG(INFO) << name;
     Net net;
-    net.change = [&](Net &n) { spoil(n.in.paths[2], n.in.now); };
+    // Without this path there is one member too few.
+    net.change = [&](Net &n) {
+      n.in.paths.resize(3);
+      spoil(n.in.paths[2], n.in.now);
+    };
     ASSERT_EQ(1300.0, net.run(1300));
     ASSERT_TRUE(net.lacks(Condition::reachable));
   }
   Net net;
-  net.change = [](Net &n) { n.in.paths[2].in->at = n.in.now - 59.0; };
+  net.change = [](Net &n) {
+    n.in.paths.resize(3);
+    n.in.paths[2].in->at = n.in.now - 59.0;
+  };
   net.isolate();
 }
 
@@ -574,6 +632,7 @@ TEST(IsolationPolicy, AnAnswerToAnEarlierActionIsIgnored) {
 TEST(IsolationPolicy, AProofOfTheAddressBeforeDoesNotCount) {
   auto moves = [](Net &net) {
     auto before = net.in.paths;
+    before.resize(3);
     net.table.rows[3].endpoint = address(50);
     net.change = [before](Net &n) {
       n.in.paths = before;

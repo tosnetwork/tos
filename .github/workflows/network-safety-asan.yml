@@ -54,6 +54,7 @@ on:
       - 'test/test-overlay-broadcast-capacity.cpp'
       - 'test/test-overlay-simple-broadcast-entry.cpp'
       - 'test/test-overlay-instances.cpp'
+      - 'test/test-overlay-peer-cleanup.cpp'
       - 'test/test-overlay-returning-peers.cpp'
       - 'test/test-relay-externals.cpp'
       - 'test/test-registry-snapshot.cpp'
@@ -83,6 +84,16 @@ on:
       - 'test/test-full-node-build-record.cpp'
       - 'test/test-custom-overlay-addresses.cpp'
       - 'test/test-full-node-downloads.cpp'
+      - 'test/test-full-node-shard-admission.cpp'
+      - 'test/test-download-refusal-answers.cpp'
+      - 'validator/full-node-shard-admission.h'
+      - 'validator/rate-limiter.h'
+      - 'validator/key-block-discovery.h'
+      - 'validator/consensus/simplex/candidate-resolver.cpp'
+      - 'test/validator/consensus/test-notarize-after-transient-resolve.cpp'
+      - 'test/validator/consensus/CMakeLists.txt'
+      - 'validator/net/**'
+      - 'validator/downloaders/**'
       - 'validator/full-node.*'
       - 'validator/full-node-shard.*'
       - 'validator/full-node-query-handler.*'
@@ -168,6 +179,7 @@ jobs:
           test-overlay-broadcast-capacity \
           test-overlay-simple-broadcast-entry \
           test-overlay-instances \
+          test-overlay-peer-cleanup \
           test-overlay-returning-peers \
           test-relay-externals \
           test-registry-snapshot \
@@ -184,7 +196,10 @@ jobs:
           test-node-build-record-receive \
           test-full-node-build-record \
           test-custom-overlay-addresses \
-          test-full-node-downloads
+          test-full-node-downloads \
+          test-full-node-shard-admission \
+          test-download-refusal-answers \
+          test-notarize-after-transient-resolve
 
     - name: Verify the expected network-safety tests are registered
       working-directory: build-asan
@@ -207,6 +222,8 @@ jobs:
             "quic-retry-first",
             "quic-sender-known-peer-address",
             "quic-sender-dialed-addresses",
+            "quic-sender-response-timeouts",
+            "quic-sender-refused-query",
             "quic-ip-allowlist",
             "quic-half-open-allowlist",
             "quic-retry-first-allowlist",
@@ -222,6 +239,7 @@ jobs:
             "test-overlay-broadcast-capacity",
             "test-overlay-simple-broadcast-entry",
             "test-overlay-instances",
+            "test-overlay-peer-cleanup",
             "test-overlay-returning-peers",
             "test-relay-externals",
             "test-registry-snapshot",
@@ -239,6 +257,9 @@ jobs:
             "test-full-node-build-record",
             "test-custom-overlay-addresses",
             "test-full-node-downloads",
+            "test-full-node-shard-admission",
+            "test-download-refusal-answers",
+            "c05-notarize-refused-peers",
         }
         tests = {t["name"]: t for t in json.load(open("network-safety-tests.json"))["tests"]}
         missing = expected - tests.keys()

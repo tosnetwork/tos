@@ -5,13 +5,20 @@
 
 #include "adnl/adnl-node-id.hpp"
 #include "adnl/adnl.h"
+#include "fec/fec.h"
 #include "keyring/keyring.h"
+#include "keys/encryptor.h"
+#include "keys/keys.hpp"
+#include "overlay/broadcast-fec.hpp"
 #include "overlay/broadcast-plumtree.hpp"
 #include "overlay/overlay-node-version.h"
 #include "overlay/overlay.hpp"
 #include "td/actor/actor.h"
+#include "td/utils/crypto.h"
+#include "td/utils/port/Clocks.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
+#include "tl-utils/tl-utils.hpp"
 #include "validator/fast-sync-broadcast-policy.h"
 
 namespace tos::overlay {
@@ -50,6 +57,10 @@ class OverlayImplPeerCleanupTest {
 
   static bool has_plumtree_peer_state(const OverlayImpl &overlay, adnl::AdnlNodeIdShort peer_id) {
     return overlay.broadcasts_plumtree_.has_peer_state_for_test(peer_id);
+  }
+
+  static BroadcastsFec &fec(OverlayImpl &overlay) {
+    return overlay.broadcasts_fec_;
   }
 
   // Everything an overlay keeps about members and senders.
@@ -527,4 +538,73 @@ TEST(Overlay, QuicAdmission) {
   ASSERT_TRUE(overlay::accept_peer_probe(reply(3, 2), true));
   ASSERT_TRUE(overlay::accept_peer_probe(reply(3, 3), true));
   ASSERT_TRUE(overlay::accept_peer_probe(create_serialize_tl_object<tos_api::overlay_pong>(), false));
+}
+
+// A broadcast that does not decode to its data hash is over: the parts that follow are refused with
+// the same error, and nothing is decoded again.
+TEST(Overlay, FecWithAWrongDataHashEnds) {
+  td::Bits256 local_bits;
+  local_bits.as_slice().fill('l');
+  tos::overlay::OverlayOptions options;
+  options.max_neighbours_ = 0;
+  options.enable_plumtree_broadcast_ = false;
+  tos::overlay::OverlayImpl overlay(
+      {}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
+      tos::overlay::OverlayIdFull{td::BufferSlice{"fec-wrong-hash-test"}}, tos::overlay::OverlayType::Public, {},
+      std::make_unique<tos::overlay::Overlays::Callback>(),
+      tos::overlay::OverlayPrivacyRules{
+          1 << 20, tos::overlay::CertificateFlags::AllowFec | tos::overlay::CertificateFlags::Trusted, {}},
+      "fec-wrong-hash-test", std::move(options));
+  auto &fec = tos::overlay::OverlayImplPeerCleanupTest::fec(overlay);
+
+  auto key = tos::PrivateKey{tos::privkeys::Ed25519::random()};
+  auto source = key.compute_public_key();
+  auto signer = key.create_decryptor().move_as_ok();
+  td::BufferSlice data(std::string(4096, 'x'));
+  auto data_hash = td::sha256_bits256(td::Slice("other data"));
+  auto data_size = static_cast<td::int32>(data.size());
+  tos::fec::FecType fec_type = td::fec::RaptorQEncoder::Parameters{data.size(), 768, 0};
+  auto encoder = fec_type.create_encoder(data.clone()).move_as_ok();
+  encoder->prepare_more_symbols();
+  auto date = static_cast<td::int32>(td::Clocks::system());
+  auto broadcast_hash = tos::get_tl_object_sha_bits256(tos::create_tl_object<tos::tos_api::overlay_broadcastFec_id>(
+      source.compute_short_id().tl(), tos::get_tl_object_sha_bits256(fec_type.tl()), data_hash, data_size, 0));
+  td::Bits256 peer_bits;
+  peer_bits.as_slice().fill('p');
+  auto peer = tos::adnl::AdnlNodeIdShort{peer_bits};
+
+  auto send_part = [&](td::int32 seqno) {
+    auto symbol = encoder->gen_symbol(static_cast<td::uint32>(seqno));
+    auto part_hash = tos::get_tl_object_sha_bits256(tos::create_tl_object<tos::tos_api::overlay_broadcastFec_partId>(
+        broadcast_hash, td::sha256_bits256(symbol.data.as_slice()), seqno));
+    auto signature = signer
+                         ->sign(tos::serialize_tl_object(
+                             tos::create_tl_object<tos::tos_api::overlay_broadcast_toSign>(part_hash, date), true))
+                         .move_as_ok();
+    return fec.process_broadcast(&overlay, peer,
+                                 tos::create_tl_object<tos::tos_api::overlay_broadcastFec>(
+                                     source.tl(), tos::overlay::Certificate::empty_tl(), data_hash, data_size, 0,
+                                     std::move(symbol.data), seqno, fec_type.tl(), date, std::move(signature)));
+  };
+  auto send_short_part = [&](td::int32 seqno) {
+    return fec.process_broadcast(&overlay, peer,
+                                 tos::create_tl_object<tos::tos_api::overlay_broadcastFecShort>(
+                                     source.tl(), tos::overlay::Certificate::empty_tl(), broadcast_hash,
+                                     td::Bits256::zero(), seqno, td::BufferSlice()));
+  };
+
+  const auto bound = static_cast<td::int32>(fec_type.symbols_count() * 2 + 4);
+  td::int32 seqno = 0;
+  while (seqno < bound && send_part(seqno).is_ok()) {
+    seqno++;
+  }
+  ASSERT_TRUE(seqno < bound);
+  // The part that completed it was the first to fail. Asking again shows the kept error, also for a
+  // short part, which an unfinished broadcast would answer otherwise.
+  ASSERT_EQ(send_short_part(0).message(), td::Slice("bad hash"));
+  for (seqno++; seqno < bound; seqno++) {
+    ASSERT_EQ(send_part(seqno).message(), td::Slice("bad hash"));
+    // A part that is not taken in is no duplicate the next time either.
+    ASSERT_EQ(send_part(seqno).message(), td::Slice("bad hash"));
+  }
 }

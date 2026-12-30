@@ -37,45 +37,53 @@ AdnlNodeIdShort AdnlLocalId::get_short_id() const {
 }
 
 void AdnlLocalId::receive(td::IPAddress addr, td::BufferSlice data) {
-  [](AdnlLocalId *self, td::IPAddress addr, td::BufferSlice data) -> td::actor::Task<> {
-    auto R = co_await self->receive_coro(addr, std::move(data)).wrap();
-    if (R.is_error()) {
-      VLOG(ADNL_NOTICE) << self << ": dropping IN message from " << addr << ": " << R.move_as_error();
-    }
-    co_return td::Unit{};
-  }(this, std::move(addr), std::move(data))
-                                                                         .start()
-                                                                         .detach();
-}
-
-td::actor::Task<> AdnlLocalId::receive_coro(td::IPAddress addr, td::BufferSlice data) {
   static DecryptBudget process_budget{4096, 1.0 / 4096.0, 512};
   auto r_ticket = inbound_sources_.admit(addr, process_budget, decrypt_budget_);
   if (r_ticket.is_error()) {
     add_dropped_packet_stats(addr);
-    co_return r_ticket.move_as_error();
+    VLOG(ADNL_NOTICE) << this << ": dropping IN message from " << addr << ": " << r_ticket.move_as_error();
+    return;
   }
   // The ticket holds the decrypt budgets and keeps this source's entry alive
   // until the packet has been fully handled.
-  auto ticket = r_ticket.move_as_ok();
-  auto &source = ticket.source().extra;
+  auto packet_number = ++last_decrypting_packet_;
+  decrypting_packets_.emplace(packet_number, r_ticket.move_as_ok());
   if (!cleanup_rate_limiter_at_) {
     alarm_timestamp().relax(cleanup_rate_limiter_at_ = td::Timestamp::in(1.0));
   }
 
-  size_t data_size = data.size();
-  auto r_decrypted_data =
-      co_await td::actor::ask(keyring_, &keyring::Keyring::decrypt_message, short_id_.pubkey_hash(), std::move(data))
-          .wrap();
+  auto promise = td::PromiseCreator::lambda(
+      [self = actor_id(this), packet_number, addr, data_size = data.size()](td::Result<td::BufferSlice> result) {
+        // Always queue completions. An already-ready co_await can otherwise overtake an earlier
+        // packet whose coroutine continuation is still queued, breaking huge-message reassembly.
+        td::actor::send_closure_later(self, &AdnlLocalId::receive_decrypted, packet_number, addr, std::move(result),
+                                      data_size);
+      });
+  td::actor::send_closure_later(keyring_, &keyring::Keyring::decrypt_message, short_id_.pubkey_hash(), std::move(data),
+                                std::move(promise));
+}
 
+void AdnlLocalId::receive_decrypted(td::uint64 packet_number, td::IPAddress addr, td::Result<td::BufferSlice> data,
+                                    size_t data_size) {
+  auto node = decrypting_packets_.extract(packet_number);
+  CHECK(!node.empty());
   add_decrypted_packet_stats(addr);
 
-  auto tl = co_await fetch_tl_object<tos_api::adnl_packetContents>(co_await std::move(r_decrypted_data), true);
-  auto packet = co_await AdnlPacket::create(std::move(tl));
+  auto status = process_decrypted_packet(node.mapped().source().extra, addr, std::move(data), data_size);
+  if (status.is_error()) {
+    VLOG(ADNL_NOTICE) << this << ": dropping IN message from " << addr << ": " << status;
+  }
+}
+
+td::Status AdnlLocalId::process_decrypted_packet(InboundSourceState &source, td::IPAddress addr,
+                                                 td::Result<td::BufferSlice> result, size_t data_size) {
+  TRY_RESULT(data, std::move(result));
+  TRY_RESULT(tl, fetch_tl_object<tos_api::adnl_packetContents>(std::move(data), true));
+  TRY_RESULT(packet, AdnlPacket::create(std::move(tl)));
   packet.set_remote_addr(addr);
   if (source.recent_inbound_peers.size() >= UNIQUE_PEERS_PER_IP_LIMIT) {
     if (!source.recent_inbound_peers.contains(packet.from_short())) {
-      co_return td::Status::Error("too many unique peer ids from a single ip");
+      return td::Status::Error("too many unique peer ids from a single ip");
     }
   } else {
     source.recent_inbound_peers.insert(packet.from_short());
@@ -86,7 +94,7 @@ td::actor::Task<> AdnlLocalId::receive_coro(td::IPAddress addr, td::BufferSlice 
 
   td::actor::send_closure(peer_table_, &AdnlPeerTable::receive_decrypted_packet, short_id_, std::move(packet),
                           data_size);
-  co_return td::Unit{};
+  return td::Status::OK();
 }
 
 void AdnlLocalId::deliver(AdnlNodeIdShort src, td::BufferSlice data) {

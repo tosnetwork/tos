@@ -1446,8 +1446,13 @@ td::Result<QuicStreamID> QuicServer::send_stream(QuicConnectionId cid, std::vari
     }
   }
 
-  TRY_STATUS(state->impl().buffer_stream(sid, std::move(data), is_end));
+  auto status = state->impl().buffer_stream(sid, std::move(data), is_end);
+  if (status.is_error()) {
+    // A failed send leaves no live stream behind. Resetting a stream that is gone does nothing.
+    state->impl().shutdown_stream(sid);
+  }
   on_connection_updated(*state);
+  TRY_STATUS(std::move(status));
   return sid;
 }
 

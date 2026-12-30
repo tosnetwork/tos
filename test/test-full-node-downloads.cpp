@@ -1528,9 +1528,9 @@ TEST(InternalAnswers, AShardThatEndsLeavesTheLimiterAndItsAnswers) {
   aShardThatEndsLeavesTheLimiterAndItsAnswers(Route::own);
 }
 
-// All overlays of the node spend one allowance: the public ones, and the
-// validators' own of every shard and of every local identity.
-TEST(InternalAnswers, AllOverlaysShareTheLimitOfTheNode) {
+// The public overlays spend one allowance, and the validators' own of every
+// shard and of every local identity another one.
+TEST(InternalAnswers, PublicAndOwnOverlaysHaveOneLimitEach) {
   auto &h = NodeHarness::create(3600.0);
   h.add_validator_identity(kPeer);
   h.new_state(1, {kLocal, kPeer, kOtherPeer});
@@ -1539,12 +1539,13 @@ TEST(InternalAnswers, AllOverlaysShareTheLimitOfTheNode) {
   auto query = bytes<tos_api::tosNode_getArchiveSlice>(3, 4, kLargestSlice);
   td::uint8 peer = 0;
   size_t served = 0;
-  for (int i = 0; i < 4; i++) {
+  // Each kind is asked for more than its allowance: 16 and 32 slices, for 8.
+  for (int i = 0; i < 8; i++) {
     auto [overlays, now] = h.ask_everywhere(peer, query);
     ASSERT_EQ(2u + 2u * 2u, overlays);
     served += now;
   }
-  ASSERT_EQ(k_default_ratelimit_heavy / 8, served);
+  ASSERT_EQ(2 * (k_default_ratelimit_heavy / 8), served);
   h.finish();
 }
 

@@ -860,7 +860,10 @@ lite-client -C /data/tos-global.json -v 0 -c "last" -c "quit"
 
 Wait for the old process to exit before starting the new one: while it still
 holds `<db>/config.json.lock`, the new engine exits with status 2. Check the
-release notes for changed defaults before restarting; for example, retired
+release notes for changed defaults before restarting. Upgrade nodes that are
+still catching up first, or let them finish: a release from before queries were
+refused at once gives up a saved state at the first refusal of an upgraded node,
+loses the part it has and starts again. As another example, retired
 consensus databases are now deleted unless
 `--disable-validator-consensus-cleanup` is given.
 

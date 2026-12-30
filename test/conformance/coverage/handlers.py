@@ -118,10 +118,11 @@ def measure(build: Path, source: Path, out: Path) -> None:
             [cov_tool, "report", *objects, "-object", str(celldb),
              f"-instr-profile={merged}", boc_path], cwd=source
         ).stdout  # fmt: skip
-        # Only peer management, the sender interface it asks for addresses and overlay
-        # dispatch include the actor tests. Keep the original profile for all other source files.
+        # Only peer management, the sender interface it asks for addresses, overlay dispatch
+        # and the FEC broadcasts include the actor tests. Keep the original profile for all other source files.
         overlay_paths = (
             "adnl/adnl-sender-ex.h",
+            "overlay/broadcast-fec.cpp",
             "overlay/overlay-peers.cpp",
             "overlay/overlay.cpp",
         )

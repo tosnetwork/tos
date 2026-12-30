@@ -387,16 +387,18 @@ class FullNodeImpl : public FullNode {
   td::actor::ActorOwn<TokenManager> out_msg_queue_query_token_manager_ =
       td::actor::create_actor<TokenManager>("tokens", /* max_tokens = */ 1);
 
-  // One for the node: the public overlays and the validators' own overlays spend
-  // the same allowances, so serving on the latter adds nothing to what this
-  // node may be made to read and send.
-  std::shared_ptr<FullNodeRateLimiter> limiter_;
-  // Shared by the same actors, like the limiter, so the answers to its
-  // refusals are bounded once for the node. Its counts are exported.
+  // The public overlays and the validators' own overlays have separate
+  // allowances of the same size, so what the public asks for is not missing for
+  // a validator that is behind. Only in public, where anyone may ask, the
+  // allowance is divided among the sources and shards.
+  std::shared_ptr<FullNodeRateLimiter> public_limiter_;
+  std::shared_ptr<FullNodeRateLimiter> internal_limiter_;
+  // Shared by the actors of both, so the answers to refusals are bounded once
+  // for the node. Its counts are exported.
   std::shared_ptr<RefusalAnswerBudget> refusal_answers_ = std::make_shared<RefusalAnswerBudget>(
       default_refusal_answer_limits(), td::Timestamp::now(), &health::node_state.refusal_answers);
 
-  decltype(limiter_) make_limiter(const FullNodeOptions& opts);
+  static std::shared_ptr<FullNodeRateLimiter> make_limiter(const FullNodeOptions& opts, bool with_shares);
 };
 
 }  // namespace fullnode
