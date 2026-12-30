@@ -951,19 +951,22 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         `first` is what became of the first message."""
         clock = SharedClock()
         let_out: list[float] = []
+        cuts: list[tuple[str, tuple[str, ...]]] = []
         tries = 0
 
         async def only_through(*_: Any) -> list[float | None]:
             nonlocal tries
             tries += 1
             number = tries
+            # Only while it is cut off.
+            self.assertEqual(len(cuts), len(let_out) + 1)
             await clock.sleep(1)
             if number == 1 and first is not None:
                 return [first]
             return [None if number <= 4 * takes else 1.0 if arrives else math.inf]
 
         async def read_progress(_: str) -> evidence.Progress:
-            seen = shards(clock.now - let_out[0])
+            seen = shards(clock.now - let_out[-1])
             if seen is None:
                 raise TimeoutError
             return evidence.Progress(clock.now, 5, seen)
@@ -989,7 +992,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
         @asynccontextmanager
         async def steady(*of: Any) -> AsyncGenerator[None]:
-            self.quiet_for = clock.now - let_out[0]
+            self.quiet_for = clock.now - let_out[-1]
             knows.append(of[4]("v2"))
             self.assertEqual(of[3](), [None, None])
             yield
@@ -1003,7 +1006,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(asyncio, "sleep", clock.sleep),
             mock.patch.multiple(
                 rehearsal,
-                block_all_but=mock.Mock(),
+                block_all_but=lambda name, reached: cuts.append((name, tuple(reached))),
                 unblock=lambda _: let_out.append(clock.now),
             ),
             mock.patch.multiple(
@@ -1028,6 +1031,10 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         ):
             await driver.b10_third_relay()
         self.assertEqual(submitted, [("r3", "there", "change", ["2", "3", "4", "5", "6"])])
+        # v1 is public by then, and would hand the messages on to the other relays.
+        self.assertEqual(set(cuts), {("r3", ("v2",))})
+        self.assertEqual(len(cuts), len(let_out))
+        self.assertGreaterEqual(len(cuts), min(takes, 5) + 1)
         self.assertIsNone(knows[0])
         early = next(c.measured for c in row.checks if "refused before that" in c.what)
         self.assertEqual(early, "{'v2': 1}" if refused > 1 else "{'v2': 2}")
