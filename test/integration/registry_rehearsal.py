@@ -56,7 +56,8 @@ from tostester.pq_initial_validator import MLDSA44, make_deterministic_pq_initia
 from tostester.private_dir import make_private_dir
 
 STAKE = 11_000 * TOS
-POOL_FUNDS = 50_000 * TOS
+# For eight elections: no pool takes a stake back.
+POOL_FUNDS = 90_000 * TOS
 QUIC_PORT_OFFSET = 1000
 NOT_ALLOWED = 110
 GLOBAL_ID = -879845
