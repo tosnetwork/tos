@@ -76,6 +76,7 @@ from isolation_evidence import (
     ALONE,
     ARCHIVES,
     FLUSHES_A_SECOND,
+    FULL_ALLOWANCE,
     GROUPS,
     HEAVY_ALLOWANCE,
     INTERVAL,
@@ -1004,8 +1005,9 @@ class IsolationRehearsal(Rehearsal):
             run, self.waits = self.group.kind, self.group.waits
         self.elections = self.group.elections if self.group else ELECTIONS[run]
         self.archives: int = self.group.archives if self.group else ARCHIVES
-        # What v1 gives. The red control of run C changes it.
-        self.allowance: int = self.group.allowance if self.group else HEAVY_ALLOWANCE
+        # What v1 gives.
+        usual = FULL_ALLOWANCE if run in ("c", "d", "e") else HEAVY_ALLOWANCE
+        self.allowance: int = self.group.allowance if self.group else usual
         self.kind: str = run
         # Of the suite `rollout`: the release that its network begins with.
         self.old_build: Path | None = None
@@ -1167,7 +1169,8 @@ class IsolationRehearsal(Rehearsal):
         # So that many networks find room. The one that is measured keeps what operators have.
         if self.waits != USUAL or (self.group and self.under_load and name != "v1"):
             env[MEMTABLE] = str(8 * 2**20)
-        if name == "v1" and self.allowance != HEAVY_ALLOWANCE:
+        # Under load it is always told, so the rows say what it was whatever the build has by itself.
+        if name == "v1" and (self.under_load or self.allowance != HEAVY_ALLOWANCE):
             args += self.allowing(self.allowance)
         if name in self.seats:
             args += [
@@ -4446,7 +4449,7 @@ class IsolationRehearsal(Rehearsal):
         # A refused slice only fails. More than the allowance was asked for, so some were refused.
         # The slices and the blocks also have one allowance together. A lowered one for slices leaves
         # so much of it that all blocks are answered; else some of them have to be refused too.
-        lowered = self.allowance < HEAVY_ALLOWANCE
+        lowered = self.allowance < FULL_ALLOWANCE
         heavy = medium = False
         if counts is not None:
             most = self.allowance * (end - start)

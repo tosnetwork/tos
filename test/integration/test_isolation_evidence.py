@@ -1785,7 +1785,7 @@ class ManyNetworks(unittest.TestCase):
                     | {"no_evidence": False, "checks": [good | {"red": True}]}
                 )
             spread = 0.002 if number % 2 else -0.002
-            factor = lowered if group.allowance == evidence.LOWERED_ALLOWANCE else slow
+            factor = lowered if group.allowance == evidence.HEAVY_ALLOWANCE else slow
             pairs = self.network(loss + spread, factor) if group.kind == "d" else []
             result: dict[str, Any] = {"waits": {}, "programs": {}, "rows": rows}
             result |= {"pairs": pairs, "stopped": ""}
@@ -1812,6 +1812,28 @@ class ManyNetworks(unittest.TestCase):
         self.assertEqual(one, evidence.balanced(1, 14, 2))
         self.assertNotEqual(one, evidence.balanced(2, 14, 2))
 
+    def test_the_allowance_is_that_of_the_release(self):
+        """It is read where the node has it. If it is not there, or twice, nothing is guessed."""
+        line = "constexpr size_t k_default_ratelimit_heavy = 29;\n"
+        self.assertEqual(evidence.default_allowance(f"a\n{line}b\n"), 29)
+        # Else the networks with the full allowance and the others are the same.
+        self.assertLess(evidence.HEAVY_ALLOWANCE, evidence.FULL_ALLOWANCE)
+        for source in ("", line * 2, f"// {line}", line.replace("29", "kMany")):
+            with self.assertRaises(ValueError):
+                _ = evidence.default_allowance(source)
+
+    def test_which_groups_give_more_than_the_release(self):
+        """The loaded validator of runs C, D and E gives what it gave when they were measured. Half of
+        the networks of run D have the default, and so have all groups without that load."""
+        full = {
+            name for name, g in evidence.GROUPS.items() if g.allowance == evidence.FULL_ALLOWANCE
+        }
+        wanted = {name for name, g in evidence.GROUPS.items() if g.kind in ("c", "d", "e")}
+        wanted -= {name for name in wanted if name.startswith(("l1-", "l2-", "less-"))}
+        self.assertEqual(full, wanted)
+        rest = {g.allowance for name, g in evidence.GROUPS.items() if name not in full}
+        self.assertEqual(rest, {evidence.HEAVY_ALLOWANCE})
+
     def test_the_waves(self):
         """As many networks of one allowance as of the other in each, five at the most with those of
         run C. At any time one of each allowance has the load, and two networks have none: as many as
@@ -1822,7 +1844,7 @@ class ManyNetworks(unittest.TestCase):
         for wave in (1, 2):
             names = [name for name, group in groups.items() if group.wave == wave]
             self.assertLessEqual(len(names), 5)
-            for allowance in (evidence.HEAVY_ALLOWANCE, evidence.LOWERED_ALLOWANCE):
+            for allowance in (evidence.FULL_ALLOWANCE, evidence.HEAVY_ALLOWANCE):
                 some = [
                     group.order
                     for name in names
@@ -2119,7 +2141,7 @@ class ManyNetworks(unittest.TestCase):
         plan = evidence.digest_of_plan("cd", {"UPLINK": 1})
         self.assertEqual(plan, evidence.digest_of_plan("cd", {"UPLINK": 1}))
         changed = [evidence.digest_of_plan("cd", {"UPLINK": 2})]
-        with mock.patch.object(evidence, "LOWERED_ALLOWANCE", 30):
+        with mock.patch.object(evidence, "HEAVY_ALLOWANCE", 30):
             changed.append(evidence.digest_of_plan("cd", {"UPLINK": 1}))
         one = evidence.SUITES["cd"]["d1-01"]
         other = replace(one, order=tuple(not first for first in one.order))

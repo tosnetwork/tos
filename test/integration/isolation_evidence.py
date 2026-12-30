@@ -120,10 +120,25 @@ class Elections:
         return 0.4 * (self.opens - self.closes)
 
 
+# Where the release says what a node gives.
+LIMITS = Path(__file__).parents[2] / "validator/full-node-shard-admission.h"
+
+
+def default_allowance(source: str) -> int:
+    """How many slices a node gives in a second if nobody tells it otherwise, as the release has it."""
+    found = re.findall(
+        r"^constexpr size_t k_default_ratelimit_heavy = (\d+);$", source, re.MULTILINE
+    )
+    if len(found) != 1:
+        raise ValueError(f"the default of the release is there {len(found)} times and not once")
+    return int(found[0])
+
+
 # So many slices a validator gives in a second to all who ask, as long as nobody tells it otherwise.
-HEAVY_ALLOWANCE = 64
-# And so many as the design allows at the least.
-LOWERED_ALLOWANCE = 29
+HEAVY_ALLOWANCE = default_allowance(LIMITS.read_text())
+# And so many the loaded validator of runs C, D and E: more than its line takes. That was the default
+# when their limits were laid down and when they were measured, so the rows keep it.
+FULL_ALLOWANCE = 64
 # So many whole archives the chain is filled with for the load.
 ARCHIVES = 10
 
@@ -158,7 +173,7 @@ def balanced(seed: int, networks: int, pairs: int) -> list[tuple[bool, ...]]:
     return list(zip(*turns, strict=True))
 
 
-# Run D on several networks at once, as many with the usual allowance as with the lowered one, and
+# Run D on several networks at once, as many with the full allowance as with that of the release, and
 # each of the two judged by itself. Of four pairs that were measured before, the time until the vote
 # varied most against its limit: the ratio had a deviation of 0.16 from pair to pair, and all together
 # were 0.09 below the limit. With twelve pairs that is twice the error of their mean. They also have
@@ -205,30 +220,30 @@ SUITES["ab"] = {
 }
 # Whether the loaded validator loses its signatures at all, and whether it still does if it gives
 # only as much as the design allows at the least. They are no acceptance.
-SUITES["look"] = of_run_d("look", LOOK_SEED, 4, 1, archives=3)
-SUITES["less"] = of_run_d("less", LOOK_SEED, 4, 1, archives=3, allowance=LOWERED_ALLOWANCE)
+SUITES["look"] = of_run_d("look", LOOK_SEED, 4, 1, archives=3, allowance=FULL_ALLOWANCE)
+SUITES["less"] = of_run_d("less", LOOK_SEED, 4, 1, archives=3)
 SUITES["e"] = {
-    "e-served": Group("e", ("E0", "E1", "E2", "E5"), archives=3),
-    "e-masterchain": Group("e", ("E0", "E3"), archives=3),
-    "e-shard": Group("e", ("E0", "E4"), archives=3),
+    "e-served": Group("e", ("E0", "E1", "E2", "E5"), archives=3, allowance=FULL_ALLOWANCE),
+    "e-masterchain": Group("e", ("E0", "E3"), archives=3, allowance=FULL_ALLOWANCE),
+    "e-shard": Group("e", ("E0", "E4"), archives=3, allowance=FULL_ALLOWANCE),
 }
 # With the usual waits, so the loaded validator is of the ordinary engine.
 SUITES["cd"] = {
-    "c-archives": Group("c", ("C0", "C4"), waits=USUAL),
+    "c-archives": Group("c", ("C0", "C4"), waits=USUAL, allowance=FULL_ALLOWANCE),
     # In the last wave, so that all of C1 comes at the end.
-    "c-delayed": Group("c", ("C0", "C5"), waits=USUAL, wave=WAVES),
+    "c-delayed": Group("c", ("C0", "C5"), waits=USUAL, wave=WAVES, allowance=FULL_ALLOWANCE),
 }
 for _wave in range(1, WAVES + 1):
     SUITES["cd"] |= of_run_d(
         *(f"d{_wave}", WAVE_SEED + _wave, NETWORKS // WAVES, PAIRS_OF_ONE),
         waits=USUAL,
         wave=_wave,
+        allowance=FULL_ALLOWANCE,
     )
     SUITES["cd"] |= of_run_d(
         *(f"l{_wave}", LOWERED_SEED + _wave, NETWORKS // WAVES, PAIRS_OF_ONE),
         waits=USUAL,
         wave=_wave,
-        allowance=LOWERED_ALLOWANCE,
     )
 # What goes wrong at the hands of an operator, and a network without its directory of addresses. No
 # whole run has these rows.
@@ -254,7 +269,7 @@ ALONE = {"usual": Group("a", ("A1", "A0", "A19", "A10"), waits=USUAL)}
 
 def judged_in(group: Group) -> str:
     """The row for the pairs of this network. Those of two allowances are never put together."""
-    return "C1L" if group.allowance < HEAVY_ALLOWANCE else "C1"
+    return "C1L" if group.allowance < FULL_ALLOWANCE else "C1"
 
 
 def suite_of(run: str) -> str | None:
@@ -721,7 +736,7 @@ class Joined:
     def judge_the_load(self, name: str, networks: Mapping[str, Sequence[Any]]):
         """What needs the pairs of all networks with one allowance."""
         row = self.rows.setdefault(name, Row(name, ""))
-        allowance = LOWERED_ALLOWANCE if name == "C1L" else HEAVY_ALLOWANCE
+        allowance = HEAVY_ALLOWANCE if name == "C1L" else FULL_ALLOWANCE
         row.title = f"what the load costs with {allowance} slices a second, all its pairs together"
         self.broken[name] = None
         tallies: list[list[Pair]] = [
@@ -2005,7 +2020,7 @@ def certificates(base: Period, load: Period) -> list[tuple[str, str]]:
 NO_CONDITION = (
     "no condition of this row since 30 December 2026, by the owner's decision: its votes are cast in "
     "time and only wait in the line behind what it gives away. The loss measured before, with "
-    f"{HEAVY_ALLOWANCE} slices a second, was 48 points"
+    f"{FULL_ALLOWANCE} slices a second, was 48 points"
 )
 CONFIDENCE = 0.95
 PAIRS_OF_RUN = NETWORKS * PAIRS_OF_ONE

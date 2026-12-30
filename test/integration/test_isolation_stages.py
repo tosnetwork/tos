@@ -800,7 +800,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         new.seats = new.genesis_seats = list(nodes)
         new.machines = cast(Any, nodes)
         new.rows_by_name, new.so_far, new.watchers = {}, [], []
-        new.archives, new.allowance = evidence.ARCHIVES, evidence.HEAVY_ALLOWANCE
+        new.archives, new.allowance = evidence.ARCHIVES, evidence.FULL_ALLOWANCE
         new.name, new.for_others, new.ended = kind, {}, {}
         new.driver, new.wave_began, new.campaign = {}, None, "7"
         new.space = rehearsal.Namespaces([])
@@ -2197,6 +2197,24 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         options = driver.allowing(29)
         self.assertEqual(options[1::2], ["96", "29", "72"])
 
+    async def test_who_is_told_what_to_give(self):
+        """The loaded validator, also if it is what the release has by itself, and nobody else."""
+        heavy = "--fullnode-ratelimit-heavy"
+        for kind, allowance, wanted in (
+            ("d", evidence.FULL_ALLOWANCE, "64"),
+            ("d", evidence.HEAVY_ALLOWANCE, str(evidence.HEAVY_ALLOWANCE)),
+            ("a", evidence.HEAVY_ALLOWANCE, None),
+        ):
+            driver = self.driver(kind, dict.fromkeys(("v1", "v2"), Node()))
+            driver.group, driver.waits = None, evidence.USUAL
+            driver.under_load, driver.allowance = kind == "d", allowance
+            driver.relays, driver.loaders, driver.clients = [], [], []
+            driver.more_options, driver.verbosity, driver.test_engine = {}, {}, None
+            driver.ip = lambda name: name  # pyright: ignore[reportAttributeAccessIssue]
+            args = [list(driver.options(name).args) for name in ("v1", "v2")]
+            given = [one[one.index(heavy) + 1] if heavy in one else None for one in args]
+            self.assertEqual(given, [wanted, None], (kind, allowance))
+
     async def test_which_requests_have_to_be_refused(self):
         """The counts are those of two real runs of 250 s, with the usual allowance and with 29."""
         driver = self.driver("d", {})
@@ -2943,7 +2961,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             driver = self.driver("b", {"v2": node})
             since = time.time() - past
             row = driver.rows_by_name["B1"] = evidence.Row("B1", "")
-            stage = driver.first_block(row, "block", "v2", since, 60, 180)
+            stage = cast(Awaitable[None], driver.first_block(row, "block", "v2", since, 60, 180))
             with self.subTest(past=past, whole=whole):
                 self.assertEqual(await self.end(driver, "B1", stage, 0.2), wanted)
 
