@@ -2827,6 +2827,7 @@ set_tests_properties(
   test-adnl-network-manager
   test-quic-endpoints
   test-transport-isolation
+  test-registry-snapshot
   test-isolation-policy
   test-isolation-mode
   test-overlay-broadcast-capacity
