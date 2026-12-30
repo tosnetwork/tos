@@ -188,6 +188,8 @@ class Town(rollout.Rollout):
         halted = "halt" in self.wrong and self.voted_at is not None and now < self.voted_at + 20
         if len(up) >= 5 and not apart and not halted:
             for name in up:
+                if voted and "idle" in self.wrong and name == "v3":
+                    continue
                 if not (voted and name in self.old) or "careless" in self.wrong:
                     self.made_up.blocks.append((now, name))
         for name, host in self.hosts.items():
@@ -269,7 +271,8 @@ class Town(rollout.Rollout):
         self, large: bool, timeout: float = 60, seen: list[float | None] | None = None
     ) -> list[float | None]:
         await self.go(5)
-        lost = "mute" in self.wrong and all(self.hosts[n].isolated for n in self.seats)
+        inside = [self.hosts[n].isolated for n in self.seats]
+        lost = "mute" in self.wrong and all(inside) or "cut" in self.wrong and not any(inside)
         took: list[float | None] = [float("inf") if lost else 5.0] * 6
         if seen is not None:
             seen += took
@@ -538,6 +541,7 @@ class Rows(unittest.IsolatedAsyncioTestCase):
         cases = {
             # The releases do not work together.
             "apart": ("R1", "longest time without a new block"),
+            "cut": ("R1", "with three old and three new validators"),
             "stuck": ("R1", "until v2 is in step"),
             "tolerant": ("R2", "is refused by the old and by the new release"),
             "forgets": ("R2", "reads the custom overlay"),
@@ -566,6 +570,7 @@ class Rows(unittest.IsolatedAsyncioTestCase):
         cases = {
             "careless": "masterchain blocks of v6, which is not",
             "halt": "for all others",
+            "idle": "masterchain blocks of v3, which is upgraded",
         }
         for fault, words in cases.items():
             with self.subTest(fault=fault):

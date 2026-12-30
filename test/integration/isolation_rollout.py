@@ -851,9 +851,9 @@ class Rollout(IsolationRehearsal):
             made = await self.own_block(name, since, 60, only=-1)
             row.check(
                 f"masterchain blocks of {name}, which is upgraded",
-                made and "yes",
+                "none" if made is None else "yes",
                 "yes",
-                made is not None or None,
+                {True: False, False: True, None: None}[self.no_block(name, made)],
             )
         made = await self.own_block(LAST, since, 1, only=-1)
         row.check(
