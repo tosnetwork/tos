@@ -1059,6 +1059,38 @@ async fn a_refusal_keeps_what_has_been_seen() {
     }
 }
 
+/// A run that sends nothing has no message to record, but what it has seen counts as well.
+#[tokio::test]
+async fn what_a_run_without_a_message_has_seen_counts() {
+    const WRONG: u64 = 9_000_000;
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let before = chain.registry_now();
+    chain.change(|state| {
+        state.row = row(WALLET, Some(NEW));
+        append(&mut state.registry_steps, 2000, id(3), vec![], None);
+    });
+    let mut desk = Desk::new();
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::NothingToDo);
+    chain.show_later(0, 1, &before);
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::NothingToDo);
+    assert_eq!((desk.ui.asked.len(), chain.sent()), (0, 0));
+
+    // A time that is too high has the same way out as after a message.
+    let mut record = desk.attempt().unwrap();
+    record.registry_lt = WRONG;
+    Journal::open(&desk.config, -7, &id(POOL)).unwrap().save(&record).unwrap();
+    let error = desk.run(&chain, &pooled(), Some(NEW)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("--forget-earlier"), "{error:#}");
+    assert_eq!(desk.forget(&chain, Some(NEW)).await.unwrap(), Outcome::NothingToDo);
+    assert_eq!((desk.ui.asked.len(), chain.sent()), (1, 0));
+    let shown = desk.ui.lines.join("\n");
+    assert!(shown.contains("no message was sent") && !shown.contains("sequence number"), "{shown}");
+    assert_eq!(desk.attempt().unwrap().registry_lt, 2000);
+    // The first message starts from there.
+    assert_eq!(desk.run(&chain, &pooled(), Some(OLD)).await.unwrap(), Outcome::Done);
+    assert_eq!(chain.sent(), 1);
+}
+
 /// The way out does not give up what the chain still settles by itself.
 #[tokio::test]
 async fn a_message_that_can_still_be_taken_is_not_given_up() {
@@ -1196,7 +1228,7 @@ async fn nothing_is_signed_before_the_operator_agrees() {
     desk.ui.refuse = true;
     assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Cancelled);
     assert_eq!((desk.ui.asked.len(), chain.signed().len()), (1, 0));
-    assert!(desk.attempt().is_none());
+    assert!(!desk.attempt().unwrap().is_message());
     let order =
         Order { relay: None, address: Some(address(NEW)), yes: true, forget_earlier: false };
     let outcome = set_address(&chain, &pooled(), &order, &desk.config, &mut desk.ui).await;

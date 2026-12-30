@@ -130,6 +130,7 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::registry_cmd::tests::there_is_nothing_to_clear_without_a_row"
     "commands::nodectl::registry_cmd::tests::what_a_poll_has_seen_survives_the_end_of_the_process"
     "commands::nodectl::registry_cmd::tests::what_a_run_has_seen_counts_for_the_next_one"
+    "commands::nodectl::registry_cmd::tests::what_a_run_without_a_message_has_seen_counts"
     "commands::nodectl::registry_cmd::tests::what_the_way_out_has_seen_counts"
   ] ++ lib.optionals shielded [
     # The shield store persists state, pointers, locks and the journal under the same

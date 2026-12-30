@@ -314,6 +314,28 @@ struct Seen {
 }
 
 impl Attempt {
+    /// The record of a run that has sent nothing: only what it has seen.
+    fn none(network: i32, registry: &MsgAddressInt, wallet: &MsgAddressInt, seen: Seen) -> Self {
+        Self {
+            network,
+            wallet: wallet.to_string(),
+            registry: registry.to_string(),
+            entry: String::new(),
+            seqno: 0,
+            valid_until: 0,
+            message_hash: String::new(),
+            after_lt: seen.wallet,
+            registry_lt: seen.registry,
+            wallet_lt: seen.wallet,
+            settled: true,
+        }
+    }
+
+    /// Whether it stands for a message.
+    fn is_message(&self) -> bool {
+        !self.message_hash.is_empty()
+    }
+
     /// This record, with the times of `before` where those are higher.
     fn not_lower_than(&self, before: &Self) -> Self {
         Self {
@@ -423,7 +445,9 @@ impl Journal {
         wallet: &MsgAddressInt,
         seen: Seen,
     ) -> anyhow::Result<()> {
-        let Some(mut attempt) = self.load()? else { return Ok(()) };
+        let Some(mut attempt) = self.load()? else {
+            return self.save(&Attempt::none(self.network, registry, wallet, seen));
+        };
         let before = attempt.clone();
         if attempt.registry == registry.to_string() {
             attempt.registry_lt = attempt.registry_lt.max(seen.registry);
@@ -636,7 +660,11 @@ async fn settle_earlier(
     if attempt.wallet == wallet.to_string() {
         attempt.wallet_lt = known;
     }
-    let fate = fate(chain, &mut attempt).await;
+    let fate = if attempt.is_message() {
+        fate(chain, &mut attempt).await
+    } else {
+        Ok(Fate::NotSent("no message was sent"))
+    };
     // Also without a result. A lower time waits for the answer of a person.
     journal.save(&attempt.not_lower_than(&before))?;
     let (reason, waiting) = match fate {
@@ -679,11 +707,17 @@ async fn settle_earlier(
             attempt.registry
         );
     }
-    ui.show(&format!("earlier message: {earlier}"));
-    ui.show(&format!("its state: {reason}"));
-    ui.show("If it still arrives, it replaces what this command writes now.");
+    if attempt.is_message() {
+        ui.show(&format!("earlier message: {earlier}"));
+        ui.show(&format!("its state: {reason}"));
+        ui.show("If it still arrives, it replaces what this command writes now.");
+    } else {
+        ui.show("no message was sent from here before");
+    }
     lowered.iter().for_each(|line| ui.show(line));
-    let question = if lowered.is_empty() {
+    let question = if !attempt.is_message() {
+        "Have you seen in an explorer that the endpoints show the present state?"
+    } else if lowered.is_empty() {
         "Have you seen in an explorer that it cannot arrive any more?"
     } else {
         "Have you seen in an explorer that it cannot arrive any more, and that the endpoints show \
