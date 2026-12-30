@@ -108,6 +108,12 @@ fn elected(voters: &[Voter]) -> (UInt256, ValidatorSet) {
     (set.write_to_new_cell().unwrap().into_cell().unwrap().repr_hash(), set)
 }
 
+/// A validator set of these accounts.
+pub(super) fn set_of(ids: &[u8]) -> (UInt256, ValidatorSet) {
+    let voters: Vec<_> = ids.iter().map(|id| voter(*id, MLDSA44_ALGORITHM_ID, 10)).collect();
+    elected(&voters)
+}
+
 fn four() -> Vec<Voter> {
     vec![
         voter(1, MLDSA44_ALGORITHM_ID, 10),
@@ -312,6 +318,29 @@ fn positions(chain: &FakeChain) -> Vec<u16> {
         })
         .unwrap();
     positions
+}
+
+/// The command stops where the contract would refuse, and only there.
+#[tokio::test]
+async fn a_first_row_is_sent_when_the_contract_takes_it() {
+    for (elected, outcome) in [(WALLET, None), (OTHER, Some(113))] {
+        let chain = network(&[voter(elected, MLDSA44_ALGORITHM_ID, 10)]);
+        let body = registration_body(1, &masterchain(WALLET), &masterchain(WALLET), None);
+        let payment = Payment {
+            destination: registry_address(0).unwrap(),
+            value: TOS,
+            body: body.unwrap(),
+            seqno: 0,
+            valid_until: 0,
+        };
+        // Tried on a contract of its own: the command starts from an empty table.
+        let trial = network(&[voter(elected, MLDSA44_ALGORITHM_ID, 10)]);
+        let refused = execute(trial.0.lock().unwrap().contract.as_mut().unwrap(), &payment, NOW);
+        assert_eq!(refused, outcome);
+        let result = Desk::new().run(&chain, &direct(), Some(NEW)).await;
+        assert_eq!(result.ok(), outcome.is_none().then_some(Outcome::Done));
+        assert_eq!(chain.sent(), usize::from(outcome.is_none()));
+    }
 }
 
 #[tokio::test]
@@ -726,6 +755,83 @@ async fn an_unknown_submission_holds_back_every_message_for_that_relay() {
     chain.change(|state| state.time += 121);
     assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
     assert_eq!(chain.sent(), 2);
+}
+
+#[tokio::test]
+async fn a_change_is_not_submitted_again_when_an_endpoint_lags() {
+    let voters = four();
+    let chain = network(&voters);
+    let mut desk = Desk::new();
+    let change = addition(&chain, RELAY).await;
+    let signatures = desk.signed_by(&chain, &change, &voters).await;
+    let before = chain.registry_now();
+    chain.change(|state| state.next = Next::IsNeverSeen);
+    desk.submit(&chain, &change, &signatures).await.unwrap();
+    chain.change(|state| {
+        state.next = Next::Executes;
+        state.run();
+    });
+    chain.show_later(1, usize::MAX, &before);
+    let error = desk.submit(&chain, &change, &signatures).await.unwrap_err();
+    assert!(format!("{error:#}").contains("older state"), "{error:#}");
+    chain.show_later(0, 1, &before);
+    let outcome = desk.submit(&chain, &change, &signatures).await.unwrap();
+    assert_eq!((outcome, chain.signed().len()), (Outcome::NothingToDo, 1));
+    // The operator's change of the address goes by the same record: the relay is there.
+    chain.show_later(0, 1, &before);
+    assert_eq!(desk.move_relay(&chain, RELAY, Some(NEW)).await.unwrap(), Outcome::Done);
+    assert_eq!(chain.sent(), 2);
+}
+
+/// Somebody else removes the relay again, and an endpoint does not know that yet.
+#[tokio::test]
+async fn a_removed_relay_is_not_taken_for_present() {
+    let voters = four();
+    let chain = network(&voters);
+    let (mut desk, mut other) = (Desk::new(), Desk::new());
+    let change = addition(&chain, RELAY).await;
+    let signatures = desk.signed_by(&chain, &change, &voters).await;
+    assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
+    let before = chain.registry_now();
+    chain.change(|state| state.time += 10);
+    let removal = removal(&chain, RELAY).await;
+    let removed = other.signed_by(&chain, &removal, &voters).await;
+    assert_eq!(other.submit(&chain, &removal, &removed).await.unwrap(), Outcome::Done);
+    for late in [0, 1] {
+        chain.show_later(0, late, &before);
+        let error = desk.submit(&chain, &change, &signatures).await.unwrap_err();
+        assert!(format!("{error:#}").contains("already been carried out"), "{error:#}");
+    }
+    assert_eq!(chain.sent(), 2);
+}
+
+/// The way out from a wrong time is the same for a change of the list.
+#[tokio::test]
+async fn a_person_can_take_back_a_time_for_a_relay() {
+    let voters = four();
+    let chain = network(&voters);
+    let mut desk = Desk::new();
+    let change = addition(&chain, RELAY).await;
+    let signatures = desk.signed_by(&chain, &change, &voters).await;
+    assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
+    let journal = Journal::open(&desk.config, -7, &change.adnl_id).unwrap();
+    let mut attempt = journal.load().unwrap().unwrap();
+    attempt.registry_lt = 9_000_000;
+    journal.save(&attempt).unwrap();
+    drop(journal);
+    let error = desk.submit(&chain, &change, &signatures).await.unwrap_err();
+    assert!(format!("{error:#}").contains("--forget-earlier"), "{error:#}");
+    desk.ui.asked.clear();
+    let submission = Submission {
+        change,
+        signatures: &signatures,
+        wallet: masterchain(WALLET),
+        yes: true,
+        forget_earlier: true,
+    };
+    let outcome = submit(&chain, &submission, &desk.config, &mut desk.ui).await.unwrap();
+    assert_eq!((outcome, chain.sent(), desk.ui.asked.len()), (Outcome::NothingToDo, 1, 1));
+    assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::NothingToDo);
 }
 
 #[tokio::test]

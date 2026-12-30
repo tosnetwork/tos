@@ -226,9 +226,18 @@ tosctl registry set-address --node <name> --address <a.b.c.d:port>
 when the node itself advertises another one, asks, and sends one message with about 0.04 TOS,
 of which the unused part returns. `--yes` skips the question.
 
-It sends nothing when the row already holds the address, when the owner has not named this
-wallet, when parameter 46 is not a known deployment, and while an election is open in which
-the account has not staked: both messages would use the same sequence number of the wallet.
+It sends nothing when the row already holds the address and names this wallet, for `--clear`
+when the account has no row, when the owner has not named this wallet, when parameter 46 is
+not a known deployment, and while an election is open in which the account has not staked: both
+messages would use the same sequence number of the wallet.
+
+A wallet that stakes itself, without a pool, owns its row. Two things follow:
+
+- It opens the row with this command. The registry takes a first row only from an account in
+  the current or the next validator set, so before that the command stops without sending.
+  Repeat it once an election has chosen the account.
+- It takes the row back from an operator it had named. The command then sends a message also
+  when the address is unchanged, and shows `operator: -1:<old> -> -1:<new>` before it asks.
 
 | Result | What to do |
 | --- | --- |
@@ -241,7 +250,25 @@ The command never sends a message twice. It notes each one in a file beside the 
 and does not send another while the last one could still arrive, because an old message that
 arrives late would undo the new address. A second run for the same account that starts
 meanwhile stops at once. Both hold only for runs with the same configuration file, so use one
-file per staking account.
+file per staking account. The record belongs to the network of the message, by its global id: a
+configuration that points to another network later has a record of its own there.
+
+**Endpoints of one network.** Before anything else the command asks every endpoint of the
+configuration for the global id of its network. It stops when two of them name different ones. An
+endpoint that does not answer is named in a warning and is not used by this run, neither for
+reading nor for sending.
+
+**An endpoint that lags.** The endpoints of the configuration take turns, and one of them can be
+behind. The command notes the newest state of the registry and of the wallet at every read,
+and neither pays nor reports success by an older one. It asks again for about half a minute, and
+then stops with `nothing is sent` and `older state`: repeat it later, or take the endpoint that
+lags out of the configuration.
+
+If the known time is too high because a wrong endpoint once named it, no waiting helps. Take
+that endpoint out of the configuration first, and then repeat the command with
+`--forget-earlier`. It shows the last message, the known time and the newest one that the
+endpoints show now, asks for a confirmation that `--yes` cannot give, and then starts from the
+present state. The old record stays beside the new one, with `earlier-<number>` in its name.
 
 **An earlier message whose result stays unknown.** That a message has expired does not settle
 it: the wallet may have taken it before, and what the wallet has sent on does not expire. The
@@ -258,7 +285,8 @@ person has to decide:
    message up in an explorer, or ask a node that keeps the whole history.
 2. When it has reached the registry, or the wallet has not sent it on, repeat the command with
    `--forget-earlier`. It asks for a confirmation that `--yes` cannot give. If the message does
-   arrive later, it replaces the address set now: read the row again and correct it.
+   arrive later, it replaces the address set now: read the row again and correct it. The old
+   record is kept here too.
 
 ### Moving nodes
 
