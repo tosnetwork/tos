@@ -18,7 +18,7 @@ import tempfile
 import unittest
 import zlib
 from collections.abc import Iterable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, override
 from unittest import mock
@@ -1454,7 +1454,8 @@ class ManyNetworks(unittest.TestCase):
                 )
             spread = 0.002 if number % 2 else -0.002
             pairs = self.network(loss + spread, slow) if group.kind == "d" else []
-            result = {"waits": {}, "programs": {}, "rows": rows, "pairs": pairs, "stopped": ""}
+            result: dict[str, Any] = {"waits": {}, "programs": {}, "rows": rows}
+            result |= {"pairs": pairs, "stopped": ""}
             result["driver"] = {"commit": "a" * 40, "plan": "p"}
             result["began"] = 1000.0 * group.wave if group.kind == "d" else None
             results[name] = result | {"result": "PASS", "red_controls": True, "programs_kept": True}
@@ -1538,6 +1539,7 @@ class ManyNetworks(unittest.TestCase):
             results["d2-05"]["began"] = began
             self.assertEqual(self.verdicts(results, 2), ("NOT DECIDED", {}))
         # Not one of them says when.
+        results = self.results(2)
         for name in evidence.wave_of("d2-05"):
             results[name]["began"] = None
         self.assertEqual(self.verdicts(results, 2), ("NOT DECIDED", {}))
@@ -1566,7 +1568,7 @@ class ManyNetworks(unittest.TestCase):
         with mock.patch.object(evidence, "SIGNATURE_LIMIT", 0.02):
             changed.append(evidence.digest_of_plan("cd", {"UPLINK": 1}))
         one = evidence.SUITES["cd"]["d1-01"]
-        other = evidence.replace(one, order=tuple(not first for first in one.order))
+        other = replace(one, order=tuple(not first for first in one.order))
         with mock.patch.dict(evidence.SUITES["cd"], {"d1-01": other}):
             changed.append(evidence.digest_of_plan("cd", {"UPLINK": 1}))
         self.assertEqual(len({plan, *changed}), 4)
