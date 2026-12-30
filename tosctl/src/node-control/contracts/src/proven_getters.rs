@@ -402,42 +402,21 @@ impl ProvenGetterProvider {
         let output = self.invoke(&request.bytes, policy).await?;
         let evidence = check_verified(&output, &request, &self.anchor, (self.clock)())?;
         let wire: VerifiedOutput = serde_json::from_slice(&output)?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(wire.account.state_boc.context("proof verifier omitted raw account state")?)
-            .context("invalid account state base64")?;
-        let root = read_single_root_boc(&bytes).context("invalid account state BOC")?;
-        anyhow::ensure!(
-            root.repr_hash().to_hex_string() == evidence.account.state_hash,
-            "raw account state hash mismatch"
-        );
-        let account = Account::construct_from_cell(root.clone())?;
-        anyhow::ensure!(
-            canonical_address(account.get_addr().context("raw account has no address")?)?
-                == address,
-            "raw account address mismatch"
-        );
-        if wire.account.active {
-            anyhow::ensure!(
-                account.get_code_hash().context("raw account has no code")?.to_hex_string()
-                    == evidence.account.code_hash
-                    && account.get_data_hash().context("raw account has no data")?.to_hex_string()
-                        == evidence.account.data_hash,
-                "raw account code/data mismatch"
-            );
-        } else {
-            use chain_block::AccountStatus;
-            let admitted = match account.status() {
-                AccountStatus::AccStateUninit => true,
-                AccountStatus::AccStateFrozen => admit == Admit::Existing,
-                AccountStatus::AccStateActive | AccountStatus::AccStateNonexist => false,
-            };
-            anyhow::ensure!(admitted, "raw funded account is not uninitialized");
-        }
-        anyhow::ensure!(
-            account.get_balance().context("raw account has no balance")?.coins.to_string()
-                == evidence.account.balance,
-            "raw account balance mismatch"
-        );
+        let active = wire.account.active;
+        let (root, account) =
+            bound_raw_account(wire.account.state_boc, &evidence.account, &address, |account| {
+                if active {
+                    return Ok(true);
+                }
+                use chain_block::AccountStatus;
+                let admitted = match account.status() {
+                    AccountStatus::AccStateUninit => true,
+                    AccountStatus::AccStateFrozen => admit == Admit::Existing,
+                    AccountStatus::AccStateActive | AccountStatus::AccStateNonexist => false,
+                };
+                anyhow::ensure!(admitted, "raw funded account is not uninitialized");
+                Ok(false)
+            })?;
         let config_params = checked_config_params(&wire.config_params, &request.config_params)?;
         let last_hash =
             wire.account.last_trans_hash.context("proof verifier omitted last transaction hash")?;
@@ -581,47 +560,24 @@ impl ProvenGetterProvider {
         if !wire.account.exists {
             return Ok(ProvenPresence::Absent);
         }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(wire.account.state_boc.context("proof verifier omitted raw account state")?)
-            .context("invalid account state base64")?;
-        let root = read_single_root_boc(&bytes).context("invalid account state BOC")?;
-        anyhow::ensure!(
-            root.repr_hash().to_hex_string() == evidence.account.state_hash,
-            "raw account state hash mismatch"
-        );
-        let account = Account::construct_from_cell(root.clone())?;
-        anyhow::ensure!(
-            canonical_address(account.get_addr().context("raw account has no address")?)?
-                == address,
-            "raw account address mismatch"
-        );
-        match account.status() {
-            chain_block::AccountStatus::AccStateActive => {
-                anyhow::ensure!(wire.account.active, "raw account is active, its proof is not");
-                anyhow::ensure!(
-                    account.get_code_hash().context("raw account has no code")?.to_hex_string()
-                        == evidence.account.code_hash
-                        && account
-                            .get_data_hash()
-                            .context("raw account has no data")?
-                            .to_hex_string()
-                            == evidence.account.data_hash,
-                    "raw account code/data mismatch"
-                );
-            }
-            chain_block::AccountStatus::AccStateUninit
-            | chain_block::AccountStatus::AccStateFrozen => {
-                anyhow::ensure!(!wire.account.active, "raw account is not active, its proof is");
-            }
-            chain_block::AccountStatus::AccStateNonexist => {
-                anyhow::bail!("raw account state describes no account")
-            }
-        }
-        anyhow::ensure!(
-            account.get_balance().context("raw account has no balance")?.coins.to_string()
-                == evidence.account.balance,
-            "raw account balance mismatch"
-        );
+        let active = wire.account.active;
+        let (root, account) =
+            bound_raw_account(wire.account.state_boc, &evidence.account, &address, |account| {
+                match account.status() {
+                    chain_block::AccountStatus::AccStateActive => {
+                        anyhow::ensure!(active, "raw account is active, its proof is not");
+                        Ok(true)
+                    }
+                    chain_block::AccountStatus::AccStateUninit
+                    | chain_block::AccountStatus::AccStateFrozen => {
+                        anyhow::ensure!(!active, "raw account is not active, its proof is");
+                        Ok(false)
+                    }
+                    chain_block::AccountStatus::AccStateNonexist => {
+                        anyhow::bail!("raw account state describes no account")
+                    }
+                }
+            })?;
         let last_hash =
             wire.account.last_trans_hash.context("proof verifier omitted last transaction hash")?;
         ensure_digest(&last_hash, "last transaction hash")?;
@@ -638,6 +594,47 @@ impl ProvenGetterProvider {
             anchor_id,
         })))
     }
+}
+
+/// Decode the raw account state a verified answer carries and bind it to that answer's
+/// evidence and to the requested address. Every raw account reader goes through this, so
+/// the binding is one set of checks. `status` runs once the state hash and the address
+/// hold; it applies the reader's own rule for the account's status and says whether the
+/// code and data hashes are to be bound, which only an active account has.
+fn bound_raw_account(
+    state_boc: Option<String>,
+    evidence: &ProvenAccount,
+    address: &str,
+    status: impl FnOnce(&Account) -> anyhow::Result<bool>,
+) -> anyhow::Result<(Cell, Account)> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(state_boc.context("proof verifier omitted raw account state")?)
+        .context("invalid account state base64")?;
+    let root = read_single_root_boc(&bytes).context("invalid account state BOC")?;
+    anyhow::ensure!(
+        root.repr_hash().to_hex_string() == evidence.state_hash,
+        "raw account state hash mismatch"
+    );
+    let account = Account::construct_from_cell(root.clone())?;
+    anyhow::ensure!(
+        canonical_address(account.get_addr().context("raw account has no address")?)? == address,
+        "raw account address mismatch"
+    );
+    if status(&account)? {
+        anyhow::ensure!(
+            account.get_code_hash().context("raw account has no code")?.to_hex_string()
+                == evidence.code_hash
+                && account.get_data_hash().context("raw account has no data")?.to_hex_string()
+                    == evidence.data_hash,
+            "raw account code/data mismatch"
+        );
+    }
+    anyhow::ensure!(
+        account.get_balance().context("raw account has no balance")?.coins.to_string()
+            == evidence.balance,
+        "raw account balance mismatch"
+    );
+    Ok((root, account))
 }
 
 fn refusal_reason(output: &[u8]) -> String {
