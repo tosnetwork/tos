@@ -299,6 +299,9 @@ class Fixture {
   }
 
   ~Fixture() {
+    // A ban for a bad signature may still wait for its end. With its overlay
+    // gone, the scheduler would have nowhere to take it up.
+    drain_scheduler(scheduler_);
     scheduler_.run_in_context([&] {
       owed_->clear();
       manager_.reset();
