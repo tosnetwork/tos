@@ -347,6 +347,8 @@ class SearchTest {
     auto key = PrivateKey{privkeys::Ed25519::random()};
     adnl::AdnlAddressList list;
     list.add_udp_adnl_address(address(7)).ensure();
+    // Without a version the list counts as empty.
+    list.set_version(1);
     scheduler_.run_in_context([&] {
       td::actor::send_closure(keyring_, &keyring::Keyring::add_key, key, true,
                               [](td::Result<td::Unit> R) { R.ensure(); });
