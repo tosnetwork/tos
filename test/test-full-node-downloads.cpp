@@ -928,6 +928,17 @@ class NodeHarness {
     scheduler_.run_in_context([&] { td::actor::send_closure(node_, &FullNodeImpl::add_validator_adnl_id, id); });
     run_for(0.05);
   }
+  void remove_validator_identity(adnl::AdnlNodeIdShort id) {
+    scheduler_.run_in_context([&] { td::actor::send_closure(node_, &FullNodeImpl::del_validator_adnl_id, id); });
+    run_for(0.05);
+  }
+  // The node goes by another identity of its own.
+  void change_identity(adnl::AdnlNodeIdShort id) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNodeImpl::update_adnl_id, id, [](td::Result<td::Unit> R) { R.ensure(); });
+    });
+    run_for(0.05);
+  }
   // The masterchain goes on, with these validators and shards. The node follows
   // the masterchain and the basechain.
   void new_state(BlockSeqno key_block, std::vector<adnl::AdnlNodeIdShort> validators,
@@ -1907,6 +1918,43 @@ TEST(InternalDownloads, NeverSelectsLocalIdentity) {
   h.add_validator_identity(member(3));
   ASSERT_EQ((std::vector{member(4)}), h.sources(kLocal));
   h.finish();
+}
+
+// A node learns which identities it validates with from the masterchain state, so after a restart it can know them only
+// when it has the last stored block. It may need the internal network to get the next one: it must not wait for a block
+// to enter or to leave that network.
+TEST(InternalDownloads, AnIdentityNeedsNoFurtherBlock) {
+  auto asks_as = [](NodeHarness &h, std::optional<adnl::AdnlNodeIdShort> identity) {
+    auto [query, status] = h.download(block_request(kBlock));
+    ASSERT_EQ(identity.has_value(), query.has_value());
+    if (query) {
+      ASSERT_TRUE(query->internal && query->from == *identity);
+    }
+  };
+  auto node = []() -> NodeHarness & {
+    auto &h = NodeHarness::create(3600.0, {kPublicPeer});
+    h.set_answering({member(2), member(3)});
+    h.new_state(1, {member(1), member(2), member(3)});
+    h.leave_public_overlays();
+    return h;
+  };
+  {
+    auto &h = node();
+    asks_as(h, std::nullopt);
+    h.add_validator_identity(member(1));
+    asks_as(h, member(1));
+    h.remove_validator_identity(member(1));
+    asks_as(h, std::nullopt);
+    h.finish();
+  }
+  {
+    auto &h = node();
+    h.change_identity(member(1));
+    asks_as(h, member(1));
+    h.change_identity(kLocal);
+    asks_as(h, std::nullopt);
+    h.finish();
+  }
 }
 
 // An identity that nobody answers is passed over: another one of the node asks.
