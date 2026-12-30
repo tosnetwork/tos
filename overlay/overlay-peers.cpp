@@ -192,6 +192,11 @@ void OverlayImpl::add_peer(OverlayNode node, bool verified, bool checked_signatu
     peer_list_.peers_.insert(id, std::move(peer));
     peer_list_.pending_peers_.remove(id);
     del_some_peers();
+    if (peer_list_.peers_.size() > max_peers()) {
+      // All that were drawn have to stay, so the newcomer is not taken in. Otherwise each one would raise the number.
+      VLOG(OVERLAY_DEBUG) << this << ": not adding peer " << id << ": no other peer made room";
+      del_peer(id);
+    }
     if (auto *added = peer_list_.peers_.get(id)) {
       add_to_neighbour_list(*added);
     }
