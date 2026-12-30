@@ -693,6 +693,9 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("only before", (8, 9), "relay: none in the registry", 5, "NOT DECIDED"),
             ("only one gets some", (8, 9), "relay: none in the registry", 20, "NOT DECIDED"),
             ("it never learns", (8, 9), "relay: none in the registry", 20, "FAIL"),
+            ("it learns just in time", (8, 9), "relay: none in the registry", 20, "PASS"),
+            ("it learns too late", (8, 9), "relay: none in the registry", 20, "FAIL"),
+            ("it knew before", (8, 9), "relay: none in the registry", 20, "PASS"),
             ("nobody knows whether", (8, 9), "relay: none in the registry", 20, "NOT DECIDED"),
             ("one lets it in", (8, 9), "relay: none in the registry", 20, "FAIL"),
             ("a log is cut", (8, 9), "relay: none in the registry", 20, "NOT DECIDED"),
@@ -724,13 +727,19 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 relay: Any = relay,
                 clock: Any = clock,
                 lines: Any = lines,
-                learns: bool = name not in ("it never learns", "nobody knows whether"),
+                learns: float | None = {
+                    "it never learns": None,
+                    "nobody knows whether": None,
+                    "it learns just in time": 120,
+                    "it learns too late": 120.5,
+                    "it knew before": -3,
+                }.get(name, 7),
             ):
                 lines.append(f"{who} slow")
                 yield
                 lines.append(f"{who} as before")
-                if learns:
-                    relay.lists["r1", False] = [clock.now + 7]
+                if learns is not None:
+                    relay.lists["r1", False] = [clock.now + learns]
 
             driver: Any = self.driver("a", nodes)
             driver.genesis_seats, driver.machines = list(nodes), {**nodes, "r1": relay}
@@ -743,6 +752,9 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
             async def submit(relay: str, at: str | None, *_: object, changes: Any = changes):
                 changes.append((relay, at))
+
+            async def check_the_list(*_: object, clock: Any = clock):
+                await clock.sleep(5)
 
             with (
                 self.subTest(name),
@@ -758,7 +770,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                     submit_signed=submit,
                     sign_and_submit=submit,
                     until_all_know=mock.AsyncMock(),
-                    check_the_list=mock.AsyncMock(),
+                    check_the_list=check_the_list,
                     isolated=mock.AsyncMock(),
                 ),
             ):

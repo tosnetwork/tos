@@ -2867,7 +2867,11 @@ class IsolationRehearsal(Rehearsal):
         took = at[0] - line_back if at else None
         early = took is not None and took < 0
         row.tell(f"whether {REMOVED} learned of its removal already before that", early)
-        good = True if at else False if machine.relays_known else None
+        # A line that is found by a late look counts by when it was written.
+        if took is None:
+            good = False if machine.relays_known else None
+        else:
+            good = took <= STILL_SENDS
         shown = "never" if took is None else seconds(took)
         what = f"from the end of the slow line until {REMOVED} knows of its removal"
         row.check(what, shown, f"at most {STILL_SENDS} s", good)
