@@ -515,6 +515,14 @@ jobs:
             --features owner-order-tests --lib wallet_owner_cmd::tests
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
             --features native-wallet-vault --lib owner_orders::tests
+          # The receipt module is compiled only with this feature, so the default-feature
+          # contracts run above never sees its tests. A filter that matches nothing
+          # still passes, so the number of tests that ran is checked.
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
+            --features native-wallet-vault --lib owner_order_receipts::tests 2>&1 \
+            | tee "$RUNNER_TEMP/owner-order-receipts.log"
+          grep -Eq '^test result: ok\. ([7-9]|[1-9][0-9]+) passed; 0 failed' \
+            "$RUNNER_TEMP/owner-order-receipts.log"
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
             --features native-wallet-vault --test signing_ledger
 
