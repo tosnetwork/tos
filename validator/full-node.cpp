@@ -558,8 +558,8 @@ void FullNodeImpl::relay_external_message_to_fast_sync(ShardIdFull shard, td::Bu
 }
 
 void FullNodeImpl::send_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) {
-  // For user messages a member certificate is enough. Blocks and finality are
-  // sent by validators only.
+  // Every member may send user messages. Blocks and finality are sent by
+  // validators only.
   auto target = fast_sync_overlays_.choose_overlay(shard, /*require_validator=*/false).first;
   if (target.empty()) {
     external_message_stats_.refuse(ExternalMessageStats::Refusal::NoInternalOverlay);

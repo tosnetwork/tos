@@ -38,9 +38,8 @@ harnesses.
 | `preauth_source` | `address` | the source key | `preauth_source` (IPv4 address, IPv6 /64, port cleared) |
 | `preauth_gate` | `max_sources`, source/process/local budgets, `events` (admit an address, release a ticket) | per event `admitted`, `released` or a refusal class; table size | `PreauthGate::admit`, `DecryptBudget` (periods of at least 60 s, so no token refills while a context runs) |
 | `overlay_id` | `name` | short id, the overlay public key | `OverlayIdFull::compute_short_id` |
-| `overlay_node` | `node` (TL `overlay.node`) | ids, flags, version, `to_sign`, signature check, member flags, member certificate, canonical bytes | `OverlayNode::create`, `check_signature`, `OverlayMemberFlags` |
+| `overlay_node` | `node` (TL `overlay.node`) | ids, flags, version, `to_sign`, signature check, member flags, canonical bytes | `OverlayNode::create`, `check_signature`, `OverlayMemberFlags` |
 | `overlay_certificate` | `certificate`, `overlay_id`, `issued_to`, `unix_time`, `size`, `is_fec` | issuer, `to_sign`, `allowed`/`need_check`/`forbidden`, canonical bytes | `Certificate::create`, `to_sign`, `check` |
-| `overlay_member_certificate` | `certificate`, `node`, `now` | fields, `to_sign`, the issuer's signature check, `expired` at `now` | `OverlayMemberCertificate(tl)`, `to_sign_data`, `is_expired(now)` (expiry at most 1000000000 or never, so the verdict cannot change with the clock) |
 | `overlay_member_flags` | `flags`, `plumtree_enabled`, `original_sender` | validity, receive predicates, `public_flags` | `OverlayMemberFlags` |
 | `overlay_privacy_rules` | unauthenticated size limit, flags, authorized keys, source, size, `is_fec`, `is_any_sender` | `allowed`/`need_check`/`forbidden`, largest broadcast | `OverlayPrivacyRules::check_rules`, `max_broadcast_size` |
 | `overlay_broadcast` | `now`, overlay `name`, `members` (Ed25519 keys), `mode` (`simple`, `fec`, `twostep`, `plumtree`), privacy rules; optional `broadcast` member 0 sends (`data`, `flags`, `fec`); optional `inbound` messages (`src` id, `dst` member, `message`, optional time `at`); optional `checks` (the applications' answers, each `at` a time and `accept` or not) and `max_unchecked_fec` | every message the members emitted (source, destination, transport, TL type, bytes), what each member's application received (source key, data digest, extra) or, with `checks`, was asked to check, the drops the overlay logged | `OverlayManager` and one `OverlayImpl` per member, run in-process (see below) |
@@ -213,10 +212,9 @@ so a context is valid or invalid exactly where it is written to be. Randomness i
 | `adnl-channel` | authored | 16 | both ends of one channel and the same-id case; one end's emitted datagram received by the other; unknown channel, short, tampered, bad packets, wrong source; non-point and neutral peer keys |
 | `preauth` | authored | 18 | source keys of IPv4, IPv6 and mapped addresses; rate, source-table, least-recently-used replacement, IPv6 /64 sharing, process and local budgets |
 | `overlay-id` | authored | 5 | names of 0..254 bytes and a shard public overlay id |
-| `overlay-node` | authored | 16 | flags 0..3 signed, invalid flags, unsigned or wrongly signed nodes, a non-Ed25519 id, member certificates good and bad |
+| `overlay-node` | authored | 16 | flags 0..3 signed, invalid flags, unsigned or wrongly signed nodes, a non-Ed25519 id, member certificates, which are read and dropped |
 | `overlay-node-rtos` | `migrated:rtos/overlay-node` | 15 | the RTOS `tos-overlay-node-vectors.txt` node and its toSign framing; its flag tests (0..3 valid and signed, 4 and -1 refused, flipped flags and signatures) |
 | `overlay-certificate` | authored | 28 | V1 at 4096/4097/1 MiB, size and expiry boundaries, FEC, V2 flags 0..3, V2 with default flags signed as V1 or V2, bad signatures, unenc/overlay/AES issuers, empty |
-| `overlay-member-certificate` | authored | 15 | flags and slots, other node, the 3-second expiry grace, empty, unenc issuer |
 | `overlay-policy` | authored | 43 | member flags 0..7 and high bits under both plumtree settings; privacy rules for authorized keys and strangers |
 | `fec-type` | authored | 20 | RaptorQ at 1, 768, 769, 2048-byte symbols, an RLDP part, K = 56403/56404, the largest data size, empty, symbol size 767/0/2049, wrong counts, negative values, other codes, truncation |
 | `fec-raptorq` | authored | 44 | encode and decode for 8 size/symbol combinations from source symbols, repair symbols only, one symbol short; ids up to 2^24-1; wrong lengths, duplicates, a corrupted symbol; the decoder's encoder regenerating symbols |
@@ -262,8 +260,8 @@ are built together).
   decrypts under any key (`keys/decrypt/ed25519-0-other-key`). The packet that follows is what a receiver
   then checks.
 - `Encryptor::check_signature` of an unenc key accepts every signature, and so do certificate checks whose
-  issuer is an unenc key (`keys/verify/unenc-accepts-anything`, `overlay-certificate/issuer-unenc`,
-  `overlay-member-certificate/issuer-unenc`); the overlay accepts a certificate only from an issuer it
+  issuer is an unenc key (`keys/verify/unenc-accepts-anything`, `overlay-certificate/issuer-unenc`);
+  the overlay accepts a certificate only from an issuer it
   trusts, which is checked outside these functions.
 - A V2 overlay certificate whose flags equal the V1 default for its size is signed and re-serialized as V1
   (`overlay-certificate/v2-default-flags-signed-as-v2`, `v2-flags-3`).

@@ -168,11 +168,10 @@ TEST(Overlay, PublicPlumtreeSourcesAndObserver) {
       auto own = td::actor::create_actor<PolicyOverlay>(
           "policy overlay", keyring.get(), adnl.get(), sender.get(), manager.get(), td::actor::ActorId<dht::Dht>{},
           ids[i], OverlayIdFull{full.clone()}, OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{},
-          std::vector<PublicKeyHash>{}, OverlayMemberCertificate{}, std::make_unique<DeliveryCallback>(delivery, i),
-          rules, "policy-test", opts);
+          std::make_unique<DeliveryCallback>(delivery, i), rules, "policy-test", opts);
       actors.push_back(own.get());
-      td::actor::send_closure(manager, &OverlayManager::register_overlay, ids[i], overlay_id,
-                              OverlayMemberCertificate{}, std::move(own), td::uint64{0});
+      td::actor::send_closure(manager, &OverlayManager::register_overlay, ids[i], overlay_id, std::move(own),
+                              td::uint64{0});
     }
     for (size_t i = 0; i < 3; ++i) {
       td::actor::send_closure(actors[i], &PolicyOverlay::check_flags, i < 2 ? 2u : 0u);
@@ -485,12 +484,11 @@ TEST(Overlay, PublicPeersPerAddressAreCountedAtTheConnection) {
     opts.probe_node_capabilities_ = false;
     auto own = td::actor::create_actor<PolicyOverlay>(
         "address overlay", keyring.get(), adnl.get(), sender.get(), manager.get(), td::actor::ActorId<dht::Dht>{},
-        local, std::move(full), OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{}, std::vector<PublicKeyHash>{},
-        OverlayMemberCertificate{}, std::make_unique<Overlays::Callback>(), OverlayPrivacyRules{}, "address-test",
-        opts);
+        local, std::move(full), OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{},
+        std::make_unique<Overlays::Callback>(), OverlayPrivacyRules{}, "address-test", opts);
     overlay = own.get();
-    td::actor::send_closure(manager, &OverlayManager::register_overlay, local, overlay_id, OverlayMemberCertificate{},
-                            std::move(own), td::uint64{0});
+    td::actor::send_closure(manager, &OverlayManager::register_overlay, local, overlay_id, std::move(own),
+                            td::uint64{0});
   });
   pump_scheduler(scheduler, 64);
   // Learns `count` new peers at one host, each with a port of its own.

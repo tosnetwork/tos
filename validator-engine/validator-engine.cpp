@@ -278,22 +278,11 @@ Config::Config(tos::tos_api::engine_validator_config config) {
   }
   if (config.extraconfig_) {
     state_serializer_enabled = config.extraconfig_->state_serializer_enabled_;
-    for (auto &f : config.extraconfig_->fast_sync_member_certificates_) {
-      tos::adnl::AdnlNodeIdShort adnl_id{f->adnl_id_};
-      tos::overlay::OverlayMemberCertificate certificate{f->certificate_.get()};
-      if (!certificate.empty() && !certificate.is_expired()) {
-        fast_sync_member_certificates.emplace_back(adnl_id, std::move(certificate));
-      }
-    }
     if (config.extraconfig_->collator_node_whitelist_) {
       collator_node_whiltelist_enabled = config.extraconfig_->collator_node_whitelist_->enabled_;
       for (const auto &id : config.extraconfig_->collator_node_whitelist_->adnl_ids_) {
         collator_node_whitelist.emplace(id);
       }
-    }
-    for (auto &client : config.extraconfig_->fast_sync_overlay_clients_) {
-      auto key = tos::adnl::AdnlNodeIdShort{client->adnl_id_};
-      fast_sync_overlay_clients.emplace_back(std::move(key), client->slot_);
     }
     if (config.extraconfig_->pq_consensus_) {
       // Read as written; whether the keys form a usable schedule is decided when they are
@@ -419,22 +408,11 @@ tos::tl_object_ptr<tos::tos_api::engine_validator_config> Config::tl() const {
   }
 
   tos::tl_object_ptr<tos::tos_api::engine_validator_extraConfig> extra_config_obj = {};
-  if (!state_serializer_enabled || !fast_sync_member_certificates.empty() || collator_node_whitelist_obj ||
-      !fast_sync_overlay_clients.empty() || pq_consensus || ext_message_pool_config) {
+  if (!state_serializer_enabled || collator_node_whitelist_obj || pq_consensus || ext_message_pool_config) {
     // Non-default values
     extra_config_obj = tos::create_tl_object<tos::tos_api::engine_validator_extraConfig>();
     extra_config_obj->state_serializer_enabled_ = state_serializer_enabled;
-    for (const auto &[adnl_id, certificate] : fast_sync_member_certificates) {
-      extra_config_obj->fast_sync_member_certificates_.push_back(
-          tos::create_tl_object<tos::tos_api::engine_validator_fastSyncMemberCertificate>(adnl_id.bits256_value(),
-                                                                                          certificate.tl()));
-    }
     extra_config_obj->collator_node_whitelist_ = std::move(collator_node_whitelist_obj);
-    for (const auto &client : fast_sync_overlay_clients) {
-      extra_config_obj->fast_sync_overlay_clients_.push_back(
-          tos::create_tl_object<tos::tos_api::engine_validator_fastSyncOverlayClient>(client.id.bits256_value(),
-                                                                                      client.slot));
-    }
     if (pq_consensus) {
       // One key valid for every election and never expiring is written as the single
       // `consensus_key_file`, exactly as a node that never rotates has always had it.
@@ -1558,49 +1536,10 @@ void ValidatorEngine::alarm() {
         }
       }
 
-      {
-        std::set<tos::adnl::AdnlNodeIdShort> fs_to_del;
-        for (auto &x : config_.fast_sync_member_certificates) {
-          if (x.second.is_expired()) {
-            fs_to_del.insert(x.first);
-            continue;
-          }
-          auto issued_by = x.second.issued_by().compute_short_id();
-          if (is_validator_transport_root(issued_by, validator_set_)) {
-            continue;
-          }
-          if (is_validator_transport_root(issued_by, validator_set_prev_)) {
-            continue;
-          }
-          if (is_validator_transport_root(issued_by, validator_set_next_)) {
-            continue;
-          }
-          fs_to_del.insert(x.first);
-        }
-        if (!fs_to_del.empty()) {
-          need_write = true;
-          std::erase_if(config_.fast_sync_member_certificates,
-                        [&](const std::pair<tos::adnl::AdnlNodeIdShort, tos::overlay::OverlayMemberCertificate> &e) {
-                          return fs_to_del.contains(e.first);
-                        });
-        }
-      }
-
-      if (fast_sync_member_certificates_write_scheduled_ &&
-          fast_sync_member_certificates_write_at_.is_in_past()) {
-        need_write = true;
-      }
-
       if (need_write) {
-        fast_sync_member_certificates_write_scheduled_ = false;
-        fast_sync_member_certificates_write_at_ = td::Timestamp::never();
         write_config([](td::Result<>) {});
       }
 
-      if (issue_fast_sync_overlay_certificates_at_.is_in_past()) {
-        issue_fast_sync_overlay_certificates_at_ = td::Timestamp::in(60.0);
-        issue_fast_sync_overlay_certificates();
-      }
       if (issue_shard_overlay_certificates_at_.is_in_past()) {
         issue_shard_overlay_certificates_at_ = td::Timestamp::in(60.0);
         issue_shard_overlay_certificates();
@@ -2309,22 +2248,6 @@ td::Status ValidatorEngine::write_config_durably() {
   return td::Status::OK();
 }
 
-void ValidatorEngine::schedule_fast_sync_member_certificates_write() {
-  if (!fast_sync_member_certificates_write_scheduled_) {
-    fast_sync_member_certificates_write_scheduled_ = true;
-    fast_sync_member_certificates_write_at_ = td::Timestamp::in(60.0);
-  }
-}
-
-void ValidatorEngine::finish_fast_sync_member_certificate_import(td::Promise<> promise, bool defer_write) {
-  if (defer_write) {
-    schedule_fast_sync_member_certificates_write();
-    promise.set_value({});
-    return;
-  }
-  write_config(std::move(promise));
-}
-
 td::Promise<tos::PublicKey> ValidatorEngine::get_key_promise(td::MultiPromise::InitGuard &ig) {
   auto P = td::PromiseCreator::lambda(
       [SelfId = actor_id(this), promise = ig.get_promise()](td::Result<tos::PublicKey> R) mutable {
@@ -2800,19 +2723,13 @@ void ValidatorEngine::start_full_node() {
   for (auto &[c, shards] : config_.collators) {
     for (auto &_ : shards) {
       td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::add_collator_adnl_id, c);
-      register_fast_sync_certificate_callback(c);
     }
-  }
-  for (auto &x : config_.fast_sync_member_certificates) {
-    td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::import_fast_sync_member_certificate,
-                            x.first, x.second);
   }
   if (!validator_telemetry_filename_.empty()) {
     td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::set_validator_telemetry_filename,
                             validator_telemetry_filename_);
   }
   load_custom_overlays_config();
-  register_fast_sync_certificate_callback(full_node_id_);
   register_shard_overlay_certificate_callback();
 }
 
@@ -3080,14 +2997,12 @@ void ValidatorEngine::try_add_full_node_adnl_addr(tos::PublicKeyHash id, td::Pro
   }
 
   if (!full_node_.empty() && id != full_node_id_.pubkey_hash()) {
-    unregister_fast_sync_certificate_callback(full_node_id_);
     td::actor::send_closure(
         adnl_.get(), &tos::adnl::Adnl::unsubscribe, full_node_id_,
         tos::adnl::Adnl::int_to_bytestring(tos::tos_api::engine_validator_importShardOverlayCertificate::ID));
     full_node_id_ = tos::adnl::AdnlNodeIdShort{id};
     td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::update_adnl_id, full_node_id_,
                             [](td::Result<>) {});
-    register_fast_sync_certificate_callback(full_node_id_);
     register_shard_overlay_certificate_callback();
   }
 
@@ -3389,68 +3304,6 @@ void ValidatorEngine::try_del_quic_addr(td::uint32 ip, td::int32 port, std::vect
   write_config(std::move(promise));
 }
 
-void ValidatorEngine::register_fast_sync_certificate_callback(tos::adnl::AdnlNodeIdShort adnl_id) {
-  if (adnl_id.is_zero()) {
-    return;
-  }
-  if (registered_fast_sync_certificate_callback_[adnl_id]++ > 0) {
-    return;
-  }
-  class Callback : public tos::adnl::Adnl::Callback {
-   public:
-    explicit Callback(td::actor::ActorId<ValidatorEngine> validator_engine)
-        : validator_engine_(std::move(validator_engine)) {
-    }
-    void receive_message(tos::adnl::AdnlNodeIdShort src, tos::adnl::AdnlNodeIdShort dst,
-                         td::BufferSlice data) override {
-      td::actor::send_closure(validator_engine_, &ValidatorEngine::received_fast_sync_certificate, src, dst,
-                              std::move(data));
-    }
-    void receive_query(tos::adnl::AdnlNodeIdShort src, tos::adnl::AdnlNodeIdShort dst, td::BufferSlice data,
-                       td::Promise<td::BufferSlice> promise) override {
-    }
-
-   private:
-    td::actor::ActorId<ValidatorEngine> validator_engine_;
-  };
-  td::actor::send_closure(adnl_.get(), &tos::adnl::Adnl::subscribe, adnl_id,
-                          tos::adnl::Adnl::int_to_bytestring(tos::tos_api::tosNode_newFastSyncMemberCertificate::ID),
-                          std::make_unique<Callback>(actor_id(this)));
-}
-
-void ValidatorEngine::unregister_fast_sync_certificate_callback(tos::adnl::AdnlNodeIdShort adnl_id) {
-  if (adnl_id.is_zero()) {
-    return;
-  }
-  auto it = registered_fast_sync_certificate_callback_.find(adnl_id);
-  if (it == registered_fast_sync_certificate_callback_.end()) {
-    return;
-  }
-  if (--it->second > 0) {
-    return;
-  }
-  registered_fast_sync_certificate_callback_.erase(it);
-  td::actor::send_closure(adnl_.get(), &tos::adnl::Adnl::unsubscribe, adnl_id,
-                          tos::adnl::Adnl::int_to_bytestring(tos::tos_api::tosNode_newFastSyncMemberCertificate::ID));
-}
-
-void ValidatorEngine::received_fast_sync_certificate(tos::adnl::AdnlNodeIdShort src, tos::adnl::AdnlNodeIdShort dst,
-                                                     td::BufferSlice data) {
-  auto R = tos::validator::accept_pushed_fast_sync_certificate(src, std::move(data), all_validator_adnl_ids_);
-  if (R.is_error()) {
-    LOG(DEBUG) << "Dropping tosNode.newFastSyncMemberCertificate from " << src << " : " << R.move_as_error();
-    return;
-  }
-  LOG(DEBUG) << "Received tosNode.newFastSyncMemberCertificate from " << src;
-  try_import_fast_sync_member_certificate(dst, R.move_as_ok(), td::PromiseCreator::lambda([](td::Result<> R) {
-                                            if (R.is_error()) {
-                                              LOG(WARNING) << "failed to import overlay member certificate: "
-                                                           << R.move_as_error();
-                                            }
-                                          }),
-                                          true);
-}
-
 void ValidatorEngine::register_shard_overlay_certificate_callback() {
   if (full_node_id_.is_zero()) {
     return;
@@ -3543,79 +3396,6 @@ void ValidatorEngine::received_shard_overlay_certificate(tos::adnl::AdnlNodeIdSh
                                        }));
 }
 
-void ValidatorEngine::try_import_fast_sync_member_certificate(tos::adnl::AdnlNodeIdShort id,
-                                                              tos::overlay::OverlayMemberCertificate certificate,
-                                                              td::Promise<> promise, bool defer_write) {
-  if (!started_ || state_.is_null()) {
-    return promise.set_error(td::Status::Error("not started"));
-  }
-  if (certificate.slot() < 0 ||
-      certificate.slot() >= tos::validator::fullnode::FullNode::MAX_FAST_SYNC_OVERLAY_CLIENTS) {
-    return promise.set_error(td::Status::Error(
-        PSTRING() << "invalid slot (max " << tos::validator::fullnode::FullNode::MAX_FAST_SYNC_OVERLAY_CLIENTS
-                  << " clients)"));
-  }
-  if (certificate.expire_at() < td::Clocks::system() + 60) {
-    return promise.set_error(td::Status::Error("certificate expires too soon"));
-  }
-  TRY_STATUS_PROMISE_PREFIX(promise, certificate.check_signature(id), "invalid certificate: ");
-
-  auto cert_score = [this](tos::overlay::OverlayMemberCertificate &cert) -> td::int64 {
-    auto issued_by = cert.issued_by().compute_short_id();
-    if (is_validator_transport_root(issued_by, validator_set_next_)) {
-      return cert.expire_at() + (1ll << 32);
-    }
-    if (is_validator_transport_root(issued_by, validator_set_)) {
-      return cert.expire_at() + (1ll << 32);
-    }
-    if (is_validator_transport_root(issued_by, validator_set_prev_)) {
-      return cert.expire_at() + (0ll << 32);
-    }
-    return -1;
-  };
-  for (auto &x : config_.fast_sync_member_certificates) {
-    if (x.first == id) {
-      // fast check
-      if (x.second.issued_by() == certificate.issued_by()) {
-        if (x.second.expire_at() < certificate.expire_at()) {
-          x.second = std::move(certificate);
-          td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::import_fast_sync_member_certificate,
-                                  x.first, x.second);
-          finish_fast_sync_member_certificate_import(std::move(promise), defer_write);
-          return;
-        }
-        LOG(DEBUG) << "Not importing certificate: certificate from the same issuer exists with bigger ttl";
-        promise.set_value({});
-        return;
-      }
-      auto new_score = cert_score(certificate);
-      auto old_score = cert_score(x.second);
-      if (new_score > old_score) {
-        x.second = std::move(certificate);
-        td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::import_fast_sync_member_certificate,
-                                x.first, x.second);
-        finish_fast_sync_member_certificate_import(std::move(promise), defer_write);
-        return;
-      }
-      LOG(DEBUG) << "Not importing certificate: certificate with better score exists";
-      promise.set_value({});
-      return;
-    }
-  }
-
-  auto new_score = cert_score(certificate);
-  if (new_score < 0) {
-    LOG(DEBUG) << "Not importing certificate: issuer is not a validator";
-    promise.set_value({});
-    return;
-  }
-
-  auto &x = config_.fast_sync_member_certificates.emplace_back(std::move(id), std::move(certificate));
-  td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::import_fast_sync_member_certificate, x.first,
-                          x.second);
-  finish_fast_sync_member_certificate_import(std::move(promise), defer_write);
-}
-
 void ValidatorEngine::try_import_shard_overlay_certificate(tos::adnl::AdnlNodeIdShort src, tos::ShardIdFull shard,
                                                            tos::PublicKeyHash signed_key, td::int32 expire_at,
                                                            std::shared_ptr<tos::overlay::Certificate> certificate,
@@ -3660,61 +3440,6 @@ void ValidatorEngine::try_import_shard_overlay_certificate(tos::adnl::AdnlNodeId
             << " signed_key=" << signed_key << " issuer=" << issuer << " expire_at=" << expire_at;
   td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::import_shard_overlay_certificate, shard,
                           signed_key, std::move(certificate), std::move(promise));
-}
-
-void ValidatorEngine::issue_fast_sync_overlay_certificates() {
-  if (state_.is_null() || config_.fast_sync_overlay_clients.empty()) {
-    return;
-  }
-  auto issue_by = find_local_validator_for_cert_issuing();
-  if (issue_by.is_zero()) {
-    return;
-  }
-  // Receivers accept pushed certificates only from validator transport identities, and the issuer
-  // key is this validator's transport identity, so the certificate is sent from it.
-  auto src = tos::adnl::AdnlNodeIdShort{issue_by};
-  td::int32 expire_at = static_cast<td::int32>(td::Clocks::system()) + 3600;
-  for (auto &client : config_.fast_sync_overlay_clients) {
-    issue_fast_sync_overlay_certificate(
-        issue_by, client.id, 0, client.slot, expire_at,
-        [src, dst = client.id, quic = quic_.get()](td::Result<tos::overlay::OverlayMemberCertificate> R) {
-          if (R.is_error()) {
-            LOG(WARNING) << "cannot issue fast sync overlay certificate for " << dst << ": " << R.move_as_error();
-            return;
-          }
-          auto cert = R.move_as_ok();
-          LOG(INFO) << "Sending fast sync overlay certificate issued by " << cert.issued_by().compute_short_id()
-                    << " to " << dst << " slot " << cert.slot();
-          td::actor::send_closure(quic, &tos::quic::QuicSender::send_message, src, dst,
-                                  tos::create_serialize_tl_object<tos::tos_api::tosNode_newFastSyncMemberCertificate>(
-                                      dst.bits256_value(), cert.tl()));
-        });
-  }
-}
-
-void ValidatorEngine::issue_fast_sync_overlay_certificate(tos::PublicKeyHash issue_by,
-                                                          tos::adnl::AdnlNodeIdShort issue_to, td::uint32 flags,
-                                                          td::int32 slot, td::int32 expire_at,
-                                                          td::Promise<tos::overlay::OverlayMemberCertificate> promise) {
-  if (issue_by.is_zero()) {
-    issue_by = find_local_validator_for_cert_issuing();
-    if (issue_by.is_zero()) {
-      return promise.set_error(td::Status::Error(tos::ErrorCode::notready, "cannot find a local validator"));
-    }
-  }
-  if (expire_at < td::Clocks::system() + 10) {
-    return promise.set_error(td::Status::Error(tos::ErrorCode::error, "expire at is in too near future"));
-  }
-  tos::overlay::OverlayMemberCertificate cert(tos::PublicKey(), flags, slot, expire_at, td::BufferSlice());
-  auto to_sign = cert.to_sign_data(issue_to);
-  td::actor::send_closure(keyring_, &tos::keyring::Keyring::sign_add_get_public_key, issue_by, std::move(to_sign),
-                          [slot, flags, expire_at, promise = std::move(promise)](
-                              td::Result<std::pair<td::BufferSlice, tos::PublicKey>> R) mutable {
-                            TRY_RESULT_PROMISE_PREFIX(promise, res, std::move(R), "failed to sign certificate: ");
-                            tos::overlay::OverlayMemberCertificate cert(std::move(res.second), flags, slot, expire_at,
-                                                                        std::move(res.first));
-                            promise.set_value(std::move(cert));
-                          });
 }
 
 std::vector<tos::ShardIdFull> ValidatorEngine::get_shards_for_overlay_certificates() {
@@ -6210,7 +5935,6 @@ void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_addCollat
   }
   if (!full_node_.empty()) {
     td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::add_collator_adnl_id, id);
-    register_fast_sync_certificate_callback(id);
   }
   write_config([promise = std::move(promise)](td::Result<> R) mutable {
     if (R.is_error()) {
@@ -6256,153 +5980,6 @@ void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_delCollat
   }
   if (!full_node_.empty()) {
     td::actor::send_closure(full_node_, &tos::validator::fullnode::FullNode::del_collator_adnl_id, id);
-    unregister_fast_sync_certificate_callback(id);
-  }
-  write_config([promise = std::move(promise)](td::Result<> R) mutable {
-    if (R.is_error()) {
-      promise.set_value(create_control_query_error(R.move_as_error()));
-    } else {
-      promise.set_value(
-          tos::serialize_tl_object(tos::create_tl_object<tos::tos_api::engine_validator_success>(), true));
-    }
-  });
-}
-
-void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_signOverlayMemberCertificate &query,
-                                        td::BufferSlice data, tos::PublicKeyHash src, td::uint32 perm,
-                                        td::Promise<td::BufferSlice> promise) {
-  if (!(perm & ValidatorEnginePermissions::vep_modify)) {
-    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::error, "not authorized")));
-    return;
-  }
-  if (!started_) {
-    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
-    return;
-  }
-
-  tos::PublicKeyHash public_key_hash{query.sign_by_};
-  tos::adnl::AdnlNodeIdShort adnl_id{query.adnl_id_};
-  int slot = query.slot_;
-  int expire_at = query.expire_at_;
-
-  issue_fast_sync_overlay_certificate(
-      public_key_hash, adnl_id, 0, slot, expire_at,
-      [promise = std::move(promise)](td::Result<tos::overlay::OverlayMemberCertificate> R) mutable {
-        if (R.is_error()) {
-          promise.set_value(create_control_query_error(R.move_as_error()));
-          return;
-        }
-        auto cert = R.move_as_ok();
-        promise.set_value(tos::serialize_tl_object(cert.tl(), true));
-      });
-}
-
-void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_importFastSyncMemberCertificate &query,
-                                        td::BufferSlice data, tos::PublicKeyHash src, td::uint32 perm,
-                                        td::Promise<td::BufferSlice> promise) {
-  if (!(perm & ValidatorEnginePermissions::vep_modify)) {
-    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::error, "not authorized")));
-    return;
-  }
-  if (!started_) {
-    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
-    return;
-  }
-
-  tos::adnl::AdnlNodeIdShort adnl_id{query.adnl_id_};
-  tos::overlay::OverlayMemberCertificate certificate{query.certificate_.get()};
-  if (certificate.empty()) {
-    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::error, "certificate is empty")));
-    return;
-  }
-  td::Status S = certificate.check_signature(adnl_id);
-  if (S.is_error()) {
-    promise.set_value(create_control_query_error(std::move(S)));
-    return;
-  }
-
-  try_import_fast_sync_member_certificate(
-      std::move(adnl_id), std::move(certificate), [promise = std::move(promise)](td::Result<> R) mutable {
-        if (R.is_error()) {
-          promise.set_value(create_control_query_error(R.move_as_error()));
-        } else {
-          promise.set_value(
-              tos::serialize_tl_object(tos::create_tl_object<tos::tos_api::engine_validator_success>(), true));
-        }
-      }, false);
-}
-
-void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_addFastSyncClient &query, td::BufferSlice data,
-                                        tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
-  if (!(perm & ValidatorEnginePermissions::vep_modify)) {
-    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::error, "not authorized")));
-    return;
-  }
-  if (!started_) {
-    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
-    return;
-  }
-
-  tos::adnl::AdnlNodeIdShort adnl_id{query.adnl_id_};
-  td::int32 slot = query.slot_;
-  if (slot < 0 || slot >= tos::validator::fullnode::FullNode::MAX_FAST_SYNC_OVERLAY_CLIENTS) {
-    promise.set_value(create_control_query_error(td::Status::Error(
-        PSTRING() << "invalid slot (max " << tos::validator::fullnode::FullNode::MAX_FAST_SYNC_OVERLAY_CLIENTS
-                  << " clients)")));
-    return;
-  }
-
-  bool found = false;
-  for (auto &c : config_.fast_sync_overlay_clients) {
-    if (c.slot == slot) {
-      if (c.id == adnl_id) {
-        promise.set_value(
-            tos::serialize_tl_object(tos::create_tl_object<tos::tos_api::engine_validator_success>(), true));
-        issue_fast_sync_overlay_certificates();
-      } else {
-        promise.set_value(create_control_query_error(td::Status::Error("duplicate slot")));
-      }
-      return;
-    }
-  }
-  for (auto &c : config_.fast_sync_overlay_clients) {
-    if (c.id == adnl_id) {
-      found = true;
-      c.slot = slot;
-    }
-  }
-  if (!found) {
-    config_.fast_sync_overlay_clients.emplace_back(adnl_id, slot);
-  }
-  write_config([promise = std::move(promise)](td::Result<> R) mutable {
-    if (R.is_error()) {
-      promise.set_value(create_control_query_error(R.move_as_error()));
-    } else {
-      promise.set_value(
-          tos::serialize_tl_object(tos::create_tl_object<tos::tos_api::engine_validator_success>(), true));
-    }
-  });
-  issue_fast_sync_overlay_certificates();
-}
-
-void ValidatorEngine::run_control_query(tos::tos_api::engine_validator_delFastSyncClient &query, td::BufferSlice data,
-                                        tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
-  if (!(perm & ValidatorEnginePermissions::vep_modify)) {
-    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::error, "not authorized")));
-    return;
-  }
-  if (!started_) {
-    promise.set_value(create_control_query_error(td::Status::Error(tos::ErrorCode::notready, "not started")));
-    return;
-  }
-
-  tos::adnl::AdnlNodeIdShort adnl_id{query.adnl_id_};
-  for (auto &c : config_.fast_sync_overlay_clients) {
-    if (c.id == adnl_id) {
-      std::swap(c, config_.fast_sync_overlay_clients.back());
-      config_.fast_sync_overlay_clients.pop_back();
-      break;
-    }
   }
   write_config([promise = std::move(promise)](td::Result<> R) mutable {
     if (R.is_error()) {

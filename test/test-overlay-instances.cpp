@@ -191,12 +191,10 @@ class NotingManager final : public OverlayManager {
                                              std::move(scope), std::move(opts));
   }
   void create_semiprivate_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
-                                  std::vector<adnl::AdnlNodeIdShort> nodes, std::vector<PublicKeyHash> root_public_keys,
-                                  OverlayMemberCertificate certificate, std::unique_ptr<Callback> callback,
+                                  std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
                                   OverlayPrivacyRules rules, td::string scope, OverlayOptions opts) override {
     auto noted = note(local_id, opts.owner_number_, std::move(callback));
-    OverlayManager::create_semiprivate_overlay(local_id, std::move(overlay_id), std::move(nodes),
-                                               std::move(root_public_keys), std::move(certificate), std::move(noted),
+    OverlayManager::create_semiprivate_overlay(local_id, std::move(overlay_id), std::move(nodes), std::move(noted),
                                                std::move(rules), std::move(scope), std::move(opts));
   }
   void delete_numbered_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
@@ -321,8 +319,7 @@ class Fixture {
                                 std::make_unique<Overlays::Callback>(), rules(), "test", options(owner));
       } else {
         td::actor::send_closure(manager_, &NotingManager::create_semiprivate_overlay, id(kLocal), full_id(name), ids_,
-                                transport_keys(), OverlayMemberCertificate{}, std::make_unique<Overlays::Callback>(),
-                                rules(), "test", options(owner));
+                                std::make_unique<Overlays::Callback>(), rules(), "test", options(owner));
       }
     });
     settle();
@@ -466,9 +463,9 @@ class Fixture {
   std::size_t add_internal(td::uint64 owner, std::size_t node = kLocal, std::set<adnl::AdnlNodeIdShort> relays = {}) {
     scheduler_.run_in_context([&] {
       internal_.push_back(td::actor::create_actor<FullNodeFastSyncOverlay>(
-          "internal", id(node), ShardIdFull{masterchainId}, kZeroStateFileHash, transport_keys(), members(),
-          std::move(relays), OverlayMemberCertificate{}, false, false, true, 1.0, keyring_.get(), adnl_.get(),
-          manager_.get(), validator_manager_.get(), td::actor::ActorId<FullNode>{}, 65535, owner,
+          "internal", id(node), ShardIdFull{masterchainId}, kZeroStateFileHash, members(), std::move(relays), false,
+          false, true, 1.0, keyring_.get(), adnl_.get(), manager_.get(), validator_manager_.get(),
+          td::actor::ActorId<FullNode>{}, 65535, owner,
           make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
                                                             k_default_ratelimit_medium)),
           std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},
@@ -487,8 +484,8 @@ class Fixture {
                             td::uint32 max_user_message_size = 65535) {
     std::sort(members.begin(), members.end());
     scheduler_.run_in_context([&] {
-      td::actor::send_closure(internal_.at(index), &FullNodeFastSyncOverlay::set_validators, transport_keys(),
-                              std::move(members), max_user_message_size);
+      td::actor::send_closure(internal_.at(index), &FullNodeFastSyncOverlay::set_validators, std::move(members),
+                              max_user_message_size);
     });
     settle();
   }

@@ -72,7 +72,6 @@ FAMILY_SOURCES = {
     "overlay-node": "authored",
     "overlay-node-rtos": "migrated:rtos/overlay-node",
     "overlay-certificate": "authored",
-    "overlay-member-certificate": "authored",
     "overlay-policy": "authored",
     "fec-type": "authored",
     "fec-raptorq": "authored",
@@ -1692,15 +1691,17 @@ def add_overlay_nodes(fam: Family, ref: Reference) -> None:
         },
         refused("not_ed25519"),
     )
+    # A member certificate, as older nodes send it, is read and means nothing, whoever signed it.
+    without_certificate: Json = {"signature_check": "valid", "canonical": node(0).hex()}
     fam.add(
         "member-certificate",
         {"op": "overlay_node", "node": node(0, cert=cert(0, 1, NEVER)).hex()},
-        {"certificate": {"signature_check": "valid"}},
+        without_certificate,
     )
     fam.add(
         "member-certificate-bad-signature",
         {"op": "overlay_node", "node": node(0, cert=cert(0, 1, NEVER, flip_sig=True)).hex()},
-        {"certificate": {"signature_check": "invalid_signature"}},
+        without_certificate,
     )
     fam.add(
         "truncated", {"op": "overlay_node", "node": node(0)[:-1].hex()}, refused("tl_truncated")
@@ -1885,62 +1886,6 @@ def add_overlay_certificates(fam: Family, ref: Reference) -> None:
     fam.add("empty", ctx(ctor("overlay_emptyCertificate")), {"empty": True})
     fam.add("truncated", ctx(signed_v1[4096][:-4]), refused("tl_truncated"))
     fam.add("not-a-certificate", ctx(msg_nop()), refused("tl_unknown_constructor"))
-
-
-def add_member_certificates(fam: Family, ref: Reference) -> None:
-    root = Peer(ref, "root")
-    alice = Peer(ref, "alice")
-
-    def ctx(cert: bytes, now: int = 1700000000, node: bytes = alice.short) -> Json:
-        return {
-            "op": "overlay_member_certificate",
-            "certificate": cert.hex(),
-            "node": node.hex(),
-            "now": now,
-        }
-
-    for flags, slot in ((0, 0), (1, 4), (-1, -1), (0, 1 << 30)):
-        signature = ref.sign(root.private, member_cert_id(alice.short, flags, slot, NEVER))
-        cert = member_cert(root.public, flags, slot, NEVER, signature)
-        fam.add(
-            f"flags-{flags & 0xFFFFFFFF:x}-slot-{slot & 0xFFFFFFFF:x}",
-            ctx(cert),
-            {"certificate": {"signature_check": "valid"}, "expired": False},
-        )
-        fam.add(
-            f"flags-{flags & 0xFFFFFFFF:x}-slot-{slot & 0xFFFFFFFF:x}-other-node",
-            ctx(cert, node=root.short),
-            {"certificate": {"signature_check": "invalid_signature"}},
-        )
-    old = 999999990
-    signature = ref.sign(root.private, member_cert_id(alice.short, 0, 0, old))
-    cert = member_cert(root.public, 0, 0, old, signature)
-    for name, now, expired in (
-        ("before-expiry", old, False),
-        ("grace", old + 3, False),
-        ("expired", old + 4, True),
-    ):
-        fam.add(
-            f"expiry-{name}",
-            ctx(cert, now=now),
-            {"expired": expired, "certificate": {"signature_check": "valid"}},
-        )
-    fam.add(
-        "empty",
-        ctx(ctor(EMPTY_MEMBER_CERT_NAME)),
-        {"certificate": {"empty": True, "signature_check": None}, "expired": False},
-    )
-    fam.add(
-        "issuer-unenc",
-        ctx(member_cert(pub_unenc(b""), 0, 0, NEVER, b"")),
-        {"certificate": {"signature_check": "valid"}},
-    )
-    fam.add("truncated", ctx(cert[:-1]), refused("tl_truncated"))
-    fam.add(
-        "not-a-certificate",
-        ctx(ctor("overlay_emptyCertificate")),
-        refused("tl_unknown_constructor"),
-    )
 
 
 def add_overlay_policy(fam: Family) -> None:
@@ -2741,10 +2686,6 @@ def command_contexts(
             lambda: add_overlay_node_rtos(f["overlay-node-rtos"], ref, rtos_path(rtos)),
         ),
         (("overlay-certificate",), lambda: add_overlay_certificates(f["overlay-certificate"], ref)),
-        (
-            ("overlay-member-certificate",),
-            lambda: add_member_certificates(f["overlay-member-certificate"], ref),
-        ),
         (("overlay-policy",), lambda: add_overlay_policy(f["overlay-policy"])),
         (("fec-type",), lambda: add_fec_types(f["fec-type"])),
         (("fec-raptorq",), lambda: add_fec_code(f["fec-raptorq"], ref, "raptorq")),

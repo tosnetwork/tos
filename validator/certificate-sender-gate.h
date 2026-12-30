@@ -5,14 +5,11 @@
 #include <vector>
 
 #include "adnl/adnl-node-id.hpp"
-#include "auto/tl/tos_api.h"
-#include "overlay/overlays.h"
-#include "tl-utils/tl-utils.hpp"
 #include "validator/validator-transport-authority.h"
 
 namespace tos::validator {
 
-// Overlay certificates are pushed to a node as plain ADNL messages, and importing one costs a
+// Shard-overlay certificates are pushed to a node as plain ADNL messages, and importing one costs a
 // signature check. Only validators issue them, so a message whose sender is not a validator
 // transport identity is dropped before any parsing or signature work.
 
@@ -25,22 +22,6 @@ inline void add_validator_transport_senders(std::set<adnl::AdnlNodeIdShort> &sen
       senders.emplace(root);
     }
   }
-}
-
-// A pushed fast-sync membership certificate, accepted for import only from a validator transport
-// identity. The caller still checks the certificate's signature and issuer when importing it.
-inline td::Result<overlay::OverlayMemberCertificate> accept_pushed_fast_sync_certificate(
-    adnl::AdnlNodeIdShort src, td::BufferSlice data, const std::set<adnl::AdnlNodeIdShort> &validator_senders) {
-  if (!validator_senders.contains(src)) {
-    return td::Status::Error(PSTRING() << "sender " << src << " is not a validator");
-  }
-  TRY_RESULT_PREFIX(message, fetch_tl_object<tos_api::tosNode_newFastSyncMemberCertificate>(std::move(data), true),
-                    "cannot parse certificate message: ");
-  auto certificate = overlay::OverlayMemberCertificate(message->certificate_.get());
-  if (certificate.empty()) {
-    return td::Status::Error("empty certificate");
-  }
-  return certificate;
 }
 
 // Whether a pushed shard-overlay certificate may be imported from `src`: from any validator

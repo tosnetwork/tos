@@ -21,7 +21,6 @@ bool is_engine_console_query(const tos::tl_object_ptr<tos::tos_api::Function>& f
     case tos::tos_api::engine_validator_getOverlaysStats::ID:
     case tos::tos_api::engine_validator_getIsolationStatus::ID:
     case tos::tos_api::engine_validator_setIsolation::ID:
-    case tos::tos_api::engine_validator_addFastSyncClient::ID:
       return true;
     default:
       return false;

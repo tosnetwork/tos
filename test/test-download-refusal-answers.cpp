@@ -354,7 +354,6 @@ class FakeOverlays : public overlay::Overlays {
                                 overlay::OverlayPrivacyRules, td::string, overlay::OverlayOptions) override {
   }
   void create_semiprivate_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
-                                  std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                   std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, td::string,
                                   overlay::OverlayOptions) override {
   }
@@ -399,15 +398,11 @@ class FakeOverlays : public overlay::Overlays {
   void update_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash,
                           std::shared_ptr<overlay::Certificate>) override {
   }
-  void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, overlay::OverlayMemberCertificate,
-                                 td::uint64) override {
-  }
   void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
                                            std::vector<adnl::AdnlNodeIdShort>, std::vector<adnl::AdnlNodeIdShort>,
                                            td::uint64) override {
   }
   void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                overlay::OverlayPrivacyRules, td::uint64) override {
   }
   void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override {

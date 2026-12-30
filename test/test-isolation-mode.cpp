@@ -274,7 +274,6 @@ class CountingOverlays final : public overlay::OverlayManager {
   }
 
   void create_semiprivate_overlay(AdnlNodeIdShort, overlay::OverlayIdFull id, std::vector<AdnlNodeIdShort> members,
-                                  std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                   std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, std::string scope,
                                   overlay::OverlayOptions options) override {
     const auto shard = scope.find("\"workchain_id\": -1 ") != std::string::npos ? kMasterchain : kBasechain;
@@ -284,7 +283,6 @@ class CountingOverlays final : public overlay::OverlayManager {
     relays[shard] = std::move(options.authorized_semiprivate_nodes_);
   }
   void update_root_member_list(AdnlNodeIdShort, overlay::OverlayIdShort id, std::vector<AdnlNodeIdShort> members,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                overlay::OverlayPrivacyRules, td::uint64) override {
     changes[internal.at(id)].push_back(PSTRING() << "now " << members.size());
   }

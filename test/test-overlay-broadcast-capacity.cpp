@@ -73,8 +73,7 @@ TEST(OverlayBroadcastCapacity, FecSenderCheckFollowsTheSelectedPath) {
   options.enable_plumtree_broadcast_ = false;
   OverlayImpl overlay({}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
                       tos::overlay::OverlayIdFull{td::BufferSlice{"fec-sender-check-test"}},
-                      tos::overlay::OverlayType::Public, {}, {}, {},
-                      std::make_unique<tos::overlay::Overlays::Callback>(),
+                      tos::overlay::OverlayType::Public, {}, std::make_unique<tos::overlay::Overlays::Callback>(),
                       tos::overlay::OverlayPrivacyRules{1 << 20, tos::overlay::CertificateFlags::AllowFec, {}},
                       "fec-sender-check-test", std::move(options));
   td::Bits256 source_bits;
@@ -102,8 +101,8 @@ TEST(OverlayBroadcastCapacity, FecShortPartSeqnoIsBounded) {
   // application check; with no neighbours nothing is forwarded.
   tos::overlay::OverlayImpl overlay(
       {}, {}, {}, {}, {}, tos::adnl::AdnlNodeIdShort{local_bits},
-      tos::overlay::OverlayIdFull{td::BufferSlice{"fec-short-part-test"}}, tos::overlay::OverlayType::Public, {}, {},
-      {}, std::make_unique<tos::overlay::Overlays::Callback>(),
+      tos::overlay::OverlayIdFull{td::BufferSlice{"fec-short-part-test"}}, tos::overlay::OverlayType::Public, {},
+      std::make_unique<tos::overlay::Overlays::Callback>(),
       tos::overlay::OverlayPrivacyRules{
           1 << 20, tos::overlay::CertificateFlags::AllowFec | tos::overlay::CertificateFlags::Trusted, {}},
       "fec-short-part-test", std::move(options));

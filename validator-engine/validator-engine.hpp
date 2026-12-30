@@ -105,14 +105,6 @@ struct Config {
     tos::ValidatorId validator_id;
     std::vector<PqConsensusKey> keys;
   };
-  struct FastSyncOverlayClient {
-    FastSyncOverlayClient() = default;
-    FastSyncOverlayClient(tos::adnl::AdnlNodeIdShort id, td::int32 slot) : id(id), slot(slot) {
-    }
-    tos::adnl::AdnlNodeIdShort id;
-    td::int32 slot;
-  };
-
   std::map<tos::PublicKeyHash, td::uint32> keys_refcnt;
   td::uint16 out_port;
   std::map<Addr, AddrCats> addrs;
@@ -131,13 +123,10 @@ struct Config {
   std::map<td::int32, Control> controls;
   std::set<tos::PublicKeyHash> gc;
   std::vector<tos::ShardIdFull> shards_to_monitor;
-  std::vector<FastSyncOverlayClient> fast_sync_overlay_clients;
   std::optional<PqConsensus> pq_consensus;
   tos::tl_object_ptr<tos::tos_api::engine_validator_extMessagePoolConfig> ext_message_pool_config;
 
   bool state_serializer_enabled = true;
-  std::vector<std::pair<tos::adnl::AdnlNodeIdShort, tos::overlay::OverlayMemberCertificate>>
-      fast_sync_member_certificates;
 
   void decref(tos::PublicKeyHash key);
   void incref(tos::PublicKeyHash key) {
@@ -277,10 +266,7 @@ class ValidatorEngine : public td::actor::Actor {
                                    td::Result<td::Unit> installed, td::Promise<td::BufferSlice> promise);
   void finish_del_pq_consensus_key(tos::ConsensusKeyId key_id, td::Result<td::Unit> removed,
                                    td::Promise<td::BufferSlice> promise);
-  td::Timestamp issue_fast_sync_overlay_certificates_at_ = td::Timestamp::now();
   td::Timestamp issue_shard_overlay_certificates_at_ = td::Timestamp::now();
-  bool fast_sync_member_certificates_write_scheduled_ = false;
-  td::Timestamp fast_sync_member_certificates_write_at_ = td::Timestamp::never();
   std::set<tos::adnl::AdnlNodeIdShort> auto_sign_adnls_;
   bool accept_shard_overlay_certificates_from_any_validator_ = false;
   std::set<tos::adnl::AdnlNodeIdShort> accept_shard_overlay_certificates_from_;
@@ -288,10 +274,6 @@ class ValidatorEngine : public td::actor::Actor {
   // pushed overlay certificates are parsed. Bounded by three validator sets; rebuilt from scratch
   // whenever the last key block changes, so validators that left all three sets are dropped.
   std::set<tos::adnl::AdnlNodeIdShort> all_validator_adnl_ids_;
-  // How many local roles (the full-node id and each collator shard entry) listen for pushed
-  // fast-sync certificates on an ADNL id. One entry per such id; it is erased, and the ADNL
-  // subscription removed, when its count drops to zero.
-  std::map<tos::adnl::AdnlNodeIdShort, size_t> registered_fast_sync_certificate_callback_;
 
   td::Promise<tos::PublicKey> get_key_promise(td::MultiPromise::InitGuard &ig);
   void got_key(tos::PublicKey key);
@@ -299,8 +281,6 @@ class ValidatorEngine : public td::actor::Actor {
   void got_state(td::Ref<tos::validator::MasterchainState> state);
 
   void write_config(td::Promise<td::Unit> promise);
-  void schedule_fast_sync_member_certificates_write();
-  void finish_fast_sync_member_certificate_import(td::Promise<td::Unit> promise, bool defer_write);
 
   std::map<td::uint32, tos::adnl::AdnlAddressList> addr_lists_;
   std::map<td::uint32, tos::adnl::AdnlAddressList> prio_addr_lists_;
@@ -750,25 +730,14 @@ class ValidatorEngine : public td::actor::Actor {
   void try_del_quic_addr(td::uint32 ip, td::int32 port, std::vector<AdnlCategory> cats,
                          std::vector<AdnlCategory> prio_cats, td::Promise<td::Unit> promise);
 
-  void register_fast_sync_certificate_callback(tos::adnl::AdnlNodeIdShort adnl_id);
-  void unregister_fast_sync_certificate_callback(tos::adnl::AdnlNodeIdShort adnl_id);
-  void received_fast_sync_certificate(tos::adnl::AdnlNodeIdShort src, tos::adnl::AdnlNodeIdShort dst,
-                                      td::BufferSlice data);
   void register_shard_overlay_certificate_callback();
   void received_shard_overlay_certificate(tos::adnl::AdnlNodeIdShort src, tos::adnl::AdnlNodeIdShort dst,
                                           td::BufferSlice data);
-  void try_import_fast_sync_member_certificate(tos::adnl::AdnlNodeIdShort id,
-                                               tos::overlay::OverlayMemberCertificate certificate,
-                                               td::Promise<td::Unit> promise, bool defer_write);
   void try_import_shard_overlay_certificate(tos::adnl::AdnlNodeIdShort src, tos::ShardIdFull shard,
                                             tos::PublicKeyHash signed_key, td::int32 expire_at,
                                             std::shared_ptr<tos::overlay::Certificate> certificate,
                                             td::Promise<td::Unit> promise);
 
-  void issue_fast_sync_overlay_certificates();
-  void issue_fast_sync_overlay_certificate(tos::PublicKeyHash issue_by, tos::adnl::AdnlNodeIdShort issue_to,
-                                           td::uint32 flags, td::int32 slot, td::int32 expire_at,
-                                           td::Promise<tos::overlay::OverlayMemberCertificate> promise);
   void issue_shard_overlay_certificates();
   void issue_shard_overlay_certificates_to(std::set<tos::adnl::AdnlNodeIdShort> targets);
   std::vector<tos::ShardIdFull> get_shards_for_overlay_certificates();
@@ -934,17 +903,9 @@ class ValidatorEngine : public td::actor::Actor {
                          tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
   void run_control_query(tos::tos_api::engine_validator_getCollationManagerStats &query, td::BufferSlice data,
                          tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
-  void run_control_query(tos::tos_api::engine_validator_signOverlayMemberCertificate &query, td::BufferSlice data,
-                         tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
-  void run_control_query(tos::tos_api::engine_validator_importFastSyncMemberCertificate &query, td::BufferSlice data,
-                         tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
   void run_control_query(tos::tos_api::engine_validator_getCollatorOptionsJson &query, td::BufferSlice data,
                          tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
   void run_control_query(tos::tos_api::engine_validator_getAdnlStats &query, td::BufferSlice data,
-                         tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
-  void run_control_query(tos::tos_api::engine_validator_addFastSyncClient &query, td::BufferSlice data,
-                         tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
-  void run_control_query(tos::tos_api::engine_validator_delFastSyncClient &query, td::BufferSlice data,
                          tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);
   void run_control_query(tos::tos_api::engine_validator_setShardBlockVerifierConfig &query, td::BufferSlice data,
                          tos::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise);

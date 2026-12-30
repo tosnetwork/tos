@@ -96,7 +96,6 @@ OP_REQUIRED: dict[str, frozenset[str]] = {
     "overlay_certificate": frozenset(
         {"certificate", "overlay_id", "issued_to", "unix_time", "size", "is_fec"}
     ),
-    "overlay_member_certificate": frozenset({"certificate", "node", "now"}),
     "overlay_member_flags": frozenset({"flags", "plumtree_enabled", "original_sender"}),
     "overlay_privacy_rules": frozenset(
         {
@@ -357,11 +356,9 @@ FIELD_CHECKS: dict[str, Callable[[object, str], None]] = {
     "max_unchecked_fec": u32,
 }
 
-# Fields whose type depends on the op: the member certificate's node is an id (the overlay node record is
-# bytes), the gate's source a budget (the privacy rules' source an id), the RLDP2 budget's sizes 64-bit
-# decimals.
+# Fields whose type depends on the op: the gate's source is a budget (the privacy rules' source an id), the
+# RLDP2 budget's sizes are 64-bit decimals.
 OP_FIELD_KINDS: dict[tuple[str, str], Callable[[object, str], None]] = {
-    ("overlay_member_certificate", "node"): ident,
     ("preauth_gate", "source"): gate_budget,
     ("rldp2_send", "data"): lambda value, where: hex_bytes(value, where, 4 * MAX_BYTES),
     ("rldp2_budget", "data_size"): decimal,
@@ -400,12 +397,10 @@ EFFECT_SHAPES: dict[str | None, frozenset[str]] = {
             "signature_check",
             "receives_regular",
             "receives_plumtree",
-            "certificate",
             "canonical",
         }
     ),
     "certificate": frozenset({"outcome", "empty", "issuer", "to_sign", "check", "canonical"}),
-    "member_certificate": frozenset({"outcome", "certificate", "expired"}),
     "member_flags": frozenset(
         {"outcome", "valid", "receives_regular", "receives_plumtree", "public_flags"}
     ),

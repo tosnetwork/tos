@@ -190,8 +190,7 @@ class Overlays final : public overlay::Overlays {
   std::map<OwnOverlay, std::unique_ptr<Callback>> own_callbacks;
   std::map<OwnOverlay, size_t> own_created, own_updated;
   void create_semiprivate_overlay(adnl::AdnlNodeIdShort local, overlay::OverlayIdFull id,
-                                  std::vector<adnl::AdnlNodeIdShort>, std::vector<PublicKeyHash>,
-                                  overlay::OverlayMemberCertificate, std::unique_ptr<Callback> callback,
+                                  std::vector<adnl::AdnlNodeIdShort>, std::unique_ptr<Callback> callback,
                                   overlay::OverlayPrivacyRules, td::string, overlay::OverlayOptions) override {
     OwnOverlay key{local, id.compute_short_id()};
     own_callbacks[key] = std::move(callback);
@@ -236,16 +235,12 @@ class Overlays final : public overlay::Overlays {
   void update_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash,
                           std::shared_ptr<overlay::Certificate>) override {
   }
-  void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, overlay::OverlayMemberCertificate,
-                                 td::uint64) override {
-  }
   void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
                                            std::vector<adnl::AdnlNodeIdShort>, std::vector<adnl::AdnlNodeIdShort>,
                                            td::uint64) override {
   }
   void update_root_member_list(adnl::AdnlNodeIdShort local, overlay::OverlayIdShort id,
-                               std::vector<adnl::AdnlNodeIdShort>, std::vector<PublicKeyHash>,
-                               overlay::OverlayMemberCertificate, overlay::OverlayPrivacyRules, td::uint64) override {
+                               std::vector<adnl::AdnlNodeIdShort>, overlay::OverlayPrivacyRules, td::uint64) override {
     own_updated[{local, id}]++;
   }
   void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override {
@@ -610,12 +605,12 @@ class Harness {
       if (route == Route::own) {
         adnl_ = td::actor::create_actor<Adnl>("adnl");
         own_ = td::actor::create_actor<FullNodeFastSyncOverlay>(
-            "own overlay", kLocal, ShardIdFull{basechainId}, bits(0x5a), std::vector<PublicKeyHash>{},
-            std::vector<adnl::AdnlNodeIdShort>{kLocal, kPeer, kOtherPeer}, std::set<adnl::AdnlNodeIdShort>{},
-            overlay::OverlayMemberCertificate{}, false, false, true, 1.0, td::actor::ActorId<keyring::Keyring>{},
-            adnl_.get(), overlays_.get(), manager_.get(), td::actor::ActorId<FullNode>{}, 65535, 1, limiter,
-            std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{kLocal},
-            ArchiveBudget<adnl::AdnlNodeIdShort>{}, std::make_shared<std::atomic<size_t>>(0));
+            "own overlay", kLocal, ShardIdFull{basechainId}, bits(0x5a),
+            std::vector<adnl::AdnlNodeIdShort>{kLocal, kPeer, kOtherPeer}, std::set<adnl::AdnlNodeIdShort>{}, false,
+            false, true, 1.0, td::actor::ActorId<keyring::Keyring>{}, adnl_.get(), overlays_.get(), manager_.get(),
+            td::actor::ActorId<FullNode>{}, 65535, 1, limiter, std::make_shared<RefusalAnswerBudget>(),
+            std::set<adnl::AdnlNodeIdShort>{kLocal}, ArchiveBudget<adnl::AdnlNodeIdShort>{},
+            std::make_shared<std::atomic<size_t>>(0));
         return;
       }
       shard_ = td::actor::create_actor<FullNodeShardImpl>(

@@ -136,8 +136,7 @@ void OverlayManager::update_dht_node(td::actor::ActorId<dht::Dht> dht) {
 }
 
 void OverlayManager::register_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                      OverlayMemberCertificate cert, td::actor::ActorOwn<Overlay> overlay,
-                                      td::uint64 owner_number) {
+                                      td::actor::ActorOwn<Overlay> overlay, td::uint64 owner_number) {
   const auto *running = find_overlay(local_id, overlay_id);
   if (running != nullptr && running->owner_number > owner_number) {
     VLOG(OVERLAY_NOTICE) << this << ": overlay " << overlay_id << "@" << local_id << " of owner " << owner_number
@@ -160,7 +159,7 @@ void OverlayManager::register_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdS
                             adnl::Adnl::int_to_bytestring(tos_api::overlay_queryWithExtra::ID),
                             std::make_unique<AdnlCallback>(actor_id(this)));
   }
-  overlays_[local_id][overlay_id] = OverlayDescription{std::move(overlay), std::move(cert), owner_number};
+  overlays_[local_id][overlay_id] = OverlayDescription{std::move(overlay), owner_number};
 
   auto buffered = buffered_requests_.extract_for_overlay(local_id, overlay_id);
   if (!buffered.empty()) {
@@ -255,7 +254,7 @@ void OverlayManager::create_public_overlay_ex(adnl::AdnlNodeIdShort local_id, Ov
   auto id = overlay_id.compute_short_id();
   const auto owner_number = opts.owner_number_;
   register_overlay(
-      local_id, id, OverlayMemberCertificate{},
+      local_id, id,
       Overlay::create_public(keyring_, adnl_, quic_, actor_id(this), dht_node_, local_id, std::move(overlay_id),
                              std::move(callback), std::move(rules), scope, std::move(opts)),
       owner_number);
@@ -274,7 +273,7 @@ void OverlayManager::create_private_overlay_ex(adnl::AdnlNodeIdShort local_id, O
                                                std::unique_ptr<Callback> callback, OverlayPrivacyRules rules,
                                                std::string scope, OverlayOptions opts) {
   auto id = overlay_id.compute_short_id();
-  register_overlay(local_id, id, OverlayMemberCertificate{},
+  register_overlay(local_id, id,
                    Overlay::create_private(keyring_, adnl_, quic_, actor_id(this), dht_node_, local_id,
                                            std::move(overlay_id), std::move(nodes), std::move(callback),
                                            std::move(rules), std::move(scope), std::move(opts)));
@@ -282,33 +281,24 @@ void OverlayManager::create_private_overlay_ex(adnl::AdnlNodeIdShort local_id, O
 
 void OverlayManager::create_semiprivate_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
                                                 std::vector<adnl::AdnlNodeIdShort> nodes,
-                                                std::vector<PublicKeyHash> root_public_keys,
-                                                OverlayMemberCertificate certificate,
                                                 std::unique_ptr<Callback> callback, OverlayPrivacyRules rules,
                                                 td::string scope, OverlayOptions opts) {
   auto id = overlay_id.compute_short_id();
   const auto owner_number = opts.owner_number_;
-  const auto attach_member_certificate = opts.attach_member_certificate_;
-  register_overlay(
-      local_id, id, certificate,
-      Overlay::create_semiprivate(keyring_, adnl_, quic_, actor_id(this), dht_node_, local_id, std::move(overlay_id),
-                                  std::move(nodes), std::move(root_public_keys), certificate, std::move(callback),
-                                  std::move(rules), std::move(scope), std::move(opts)),
-      owner_number);
-  // An overlay of a later owner stays in its place, and keeps its own choice.
-  if (auto &registered = overlays_[local_id][id]; registered.owner_number == owner_number) {
-    registered.attach_member_certificate = attach_member_certificate;
-  }
+  register_overlay(local_id, id,
+                   Overlay::create_semiprivate(keyring_, adnl_, quic_, actor_id(this), dht_node_, local_id,
+                                               std::move(overlay_id), std::move(nodes), std::move(callback),
+                                               std::move(rules), std::move(scope), std::move(opts)),
+                   owner_number);
 }
 
 void OverlayManager::receive_message(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort dst, td::BufferSlice data) {
   OverlayIdShort overlay_id;
-  tl_object_ptr<tos_api::overlay_messageExtra> extra;
   td::Slice parsed_data = data;
+  // The form with a member certificate, which older nodes send, is read. The certificate has no meaning.
   auto R = fetch_tl_prefix<tos_api::overlay_messageWithExtra>(parsed_data, true);
   if (R.is_ok()) {
     overlay_id = OverlayIdShort{R.ok()->overlay_};
-    extra = std::move(R.ok()->extra_);
   } else {
     auto R2 = fetch_tl_prefix<tos_api::overlay_message>(parsed_data, true);
     if (R2.is_ok()) {
@@ -342,7 +332,7 @@ void OverlayManager::receive_message(adnl::AdnlNodeIdShort src, adnl::AdnlNodeId
 
   data.confirm_read(data.size() - parsed_data.size());
   td::actor::send_closure(it2->second.overlay, &Overlay::update_throughput_in_ctr, src, data.size(), false, false);
-  td::actor::send_closure(it2->second.overlay, &Overlay::receive_message, src, std::move(extra), std::move(data));
+  td::actor::send_closure(it2->second.overlay, &Overlay::receive_message, src, std::move(data));
 }
 
 void OverlayManager::receive_query(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort dst, td::BufferSlice data,
@@ -356,12 +346,10 @@ void OverlayManager::receive_query(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdSh
 void OverlayManager::receive_query_ex(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort dst, td::BufferSlice data,
                                       td::Promise<adnl::AdnlQueryAnswer> promise) {
   OverlayIdShort overlay_id;
-  tl_object_ptr<tos_api::overlay_messageExtra> extra;
   td::Slice parsed_data = data;
   auto R = fetch_tl_prefix<tos_api::overlay_queryWithExtra>(parsed_data, true);
   if (R.is_ok()) {
     overlay_id = OverlayIdShort{R.ok()->overlay_};
-    extra = std::move(R.ok()->extra_);
   } else {
     auto R2 = fetch_tl_prefix<tos_api::overlay_query>(parsed_data, true);
     if (R2.is_ok()) {
@@ -406,17 +394,13 @@ void OverlayManager::receive_query_ex(adnl::AdnlNodeIdShort src, adnl::AdnlNodeI
     }
     promise.set_result(std::move(R));
   };
-  td::actor::send_closure(it2->second.overlay, &Overlay::receive_query, src, std::move(extra), std::move(data),
-                          std::move(promise));
+  td::actor::send_closure(it2->second.overlay, &Overlay::receive_query, src, std::move(data), std::move(promise));
 }
 
 void OverlayManager::send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id,
                                 std::string name, td::Promise<td::BufferSlice> promise, td::Timestamp timeout,
                                 td::BufferSlice query, td::uint64 max_answer_size) {
   CHECK(query.size() <= adnl::Adnl::huge_packet_max_size());
-
-  auto extra = create_tl_object<tos_api::overlay_messageExtra>();
-  extra->flags_ = 0;
 
   auto it = overlays_.find(src);
   if (it != overlays_.end()) {
@@ -430,18 +414,11 @@ void OverlayManager::send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort
         }
         promise.set_result(std::move(R));
       };
-      if (!it2->second.member_certificate.empty()) {
-        extra->flags_ |= 1;
-        extra->certificate_ = it2->second.member_certificate.tl();
-      }
     }
   }
 
-  auto extra_flags = extra->flags_;
   td::BufferSlice serialized_query =
-      (extra_flags ? create_serialize_tl_object_suffix<tos_api::overlay_queryWithExtra>(
-                         query.as_slice(), overlay_id.tl(), std::move(extra))
-                   : create_serialize_tl_object_suffix<tos_api::overlay_query>(query.as_slice(), overlay_id.tl()));
+      create_serialize_tl_object_suffix<tos_api::overlay_query>(query.as_slice(), overlay_id.tl());
 
   td::actor::send_closure(quic_, &adnl::AdnlSenderInterface::send_query_ex, src, dst, std::move(name),
                           std::move(promise), timeout, std::move(serialized_query), max_answer_size);
@@ -449,30 +426,17 @@ void OverlayManager::send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort
 
 void OverlayManager::send_message(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id,
                                   td::BufferSlice object) {
-  auto extra = create_tl_object<tos_api::overlay_messageExtra>();
-  extra->flags_ = 0;
-
   auto it = overlays_.find(src);
   if (it != overlays_.end()) {
     auto it2 = it->second.find(overlay_id);
     if (it2 != it->second.end()) {
       td::actor::send_closure(it2->second.overlay, &Overlay::update_throughput_out_ctr, dst, object.size(), false,
                               false);
-      // Elsewhere the certificate is not sent here, so that messages stay small. Random members get it with a
-      // query about every second, and the others hear of it from them.
-      const auto &certificate = it2->second.member_certificate;
-      if (it2->second.attach_member_certificate && !certificate.empty() && !certificate.is_expired()) {
-        extra->flags_ |= 1;
-        extra->certificate_ = certificate.tl();
-      }
     }
   }
 
-  auto extra_flags = extra->flags_;
   td::BufferSlice serialized_message =
-      (extra_flags ? create_serialize_tl_object_suffix<tos_api::overlay_messageWithExtra>(
-                         object.as_slice(), overlay_id.tl(), std::move(extra))
-                   : create_serialize_tl_object_suffix<tos_api::overlay_message>(object.as_slice(), overlay_id.tl()));
+      create_serialize_tl_object_suffix<tos_api::overlay_message>(object.as_slice(), overlay_id.tl());
 
   td::actor::send_closure(quic_, &adnl::AdnlSenderInterface::send_message, src, dst, std::move(serialized_message));
 }
@@ -580,23 +544,11 @@ void OverlayManager::update_certificate(adnl::AdnlNodeIdShort local_id, OverlayI
   }
 }
 
-void OverlayManager::update_member_certificate(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                               OverlayMemberCertificate certificate, td::uint64 owner_number) {
-  if (auto *own = find_overlay_of(local_id, overlay_id, owner_number)) {
-    own->member_certificate = certificate;
-    td::actor::send_closure(own->overlay, &Overlay::update_member_certificate, certificate);
-  }
-}
-
 void OverlayManager::update_root_member_list(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                             std::vector<adnl::AdnlNodeIdShort> nodes,
-                                             std::vector<PublicKeyHash> root_public_keys,
-                                             OverlayMemberCertificate certificate, OverlayPrivacyRules rules,
+                                             std::vector<adnl::AdnlNodeIdShort> nodes, OverlayPrivacyRules rules,
                                              td::uint64 owner_number) {
   if (auto *own = find_overlay_of(local_id, overlay_id, owner_number)) {
-    own->member_certificate = certificate;
-    td::actor::send_closure(own->overlay, &Overlay::update_root_member_list, std::move(nodes),
-                            std::move(root_public_keys), std::move(certificate), std::move(rules));
+    td::actor::send_closure(own->overlay, &Overlay::update_root_member_list, std::move(nodes), std::move(rules));
   }
 }
 
@@ -925,35 +877,6 @@ tl_object_ptr<tos_api::overlay_Certificate> Certificate::tl() const {
 
 tl_object_ptr<tos_api::overlay_Certificate> Certificate::empty_tl() {
   return create_tl_object<tos_api::overlay_emptyCertificate>();
-}
-
-OverlayMemberCertificate::OverlayMemberCertificate(const tos_api::overlay_MemberCertificate *cert) {
-  if (!cert) {
-    expire_at_ = std::numeric_limits<td::int32>::max();
-    return;
-  }
-  if (cert->get_id() == tos_api::overlay_emptyMemberCertificate::ID) {
-    expire_at_ = std::numeric_limits<td::int32>::max();
-    return;
-  }
-  CHECK(cert->get_id() == tos_api::overlay_memberCertificate::ID);
-  const auto *real_cert = static_cast<const tos_api::overlay_memberCertificate *>(cert);
-  signed_by_ = PublicKey(real_cert->issued_by_);
-  flags_ = real_cert->flags_;
-  slot_ = real_cert->slot_;
-  expire_at_ = real_cert->expire_at_;
-  signature_ = td::SharedSlice(real_cert->signature_.as_slice());
-}
-
-td::Status OverlayMemberCertificate::check_signature(const adnl::AdnlNodeIdShort &node) {
-  if (is_expired()) {
-    return td::Status::Error(ErrorCode::notready, "certificate is expired");
-  }
-  td::BufferSlice data_to_sign = to_sign_data(node);
-
-  TRY_RESULT(encryptor, signed_by_.create_encryptor());
-  TRY_STATUS(encryptor->check_signature(data_to_sign.as_slice(), signature_.as_slice()));
-  return td::Status::OK();
 }
 
 }  // namespace overlay

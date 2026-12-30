@@ -30,7 +30,6 @@
             "overlay_id",
             "overlay_node",
             "overlay_certificate",
-            "overlay_member_certificate",
             "overlay_member_flags",
             "overlay_privacy_rules",
             "overlay_broadcast",
@@ -144,7 +143,7 @@
         },
         "certificate": {
           "$ref": "../common-v1.schema.json#/$defs/hex",
-          "description": "a boxed overlay.Certificate or overlay.MemberCertificate"
+          "description": "a boxed overlay.Certificate"
         },
         "checks": {
           "type": "array",
@@ -407,7 +406,7 @@
               "$ref": "../common-v1.schema.json#/$defs/hex"
             }
           ],
-          "description": "overlay_node: a boxed overlay.node; overlay_member_certificate: the ADNL short id the certificate is for"
+          "description": "a boxed overlay.node"
         },
         "now": {
           "type": "integer",
@@ -1035,7 +1034,6 @@
             "outcome",
             "adnl_short_id",
             "canonical",
-            "certificate",
             "flags",
             "overlay",
             "receives_plumtree",
@@ -1063,9 +1061,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "certificate": {
-              "type": "object"
             },
             "flags": {
               "type": "integer",
@@ -1174,26 +1169,6 @@
                   "type": "null"
                 }
               ]
-            }
-          }
-        },
-        {
-          "type": "object",
-          "required": [
-            "outcome",
-            "certificate",
-            "expired"
-          ],
-          "additionalProperties": false,
-          "properties": {
-            "outcome": {
-              "const": "member_certificate"
-            },
-            "certificate": {
-              "type": "object"
-            },
-            "expired": {
-              "type": "boolean"
             }
           }
         },

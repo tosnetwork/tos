@@ -959,7 +959,7 @@ void BroadcastsPlumtree::Impl::send_repair_requests(OverlayImpl *overlay, const 
     auto &target = missing.repair_targets[missing.sent_repair_targets++];
     const auto &dst = target.peer;
     // Membership and source permissions may expire or change after the IHAVE.
-    bool authorized = overlay->check_src_peer(dst, nullptr) &&
+    bool authorized = overlay->check_src_peer(dst) &&
                       overlay->check_source_eligible(target.source, target.certificate.get(), target.data_size, true,
                                                      false, dst) == BroadcastCheckResult::Allowed;
     if (authorized && !target.signature_verified) {

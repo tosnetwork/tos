@@ -229,8 +229,8 @@ static void run_repair_fixture(bool benchmark) {
     overlay = td::actor::create_actor<RepairOverlay>(
         "repair overlay", td::actor::ActorId<keyring::Keyring>{}, td::actor::ActorId<adnl::Adnl>{}, sender.get(),
         manager.get(), td::actor::ActorId<dht::Dht>{}, local, OverlayIdFull{std::move(full)}, OverlayType::Public,
-        std::vector<adnl::AdnlNodeIdShort>{}, std::vector<PublicKeyHash>{}, OverlayMemberCertificate{},
-        std::make_unique<RepairDeliveryCallback>(state), rules, "repair-test", opts);
+        std::vector<adnl::AdnlNodeIdShort>{}, std::make_unique<RepairDeliveryCallback>(state), rules, "repair-test",
+        opts);
     td::actor::send_closure(overlay, &RepairOverlay::run_checks, std::move(key), state, benchmark);
   });
   plumtree_sim::pump_scheduler(scheduler, 64);
