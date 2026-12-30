@@ -81,6 +81,13 @@ on:
       - 'test/test-full-node-build-record.cpp'
       - 'test/test-custom-overlay-addresses.cpp'
       - 'test/test-full-node-downloads.cpp'
+      - 'test/test-full-node-shard-admission.cpp'
+      - 'test/test-download-refusal-answers.cpp'
+      - 'validator/full-node-shard-admission.h'
+      - 'validator/rate-limiter.h'
+      - 'validator/key-block-discovery.h'
+      - 'validator/net/**'
+      - 'validator/downloaders/**'
       - 'validator/full-node.*'
       - 'validator/full-node-shard.*'
       - 'validator/full-node-query-handler.*'
@@ -180,7 +187,9 @@ jobs:
           test-node-build-record-receive \
           test-full-node-build-record \
           test-custom-overlay-addresses \
-          test-full-node-downloads
+          test-full-node-downloads \
+          test-full-node-shard-admission \
+          test-download-refusal-answers
 
     - name: Verify the expected network-safety tests are registered
       working-directory: build-asan
@@ -203,6 +212,8 @@ jobs:
             "quic-retry-first",
             "quic-sender-known-peer-address",
             "quic-sender-dialed-addresses",
+            "quic-sender-response-timeouts",
+            "quic-sender-refused-query",
             "quic-ip-allowlist",
             "quic-half-open-allowlist",
             "quic-retry-first-allowlist",
@@ -233,6 +244,8 @@ jobs:
             "test-full-node-build-record",
             "test-custom-overlay-addresses",
             "test-full-node-downloads",
+            "test-full-node-shard-admission",
+            "test-download-refusal-answers",
         }
         tests = {t["name"]: t for t in json.load(open("network-safety-tests.json"))["tests"]}
         missing = expected - tests.keys()

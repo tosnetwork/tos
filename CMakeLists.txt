@@ -2820,6 +2820,7 @@ set_tests_properties(
   quic-dial
   quic-replace
   quic-path-record
+  test-download-refusal-answers
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
   test-adnl-network-manager
@@ -2842,7 +2843,8 @@ set_tests_properties(
   test-full-node-downloads
   test-rldp-http-tunnel
   PROPERTIES LABELS "network-safety")
-set_property(TEST test-adnl-ext-output-backpressure test-adnl-ext-refusal-close APPEND PROPERTY LABELS "network-safety")
+set_property(TEST test-adnl-ext-output-backpressure test-adnl-ext-refusal-close test-full-node-shard-admission
+             APPEND PROPERTY LABELS "network-safety")
 
 add_subdirectory(test)
 endif()

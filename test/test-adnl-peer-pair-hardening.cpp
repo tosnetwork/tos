@@ -22,12 +22,19 @@
 //
 // A message queued while the peer has no connection used to wait for the retry timer, about nine
 // seconds, even though the connection had become ready long before. It now goes out at once.
+//
+// A packet whose decryption was already done used to overtake an earlier one that still waited for
+// its turn. Packets are now handled in the order in which they arrived.
+
+#include <atomic>
 
 #include "adnl/adnl-address-list.hpp"
+#include "adnl/adnl-local-id.h"
+#include "adnl/adnl-peer-table.hpp"
 #include "adnl/adnl-peer.hpp"
 #include "adnl/adnl-test-loopback-implementation.h"
 #include "adnl/adnl.h"
-#include "keyring/keyring.h"
+#include "keyring/keyring.hpp"
 #include "td/actor/TestScheduler.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
@@ -141,4 +148,81 @@ TEST(AdnlPeerPair, QueuedMessageLeavesWhenTheConnectionIsReady) {
   });
   scheduler.end_sync();
   td::rmrf(db_root).ignore();
+}
+
+namespace {
+
+class DecryptOrderKeyring : public tos::keyring::KeyringImpl {
+ public:
+  DecryptOrderKeyring() : KeyringImpl("") {
+  }
+  void decrypt_message(tos::PublicKeyHash, td::BufferSlice data, td::Promise<td::BufferSlice> promise) override {
+    promise.set_value(std::move(data));
+  }
+};
+
+class DecryptOrderPeerTable : public tos::adnl::AdnlPeerTableImpl {
+ public:
+  DecryptOrderPeerTable(td::actor::ActorId<tos::keyring::Keyring> keyring, std::atomic<td::uint32> &received)
+      : AdnlPeerTableImpl("", keyring), received_(received) {
+  }
+  void start_up() override {
+  }
+  void receive_decrypted_packet(tos::adnl::AdnlNodeIdShort, tos::adnl::AdnlPacket packet, td::uint64) override {
+    CHECK(packet.seqno() == ++expected_seqno_);
+    ++received_;
+  }
+
+ private:
+  std::atomic<td::uint32> &received_;
+  td::uint64 expected_seqno_ = 0;
+};
+
+}  // namespace
+
+TEST(AdnlLocalId, PacketsKeepTheirOrderThroughDecryption) {
+  // A local id decrypts at most 64 packets at a time, and a source sends at most 75 in a burst. The
+  // packets come in bursts below that, each from an address of its own, and a second passes after
+  // each, which refills the budgets.
+  constexpr td::uint32 bursts = 2000;
+  constexpr td::uint32 burst_size = 60;
+  std::atomic<td::uint32> received{0};
+  td::actor::Scheduler scheduler({7});
+  td::actor::ActorOwn<DecryptOrderKeyring> keyring;
+  td::actor::ActorOwn<DecryptOrderPeerTable> table;
+  td::actor::ActorOwn<tos::adnl::AdnlLocalId> local;
+  scheduler.run_in_context([&] {
+    keyring = td::actor::create_actor<DecryptOrderKeyring>("receive order keyring");
+    table = td::actor::create_actor<DecryptOrderPeerTable>("receive order peer table", keyring.get(), received);
+    auto key = tos::PrivateKey{tos::privkeys::Ed25519::random()};
+    local = td::actor::create_actor<tos::adnl::AdnlLocalId>(
+        "receive order local id", tos::adnl::AdnlNodeIdFull{key.compute_public_key()}, tos::adnl::AdnlAddressList{}, 0,
+        table.get(), keyring.get(), td::actor::ActorId<tos::dht::Dht>{});
+  });
+  for (td::uint32 burst = 0; burst < bursts; ++burst) {
+    scheduler.run_in_context([&] {
+      for (td::uint32 i = 1; i <= burst_size; ++i) {
+        td::IPAddress addr;
+        addr.init_ipv4_port(td::IPAddress::ipv4_to_str(0x7f000001 + burst), 1000).ensure();
+        tos::adnl::AdnlPacket packet;
+        packet.set_source(tos::adnl::AdnlNodeIdShort{td::Bits256::zero()});
+        packet.set_seqno(burst * burst_size + i);
+        // The identity keyring isolates scheduling of decryption completions from cryptography.
+        td::actor::send_closure_later(local, &tos::adnl::AdnlLocalId::receive, addr,
+                                      tos::serialize_tl_object(packet.tl(), true));
+      }
+    });
+    auto deadline = td::Timestamp::in(60.0);
+    while (received < (burst + 1) * burst_size && !deadline.is_in_past()) {
+      scheduler.run(0);
+    }
+    CHECK(received == (burst + 1) * burst_size);
+    td::Time::jump_in_future(td::Time::now() + 1.0);
+  }
+  scheduler.run_in_context([&] {
+    local.reset();
+    table.reset();
+    keyring.reset();
+  });
+  scheduler.stop();
 }
