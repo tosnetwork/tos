@@ -874,6 +874,10 @@ td::Status ShowRegistryQuery::receive(td::BufferSlice data) {
   for (const auto &id : f->not_registered_) {
     out << "not_registered=" << id.to_hex() << "\n";
   }
+  for (const auto &relay : f->relays_) {
+    out << "relay=" << relay->adnl_id_.to_hex() << " address=" << address(relay->ip_, relay->port_)
+        << " usable=" << (relay->usable_ ? "yes" : "no") << "\n";
+  }
   if (f->validator_id_.is_zero()) {
     out << "this node is not bound to a validator\n";
     return td::Status::OK();

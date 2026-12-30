@@ -37,7 +37,7 @@ bool is_single_host_ipv4(td::uint32 ipv4);
 
 // Who states where a peer listens for QUIC.
 enum class QuicEndpointSource {
-  registry,  // the on-chain validator registry
+  registry,  // the on-chain registry of the validators and their relays
   custom,    // the configuration of a custom network
 };
 
@@ -87,8 +87,9 @@ using QuicEndpointMap = std::map<AdnlNodeIdShort, QuicEndpoints>;
 // network.
 class QuicEndpointTable {
  public:
-  // Three validator sets of 21, and a generous number of custom peers. A larger table is refused.
-  static constexpr size_t MAX_REGISTRY_ENTRIES = 63;
+  // Three validator sets of 21 with 16 relays, and a generous number of custom peers. A larger table is
+  // refused.
+  static constexpr size_t MAX_REGISTRY_ENTRIES = 79;
   static constexpr size_t MAX_CUSTOM_ENTRIES = 1024;
   // A peer registers a new address before it moves there.
   static constexpr double PREVIOUS_ADDRESS_LIFETIME = 600.0;

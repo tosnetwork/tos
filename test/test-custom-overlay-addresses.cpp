@@ -212,7 +212,7 @@ class Node {
   }
 
   // What the registry says from now on; nothing can be read without `members`.
-  void set_registry(std::optional<std::vector<Member>> members) {
+  void set_registry(std::optional<std::vector<Member>> members, const std::vector<Member> &relays = {}) {
     std::shared_ptr<RegistrySnapshot> snapshot;
     if (members) {
       snapshot = std::make_shared<RegistrySnapshot>();
@@ -225,6 +225,13 @@ class Node {
         row.endpoint->init_ipv4_port(member.ip, member.port).ensure();
         row.seats[static_cast<size_t>(RegistrySet::current)] = RegistrySeat{id_of(member.id)};
         snapshot->rows.push_back(std::move(row));
+      }
+      for (const auto &member : relays) {
+        auto &relay = snapshot->relays.emplace_back();
+        relay.adnl_id = id_of(member.id);
+        relay.state = RegistryRow::State::ok;
+        relay.endpoint.emplace();
+        relay.endpoint->init_ipv4_port(member.ip, member.port).ensure();
       }
     }
     scheduler_.run_in_context([&] { manager_.get_actor_unsafe().registry = std::move(snapshot); });
@@ -424,6 +431,28 @@ TEST(RegistryAddresses, AreHandedOverForDialling) {
   node.pass(1.1);
   ASSERT_EQ("", node.registered_address(10));
   ASSERT_EQ("192.0.2.9:1000", node.address(10));
+}
+
+// The largest table there can be: three validator sets without a common member, and all relays.
+TEST(RegistryAddresses, RelaysAreHandedOverToo) {
+  Node node;
+  std::vector<Member> members, relays;
+  for (int i = 0; i < 63; i++) {
+    members.push_back({100 + i, "192.0.2.1", 1000 + i});
+  }
+  for (int i = 0; i < 16; i++) {
+    relays.push_back({200 + i, "192.0.2.2", 1000 + i});
+  }
+  node.set_registry(members, relays);
+  node.pass(1.1);
+  ASSERT_EQ("192.0.2.1:1062", node.registered_address(162));
+  ASSERT_EQ("192.0.2.2:1000", node.registered_address(200));
+  ASSERT_EQ("192.0.2.2:1015", node.registered_address(215));
+  relays.pop_back();
+  node.set_registry(members, relays);
+  node.pass(1.1);
+  ASSERT_EQ("", node.registered_address(215));
+  ASSERT_EQ("192.0.2.2:1014", node.registered_address(214));
 }
 
 TEST(RegistryAddresses, QuestionsDoNotPileUp) {

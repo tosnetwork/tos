@@ -58,7 +58,7 @@ td::Ref<vm::Cell> account_cell(vm::AugmentedDictionary &accounts, const StdSmcAd
 struct Contract {
   RegistryTable::Status status = RegistryTable::Status::not_active;
   td::uint64 balance = 0;
-  std::unique_ptr<vm::Dictionary> rows;
+  std::unique_ptr<vm::Dictionary> rows, relays;
 };
 
 // `account` is what account_cell() returned.
@@ -100,8 +100,25 @@ td::Result<Contract> read_contract(const td::Ref<vm::Cell> &account, const Regis
     return td::Status::Error("the data of the registry is invalid");
   }
   result.rows = std::make_unique<vm::Dictionary>(std::move(rows), 256);
+  result.relays = std::make_unique<vm::Dictionary>(std::move(relays), 256);
   result.status = RegistryTable::Status::ok;
   return std::move(result);
+}
+
+// What a row says about its address; `endpoint` is set for a bad address too, if there is one at all.
+RegistryRow::State read_address(unsigned long long ipv4, unsigned long long port, bool allow_private,
+                                std::optional<td::IPAddress> &endpoint) {
+  if (ipv4 == 0 && port == 0) {
+    return RegistryRow::State::no_address;
+  }
+  td::IPAddress address;
+  // Refuses port 0.
+  if (address.init_ipv4_port(td::IPAddress::ipv4_to_str(static_cast<td::uint32>(ipv4)), static_cast<int>(port))
+          .is_error()) {
+    return RegistryRow::State::bad_address;
+  }
+  endpoint = address;
+  return is_dialable(address, allow_private) ? RegistryRow::State::ok : RegistryRow::State::bad_address;
 }
 
 // registry_row$_ ipv4:uint32 port:uint16 operator:bits256
@@ -116,20 +133,30 @@ td::Status read_row(vm::Dictionary &rows, bool allow_private, RegistryRow &row) 
         cs.empty_ext())) {
     return td::Status::Error("a row of the registry is invalid");
   }
-  if (ipv4 == 0 && port == 0) {
-    row.state = RegistryRow::State::no_address;
-    return td::Status::OK();
-  }
-  td::IPAddress endpoint;
-  // Refuses port 0.
-  if (endpoint.init_ipv4_port(td::IPAddress::ipv4_to_str(static_cast<td::uint32>(ipv4)), static_cast<int>(port))
-          .is_error()) {
-    row.state = RegistryRow::State::bad_address;
-    return td::Status::OK();
-  }
-  row.endpoint = endpoint;
-  row.state = is_dialable(endpoint, allow_private) ? RegistryRow::State::ok : RegistryRow::State::bad_address;
+  row.state = read_address(ipv4, port, allow_private, row.endpoint);
   return td::Status::OK();
+}
+
+// relay_row$_ ipv4:uint32 port:uint16 operator:bits256 changed_at:uint32, by ADNL id. Operator zero
+// means that the relay was removed.
+td::Status read_relays(vm::Dictionary &rows, bool allow_private, std::vector<RegistryRelay> &relays) {
+  std::size_t count = 0;
+  bool valid = rows.check_for_each([&](td::Ref<vm::CellSlice> value, td::ConstBitPtr key, int) {
+    unsigned long long ipv4 = 0, port = 0;
+    td::Bits256 operator_id;
+    auto &cs = value.write();
+    if (!(++count <= kMaxRelayRows && cs.fetch_ulong_bool(32, ipv4) && cs.fetch_ulong_bool(16, port) &&
+          cs.fetch_bits_to(operator_id) && cs.advance(32) && cs.empty_ext())) {
+      return false;
+    }
+    if (!operator_id.is_zero()) {
+      auto &relay = relays.emplace_back();
+      relay.adnl_id = adnl::AdnlNodeIdShort{td::Bits256{key}};
+      relay.state = read_address(ipv4, port, allow_private, relay.endpoint);
+    }
+    return relays.size() <= kMaxRelays;
+  });
+  return valid ? td::Status::OK() : td::Status::Error("the relays of the registry are invalid");
 }
 
 td::Bits256 hash_of(const td::Ref<vm::Cell> &cell) {
@@ -185,7 +212,22 @@ std::map<adnl::AdnlNodeIdShort, td::IPAddress> RegistrySnapshot::addresses() con
       }
     }
   }
+  for (const auto &relay : relays) {
+    if (relay.state == RegistryRow::State::ok && relay.endpoint) {
+      result.emplace(relay.adnl_id, *relay.endpoint);
+    }
+  }
   return result;
+}
+
+std::set<adnl::AdnlNodeIdShort> certificate_targets(std::set<adnl::AdnlNodeIdShort> configured,
+                                                    const RegistrySnapshot &snapshot) {
+  if (!snapshot.dial_only) {
+    for (const auto &relay : snapshot.relays) {
+      configured.insert(relay.adnl_id);
+    }
+  }
+  return configured;
 }
 
 const char *registry_status_name(RegistryTable::Status status) {
@@ -272,6 +314,9 @@ RegistryTable RegistryReader::decode(const Source &source) const {
       table.status = contract.ok().status;
       table.balance = contract.ok().balance;
       rows = std::move(contract.ok_ref().rows);
+      if (contract.ok().relays && read_relays(*contract.ok().relays, options_.allow_private, table.relays).is_error()) {
+        table.status = RegistryTable::Status::unreadable;
+      }
     }
   }
 
@@ -292,6 +337,7 @@ RegistryTable RegistryReader::decode(const Source &source) const {
       row.operator_id.set_zero();
       row.endpoint.reset();
     }
+    table.relays.clear();
   }
   return table;
 }

@@ -19,7 +19,7 @@
 namespace tos::validator {
 
 // Decides when a validator leaves the public network and when it returns to it. An isolated node talks
-// to the registered validators and to the custom overlays only, so it returns as soon as it cannot rely
+// to the registered validators and relays and to the custom overlays only, so it returns as soon as it cannot rely
 // on them. Nothing here does anything: the caller hands in what it knows and carries out the answer.
 
 // What has to hold, in the order it is examined. All but `reachable` and `waiting` have to go on holding
@@ -167,8 +167,8 @@ class IsolationPolicy {
   std::map<ShardIdFull, Sources> sources_;
 };
 
-// Whom an isolated node talks to: the registered members of the three sets and the members of the custom
-// overlays.
+// Whom an isolated node talks to: the registered members of the three sets, the registered relays and
+// the members of the custom overlays.
 std::set<td::uint32> isolation_allowlist(const RegistryTable &registry,
                                          const adnl::QuicEndpointTable::Addresses &custom_addresses);
 

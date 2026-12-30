@@ -146,6 +146,11 @@ tl_object_ptr<tos_api::engine_validator_addressStatus> create_address_status(con
       result->not_registered_.push_back(row.validator_id.value);
     }
   }
+  for (const auto &relay : snapshot.relays) {
+    result->relays_.push_back(create_tl_object<tos_api::engine_validator_registryRelay>(
+        relay.adnl_id.bits256_value(), ip(relay.endpoint), port(relay.endpoint),
+        relay.state == RegistryRow::State::ok));
+  }
   return result;
 }
 

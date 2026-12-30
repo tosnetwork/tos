@@ -1030,7 +1030,7 @@ class ShowRegistryQuery : public Query {
     return "show-registry";
   }
   static std::string get_help() {
-    return "show-registry\tshow the registered addresses of the validators as this node reads them, and its own";
+    return "show-registry\tshow the registered validators and relays as this node reads them, and its own address";
   }
   std::string name() const override {
     return get_name();

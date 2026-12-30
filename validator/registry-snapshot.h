@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <vector>
 
 #include "adnl/adnl-node-id.hpp"
@@ -21,8 +22,9 @@
 namespace tos::validator {
 
 // The validator registry (doc/validator-registry.md) as one masterchain state shows it: which members
-// of the validator sets have registered an address, and where they say they can be reached. A
-// registered address is only a claim: nothing here says that anybody answers there.
+// of the validator sets have registered an address, which relays the validators have approved, and
+// where all of them say they can be reached. A registered address is only a claim: nothing here says
+// that anybody answers there.
 
 // Where a registry may be. The address follows from the code and from an empty table with this salt,
 // so a contract that was deployed with rows already in it is at another address.
@@ -62,6 +64,17 @@ struct RegistryRow {
   std::array<std::optional<RegistrySeat>, kRegistrySets> seats;
 };
 
+// The contract accepts no more. Removed relays stay as rows for a while.
+inline constexpr std::size_t kMaxRelays = 16;
+inline constexpr std::size_t kMaxRelayRows = 32;
+
+struct RegistryRelay {
+  adnl::AdnlNodeIdShort adnl_id;
+  // Never `missing`.
+  RegistryRow::State state = RegistryRow::State::no_address;
+  std::optional<td::IPAddress> endpoint;
+};
+
 struct RegistryTotals {
   td::uint32 members = 0;
 };
@@ -87,6 +100,8 @@ struct RegistryTable {
   td::uint64 balance = 0;
   // Every member of the three sets, by validator_id, registered or not.
   std::vector<RegistryRow> rows;
+  // By identity, without the removed ones.
+  std::vector<RegistryRelay> relays;
   std::array<RegistryTotals, kRegistrySets> totals;
 
   const RegistryTotals &totals_of(RegistrySet set) const {
@@ -108,9 +123,16 @@ struct RegistrySnapshot : RegistryTable {
   }
 
   // Where to dial each transport identity. An identity that different validators use in different sets
-  // goes to the holder in the current set, then the next, then the previous.
+  // goes to the holder in the current set, then the next, then the previous, and last to a relay.
   std::map<adnl::AdnlNodeIdShort, td::IPAddress> addresses() const;
 };
+
+// For whom a validator signs certificates to publish in the public overlays: for `configured`, and for the relays
+// of the registry. A certificate is good for an hour with every other node, and an old state may still list a
+// relay that was removed since, so a node that is catching up signs for none of them. Parameters 35 and 37
+// make no difference: they replace validators, while the list is that of the newest state all the same.
+std::set<adnl::AdnlNodeIdShort> certificate_targets(std::set<adnl::AdnlNodeIdShort> configured,
+                                                    const RegistrySnapshot &snapshot);
 
 const char *registry_status_name(RegistryTable::Status status);
 

@@ -605,7 +605,14 @@ mod address_status_tests {
     use super::*;
     use tl_api::IntoBoxed;
 
-    fn decode(ip: i32, port: i32) -> anyhow::Result<Option<SocketAddrV4>> {
+    // The answer names relays too, with addresses of their own.
+    fn decode(ip: i32, port: i32, relays: usize) -> anyhow::Result<Option<SocketAddrV4>> {
+        let relay = tl_api::tos::engine::validator::registryrelay::RegistryRelay {
+            adnl_id: UInt256::default(),
+            ip: 0x0808_0808,
+            port: 8,
+            usable: true.into(),
+        };
         let status = tl_api::tos::engine::validator::addressstatus::AddressStatus {
             status: "ok".into(),
             contract: UInt256::default(),
@@ -621,6 +628,7 @@ mod address_status_tests {
             configured_ip: ip,
             configured_port: port,
             reason: "mismatch".into(),
+            relays: vec![relay; relays].into(),
         };
         GetAddressStatusRqRs::deserialize(status.into_boxed().into_tl_object())
     }
@@ -634,10 +642,12 @@ mod address_status_tests {
             (0, 0, None),
         ] {
             let expected = expected.map(|address| address.parse().expect("address"));
-            assert_eq!(decode(ip, port).expect("status"), expected);
+            for relays in [0, 1, 16] {
+                assert_eq!(decode(ip, port, relays).expect("status"), expected, "{relays}");
+            }
         }
         for port in [-1, 65536] {
-            assert!(decode(0x0102_0304, port).is_err(), "{port}");
+            assert!(decode(0x0102_0304, port, 1).is_err(), "{port}");
         }
     }
 }

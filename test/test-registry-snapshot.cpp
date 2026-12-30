@@ -116,6 +116,19 @@ td::Ref<vm::Cell> registry_data(const std::map<unsigned, TableRow> &rows, td::ui
   return cb.finalize();
 }
 
+// By identity, 501 and on. An operator zero stands for a removed relay.
+td::Ref<vm::Cell> relay_list(const std::map<unsigned, TableRow> &rows) {
+  vm::Dictionary dict{256};
+  for (const auto &[relay, row] : rows) {
+    vm::CellBuilder cb;
+    CHECK(cb.store_long_bool(row.ip, 32) && cb.store_long_bool(row.port, 16) &&
+          cb.store_bits_bool((row.operator_id == 0 ? td::Bits256::zero() : id(row.operator_id)).cbits(), 256) &&
+          cb.store_long_bool(1800000000, 32));
+    CHECK(dict.set_builder(id(relay), cb));
+  }
+  return dict.get_root_cell();
+}
+
 td::Ref<vm::Cell> contract_code() {
   static const auto code = [] {
     std::map<std::string, std::string> codes;
@@ -692,6 +705,161 @@ TEST(RegistrySnapshot, what_the_contract_writes_is_what_is_read) {
   ASSERT_TRUE(state_of(chain.read(), 1) == State::no_address);
 }
 
+namespace {
+
+// So many relays in use, and so many that were removed.
+std::map<unsigned, TableRow> relay_rows(unsigned in_use, unsigned removed) {
+  std::map<unsigned, TableRow> rows;
+  for (unsigned i = 0; i < in_use + removed; i++) {
+    rows[501 + i] = i < in_use ? TableRow{kPublicIp + 1 + i, 2000, 21} : TableRow{};
+  }
+  return rows;
+}
+
+RegistrySnapshot with_relays(const std::map<unsigned, TableRow> &relays, RegistryReadOptions options = {}) {
+  auto chain = Chain::with(kFour, kFourRows);
+  chain.registry().data = registry_data(kFourRows, 0, relay_list(relays));
+  return chain.read(std::move(options));
+}
+
+}  // namespace
+
+TEST(RegistryRelays, those_in_use_are_read) {
+  for (auto [in_use, removed] : std::vector<std::pair<unsigned, unsigned>>{{0, 0}, {1, 0}, {0, 32}, {16, 16}}) {
+    auto snapshot = with_relays(relay_rows(in_use, removed));
+    ASSERT_TRUE(snapshot.status == Status::ok);
+    ASSERT_EQ(in_use, snapshot.relays.size());
+    for (unsigned i = 0; i < in_use; i++) {
+      ASSERT_EQ(adnl_id(501 + i), snapshot.relays[i].adnl_id);
+      ASSERT_TRUE(snapshot.relays[i].state == State::ok);
+      ASSERT_EQ(kPublicIp + 1 + i, snapshot.relays[i].endpoint->get_ipv4());
+      ASSERT_EQ(2000, snapshot.relays[i].endpoint->get_port());
+    }
+    // They are dialled like the members, and no member is lost by them.
+    ASSERT_EQ(4 + in_use, snapshot.addresses().size());
+    ASSERT_EQ(4u, snapshot.rows.size());
+    ASSERT_TRUE(state_of(snapshot, 1) == State::ok);
+  }
+}
+
+// The contract cannot write such a list, so nothing in the table can be relied on.
+TEST(RegistryRelays, a_list_that_cannot_be_is_unreadable) {
+  auto check = [](td::Ref<vm::Cell> relays) {
+    auto chain = Chain::with(kFour, kFourRows);
+    chain.registry().data = registry_data(kFourRows, 0, std::move(relays));
+    auto snapshot = chain.read();
+    ASSERT_TRUE(snapshot.status == Status::unreadable);
+    ASSERT_TRUE(snapshot.relays.empty() && snapshot.addresses().empty());
+    ASSERT_TRUE(state_of(snapshot, 1) == State::missing);
+  };
+  check(relay_list(relay_rows(17, 0)));
+  check(relay_list(relay_rows(1, 32)));
+  check(relay_list(relay_rows(0, 33)));
+  for (unsigned bits : {0u, 32u + 16 + 256 + 31, 32u + 16 + 256 + 33}) {
+    vm::Dictionary dict{relay_list(relay_rows(2, 0)), 256};
+    vm::CellBuilder cb;
+    CHECK(cb.store_ones_bool(bits) && dict.set_builder(id(502), cb));
+    check(dict.get_root_cell());
+  }
+}
+
+TEST(RegistryRelays, an_unusable_address_is_not_dialled) {
+  const std::map<unsigned, TableRow> rows{{501, {kPrivateIp, 2000, 21}},
+                                          {502, {0, 0, 21}},
+                                          {503, {kPublicIp, 0, 21}},
+                                          {504, {0, 2000, 21}},
+                                          {505, {0xe0000001, 2000, 21}}};
+  auto snapshot = with_relays(rows);
+  ASSERT_TRUE(snapshot.status == Status::ok);
+  ASSERT_EQ(5u, snapshot.relays.size());
+  for (const auto &relay : snapshot.relays) {
+    ASSERT_TRUE(relay.state == (relay.adnl_id == adnl_id(502) ? State::no_address : State::bad_address));
+  }
+  ASSERT_EQ(4u, snapshot.addresses().size());
+  RegistryReadOptions options;
+  options.allow_private = true;
+  snapshot = with_relays(rows, options);
+  ASSERT_EQ(5u, snapshot.addresses().size());
+  ASSERT_EQ(kPrivateIp, snapshot.addresses().at(adnl_id(501)).get_ipv4());
+}
+
+TEST(RegistryRelays, a_member_goes_before_a_relay_with_its_identity) {
+  auto snapshot = with_relays({{101, {kPublicIp + 9, 2000, 21}}});
+  ASSERT_EQ(1u, snapshot.relays.size());
+  ASSERT_EQ(4u, snapshot.addresses().size());
+  ASSERT_EQ(1001, snapshot.addresses().at(adnl_id(101)).get_port());
+  // Without an address of its own it is reached at the one of the relay.
+  auto chain = Chain::with(kFour, {});
+  chain.registry().data = registry_data({}, 0, relay_list({{101, {kPublicIp + 9, 2000, 21}}}));
+  ASSERT_EQ(2000, chain.read().addresses().at(adnl_id(101)).get_port());
+}
+
+TEST(RegistryRelays, certificates_are_signed_by_a_current_list_only) {
+  auto chain = Chain::with(kFour, kFourRows);
+  chain.registry().data = registry_data(kFourRows, 0, relay_list(relay_rows(2, 1)));
+  const std::set<adnl::AdnlNodeIdShort> configured{adnl_id(502), adnl_id(900)};
+  const std::set<adnl::AdnlNodeIdShort> with_the_list{adnl_id(501), adnl_id(502), adnl_id(900)};
+  RegistryReader reader{{}};
+  auto old = chain.read(reader, true);
+  ASSERT_EQ(2u, old.relays.size());
+  ASSERT_TRUE(certificate_targets(configured, old) == configured);
+  ASSERT_TRUE(certificate_targets(configured, chain.read(reader)) == with_the_list);
+  // Another validator set does not make the list an old one.
+  chain.params[35] = chain.params[34];
+  auto alternate = chain.read(reader);
+  ASSERT_TRUE(alternate.alternate_set);
+  ASSERT_TRUE(certificate_targets(configured, alternate) == with_the_list);
+}
+
+TEST(RegistryRelays, a_change_of_the_list_is_noticed) {
+  RegistryReader reader{{}};
+  auto chain = Chain::with(kFour, kFourRows);
+  ASSERT_TRUE(chain.read(reader).relays.empty());
+  chain.registry().data = registry_data(kFourRows, 0, relay_list(relay_rows(2, 0)));
+  ASSERT_EQ(2u, chain.read(reader).relays.size());
+  chain.registry().data = registry_data(kFourRows, 0, relay_list(relay_rows(1, 1)));
+  ASSERT_EQ(1u, chain.read(reader).relays.size());
+  chain.registry().kind = Chain::Account::Kind::frozen;
+  ASSERT_TRUE(chain.read(reader).relays.empty());
+}
+
+// The rows of the vectors of the contract, which its own tests write by its messages.
+TEST(RegistryRelays, the_vectors_of_the_contract_are_read) {
+  auto text = td::read_file_str(source_file("crypto/smartcont/validator-registry-vectors.json")).move_as_ok();
+  auto json = td::json_decode(td::MutableSlice(text)).move_as_ok();
+  auto relay = json.get_object().extract_required_field("relay", td::JsonValue::Type::Object).move_as_ok();
+  auto &object = relay.get_object();
+  auto hex = [&](td::Slice name) {
+    td::Bits256 result;
+    CHECK(result.from_hex(object.get_required_string_field(name).move_as_ok()) == 256);
+    return result;
+  };
+  vm::CellBuilder cb;
+  CHECK(cb.store_long_bool(0xcb007107, 32) && cb.store_long_bool(30303, 16) &&
+        cb.store_bits_bool(hex("operator").cbits(), 256) &&
+        cb.store_long_bool(object.get_required_long_field("created_at").move_as_ok(), 32));
+  vm::Dictionary dict{256};
+  CHECK(dict.set_builder(hex("adnl_id"), cb));
+  // The hash is that of the whole data of the contract, with the row of one account beside the relay.
+  vm::CellBuilder row;
+  CHECK(row.store_long_bool(0xcb007107, 32) && row.store_long_bool(30303, 16) &&
+        row.store_bits_bool(hex("operator").cbits(), 256));
+  td::Bits256 account = td::Bits256::zero();
+  account.as_slice()[0] = 0x55;
+  vm::Dictionary rows{256};
+  CHECK(rows.set_builder(account, row));
+  vm::CellBuilder data;
+  CHECK(data.store_long_bool(2, 8) && data.store_long_bool(0, 32) && data.store_long_bool(1, 16) &&
+        data.store_maybe_ref(rows.get_root_cell()) && data.store_maybe_ref(dict.get_root_cell()));
+  ASSERT_EQ(hex("table_hash"), td::Bits256{data.finalize()->get_hash().bits()});
+  auto chain = Chain::with(kFour, kFourRows);
+  chain.registry().data = registry_data(kFourRows, 0, dict.get_root_cell());
+  auto snapshot = chain.read();
+  ASSERT_EQ(1u, snapshot.relays.size());
+  ASSERT_EQ(hex("adnl_id"), snapshot.relays[0].adnl_id.bits256_value());
+  ASSERT_EQ("203.0.113.7", snapshot.relays[0].endpoint->get_ip_str().str());
+}
+
 TEST(RegistrySnapshot, a_whole_state_is_read_like_its_parts) {
   auto chain = Chain::with(kFour, kFourRows);
   RegistryReader reader{{}};
@@ -1077,7 +1245,10 @@ TEST(RegistryStatus, a_matching_row_is_not_enough_with_an_alternate_set) {
 }
 
 TEST(RegistryStatus, the_answer_holds_what_was_read) {
-  auto chain = Chain::with(kFour, {{1, {kPublicIp, 1001, 11}}, {2, {0, 0, 12}}});
+  const std::map<unsigned, TableRow> rows{{1, {kPublicIp, 1001, 11}}, {2, {0, 0, 12}}};
+  auto chain = Chain::with(kFour, rows);
+  chain.registry().data =
+      registry_data(rows, 0, relay_list({{501, {kPublicIp, 2000, 21}}, {502, {kPrivateIp, 2000, 21}}, {503, {}}}));
   auto answer = create_address_status(report_of(chain, local_node(1, {{101, {ip4(kPublicIp, 1002)}}})));
   // What the console prints is what comes over the wire.
   auto wire = serialize_tl_object(answer, true);
@@ -1096,12 +1267,17 @@ TEST(RegistryStatus, the_answer_holds_what_was_read) {
   ASSERT_EQ("mismatch", answer->reason_);
   std::set<td::Bits256> missing(answer->not_registered_.begin(), answer->not_registered_.end());
   ASSERT_TRUE((missing == std::set<td::Bits256>{id(2), id(3), id(4)}));
+  ASSERT_EQ(2u, answer->relays_.size());
+  ASSERT_EQ(id(501), answer->relays_[0]->adnl_id_);
+  ASSERT_EQ(static_cast<td::int32>(kPublicIp), answer->relays_[0]->ip_);
+  ASSERT_EQ(2000, answer->relays_[0]->port_);
+  ASSERT_TRUE(answer->relays_[0]->usable_ && !answer->relays_[1]->usable_);
 
   // Without the parameter the answer says so, and everything about the contract is empty.
   chain.params.erase(46);
   answer = create_address_status(report_of(chain, RegistryLocal{}));
   ASSERT_EQ("unset", answer->status_);
-  ASSERT_TRUE(answer->contract_.is_zero() && answer->validator_id_.is_zero());
+  ASSERT_TRUE(answer->contract_.is_zero() && answer->validator_id_.is_zero() && answer->relays_.empty());
   ASSERT_EQ("", answer->reason_);
 }
 
