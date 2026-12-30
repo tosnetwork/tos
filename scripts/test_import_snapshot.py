@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import os
+import select
 import shutil
 import socket
 import stat
@@ -953,6 +954,81 @@ class ImportSnapshotTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(probe.read_text().split(), ["held", "held"])
+
+    # Opens FILE, takes the lock, tells the script that it was taken, and becomes the script.
+    CLAIMED = (
+        "import fcntl, os, sys\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+        "os.set_inheritable(fd, True)\n"
+        "{take}\n"
+        "os.environ['TOS_SNAPSHOT_LOCK_ATTEMPT'] = '1'\n"
+        "os.execvp('bash', ['bash', sys.argv[2]])\n"
+    )
+
+    def test_only_this_process_whole_write_lock_counts(self) -> None:
+        own, other = self.db / "config.json.lock", self.root / "other.lock"
+        url, digest = self.serve(tar_bytes(GOOD_MEMBERS))
+        for name, path, take in (
+            ("no lock", own, "pass"),
+            ("a lock of another kind", own, "fcntl.flock(fd, fcntl.LOCK_EX)"),
+            ("a read lock", own, "fcntl.lockf(fd, fcntl.LOCK_SH)"),
+            ("all but the first byte", own, "fcntl.lockf(fd, fcntl.LOCK_EX, 0, 1)"),
+            ("only the first byte", own, "fcntl.lockf(fd, fcntl.LOCK_EX, 1)"),
+            ("another file", other, "fcntl.lockf(fd, fcntl.LOCK_EX)"),
+            # The parent holds it, and the script has a copy of the same open file.
+            (
+                "the lock of the parent",
+                own,
+                "fcntl.lockf(fd, fcntl.LOCK_EX)\n"
+                "if os.fork():\n"
+                "    sys.exit(os.waitstatus_to_exitcode(os.wait()[1]))",
+            ),
+        ):
+            with self.subTest(name):
+                program = self.CLAIMED.replace("{take}", take)
+                argv = [sys.executable, "-c", program, str(path), str(SCRIPT)]
+                result = self.run_import(argv=argv, **self.enabled(url, digest))
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("does not hold the configuration lock", result.stderr)
+                self.assertFalse((self.db / ".snapshot-imported").exists())
+        program = self.CLAIMED.replace("{take}", "fcntl.lockf(fd, fcntl.LOCK_EX)")
+        argv = [sys.executable, "-c", program, str(own), str(SCRIPT)]
+        result = self.run_import(argv=argv, **self.enabled(url, digest))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_lock_is_found_while_other_processes_change_theirs(self) -> None:
+        # A reading of /proc/locks missed the held lock about once in a hundred
+        # and fifty of these runs.
+        other = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import fcntl, sys\n"
+                "files = [open(f'{sys.argv[1]}/other{i}.lock', 'w') for i in range(40)]\n"
+                "print('ready', flush=True)\n"
+                "while True:\n"
+                "    for kind in (fcntl.LOCK_EX, fcntl.LOCK_UN):\n"
+                "        for file in files:\n"
+                "            fcntl.lockf(file, kind)\n",
+                str(self.root),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert other.stdout is not None
+            ready, _, _ = select.select([other.stdout], [], [], 30)
+            self.assertTrue(ready, "the other process did not start")
+            self.assertEqual(other.stdout.readline().strip(), "ready")
+            # Stops right after the lock, so that many runs take little time.
+            for _ in range(300):
+                result = self.run_import(**self.enabled("ftp://invalid/x", "1" * 64))
+                self.assertIn("DUMP_URL must be", result.stderr)
+        finally:
+            other.kill()
+            other.wait(timeout=30)
+            assert other.stdout is not None
+            other.stdout.close()
 
     def test_lock_is_held_before_the_first_database_read(self) -> None:
         # The default global config lives in the database and is read with jq
