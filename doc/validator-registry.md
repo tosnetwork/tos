@@ -435,7 +435,8 @@ contract, copy the generated file over the checked-in one; every address in it c
 fift -s new-validator-registry.fif <salt> [<filename-base>]
 ```
 
-writes the StateInit and the address. Anyone can deploy it, with the same result.
+writes the StateInit (`.init.boc`), the address (`.addr`) and the value of parameter 46 that names it
+(`.param46.boc`). Anyone can deploy it, with the same result.
 
 Parameter 46 holds one byte `01` and the 256 bits of the address. It is changed by an
 ordinary proposal: more than three quarters of the weight of the validator set, in as many

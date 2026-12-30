@@ -10,7 +10,9 @@
   ."lists operators that have been replaced since." cr
   ."Saves the StateInit to <filename-base>.init.boc and the address to <filename-base>.addr "
   ."('validator-registry' by default). Deploy it by sending funds to that address in any "
-  ."internal message carrying the StateInit." cr 1 halt
+  ."internal message carrying the StateInit." cr
+  ."Saves the value of configuration parameter 46 that names this registry to "
+  ."<filename-base>.param46.boc." cr 1 halt
 } : usage
 $# dup 1 < swap 2 > or ' usage if
 
@@ -28,3 +30,8 @@ salt registry-address 2constant registry-addr
 registry-addr file-base +".addr" save-address-verbose
 data registry-state-init 2 boc+>B file-base +".init.boc" tuck B>file
 ."(Saved the StateInit to file " type .")" cr
+// ValRegistryConfig (block.tlb): the tag 01 and the account id.
+registry-addr nip <b x{01} s, swap 256 u, b> dup =: param46
+."Value of parameter 46, hash " hashu 64x. cr
+param46 2 boc+>B file-base +".param46.boc" tuck B>file
+."(Saved the value of parameter 46 to file " type .")" cr
