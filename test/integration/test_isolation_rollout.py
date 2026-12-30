@@ -8,6 +8,7 @@ import asyncio
 import base64
 import json
 import math
+import os
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ from unittest import mock
 
 # The driver also imports from the scripts, which are found from the root of the sources.
 sys.path.append(str(Path(__file__).resolve().parents[2]))
+import isolation_catch_up as catch_up  # noqa: E402
 import isolation_evidence as evidence  # noqa: E402
 import isolation_rehearsal as rehearsal  # noqa: E402
 import isolation_rollout as rollout  # noqa: E402
@@ -641,6 +643,26 @@ class Town(rollout.Rollout):
         return None if self.value is None else rollout.Cell.one_from_boc(self.value)
 
 
+class Absences(catch_up.CatchUp, Town):
+    """The measurement in the made-up network. A node runs what it was started with."""
+
+    # This one runs another program than the driver gave it, from the second look on.
+    stranger: str = ""
+    times_seen: int = 0
+
+    @override
+    def releases(self) -> dict[str, str]:
+        self.space.copies = {Path(name): (Path("copy") / name, "") for name in ("old", "new")}
+        self.times_seen += 1
+        return super().releases()
+
+    @override
+    def program_of(self, name: str) -> Path | None:
+        if name == self.stranger and self.times_seen > 1:
+            return Path("copy/new")
+        return Path("copy") / self.space.engines[name] if self.hosts[name].running else None
+
+
 class Rows(unittest.IsolatedAsyncioTestCase):
     out: Path = Path()
     lines: list[str] = []
@@ -946,6 +968,42 @@ class Rows(unittest.IsolatedAsyncioTestCase):
         ):
             await town.first_order()
         self.assertEqual((asked, town.watchers), (["v1", "v2", "v3"], []))
+
+    async def test_all_others_have_the_old_release_while_one_is_away(self):
+        """Who runs what is in the result, before and after each absence."""
+
+        def absences(stranger: str) -> Town:
+            made = Absences.__new__(Absences)
+            made.stranger = stranger
+            return made.make("r-left-behind", self.out, ())
+
+        names = "p p2 r1 r2 v1 v2 v3 v4 v5 v6"
+        with mock.patch.dict(os.environ, {"ABSENCES": "30,120"}):
+            with mock.patch.object(self, "town", lambda *_: absences("")):
+                self.assertEqual(await self.verdicts("r-left-behind"), {"R5": "NOT DECIDED"})
+            self.assertEqual(self.gave, "")
+            told = [line for line in self.lines if "who runs which release" in line]
+            self.assertEqual(len(told), 8)
+            self.assertEqual(sum(f"old: {names} (" in line for line in told), 6)
+            for name, line in (("v1", told[3]), ("v4", told[7])):
+                rest = names.replace(f" {name}", "")
+                self.assertIn(f"after {name}, new release", line)
+                self.assertIn(f"new: {name}; old: {rest} (", line)
+            for stranger in ("v5", "p"):
+                with mock.patch.object(self, "town", lambda *_, s=stranger: absences(s)):
+                    self.assertEqual(await self.verdicts("r-left-behind"), {"R5": "FAIL"})
+                self.assertIn("not every other node runs the old release", self.gave)
+
+    async def test_the_program_of_a_node_is_read_from_its_process(self):
+        town = Absences.__new__(Absences).make("r-left-behind", self.out, ())
+        process = await asyncio.create_subprocess_exec("sleep", "60")
+        try:
+            cast(Any, town.machines["v1"].node).process_id = process.pid
+            self.assertEqual(catch_up.CatchUp.program_of(cast(Any, town), "v1"), Path("sleep"))
+        finally:
+            process.kill()
+            _ = await process.wait()
+        self.assertIsNone(catch_up.CatchUp.program_of(cast(Any, town), "v1"))
 
     async def test_each_release_is_started_with_what_it_knows(self):
         town = self.town("r-rollout")
