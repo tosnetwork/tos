@@ -20,6 +20,7 @@ on:
       - 'third-party/mldsa-native/**'
       - 'third-party/falcon-reference/**'
       - 'third-party/slhdsa-c/**'
+      - 'third-party/bitcoin-sha256/**'
       - 'third-party/lms-reference/**'
       - 'test/validator/elector-control-fixture.rs'
       - 'tools/shielded-pool-codec/**'
@@ -48,6 +49,7 @@ on:
       - '!third-party/mldsa-native/**/*.md'
       - '!third-party/falcon-reference/**/*.md'
       - '!third-party/slhdsa-c/**/*.md'
+      - '!third-party/bitcoin-sha256/**/*.md'
       - '!third-party/lms-reference/**/*.md'
       - '!tools/shielded-pool-codec/**/*.md'
       - '!tools/shielded-pool-wallet/**/*.md'
@@ -86,6 +88,7 @@ jobs:
         run: |
           test -r /dev/kvm && test -w /dev/kvm
           python3 assembly/nix/tosctl/check-inputs.py
+          python3 assembly/nix/tosctl/check-inputs.py --red-control
           nix flake check --no-build --no-update-lock-file
           git diff --exit-code -- flake.lock
           df -h . /nix
@@ -141,6 +144,7 @@ jobs:
         run: |
           test -r /dev/kvm && test -w /dev/kvm
           python3 assembly/nix/tosctl/check-inputs.py
+          python3 assembly/nix/tosctl/check-inputs.py --red-control
           nix flake check --no-build --no-update-lock-file
           git diff --exit-code -- flake.lock
           df -h . /nix

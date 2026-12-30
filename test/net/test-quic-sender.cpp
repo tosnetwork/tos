@@ -4533,13 +4533,14 @@ td::actor::Task<size_t> tracked_sources(RawQuicEndpoint& server) {
 constexpr const char* kSaturatingSource = "v4:127.0.0.1";
 constexpr const char* kUnrelatedSource = "v4:192.0.2.2";
 
-struct UnrelatedPorts {
+struct UnrelatedPorts : std::enable_shared_from_this<UnrelatedPorts> {
   void add(int port) {
     std::lock_guard lock(mutex);
     ports.insert(port);
   }
+  // The lookup holds the ports: a server may still read datagrams after the test has let go of them.
   std::function<std::string(const td::IPAddress&)> source_key() {
-    return [self = this](const td::IPAddress& peer) {
+    return [self = shared_from_this()](const td::IPAddress& peer) {
       std::lock_guard lock(self->mutex);
       return self->ports.count(peer.get_port()) > 0 ? std::string(kUnrelatedSource)
                                                     : tos::adnl::network_source_key(peer);

@@ -23,10 +23,32 @@
 
 #include "adnl-local-id.h"
 #include "utils.hpp"
+#ifdef TOS_SHORT_WAITS
+#include "validator/test-waits.h"
+#endif
 
 namespace tos {
 
 namespace adnl {
+
+namespace {
+
+// How long the DHT keeps an announced address. In a test build the test can shorten it.
+double address_record_seconds() {
+  constexpr double kUsual = 3600;
+#ifdef TOS_SHORT_WAITS
+  return test_wait("record", kUsual);
+#else
+  return kUsual;
+#endif
+}
+
+// The least time until the address is announced again; it can be twice as long.
+double announce_again_seconds() {
+  return std::min(AdnlPeerTable::republish_addr_list_timeout(), address_record_seconds() / 4);
+}
+
+}  // namespace
 
 AdnlNodeIdFull AdnlLocalId::get_id() const {
   return id_;
@@ -193,7 +215,7 @@ void AdnlLocalId::publish_address_list() {
       return;
     }
 
-    auto ttl = static_cast<td::uint32>(td::Clocks::system() + 3600);
+    auto ttl = static_cast<td::uint32>(td::Clocks::system() + address_record_seconds());
     dht::DhtValue dht_value{std::move(dht_key_description), serialize_tl_object(addr_list, true), ttl,
                             td::BufferSlice("")};
 
@@ -286,8 +308,7 @@ void AdnlLocalId::start_up() {
 void AdnlLocalId::alarm() {
   if (publish_address_list_at_.is_in_past()) {
     publish_address_list();
-    publish_address_list_at_ =
-        td::Timestamp::in(AdnlPeerTable::republish_addr_list_timeout() * td::Random::fast(1.0, 2.0));
+    publish_address_list_at_ = td::Timestamp::in(announce_again_seconds() * td::Random::fast(1.0, 2.0));
   }
   alarm_timestamp().relax(publish_address_list_at_);
   if (cleanup_recent_inbound_peers_at_ && cleanup_recent_inbound_peers_at_.is_in_past()) {

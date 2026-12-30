@@ -1231,11 +1231,11 @@ TEST(PublicOverlaySwitch, TheNewCallerReplacesTheOld) {
 // The replaced caller joins on its error, at once. It asked last, so the node
 // is back, and the caller that replaced it gets an error too.
 TEST(PublicOverlaySwitch, TheReplacedCallerJoins) {
+  std::optional<bool> second;  // An answer can still come while f goes.
   Fixture f;
   f.start_node();
   f.node_shards(kBothShards, true);
   f.hold_confirmations(true);
-  std::optional<bool> second;
   f.in_node([&](FullNodeImpl &node) {
     node.leave_public_overlays(td::PromiseCreator::lambda([&](td::Result<td::Unit> R) {
       if (R.is_error()) {
@@ -1253,11 +1253,11 @@ TEST(PublicOverlaySwitch, TheReplacedCallerJoins) {
 // The caller joins and leaves again as soon as it has its answer. The second
 // leave gets one of its own, after its own deletions.
 TEST(PublicOverlaySwitch, TheAnsweredCallerLeavesAgain) {
+  std::optional<bool> second;  // An answer can still come while f goes.
   Fixture f;
   f.start_node();
   f.node_shards(kBothShards, true);
   f.hold_confirmations(true);
-  std::optional<bool> second;
   f.in_node([&](FullNodeImpl &node) {
     node.leave_public_overlays(td::PromiseCreator::lambda([&](td::Result<td::Unit>) {
       node.join_public_overlays();
