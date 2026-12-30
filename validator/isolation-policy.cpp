@@ -19,7 +19,7 @@ namespace {
 // The usual wait. In a test build the test can name a shorter one.
 double wait([[maybe_unused]] const char *name, double usual) {
 #ifdef TOS_SHORT_WAITS
-  return test_wait(name, usual);
+  return test_wait(td::CSlice(name), usual);
 #else
   return usual;
 #endif
