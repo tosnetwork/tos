@@ -691,7 +691,9 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("for another reason", (8, 9), "in-step: 60 s", 20, "FAIL"),
             ("nothing is refused", (8, 9), "relay: none in the registry", None, "NOT DECIDED"),
             ("only before", (8, 9), "relay: none in the registry", 5, "NOT DECIDED"),
-            ("only one gets some", (8, 9), "relay: none in the registry", 20, "PASS"),
+            ("only one gets some", (8, 9), "relay: none in the registry", 20, "NOT DECIDED"),
+            ("it never learns", (8, 9), "relay: none in the registry", 20, "FAIL"),
+            ("nobody knows whether", (8, 9), "relay: none in the registry", 20, "NOT DECIDED"),
             ("one lets it in", (8, 9), "relay: none in the registry", 20, "FAIL"),
             ("a log is cut", (8, 9), "relay: none in the registry", 20, "NOT DECIDED"),
             ("it was never let in", (8, 9), "relay: none in the registry", 20, "FAIL"),
@@ -713,7 +715,25 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 nodes["v2"].lists["r1", True].append(begun + 30)
             elif name == "a log is cut":
                 nodes["v2"].log_complete = False
+            relay = Node(log_complete=name != "nobody knows whether")
+            lines: list[str] = []
+
+            @contextmanager
+            def slow(
+                who: str,
+                relay: Any = relay,
+                clock: Any = clock,
+                lines: Any = lines,
+                learns: bool = name not in ("it never learns", "nobody knows whether"),
+            ):
+                lines.append(f"{who} slow")
+                yield
+                lines.append(f"{who} as before")
+                if learns:
+                    relay.lists["r1", False] = [clock.now + 7]
+
             driver: Any = self.driver("a", nodes)
+            driver.genesis_seats, driver.machines = list(nodes), {**nodes, "r1": relay}
             driver.relays, driver.listed = ["r1", "r2"], {"r2": "there"}
             row = driver.rows_by_name["A15"] = evidence.Row("A15", "")
             earlier = driver.rows_by_name["A14"] = evidence.Row("A14", "")
@@ -729,6 +749,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(rehearsal, "time", clock),
                 mock.patch.object(asyncio, "sleep", clock.sleep),
                 mock.patch.object(rehearsal, "unblock"),
+                mock.patch.object(rehearsal, "slow_line", slow),
                 mock.patch.multiple(
                     driver,
                     relay_id=str,
@@ -747,6 +768,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
                 # In the end there is one again.
                 self.assertEqual(changes, [("r2", None), ("r2", "there")])
+                self.assertEqual(lines, ["r1 slow", "r1 as before"])
 
     async def test_the_public_nodes_with_one_relay(self):
         """The validators have a block in each second. When the relay stopped with them, after it
