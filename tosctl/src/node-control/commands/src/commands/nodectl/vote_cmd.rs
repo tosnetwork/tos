@@ -7,6 +7,8 @@
  * This software is provided "AS IS", WITHOUT WARRANTY OF ANY KIND.
  */
 
+mod offer_check;
+
 /// Governance voting commands
 #[derive(clap::Args, Clone)]
 #[command(about = "Manage governance voting")]
@@ -50,6 +52,8 @@ pub enum VoteOfferAction {
     Ls(VoteOfferLsCmd),
     /// Show diff for a config-proposal offer
     Diff(VoteOfferDiffCmd),
+    /// Check a proposal for the validator registry (ConfigParam 46) before voting on it
+    Check(offer_check::VoteOfferCheckCmd),
     /// Cast vote on one or more offers
     Cast(VoteOfferCastCmd),
     /// Create a configuration proposal
@@ -180,20 +184,27 @@ pub(crate) fn check_value_shape(param_id: i32, value: &chain_block::Cell) -> any
     let Ok(index) = u32::try_from(param_id) else {
         return Ok(());
     };
+    let parsed = decode_exact_value(index, value)
+        .map_err(|e| anyhow::anyhow!("{e:#}; pass --skip-value-check to propose it anyway"))?;
+    if let chain_block::ConfigParamEnum::ConfigParam50(request) = &parsed {
+        anyhow::ensure!(!request.acknowledged, "only Elector can acknowledge a suite retirement");
+    }
+    Ok(())
+}
+
+/// The value of a parameter, if it is exactly that and nothing else.
+fn decode_exact_value(
+    index: u32,
+    value: &chain_block::Cell,
+) -> anyhow::Result<chain_block::ConfigParamEnum> {
     let refuse = |why: String| {
-        anyhow::anyhow!(
-            "the new value does not decode as ConfigParam {param_id}: {why}; pass \
-             --skip-value-check to propose it anyway"
-        )
+        anyhow::anyhow!("the new value does not decode as ConfigParam {index}: {why}")
     };
     // The node validates every parameter against a fixed cell budget, and a value
     // over it halts the masterchain once installed, whatever its schema says.
     chain_block::check_config_param_budget(index, value).map_err(|e| refuse(e.to_string()))?;
     let parsed = chain_block::ConfigParamEnum::construct_from_cell_and_number(value.clone(), index)
         .map_err(|e| refuse(e.to_string()))?;
-    if let chain_block::ConfigParamEnum::ConfigParam50(request) = &parsed {
-        anyhow::ensure!(!request.acknowledged, "only Elector can acknowledge a suite retirement");
-    }
     // Decoding stops at the fields it knows; only a value that re-encodes to the same
     // cell carries nothing else.
     let mut builder = chain_block::BuilderData::new();
@@ -205,7 +216,7 @@ pub(crate) fn check_value_shape(param_id: i32, value: &chain_block::Cell) -> any
             "it carries data beyond, or encoded differently from, that parameter's fields".into()
         )
     );
-    Ok(())
+    Ok(parsed)
 }
 
 /// No validator reports which configuration schema its node carries: the
@@ -880,12 +891,10 @@ async fn offer_metadata(
 async fn offer_detail(
     client: &mut dyn control_client::client_api::ClientAPI,
     hash: [u8; 32],
+    block: Option<chain_block::BlockIdExt>,
 ) -> anyhow::Result<Option<contracts::ConfigProposal>> {
     let detail = client
-        .get_config_proposal(&control_client::operator_reads::ConfigProposalRequest {
-            block: None,
-            hash,
-        })
+        .get_config_proposal(&control_client::operator_reads::ConfigProposalRequest { block, hash })
         .await?;
     contracts::control_reads::config_proposal_from_detail(detail)
 }
@@ -1077,6 +1086,7 @@ impl VoteOfferCmd {
         match &self.action {
             VoteOfferAction::Ls(cmd) => cmd.run(config_path).await,
             VoteOfferAction::Diff(cmd) => cmd.run(config_path).await,
+            VoteOfferAction::Check(cmd) => cmd.run(config_path).await,
             VoteOfferAction::Cast(cmd) => cmd.run(config_path).await,
             VoteOfferAction::Create(cmd) => cmd.run(config_path).await,
             VoteOfferAction::SettlementAssets(cmd) => cmd.run(config_path).await,
@@ -1196,6 +1206,15 @@ fn select_offer<'a>(
     }
 }
 
+fn parse_proposal_hash(text: &str) -> anyhow::Result<[u8; 32]> {
+    let bytes = hex::decode(text.trim_start_matches("0x"))
+        .map_err(|e| anyhow::anyhow!("Invalid hex hash: {}", e))?;
+    let length = bytes.len();
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Proposal hash must be 32 bytes (64 hex chars), got {length}"))
+}
+
 impl VoteOfferDiffCmd {
     pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
         use colored::Colorize;
@@ -1203,20 +1222,11 @@ impl VoteOfferDiffCmd {
         let config = common::app_config::AppConfig::load(std::path::Path::new(config_path))?;
         let mut client = operator_control_client(&config, None).await?;
 
-        let hash_bytes_vec = hex::decode(self.hash.trim_start_matches("0x"))
-            .map_err(|e| anyhow::anyhow!("Invalid hex hash: {}", e))?;
-        if hash_bytes_vec.len() != 32 {
-            anyhow::bail!(
-                "Proposal hash must be 32 bytes (64 hex chars), got {}",
-                hash_bytes_vec.len()
-            );
-        }
-        let mut hash_bytes = [0u8; 32];
-        hash_bytes.copy_from_slice(&hash_bytes_vec);
+        let hash_bytes = parse_proposal_hash(&self.hash)?;
 
         println!("\n{}", "Querying config contract for proposal...".cyan());
 
-        let proposal = offer_detail(&mut client, hash_bytes).await?;
+        let proposal = offer_detail(&mut client, hash_bytes, None).await?;
 
         match proposal {
             None => {

@@ -447,6 +447,24 @@ it is the next one.
 Check the value before anybody votes. The configuration contract does not know its form; with
 another one, for example without the first byte, the vote never takes effect.
 
+```
+tosctl vote offer check --hash <proposal> --global-id <network>
+```
+
+does that for a proposal, and is to be repeated before every vote. It succeeds only if the
+proposal is open, ordinary and for parameter 46; the value has the exact form and names an
+address that the tool computes itself; the account there is active, with the code of this
+contract, data with the same salt and at least 50 TOS; the network is the expected one; and a
+bound proposal is bound to the present value. It shows every check, with the computed address
+and the salt, and what cannot be read has failed. Take `<network>`, the `global_id`, from the
+announcement and not from the node that is asked. The command sends nothing and needs no
+wallet. It cannot see which release the nodes run: call `show-registry` in the console of each.
+
+It verifies no proofs. The block, the account, the `global_id` and the present value are taken on
+the word of the endpoints in `chain_rpc` of the configuration, the proposal on that of the node's
+control server. Both have to be the operator's own node: a public endpoint that lies about the
+account makes a bad proposal look good.
+
 - The first deployment has salt 0.
 - A replacement uses the next salt. Release the readers that know it, deploy it, change
   the parameter, and let every owner register again.

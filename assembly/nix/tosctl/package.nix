@@ -100,6 +100,7 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::registry_cmd::tests::relays::a_quorum_that_fits_is_found_among_mixed_suites"
     "commands::nodectl::registry_cmd::tests::relays::a_relay_is_added_moved_and_removed"
     "commands::nodectl::registry_cmd::tests::relays::a_seventeenth_relay_waits_for_a_removal"
+    "commands::nodectl::registry_cmd::tests::relays::a_thirty_third_row_waits_until_the_oldest_is_forgotten"
     "commands::nodectl::registry_cmd::tests::relays::an_unknown_submission_holds_back_every_message_for_that_relay"
     "commands::nodectl::registry_cmd::tests::relays::only_a_change_the_registry_would_accept_is_signed_or_sent"
     "commands::nodectl::registry_cmd::tests::relays::only_as_many_signatures_as_needed_are_sent"

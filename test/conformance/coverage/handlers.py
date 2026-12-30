@@ -125,6 +125,7 @@ def measure(build: Path, source: Path, out: Path) -> None:
             "overlay/broadcast-fec.cpp",
             "overlay/overlay-peers.cpp",
             "overlay/overlay.cpp",
+            "overlay/overlay.hpp",
         )
         actor_env = {**os.environ, "LLVM_PROFILE_FILE": str(work / "actors" / "%p-%m.profraw")}
         for binary in overlay_tests:
