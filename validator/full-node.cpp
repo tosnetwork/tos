@@ -490,7 +490,7 @@ void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std
   }
   fast_sync_overlays_.update_overlays(state, local_adnl_ids(), std::move(monitoring_shards), zero_state_file_hash_,
                                       opts_.fast_sync_broadcast_speed_multiplier_, keyring_, adnl_, overlays_,
-                                      validator_manager_, actor_id(this), limiter_, refusal_answers_,
+                                      validator_manager_, actor_id(this), internal_limiter_, refusal_answers_,
                                       opts_.archive_budget);
   std::erase_if(relays_seen_at_, [&](const auto &seen) {
     return !fast_sync_overlays_.relays().contains(adnl::AdnlNodeIdShort{seen.first});
@@ -521,9 +521,9 @@ void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enabl
                               [](td::Result<>) {});
     }
     info.actor =
-        FullNodeShard::create(shard, info.local_id, adnl_id_, zero_state_file_hash_, opts_, limiter_, refusal_answers_,
-                              keyring_, adnl_, overlays_, validator_manager_, client_, actor_id(this), active,
-                              enable_plumtree_broadcast, build_record_budget_, ++last_shard_actor_number_);
+        FullNodeShard::create(shard, info.local_id, adnl_id_, zero_state_file_hash_, opts_, public_limiter_,
+                              refusal_answers_, keyring_, adnl_, overlays_, validator_manager_, client_, actor_id(this),
+                              active, enable_plumtree_broadcast, build_record_budget_, ++last_shard_actor_number_);
     shard_actors_.insert(last_shard_actor_number_);
     if (!validator_transport_roots_.empty()) {
       td::actor::send_closure(info.actor, &FullNodeShard::update_validators, validator_transport_roots_, sign_cert_by_);
@@ -1736,7 +1736,8 @@ FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_fi
     , started_promise_(std::move(started_promise))
     , opts_(opts)
     , isolation_(is_there(isolation_off_file()))
-    , limiter_(make_limiter(opts)) {
+    , public_limiter_(make_limiter(opts, true))
+    , internal_limiter_(make_limiter(opts, false)) {
 }
 
 td::actor::ActorOwn<FullNode> FullNode::create(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash,
@@ -1809,13 +1810,13 @@ td::Status FullNode::check_rate_limits(const FullNodeOptions &opts) {
   return check_full_node_rate_limits(rate_limits(opts));
 }
 
-decltype(FullNodeImpl::limiter_) FullNodeImpl::make_limiter(const FullNodeOptions &opts) {
+std::shared_ptr<FullNodeRateLimiter> FullNodeImpl::make_limiter(const FullNodeOptions &opts, bool with_shares) {
   auto limits = rate_limits(opts);
   auto S = check_full_node_rate_limits(limits);
   if (S.is_error()) {
     LOG(ERROR) << "full-node rate limits refuse mandatory requests: " << S;
   }
-  return make_full_node_rate_limiter(limits);
+  return make_full_node_rate_limiter(limits, with_shares);
 }
 
 }  // namespace fullnode

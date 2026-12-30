@@ -102,7 +102,8 @@ inline td::Status check_full_node_rate_limits(const FullNodeRateLimits &limits) 
   return td::Status::OK();
 }
 
-inline std::shared_ptr<FullNodeRateLimiter> make_full_node_rate_limiter(const FullNodeRateLimits &limits) {
+inline std::shared_ptr<FullNodeRateLimiter> make_full_node_rate_limiter(const FullNodeRateLimits &limits,
+                                                                        bool with_shares = true) {
   return std::make_shared<FullNodeRateLimiter>(
       limits.global, limits.heavy,
       std::set{tos_api::tosNode_getArchiveSlice::ID, tos_api::tosNode_downloadPersistentStateSliceV2::ID,
@@ -118,7 +119,8 @@ inline std::shared_ptr<FullNodeRateLimiter> make_full_node_rate_limiter(const Fu
                tos_api::tosNode_prepareBlockProof::ID, tos_api::tosNode_prepareBlock::ID,
                tos_api::tosNode_prepareZeroState::ID, tos_api::tosNode_getNextKeyBlockIds::ID,
                tos_api::tosNode_getArchiveInfo::ID, tos_api::tosNode_getShardArchiveInfo::ID,
-               tos_api::tosNode_preparePersistentState::ID, tos_api::tosNode_getPersistentStateSizeV2::ID});
+               tos_api::tosNode_preparePersistentState::ID, tos_api::tosNode_getPersistentStateSizeV2::ID},
+      with_shares);
 }
 
 // The reply a query refused for capacity may carry: for each query type
