@@ -108,7 +108,7 @@ impl RegistryCmd {
             RegistryAction::SetAddress(cmd) => cmd,
             RegistryAction::Relay(cmd) => return cmd.run(path).await,
         };
-        let chain = live::LiveChain::open(path)?;
+        let chain = live::LiveChain::open(path).await?;
         // The row of a relay belongs to no staking account, and no node is asked for its address.
         let of_relay = |(chain, wallet): (live::LiveChain, MsgAddressInt)| {
             (Account { validator_id: wallet.clone(), wallet }, chain)
@@ -243,6 +243,7 @@ struct Payment {
 
 #[async_trait::async_trait]
 trait RegistryChain: Sync {
+    /// The one network that all other answers come from and that the message goes to.
     async fn network_id(&self) -> anyhow::Result<i32>;
     /// Configuration parameter 46, empty when it is absent.
     async fn named_registry(&self) -> anyhow::Result<Option<[u8; 32]>>;

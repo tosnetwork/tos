@@ -1,4 +1,5 @@
 // Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
+mod endpoints;
 mod relays;
 
 use super::*;

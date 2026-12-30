@@ -253,6 +253,11 @@ meanwhile stops at once. Both hold only for runs with the same configuration fil
 file per staking account. The record belongs to the network of the message, by its global id: a
 configuration that points to another network later has a record of its own there.
 
+**Endpoints of one network.** Before anything else the command asks every endpoint of the
+configuration for the global id of its network. It stops when two of them name different ones. An
+endpoint that does not answer is named in a warning and is not used by this run, neither for
+reading nor for sending.
+
 **An endpoint that lags.** The endpoints of the configuration take turns, and one of them can be
 behind. The command notes the newest state of the registry and of the wallet that it has seen,
 and neither pays nor reports success by an older one. It asks again for about half a minute, and

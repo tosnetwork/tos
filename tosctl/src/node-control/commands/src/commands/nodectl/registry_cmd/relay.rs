@@ -130,9 +130,9 @@ impl RelayCmd {
     pub(super) async fn run(&self, config: &Path) -> anyhow::Result<()> {
         let ui = &mut live::Terminal;
         match &self.action {
-            RelayAction::List => list(&live::LiveChain::open(config)?, ui).await,
+            RelayAction::List => list(&live::LiveChain::open(config).await?, ui).await,
             RelayAction::Propose(cmd) => {
-                let chain = live::LiveChain::open(config)?;
+                let chain = live::LiveChain::open(config).await?;
                 let operator = cmd.operator.map(|id| id.0);
                 let change = propose(&chain, cmd.adnl.0, operator, cmd.address, ui).await?;
                 let name = format!("relay-change-{:.8}.boc", hex::encode(change.hash()?));
@@ -140,7 +140,7 @@ impl RelayCmd {
             }
             RelayAction::Sign(cmd) => {
                 let change = read_change(&cmd.file)?;
-                let chain = live::LiveChain::open(config)?.with_node(&cmd.node).await?;
+                let chain = live::LiveChain::open(config).await?.with_node(&cmd.node).await?;
                 let Some(signature) = sign(&chain, &change, ui).await? else {
                     println!("Cancelled: nothing was signed.");
                     return Ok(());
@@ -155,7 +155,7 @@ impl RelayCmd {
             RelayAction::Submit(cmd) => {
                 let change = read_change(&cmd.file)?;
                 let (chain, wallet) =
-                    live::LiveChain::open(config)?.with_wallet(&cmd.wallet).await?;
+                    live::LiveChain::open(config).await?.with_wallet(&cmd.wallet).await?;
                 let submission = Submission {
                     change,
                     signatures: &cmd.signatures,

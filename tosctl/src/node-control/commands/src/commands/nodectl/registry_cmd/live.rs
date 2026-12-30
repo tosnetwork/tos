@@ -14,14 +14,15 @@ use chain_block::{
     read_single_root_boc, write_boc,
 };
 use chain_rpc_client::v2::{
-    client_json_rpc::ClientJsonRpc,
+    client_json_rpc::{ClientJsonRpc, canonicalize_chain_rpc_endpoint},
     data_models::{AccountState, TransactionId},
 };
-use common::app_config::AppConfig;
+use common::app_config::{AppConfig, ChainRpcConfig};
 use contracts::{
     DefaultChainProvider, ElectorWrapper, ElectorWrapperImpl, WalletContract, contract_provider,
 };
 use control_client::{client_adnl::ControlClientAdnl, client_api::ClientAPI};
+use futures_util::future::try_join_all;
 use secrets_vault::{vault::SecretVault, vault_builder::SecretVaultBuilder};
 use std::{io::Write, net::SocketAddrV4, path::Path, sync::Arc, time::Duration};
 use tl_api::tos::tvm::{
@@ -33,7 +34,9 @@ const PAGE: u32 = 16;
 
 pub(super) struct LiveChain {
     config: AppConfig,
+    /// Endpoints of `network` only.
     rpc: Arc<ClientJsonRpc>,
+    network: i32,
     vault: Option<Arc<SecretVault>>,
     wallet: Option<(WalletContract, MsgAddressInt)>,
     node: Option<tokio::sync::Mutex<ControlClientAdnl>>,
@@ -41,11 +44,10 @@ pub(super) struct LiveChain {
 
 impl LiveChain {
     /// Reads the chain only. A command adds the node and the wallet if it needs them.
-    pub(super) fn open(path: &Path) -> anyhow::Result<Self> {
+    pub(super) async fn open(path: &Path) -> anyhow::Result<Self> {
         let config = AppConfig::load(path)?;
-        let endpoints = config.chain_rpc.resolved_endpoints();
-        let rpc = ClientJsonRpc::connect_many(endpoints, config.chain_rpc.api_key.clone())?;
-        Ok(Self { config, rpc: Arc::new(rpc), vault: None, wallet: None, node: None })
+        let (rpc, network) = one_network(&config.chain_rpc).await?;
+        Ok(Self { config, rpc: Arc::new(rpc), network, vault: None, wallet: None, node: None })
     }
 
     pub(super) fn config(&self) -> &AppConfig {
@@ -90,6 +92,42 @@ impl LiveChain {
     }
 }
 
+/// A client of the endpoints that say that they serve one and the same network, and its global
+/// id. The client sends every question to another endpoint, and an answer about another network
+/// would settle or repeat a message of this one. An endpoint that does not say its network is
+/// left out until the next command: it could come back with another one.
+async fn one_network(config: &ChainRpcConfig) -> anyhow::Result<(ClientJsonRpc, i32)> {
+    let key = &config.api_key;
+    let answers = config.resolved_endpoints().into_iter().map(|endpoint| async move {
+        // Without the path, which can hold a key.
+        let (_, origin) = canonicalize_chain_rpc_endpoint(&endpoint.0)?;
+        let rpc = ClientJsonRpc::connect_many(vec![endpoint.clone()], key.clone())?;
+        anyhow::Ok((endpoint, origin, network_global_id(&rpc).await))
+    });
+    let mut first: Option<(String, i32)> = None;
+    let mut endpoints = Vec::new();
+    for (endpoint, origin, answer) in try_join_all(answers).await? {
+        let network = match answer {
+            Ok(network) => network,
+            Err(error) => {
+                eprintln!("warning: {origin} is not used, it does not say its network: {error:#}");
+                continue;
+            }
+        };
+        let (other, expected) = first.get_or_insert_with(|| (origin.clone(), network));
+        ensure!(
+            network == *expected,
+            "the endpoints in chain_rpc of the configuration serve different networks: {other} \
+             has the global id {expected}, and {origin} has {network}. Nothing is sent. Leave only \
+             those of one network in it"
+        );
+        endpoints.push(endpoint);
+    }
+    let (_, network) =
+        first.context("no endpoint in chain_rpc of the configuration says its network")?;
+    Ok((ClientJsonRpc::connect_many(endpoints, key.clone())?, network))
+}
+
 fn position(id: &TransactionId) -> anyhow::Result<Position> {
     let hash = match id.hash.as_slice() {
         // An account without transactions.
@@ -102,7 +140,7 @@ fn position(id: &TransactionId) -> anyhow::Result<Position> {
 #[async_trait::async_trait]
 impl RegistryChain for LiveChain {
     async fn network_id(&self) -> anyhow::Result<i32> {
-        network_global_id(&self.rpc).await
+        Ok(self.network)
     }
 
     async fn named_registry(&self) -> anyhow::Result<Option<[u8; 32]>> {
