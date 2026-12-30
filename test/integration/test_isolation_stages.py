@@ -17,7 +17,7 @@ import time
 import unittest
 from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast, override
@@ -225,11 +225,11 @@ class Peer:
     def returned(self, since: float) -> tuple[float, str] | None:
         return next((back for back in self.backs if back[0] >= since), None)
 
-    def state(self) -> str:
-        return "isolated" if self.isolated else "public"
+    def state(self) -> str | None:
+        return ("isolated" if self.isolated else "public") if self.running else None
 
     @property
-    def states(self) -> list[tuple[float, str, str, frozenset[str]]]:
+    def states(self) -> list[tuple[float, str | None, str, frozenset[str]]]:
         transport = "limited" if self.isolated else "open"
         return [(self.world.now, self.state(), transport, frozenset(self.unmet))]
 
@@ -439,6 +439,9 @@ class FurtherRows(unittest.IsolatedAsyncioTestCase):
         new.seats = new.genesis_seats = [v.name for v in world.validators]
         new.relays, new.listed, new.users = ["r1", "r2"], {}, []
         new.rows_by_name, new.for_others, new.so_far = {}, {}, []
+        new.spans, new.ended, new.watchers, new.log = {}, {}, [], mock.Mock()
+        new.stopped = asyncio.get_running_loop().create_future()
+        new.judge_the_watch = lambda *_: None
         new.quic_ports = [v.address[1] for v in world.validators]
         new.more_options, new.warned, new.halt_limit = {}, False, rehearsal.HALT
         new.plain_tosctl = new.wrapper = new.tosctl = Path("tosctl")
@@ -563,10 +566,15 @@ class FurtherRows(unittest.IsolatedAsyncioTestCase):
             setattr(new, name, does)
         return new
 
-    async def verdicts(self, group: str, *faults: str) -> dict[str, str]:
-        """Runs the rows of a group after A1, up to one that ends it."""
+    async def verdicts(
+        self, group: str, *faults: str, breaks: Mapping[str, Callable[[World], bool]] | None = None
+    ) -> dict[str, str]:
+        """Runs the rows of a group after A1, up to one that ends it. A stage in `breaks` ends with
+        an error as soon as its condition holds."""
         world = World(faults)
         driver = self.rehearsal(world, group)
+        for name, condition in (breaks or {}).items():
+            setattr(driver, name, self.broken(world, getattr(driver, name), condition))
         plan = driver.plan()
         for _, rows in plan:
             driver.rows_by_name |= {name: evidence.Row(name, title) for name, title in rows.items()}
@@ -587,20 +595,35 @@ class FurtherRows(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(asyncio, "sleep", world.sleep),
             mock.patch.object(rehearsal, "block_all_but", block),
             mock.patch.object(rehearsal, "unblock", world.blocked.pop),
+            mock.patch.object(rehearsal, "clear_block", lambda name: world.blocked.pop(name, None)),
         ):
             await world.sleep(20)
-            for stage, rows in plan:
-                driver.so_far.clear()
-                try:
-                    await (ready() if "A1" in rows else stage())
-                except Stopped:
-                    break
-                for name in rows:
-                    driver.row(name).finished = True
-        self.assertEqual(world.blocked if not faults else {}, {})
+            with suppress(Stopped, AssertionError):
+                await driver.go_through([(ready if "A1" in rows else s, rows) for s, rows in plan])
+        self.assertEqual({} if faults or breaks else world.blocked, {})
         rows = [row for name, row in driver.rows_by_name.items() if name[0] in "WN"]
         self.told = {row.name: evidence.describe(row) for row in rows}
         return {row.name: row.verdict(with_red=True) for row in rows}
+
+    def broken(
+        self, world: World, stage: Callable[[], Awaitable[None]], condition: Callable[[World], bool]
+    ) -> Callable[[], Awaitable[None]]:
+        async def breaks():
+            task = asyncio.ensure_future(stage())
+            while not task.done():
+                if condition(world):
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                    raise AssertionError("timed out waiting for something")
+                await world.real_sleep(0)
+            await task
+            unbroken.append(stage)
+
+        # The driver would take a failure in here for one of the stage.
+        unbroken: list[object] = []
+        self.addCleanup(self.assertEqual, unbroken, [])
+        return breaks
 
     async def check(self, group: str, wanted: dict[tuple[str, ...], set[str]]):
         """Without a fault all rows are good, and with one exactly these are not."""
@@ -651,6 +674,66 @@ class FurtherRows(unittest.IsolatedAsyncioTestCase):
                 ("late-return",): {"N2"},
             },
         )
+
+    async def test_each_row_without_the_dht_has_its_own_result(self):
+        def early(world: World) -> bool:
+            """Before the first of them is isolated again."""
+            return world.resumed is not None
+
+        def halted(world: World) -> bool:
+            return not world.peers["v2"].running
+
+        def looks(world: World) -> bool:
+            return "v2" in world.blocked and world.peers["v2"].running
+
+        everything = {"N1", "N2", "N3"}
+        for breaks, faults, bad in (
+            ({"n1_all_again": early}, (), {"N1"}),
+            ({"n2_one_again": halted}, (), {"N2"}),
+            ({"n2_one_again": looks}, (), {"N2"}),
+            ({"n1_all_again": early, "n2_one_again": looks}, (), {"N1", "N2"}),
+            # The network cannot be brought back: nobody finds another one.
+            (
+                {"n1_all_again": lambda w: w.peers["v1"].name in w.lost},
+                ("no-registry",),
+                everything,
+            ),
+            # Without a control there is no registry, and then nothing goes on.
+            ({"n1_without_addresses": lambda w: not w.dht}, (), everything),
+        ):
+            with self.subTest(breaks=list(breaks), bad=bad):
+                verdicts = await self.verdicts("a-no-dht", *faults, breaks=breaks)
+                found = {name for name, verdict in verdicts.items() if verdict != "PASS"}
+                self.assertEqual(found, bad, self.told)
+
+    async def test_in_step_means_a_new_block(self):
+        """One that gets no blocks is close to the chain for a while, if that has just stood."""
+        world = World()
+        driver = self.rehearsal(world, "a-no-dht")
+        world.chain.best[-1] = 178
+        peer: Any = world.peers["p"]
+        heights: dict[float, int] = {}
+
+        def fresh_height():
+            return world.now, next(h for at, h in reversed(heights.items()) if at <= world.now)
+
+        for heights, wanted in (
+            ({0: 174}, "FAIL"),
+            ({0: 178}, "FAIL"),
+            ({0: 174, world.now + 60: 200}, "PASS"),
+        ):
+            row = evidence.Row("N1", "")
+            row.finished = True
+            with (
+                self.subTest(heights=heights),
+                mock.patch.object(rehearsal, "time", world),
+                mock.patch.object(asyncio, "sleep", world.sleep),
+                mock.patch.object(peer, "fresh_height", fresh_height),
+                mock.patch.object(world, "second", lambda: None),
+                suppress(Stopped),
+            ):
+                await driver.in_step_again(row, "p", world.now, 120)
+            self.assertEqual(row.part_verdict(), wanted, evidence.describe(row))
 
     async def test_what_a_node_forgets(self):
         for there, wanted in (
@@ -714,7 +797,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         new.machines = cast(Any, nodes)
         new.rows_by_name, new.so_far, new.watchers = {}, [], []
         new.archives, new.allowance = evidence.ARCHIVES, evidence.HEAVY_ALLOWANCE
-        new.name, new.for_others = kind, {}
+        new.name, new.for_others, new.ended = kind, {}, {}
         new.driver, new.wave_began = {}, None
         new.space = rehearsal.Namespaces([])
         new.stopped = asyncio.get_running_loop().create_future()

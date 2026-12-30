@@ -326,6 +326,9 @@ CATCH_UP = 300
 IN_STEP = 10
 # The same for one that knows nobody when the DHT comes back.
 FIRST_CATCH_UP = 360
+# How long the first message through a public node may need after nobody could reach that one: a
+# minute until it dials again, and two rounds of up to 100 s in which the others and it ask the DHT.
+HEARS_AGAIN = 300
 # How long a validator that the others have cut off is watched for a block of its own, and how long a
 # network that finds nobody.
 CUT_OFF = 60
@@ -663,6 +666,12 @@ table inet block {{
 
 def unblock(name: str):
     sh(*inside(name, "nft", "delete", "table", "inet", "block"))
+
+
+def clear_block(name: str):
+    """The same, whether it is blocked or not."""
+    ruleset = "table inet block { }\ndelete table inet block\n"
+    sh(*inside(name, "nft", "-f", "-"), text=ruleset)
 
 
 @contextmanager
@@ -1024,6 +1033,8 @@ class IsolationRehearsal(Rehearsal):
         self.loads: list[tuple[float, float]] = []
         # When the stage of a row began and ended.
         self.spans: dict[str, tuple[float, float]] = {}
+        # Rows that did not end and after which the run could go on, and why they did not.
+        self.ended: dict[str, Exception] = {}
         self.consensus: Consensus = Consensus()
         self.looks: list[tuple[float, str, int]] = []
         self.full: list[int] = []
@@ -2059,7 +2070,7 @@ class IsolationRehearsal(Rehearsal):
             raise Stopped(f"without block {height} after {limit:g} s: {told}") from error
         self.note(f"all nodes have block {height}, {time.time() - begun:.1f} s after the first")
 
-    async def until_the_chain_hears(self):
+    async def until_the_chain_hears(self, timeout: int = 120) -> str:
         """A node that has just started may send its messages to nobody yet. So the first one goes
         out until it has arrived. All of them have one number, so the chain takes only one."""
 
@@ -2067,7 +2078,8 @@ class IsolationRehearsal(Rehearsal):
             body = begin_cell().store_bytes(secrets.token_bytes(8)).end_cell()
             return transfer(self.faucet, self.faucet.address, body, TOS // 100)
 
-        await self.until_taken("the chain hears the public node", self.faucet, message)
+        what = "the chain hears the public node"
+        return await self.until_taken(what, self.faucet, message, timeout)
 
     async def until_taken(
         self, what: str, wallet: WalletV1, message: Callable[[], WalletMessage], timeout: int = 120
@@ -3366,11 +3378,15 @@ class IsolationRehearsal(Rehearsal):
         self.check_the_others(row, begun)
 
     async def in_step_again(self, row: Row, name: str, since: float, limit: float):
-        """Whether a node is close to the head of the chain in time."""
+        """Whether a node is close to the head of the chain in time. It has to have a block that is
+        newer than this question: one that gets none is close to it too, for a while."""
+        known = self.chain.best[-1]
 
         async def in_step(name: str) -> tuple[float, bool] | None:
             height = self.machines[name].fresh_height()
-            return (height[0], height[1] >= self.chain.best[-1] - IN_STEP) if height else None
+            if height is None:
+                return None
+            return height[0], height[1] > known and height[1] >= self.chain.best[-1] - IN_STEP
 
         await self.needed(row, f"until {name} is in step", [name], in_step, since, limit)
 
@@ -3590,11 +3606,14 @@ class IsolationRehearsal(Rehearsal):
         unblocked = time.time()
         for name in public:
             await self.in_step_again(row, name, unblocked, CATCH_UP)
-        await self.until_the_chain_hears()
+        heard = await self.until_the_chain_hears(HEARS_AGAIN)
+        row.tell("the first message through a public node that nobody could reach", heard)
 
     async def n1_all_again(self):
         """From here on the DHT is away until row N3, and so are the public nodes, which still know
-        the addresses."""
+        the addresses. A whole network that starts like this, but gets the DHT back, may need two or
+        three minutes until its public nodes are told of new blocks and hand on messages: who finds
+        nobody in the DHT asks it again only after 60 to 100 s."""
         row, names, settle = self.row("N1"), self.genesis_seats, self.waits.settle
         await self.halt("p", "p2")
         self.forget("p")
@@ -3615,6 +3634,22 @@ class IsolationRehearsal(Rehearsal):
         row.check("returns", gone, "none", gone.none)
         interval = self.chain.interval(since, time.time())
         row.at_most("longest time without a new block after that", interval, INTERVAL)
+
+    async def as_before_n2(self):
+        """After a row that did not end: all validators isolated and at work, with neither the DHT
+        nor the public nodes. That is all that rows N2 and N3 begin with."""
+        aside = Row("", "")
+        up = [name for name, machine in self.machines.items() if machine.running]
+        if {"p", "p2"} & set(up):
+            raise Stopped("the public nodes still run")
+        clear_block("v2")
+        if down := [name for name in (*self.seats, *self.relays) if name not in up]:
+            await self.start(*down)
+        since = time.time()
+        # Some may have gone in long ago.
+        _ = await self.isolated(aside, self.genesis_seats, 0, self.waits.settle + 300)
+        _ = await self.chain_goes_on(aside, "until blocks come", since)
+        self.halt_limit = HALT
 
     async def n2_one_again(self):
         await self.restarts(self.row("N2"), self.forget, STAYS_IN)
@@ -5363,6 +5398,33 @@ class IsolationRehearsal(Rehearsal):
             else Stopped(f"a watcher failed: {crashed[0].exception()!r}")
         )
 
+    async def go_through(self, plan: list[tuple[Callable[[], Awaitable[None]], dict[str, str]]]):
+        """One stage after the other, until one does not end. Rows N1 and N2 leave a network with
+        which the next row can begin even then, if it is brought back into that state."""
+        for stage, rows in plan:
+            self.note(f"rows {', '.join(rows) or 'of the red controls'} begin")
+            begun = time.time()
+            self.spans |= dict.fromkeys(rows, (begun, math.inf))
+            try:
+                await self.guarded(stage())
+            except Exception as error:
+                if not rows or not rows.keys() <= {"N1", "N2"} or self.stopped.done():
+                    raise
+                self.spans |= dict.fromkeys(rows, (begun, time.time()))
+                self.log.write(traceback.format_exc())
+                self.note(f"{', '.join(rows)} did not end: {type(error).__name__}: {error}")
+                try:
+                    await self.guarded(self.as_before_n2())
+                except Exception as other:
+                    self.note(f"the next row cannot begin: {type(other).__name__}: {other}")
+                    raise error from other
+                self.ended |= dict.fromkeys(rows, error)
+                continue
+            self.spans |= dict.fromkeys(rows, (begun, time.time()))
+            self.judge_the_watch(rows, begun, time.time())
+            for name in rows:
+                self.row(name).finished = True
+
     async def rehearse(self) -> bool:
         plan = self.plan()
         for _, rows in plan:
@@ -5384,15 +5446,7 @@ class IsolationRehearsal(Rehearsal):
             ) as net:
                 try:
                     await self.guarded(self.set_up(net))
-                    for stage, rows in plan:
-                        self.note(f"rows {', '.join(rows) or 'of the red controls'} begin")
-                        begun = time.time()
-                        self.spans |= dict.fromkeys(rows, (begun, math.inf))
-                        await self.guarded(stage())
-                        self.spans |= dict.fromkeys(rows, (begun, time.time()))
-                        self.judge_the_watch(rows, begun, time.time())
-                        for name in rows:
-                            self.row(name).finished = True
+                    await self.go_through(plan)
                     if self.stopped.done():
                         raise self.stopped.result()
                 except Exception as error:
@@ -5406,6 +5460,7 @@ class IsolationRehearsal(Rehearsal):
         except Exception as error:
             cause = cause or error
             self.log.write(traceback.format_exc())
+        cause = cause or next(iter(self.ended.values()), None)
         return self.report(self.unless_full(cause))
 
     def unless_full(self, cause: Exception | None) -> Exception | None:
@@ -5429,7 +5484,7 @@ class IsolationRehearsal(Rehearsal):
         why = f"{type(cause).__name__}: {cause}" if cause else ""
         rows = list(self.rows_by_name.values())
         for row in rows:
-            row.no_evidence = isinstance(cause, NoEvidence)
+            row.no_evidence = isinstance(self.ended.get(row.name, cause), NoEvidence)
         look_up(self.rows_by_name)
         verdicts = {
             row.name: row.part_verdict() if self.group else row.verdict(self.with_red)
@@ -5455,7 +5510,8 @@ class IsolationRehearsal(Rehearsal):
         for name, row in self.for_others.items():
             lines += [f"{others[name]:<12} {name:<4} for the row of another group", *describe(row)]
         if why:
-            lines.append(f"the run stopped: {why}")
+            went_on = cause in self.ended.values()
+            lines.append(f"{'a row did not end' if went_on else 'the run stopped'}: {why}")
         result = outcome([*verdicts.values(), *others.values()], cause)
         kept = self.space.unchanged
         if not kept:
