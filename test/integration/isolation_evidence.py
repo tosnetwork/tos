@@ -1357,6 +1357,22 @@ def chain_of(block: str) -> str:
     return "masterchain" if block.startswith("(-1,") else "shard"
 
 
+# How long a node waits for the answer to one request, in seconds, by the number of the function: for
+# a block, for the next one or the next ones, and for what there is of a proof and the proof itself.
+# A block has the ten seconds of the whole download. Of others the rehearsal takes the member's word.
+ASKER_WAITS = {
+    -1542780418: 10,
+    -2018703481: 5,
+    -136149440: 5,
+    451077272: 1,
+    -685431966: 1,
+    -684862994: 3,
+    1335222815: 3,
+    184689807: 3,
+    -1052954302: 3,
+}
+
+
 @dataclass(frozen=True)
 class Answer:
     """One request, as the member wrote it down that got it."""
@@ -1382,6 +1398,14 @@ class Answer:
     def usable(self) -> bool:
         """The member gave what was asked for, and the rehearsal did nothing to it."""
         return self.outcome in ("served", "announced") and not self.applied
+
+    @property
+    def open_until(self) -> float:
+        """Until when the validator waited for it. An answer that the rehearsal holds back ends for
+        the member long after the validator has given it up."""
+        if self.applied != "late":
+            return self.done
+        return min(self.done, self.asked + ASKER_WAITS.get(self.function, math.inf))
 
 
 def lines_of(text: str) -> list[dict[str, Any]] | None:
@@ -1490,7 +1514,7 @@ def most_at_once(answers: Iterable[Answer]) -> int:
     """How many of these requests were open at the same time. One that ends when the next one
     begins is not open with it."""
     # A refusal can end in the microsecond in which it began. It was open all the same.
-    ends = ((a.asked, max(a.done, a.asked + 1e-6)) for a in answers)
+    ends = ((a.asked, max(a.open_until, a.asked + 1e-6)) for a in answers)
     edges = sorted(edge for begin, end in ends for edge in ((begin, 1), (end, -1)))
     now = most = 0
     for _, change in edges:
@@ -1505,7 +1529,6 @@ class Item:
 
     chain: str
     requests: int
-    # Without answers that the rehearsal held back: those it had given up long before they ended.
     at_once: int
     # Before it was served, by the limits of the member and not by the rehearsal.
     refused: int
@@ -1562,7 +1585,7 @@ def items(answers: Iterable[Answer], downloads: Sequence[Download] = ()) -> list
             Item(
                 found[0].chain,
                 len(found),
-                most_at_once(a for a in found if a.applied != "late"),
+                most_at_once(found),
                 refused,
                 None if served is None else served - first,
                 None if applied is None else applied - first,

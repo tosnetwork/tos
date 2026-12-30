@@ -3874,8 +3874,7 @@ class IsolationRehearsal(Rehearsal):
         row.check(f"{what}: most requests for one item", requests, f"at most {MOST_REQUESTS}", good)
         once = max((i.at_once for i in found), default=0) if found is not None else None
         good = None if once is None else once <= MOST_AT_ONCE
-        most = f"at most {MOST_AT_ONCE}, without answers that the rehearsal held back"
-        row.check(f"{what}: most of them at once", once, most, good)
+        row.check(f"{what}: most of them at once", once, f"at most {MOST_AT_ONCE}", good)
         row.tell(
             f"{what}: requests in all, items, most at once",
             None if answers is None else (len(answers), len(found or ()), most_at_once(answers)),

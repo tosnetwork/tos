@@ -16,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, override
 
@@ -1116,13 +1118,51 @@ class AnswersOfMembers(unittest.TestCase):
         self.assertEqual(evidence.most_at_once(refused), 3)
         self.assertEqual(evidence.most_at_once([]), 0)
 
-    def test_what_was_held_back_is_not_counted_at_once(self):
-        held = [self.answer(a, a + 12, "served", applied="late") for a in (0, 5, 10)]
-        (item,) = evidence.items(held)
-        self.assertEqual((item.requests, item.at_once), (3, 0))
-        # Only ordered: these the member gave at once, and they are counted.
-        slow = [self.answer(a, a + 12, "served", ordered="late") for a in (0, 5, 10)]
-        self.assertEqual(evidence.items([*held, *slow])[0].at_once, 3)
+    def test_what_was_held_back_counts_while_the_node_waits(self):
+        next_ones, block = -136149440, -1542780418
+
+        def late(times: Iterable[float], function: int, applied: str = "late") -> int:
+            held = [
+                self.answer(a, a + 12, "served", applied=applied, function=function) for a in times
+            ]
+            (item,) = evidence.items(held)
+            return item.at_once
+
+        self.assertEqual(late((0, 5, 10), next_ones), 1)
+        # A request may arrive a little earlier than the one before it is given up.
+        self.assertEqual(late((0, 4.9, 9.8), next_ones), 2)
+        self.assertEqual(late((0, 5.1, 10.2), block), 2)
+        # So many at the same moment are too many, whatever is done to the answers.
+        for function in (next_ones, block, 7):
+            self.assertEqual(late((0, 0, 0), function), 3)
+        # Of others, and of answers that were not held back, the member's end counts.
+        self.assertEqual(late((0, 5, 10), 7), 3)
+        self.assertEqual(late((0, 5, 10), next_ones, applied=""), 3)
+        # One that ended sooner is not open for longer.
+        self.assertEqual(self.answer(0, 2, "failed", applied="late", function=block).open_until, 2)
+
+    def test_the_numbers_of_the_functions(self):
+        """They are the checksums of the lines in the scheme."""
+        waits: dict[int, int] = {}
+        names = {
+            "downloadBlockFull": 10,
+            "downloadNextBlockFull": 5,
+            "downloadNextBlocksFull": 5,
+            "prepareBlockProof": 1,
+            "prepareKeyBlockProof": 1,
+            "downloadBlockProof": 3,
+            "downloadKeyBlockProof": 3,
+            "downloadBlockProofLink": 3,
+            "downloadKeyBlockProofLink": 3,
+        }
+        scheme = Path(__file__).parents[2] / "tl/generate/scheme/tos_api.tl"
+        for line in scheme.read_text().splitlines():
+            name = line.partition(" ")[0].removeprefix("tosNode.")
+            if name in names:
+                text = line.strip().removesuffix(";").replace("(", "").replace(")", "")
+                number = zlib.crc32(text.encode())
+                waits[number - (number >> 31 << 32)] = names[name]
+        self.assertEqual(waits, evidence.ASKER_WAITS)
 
     def test_members_are_asked_after_the_return(self):
         before = self.answer(104, 105, "refused")
