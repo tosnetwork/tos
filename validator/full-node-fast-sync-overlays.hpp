@@ -149,7 +149,7 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
   DownloadRoute route_;
 
   // Members are pinged in turn, a few at a time. Those that answered the last
-  // ping are the sources of downloads.
+  // ping, with a version that serves downloads here, are the sources of downloads.
   static constexpr size_t kPingMembers = 5;
   static constexpr double kPingTimeout = 1.0;
   std::set<adnl::AdnlNodeIdShort> local_ids_;

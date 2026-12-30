@@ -1333,7 +1333,7 @@ void everyQueryIsServed(Route route) {
          bytes<tos_api::tosNode_archiveInfo>(99), {"get_archive_id 31 " + ShardIdFull{basechainId}.to_str()});
   expect(h, h.ask<tos_api::tosNode_getArchiveSlice>(3, 4, kLargestSlice), "data", {"get_archive_slice 3 4 16777216"});
   expect(h, h.ask<tos_api::tosNode_getCapabilities>(),
-         bytes<tos_api::tosNode_capabilities>(3, 2,
+         bytes<tos_api::tosNode_capabilities>(3, 3,
                                               static_cast<td::int32>(block::workchain_execution_capability_flags(
                                                   block::default_workchain_execution_registry()))),
          {});
