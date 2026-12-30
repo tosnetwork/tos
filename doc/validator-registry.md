@@ -522,7 +522,7 @@ to it:
 state=public
 transport=open
 unmet=option: not enabled at the start
-unmet=reachable: ...
+unmet=reachable: 3 of 7 members are proven, this node included; 5 are needed; missing: ...
 unmet=waiting: ...
 ```
 
@@ -544,8 +544,12 @@ An answer that is missing counts as a condition that is not met:
 | `in-step` | The newest masterchain block, the newest block of every shard and the block this node has fully applied are less than 60 seconds old |
 | `relay` | A [relay in the registry](#setting-up-a-relay) with a usable address has been seen within 60 seconds |
 | `internal-sources` | In the internal overlay of the masterchain and of every shard, a member has answered a ping sent within the last 60 seconds |
-| `reachable` | This node and every other member of the current set have reached each other at the registered addresses within 60 seconds. Asked for only before the node leaves |
+| `reachable` | This node and other members of the current set have reached each other at the registered addresses within 60 seconds: with this node, at least two thirds of the members by count. Asked for only before the node leaves |
 | `waiting` | All of this has held for ten minutes, and for six hours after a node returned because it was not `in-step` |
+
+A member that is down keeps no other node public. A member without a registered address keeps
+all of them public, so register before you are elected. Isolated nodes cannot reach a member that is
+registered with a wrong address.
 
 A node started with `-M` (`--not-all-shards`) stays public. It follows only some of the shards, and
 to make a block it also needs the outgoing messages of the neighbouring ones. It can only ask
