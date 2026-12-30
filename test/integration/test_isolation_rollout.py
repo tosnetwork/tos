@@ -428,7 +428,13 @@ class Town(rollout.Rollout):
         if what == "add-custom-overlay":
             host.overlays.append(json.loads(Path(more[0]).read_text())["name"])
             host.quic = not host.old or "keeps-quic" in self.wrong
+            if host.old:
+                if "refuses-overlay" in self.wrong:
+                    host.overlays.pop()
+                return False, "conn ready\nFailed add-custom-overlay query: [Error : -1 : ]"
         if what == "del-custom-overlay":
+            if more[0] not in host.overlays:
+                return False, "no overlay in config"
             host.overlays.remove(more[0])
         if what == "show-custom-overlays":
             return True, "" if "forgets" in self.wrong else "\n".join(host.overlays)
@@ -685,6 +691,7 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             "tolerant": ("R2", "is refused by the old and by the new release"),
             "forgets": ("R2", "reads the custom overlay"),
             "hoards": ("R2", "after the new release wrote it: there"),
+            "refuses-overlay": ("R2", "the old release has added the custom overlay: False"),
             "keeps-quic": ("R2", "after the old release wrote the file: there"),
             # The vote.
             "lagging-late": ("R3", "not in step after the upgrade of another node: ['v3 after v6'"),
@@ -798,6 +805,22 @@ class Rows(unittest.IsolatedAsyncioTestCase):
         self.assertIs(made.call_args.args[0], town.install)
         self.assertIs(made.call_args.kwargs["genesis_install"], town.base_install)
         self.assertEqual(town.space.engines["d1"], Path("old-dht"))
+
+    async def test_one_command_at_the_vault_at_a_time(self):
+        town = self.town("r-rollout")
+        town.vault_lock = asyncio.Lock()
+        inside: list[int] = [0]
+
+        async def alone(_self: object, number: int, **_: object) -> str:
+            inside[0] += 1
+            self.assertEqual(inside[0], 1)
+            await asyncio.sleep(0)
+            inside[0] -= 1
+            return str(number)
+
+        with mock.patch.object(rehearsal.IsolationRehearsal, "command", alone):
+            said = await asyncio.gather(*(rollout.Rollout.command(town, n) for n in range(5)))
+        self.assertEqual(said, ["0", "1", "2", "3", "4"])
 
     async def test_a_node_that_cannot_be_asked_ends_the_run(self):
         town = self.town("r-rollout")

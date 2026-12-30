@@ -161,6 +161,8 @@ class Rollout(IsolationRehearsal):
         self.with_option: set[str] = set()
         # How often each one was started with the new release.
         self.new_starts: Counter[str] = Counter()
+        # All operators share one vault here, and `tosctl` keeps it to itself while it runs.
+        self.vault_lock: asyncio.Lock = asyncio.Lock()
         self.wallet_locks: list[asyncio.Lock] = [asyncio.Lock() for _ in self.seats]
         # When each stake was sent, by seat and election.
         self.stakes: dict[tuple[int, int], float] = {}
@@ -405,6 +407,12 @@ class Rollout(IsolationRehearsal):
         return now["since"]
 
     # The programs of the operators.
+
+    @override
+    async def command(self, *args: Any, fails: str | None = None, answer: str = "") -> str:
+        """One after the other. An operator has a vault of its own, and has to do the same there."""
+        async with self.vault_lock:
+            return await super().command(*args, fails=fails, answer=answer)
 
     async def run_program(self, *command: object) -> tuple[int, str]:
         process = await asyncio.create_subprocess_exec(
@@ -752,7 +760,16 @@ class Rollout(IsolationRehearsal):
             kept,
         )
         without = self.overlay_file("without-quic", False)
-        _ = await self.ordered(FIRST, f"add-custom-overlay {without}", before=True)
+        # That release answers with an error although it has done it.
+        _, said = await self.console(FIRST, f"add-custom-overlay {without}", before=True)
+        row.tell("the old release answers to add-custom-overlay", said.strip().splitlines()[-1:])
+        shown = await self.ordered(FIRST, "show-custom-overlays", before=True)
+        row.check(
+            "the old release has added the custom overlay",
+            "without-quic" in shown,
+            "True",
+            "without-quic" in shown,
+        )
         kept = self.quic_kept(FIRST)
         row.check(
             "the QUIC addresses after the old release wrote the file",

@@ -704,6 +704,11 @@ validator-engine-console -a <ip>:<console port> -k <client key> -p <server publi
 
 which ends with an exit code other than 0 when the node refuses the command or does not know it.
 
+One `tosctl` command at a time can use a vault. A second one ends with `Vault is already open or cannot be locked`
+and has done nothing: wait for the first, and repeat it. A running `tosctl service` keeps its vault all the time.
+Stop it for the commands of steps 2 and 3 that use a wallet of that vault, but not while an election is open in
+which it has not staked yet, and start it again afterwards.
+
 ### 1. Upgrade the nodes, one at a time
 
 1. Stop one validator, put the new `validator-engine`, `validator-engine-console` and `tosctl` in place of
@@ -723,6 +728,8 @@ is possible as long as parameter 46 is not set: stop the node, put the old progr
   the new release has written the file. If the old release needs them, keep a copy of the file.
 - The old release reads a `custom-overlays.json` that has the fields `quic_ip` and `quic_port`, but drops them
   when it next writes the file. Enter them again after the next upgrade.
+- The old release answers `add-custom-overlay` and `del-custom-overlay` with `[Error : -1 : ]` although it has done
+  it. Look with `show-custom-overlays`, and do not repeat the command.
 
 ### 2. Deploy the registry and set parameter 46
 
