@@ -1891,6 +1891,11 @@ class ManyNetworks(unittest.TestCase):
             with self.subTest((loaded, others)):
                 elsewhere = [self.pair([], gaps)[1] for gaps in others]
                 self.longest(self.pair([], loaded), elsewhere, wanted)
+        # Below NAMED_GAP a time that breaks the limit is not among the long ones. It is not excused by
+        # them.
+        quiet, loaded = self.pair([], six)
+        quiet.period.longest = {-1: 0.3, 0: 0.3}
+        self.longest([quiet, loaded], [self.pair([], six)[1]] * 2, False)
         # It has to be the same chain.
         other = self.pair([], six)[1]
         other.period.long = [[-1 - gap[0], *gap[1:]] for gap in other.period.long if gap[0] == 0]
