@@ -217,8 +217,8 @@ void OverlayManager::delete_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdSho
   }
 }
 
-const OverlayManager::OverlayDescription *OverlayManager::find_overlay(adnl::AdnlNodeIdShort local_id,
-                                                                       OverlayIdShort overlay_id) const {
+OverlayManager::OverlayDescription *OverlayManager::find_overlay(adnl::AdnlNodeIdShort local_id,
+                                                                 OverlayIdShort overlay_id) {
   auto it = overlays_.find(local_id);
   if (it == overlays_.end()) {
     return nullptr;
@@ -227,10 +227,16 @@ const OverlayManager::OverlayDescription *OverlayManager::find_overlay(adnl::Adn
   return it2 == it->second.end() ? nullptr : &it2->second;
 }
 
+OverlayManager::OverlayDescription *OverlayManager::find_overlay_of(adnl::AdnlNodeIdShort local_id,
+                                                                    OverlayIdShort overlay_id,
+                                                                    td::uint64 owner_number) {
+  auto *running = find_overlay(local_id, overlay_id);
+  return running != nullptr && running->owner_number == owner_number ? running : nullptr;
+}
+
 void OverlayManager::delete_numbered_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                              td::uint64 owner_number) {
-  const auto *running = find_overlay(local_id, overlay_id);
-  if (running != nullptr && running->owner_number == owner_number) {
+  if (find_overlay_of(local_id, overlay_id, owner_number) != nullptr) {
     delete_overlay(local_id, overlay_id);
   }
 }
@@ -557,13 +563,9 @@ void OverlayManager::get_plumtree_stats_records(
 }
 
 void OverlayManager::set_privacy_rules(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                       OverlayPrivacyRules rules) {
-  auto it = overlays_.find(local_id);
-  if (it != overlays_.end()) {
-    auto it2 = it->second.find(overlay_id);
-    if (it2 != it->second.end()) {
-      td::actor::send_closure(it2->second.overlay, &Overlay::set_privacy_rules, std::move(rules));
-    }
+                                       OverlayPrivacyRules rules, td::uint64 owner_number) {
+  if (auto *own = find_overlay_of(local_id, overlay_id, owner_number)) {
+    td::actor::send_closure(own->overlay, &Overlay::set_privacy_rules, std::move(rules));
   }
 }
 
@@ -579,29 +581,32 @@ void OverlayManager::update_certificate(adnl::AdnlNodeIdShort local_id, OverlayI
 }
 
 void OverlayManager::update_member_certificate(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                               OverlayMemberCertificate certificate) {
-  auto it = overlays_.find(local_id);
-  if (it != overlays_.end()) {
-    auto it2 = it->second.find(overlay_id);
-    if (it2 != it->second.end()) {
-      it2->second.member_certificate = certificate;
-      td::actor::send_closure(it2->second.overlay, &Overlay::update_member_certificate, certificate);
-    }
+                                               OverlayMemberCertificate certificate, td::uint64 owner_number) {
+  if (auto *own = find_overlay_of(local_id, overlay_id, owner_number)) {
+    own->member_certificate = certificate;
+    td::actor::send_closure(own->overlay, &Overlay::update_member_certificate, certificate);
   }
 }
 
 void OverlayManager::update_root_member_list(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                              std::vector<adnl::AdnlNodeIdShort> nodes,
                                              std::vector<PublicKeyHash> root_public_keys,
-                                             OverlayMemberCertificate certificate) {
-  auto it = overlays_.find(local_id);
-  if (it != overlays_.end()) {
-    auto it2 = it->second.find(overlay_id);
-    if (it2 != it->second.end()) {
-      it2->second.member_certificate = certificate;
-      td::actor::send_closure(it2->second.overlay, &Overlay::update_root_member_list, std::move(nodes),
-                              std::move(root_public_keys), std::move(certificate));
-    }
+                                             OverlayMemberCertificate certificate, OverlayPrivacyRules rules,
+                                             td::uint64 owner_number) {
+  if (auto *own = find_overlay_of(local_id, overlay_id, owner_number)) {
+    own->member_certificate = certificate;
+    td::actor::send_closure(own->overlay, &Overlay::update_root_member_list, std::move(nodes),
+                            std::move(root_public_keys), std::move(certificate), std::move(rules));
+  }
+}
+
+void OverlayManager::update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
+                                                         std::vector<adnl::AdnlNodeIdShort> add,
+                                                         std::vector<adnl::AdnlNodeIdShort> remove,
+                                                         td::uint64 owner_number) {
+  if (auto *own = find_overlay_of(local_id, overlay_id, owner_number)) {
+    td::actor::send_closure(own->overlay, &Overlay::update_semiprivate_authorized_nodes, std::move(add),
+                            std::move(remove));
   }
 }
 

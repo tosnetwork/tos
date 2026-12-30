@@ -543,7 +543,7 @@ An answer that is missing counts as a condition that is not met:
 | `member` | The node is in the current set, and in the next one if the current one ends within ten minutes |
 | `registered` | Every member of the current set has a usable row, and the node's own row is as it is configured |
 | `in-step` | The newest masterchain block, the newest block of every shard and the block this node has fully applied are less than 60 seconds old |
-| `relay` | An [approved relay](#setting-up-a-relay) with a usable address in the registry has been seen within 60 seconds |
+| `relay` | A [relay in the registry](#setting-up-a-relay) with a usable address has been seen within 60 seconds |
 | `internal-sources` | In the internal overlay of the masterchain and of every shard, a member has answered a ping sent within the last 60 seconds |
 | `reachable` | This node and every other member of the current set have reached each other at the registered addresses within 60 seconds. Asked for only before the node leaves |
 | `waiting` | All of this has held for ten minutes, and for six hours after a node returned because it was not `in-step` |
@@ -586,34 +586,33 @@ echo '<fullnode>' | base64 -d | xxd -p -c 32
    the ADNL id of one validator, but that id changes with every election. The relay needs a fixed
    public IPv4 address, from which its own connections must come too: an isolated validator
    accepts that address and no other.
-2. Start each validator with `--public-relay <relay id>`, once for each relay, 16 at most. That
-   approves of the relay.
-3. Let the validators add the relay to the registry, with its address: `tosctl registry relay
+2. Let the validators add the relay to the registry, with its address: `tosctl registry relay
    propose`, `sign` and `submit`. The address is the relay's IPv4 address and its QUIC port, which
-   is its own port plus 1000 unless `add-quic-addr` set another one there. From then on each
-   validator can dial it. **Every validator then also signs the certificates with which the relay may
-   publish in the public overlays**, without any option and whether or not it uses isolation, see
+   is its own port plus 1000 unless `add-quic-addr` set another one there. The registry holds 16
+   relays at most. From the block with that change on, the relay is a member of the internal
+   overlays on every validator, and each validator can dial it a second or so later. No option, no
+   certificate and no restart is needed for that. **Every validator then also signs the
+   certificates with which the relay may publish in the public overlays**, without any option and
+   whether or not it uses isolation, see
    [overlay/README.md](../overlay/README.md#optional-public-relay). `show-registry` shows the relay.
    No custom overlay is needed.
-4. Make the relay a member of the internal overlays: on a validator,
-   `add-fast-sync-overlay-client <relay id> <slot>`. A validator has five slots, 0 to 4, and each
-   relay needs one of its own there. From then on, also after a restart, the validator sends the
-   relay a certificate every minute, and each one holds for an hour. Do this on several
-   validators, or better on all: a certificate counts only while its signer is in the previous,
-   the current or the next validator set.
 
-A relay that is a member asks the validators in turn whether they answer, a few of them every one
+The log of each node names the relays that come and go: `Relays in the internal network by
+masterchain block <number>: added [...], removed [...]`. If the registry cannot be read, there are no
+relays until it can. The validators stay in the internal overlays all the same.
+
+A relay asks the validators in turn whether they answer, a few of them every one
 or two seconds. Each such question in the masterchain overlay counts as seeing it.
 
 `isolation-status` on the validator shows whether that works, before the node is isolated too. The
-condition is met when there is no line `unmet=relay` any more. That says that some approved relay
-works, not which one. Otherwise the line says what is missing:
+condition is met when there is no line `unmet=relay` any more. That says that some relay works, not
+which one. Otherwise the line says what is missing:
 
 | `unmet=relay:` | What to do |
 | --- | --- |
-| `none configured` | Step 2: the validator was started without `--public-relay` |
-| `<id> without a registered address` | Step 3: the relay is not in the registry, or its operator has not set a usable address |
-| `<id> not seen` | Step 4, or the relay is down, has not caught up, or cannot reach this validator |
+| `none in the registry` | Step 2: the validators have not added a relay |
+| `<id> without a registered address` | The relay's operator has to set a usable address with `tosctl registry set-address --relay` |
+| `<id> not seen` | The relay is down, has not caught up, or cannot reach this validator |
 
 One relay that meets both conditions is enough, so have at least two, on different hosts. When the
 last one has not been seen for 60 seconds, or is removed from the registry, the validator returns to the
@@ -643,16 +642,15 @@ users. A relay that works again ends that, and so does a restart of the node.
 `isolation-status`, no metric and no other command names a relay that is well.
 `get-overlays-stats` is no proof either: a relay can be missing there, and `last_in_query` counts
 other questions too and starts with the time at which the relay was noticed. So test each relay
-alone: start the validator with only that one in `--public-relay`, and wait until `unmet=relay` is
-gone. Then start it with the whole list. A validator is public after each start, so this has to
-be done before it is isolated, or costs its isolation for that time. It shows that the relay reached
-this validator then, and nothing about later: the validator counts only the last 60 seconds, and a
-restart forgets what it has seen.
+alone: stop the other relays for more than a minute, and look at `isolation-status` on every
+validator. Without a line `unmet=relay` the running relay reaches that validator. Do this before the
+validators are isolated: one that the relay does not reach returns to the public network. It
+shows that the relay reached this validator then, and nothing about later: the validator counts only
+the last 60 seconds, and a restart forgets what it has seen.
 
 **Replacing relay A by relay B** needs B as a prepared spare:
 
-- the validator was started with `--public-relay` for B as well as for A;
-- B is in the registry and is a member of the internal overlays (steps 3 and 4);
+- B is in the registry as well as A;
 - B has passed the test above once.
 
 This does not guarantee that the validators stay isolated. No command shows today whether B reaches
@@ -660,35 +658,37 @@ a given validator now, so retiring A may mean a time in public. A validator that
 relay for 60 seconds returns to the public network by itself and goes on validating there. It
 leaves again by itself when all conditions, with B seen, have held for ten minutes. So stop A at a time when that is acceptable,
 and look at `isolation-status` on every validator more than a minute later. If it says
-`unmet=relay`, B does not reach that validator: start A again, or repair B. Keep A as it is, with
-its row in the registry and its membership, until every validator does without it.
+`unmet=relay`, B does not reach that validator: start A again, or repair B. Keep A in the registry
+until every validator does without it.
 
-An identity that was not approved at the start needs a restart of the validator. It is public after
-that until all conditions have held for ten minutes again. So do steps 1, 3 and 4 for the new relay
-first, and restart one validator after the other, with the old relays still in the list.
+A new relay needs no restart of a validator, and an isolated one stays isolated: do steps 1 and 2 for
+it.
 
 To move a relay to another address, its operator sets the new one with `tosctl registry set-address
 --relay`. It needs no signature of a validator. An isolated validator then lets in the new address and
 no longer the old one, so another relay has to work meanwhile.
 
-**Removing a relay for good.** No command revokes a certificate. `del-fast-sync-overlay-client
-<relay id>` only stops this validator from issuing further ones:
+**Removing a relay for good.**
 
-1. Give that command on every validator that was given `add-fast-sync-overlay-client` for the
-   relay. One that is left out goes on renewing the membership.
-2. Wait an hour. The last certificate of each validator holds for 3600 seconds from its issue, or
-   until its signer is in none of the three validator sets. One that was made by hand with
-   `sign-overlay-member-certificate` holds until the time given there.
-3. Let the validators remove it from the registry, and take its `--auto-sign` out of the start
-   command of every validator that has one, at the next restart. A validator goes on signing for
-   the public overlays as long as either of the two names the relay. Once neither does, its
-   certificates end one hour after it issued the last one. This is separate from the membership
-   and does not end it.
-   The allowlist of an isolated validator holds IPv4 addresses, not identities. The
-   address is refused only once the transport has taken over the new list, and only if no member of
-   the three validator sets and no other relay has registered the same address and no custom overlay
-   names it.
-4. Take its `--public-relay` out at the next restart.
+1. Let the validators remove it from the registry: `tosctl registry relay propose`, `sign` and
+   `submit`. With the block that has this change each validator drops the relay from the internal
+   overlays, and no longer counts it for the condition `relay`. What the validator had already
+   accepted from it is finished; nothing more is accepted. If no other relay works, the validators
+   return to the public network.
+2. Take its `--auto-sign` out of the start command of every validator that has one, at the next
+   restart. A validator goes on signing for the public overlays as long as either of the two, the
+   registry or the option, names the relay. Once neither does, its certificates end one hour after
+   it issued the last one. This does not touch the internal overlays.
+3. If the relay was given member certificates before, with `add-fast-sync-overlay-client` or
+   `sign-overlay-member-certificate`, it can still come into the internal overlays with one, as any
+   other holder of one can: without places of its own for user messages, and without counting as a
+   relay. Give `del-fast-sync-overlay-client <relay id>` on every validator that issues them. The last
+   one of each validator holds for an hour from its issue, one made by hand until the time given
+   there, and none longer than its signer is in one of the three validator sets.
+
+The allowlist of an isolated validator holds IPv4 addresses, not identities. The address is refused
+only once the transport has taken over the new list, and only if no member of the three validator
+sets and no other relay has registered the same address and no custom overlay names it.
 
 ## Release note (for the release that adds the registry)
 
@@ -701,6 +701,9 @@ no longer the old one, so another relay has to work meanwhile.
 > runs this release or a later one. An older node finds no meaning for 46 and refuses the whole
 > configuration, so that validator can neither make masterchain blocks nor accept those of others.
 > `tosctl vote offer create --param 46` refuses unless `--assume-all-validators-upgraded` is given.
+>
+> The option `--public-relay` is gone, and a node does not start with it: take it out of the start
+> command. The relays are those in the registry.
 
 ## Limits
 

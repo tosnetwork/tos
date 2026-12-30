@@ -22,6 +22,7 @@
 #include "td/utils/port/Stat.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
+#include "test/registry-chain.h"
 #include "validator/fabric.h"
 #include "validator/full-node.hpp"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
@@ -100,16 +101,18 @@ class Config final : public ConfigHolder {
   UnixTime until_;
 };
 
-// A masterchain state with one shard. The full node takes the members of its internal overlays from it;
-// everything else about them is in the registry's snapshot.
+// A masterchain state with one shard. The full node takes the members of its internal overlays from it, the
+// relays by way of the registry in `root`; everything else about them is in the registry's snapshot.
 class State final : public MasterchainStateQ {
  public:
-  State(UnixTime time, UnixTime shard_time, UnixTime set_until, std::vector<AdnlNodeIdShort> members, bool parameter46)
-      : MasterchainStateQ(BlockIdExt{masterchainId, shardIdAll, 1, bits(1), bits(1)}, vm::CellBuilder{}.finalize_novm())
+  State(UnixTime time, UnixTime shard_time, UnixTime set_until, std::vector<AdnlNodeIdShort> members, bool parameter46,
+        td::Ref<vm::Cell> root, BlockSeqno key_block)
+      : MasterchainStateQ(BlockIdExt{masterchainId, shardIdAll, 1, bits(1), bits(1)}, std::move(root))
       , time_(time)
       , set_until_(set_until)
       , members_(std::move(members))
-      , parameter46_(parameter46) {
+      , parameter46_(parameter46)
+      , key_block_(key_block) {
     shard_ = td::make_ref<block::McShardHash>(BlockId{basechainId, shardIdAll, 1}, 0, 0, shard_time, bits(2), bits(2),
                                               block::CurrencyCollection{td::zero_refint()},
                                               block::CurrencyCollection{td::zero_refint()}, 0, 0, 0);
@@ -146,7 +149,7 @@ class State final : public MasterchainStateQ {
     return 0;
   }
   BlockIdExt last_key_block_id() const override {
-    return get_block_id();
+    return BlockIdExt{masterchainId, shardIdAll, key_block_, bits(1), bits(1)};
   }
   block::SizeLimitsConfig::ExtMsgLimits get_ext_msg_limits() const override {
     return {};
@@ -156,6 +159,7 @@ class State final : public MasterchainStateQ {
   UnixTime time_, set_until_;
   std::vector<AdnlNodeIdShort> members_;
   bool parameter46_;
+  BlockSeqno key_block_;
   td::Ref<block::McShardHash> shard_;
 };
 
@@ -269,12 +273,30 @@ class CountingOverlays final : public overlay::OverlayManager {
     }
   }
 
-  void create_semiprivate_overlay(AdnlNodeIdShort, overlay::OverlayIdFull id, std::vector<AdnlNodeIdShort>,
+  void create_semiprivate_overlay(AdnlNodeIdShort, overlay::OverlayIdFull id, std::vector<AdnlNodeIdShort> members,
                                   std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                   std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, std::string scope,
-                                  overlay::OverlayOptions) override {
-    internal[id.compute_short_id()] =
-        scope.find("\"workchain_id\": -1 ") != std::string::npos ? kMasterchain : kBasechain;
+                                  overlay::OverlayOptions options) override {
+    const auto shard = scope.find("\"workchain_id\": -1 ") != std::string::npos ? kMasterchain : kBasechain;
+    internal[id.compute_short_id()] = shard;
+    changes[shard].push_back(PSTRING() << "created with " << members.size() << " and "
+                                       << options.authorized_semiprivate_nodes_.size());
+    relays[shard] = std::move(options.authorized_semiprivate_nodes_);
+  }
+  void update_root_member_list(AdnlNodeIdShort, overlay::OverlayIdShort id, std::vector<AdnlNodeIdShort> members,
+                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
+                               overlay::OverlayPrivacyRules, td::uint64) override {
+    changes[internal.at(id)].push_back(PSTRING() << "now " << members.size());
+  }
+  void update_semiprivate_authorized_nodes(AdnlNodeIdShort, overlay::OverlayIdShort id,
+                                           std::vector<AdnlNodeIdShort> add, std::vector<AdnlNodeIdShort> remove,
+                                           td::uint64) override {
+    const auto shard = internal.at(id);
+    changes[shard].push_back(PSTRING() << "relays +" << add.size() << " -" << remove.size());
+    relays[shard].insert(add.begin(), add.end());
+    for (const auto &relay : remove) {
+      relays[shard].erase(relay);
+    }
   }
 
   bool hold = false;
@@ -283,6 +305,9 @@ class CountingOverlays final : public overlay::OverlayManager {
   std::vector<td::Promise<td::BufferSlice>> downloads;
   std::size_t refused_by_members = 0;
   std::map<overlay::OverlayIdShort, ShardIdFull> internal;
+  // What happened to each internal overlay, and the relays it admits.
+  std::map<ShardIdFull, std::vector<std::string>> changes;
+  std::map<ShardIdFull, std::set<AdnlNodeIdShort>> relays;
   // The members that answer pings, by the shard of the overlay.
   std::map<ShardIdFull, std::set<AdnlNodeIdShort>> answering;
 };
@@ -295,6 +320,13 @@ class Net {
   FullNodeOptions options;
   bool chain = true, shard_client = true, shard = true, sources = true, relay = true, paths = true;
   UnixTime set_until;
+  // The relays in the masterchain states, if they are not those of the snapshot.
+  std::optional<std::set<AdnlNodeIdShort>> listed;
+  // The registry in the states cannot be read.
+  bool incomplete = false;
+  // The members of the set, if they are not all of the snapshot; a node looks after a key block only.
+  std::optional<std::vector<AdnlNodeIdShort>> members;
+  BlockSeqno key_block = 1;
   // The members that answer in the internal overlays. The node is in none unless this is set at the start.
   std::map<ShardIdFull, std::set<AdnlNodeIdShort>> answering;
 
@@ -328,7 +360,6 @@ class Net {
       }
       promise.set_value(std::move(records));
     };
-    options.approved_relays_.insert(id_of(kRelay).pubkey_hash());
   }
   void enable() {
     options.isolation_.enabled_ = true;
@@ -434,12 +465,13 @@ class Net {
     if (shard) {
       shard_time_ = time();
     }
-    std::vector<AdnlNodeIdShort> members;
+    std::vector<AdnlNodeIdShort> in_set;
     for (const auto &row : table.rows) {
       if (!answering.empty() && row.seats[kCurrent]) {
-        members.push_back(row.seats[kCurrent]->adnl_id);
+        in_set.push_back(row.seats[kCurrent]->adnl_id);
       }
     }
+    in_set = members.value_or(std::move(in_set));
     scheduler_->run_in_context([&] {
       overlays_.get_actor_unsafe().answering = answering;
       auto &manager = manager_.get_actor_unsafe();
@@ -451,15 +483,14 @@ class Net {
         manager.get_registry_report(std::move(manager.asked));
       }
       if (shard_client) {
-        manager.shard_client = td::make_ref<State>(time(), time(), set_until, members, parameter46());
+        manager.shard_client = make_state(time(), time(), in_set);
         for (auto &promise : std::exchange(manager.waiting, {})) {
           manager.get_shard_client_state_block(std::move(promise));
         }
       } else {
         manager.shard_client = {};
       }
-      td::Ref<MasterchainState> state =
-          td::make_ref<State>(table.mc_time, shard_time_, set_until, members, parameter46());
+      auto state = make_state(table.mc_time, shard_time_, in_set);
       td::actor::send_closure(node_, &FullNodeImpl::on_new_masterchain_block, std::move(state),
                               std::set<ShardIdFull>{kMasterchain, kBasechain});
       if (relay) {
@@ -526,8 +557,7 @@ class Net {
     shard_time_ = static_cast<UnixTime>(td::Clocks::system()) - 100;
     scheduler_->run_in_context([&] {
       manager_.get_actor_unsafe().silent = true;
-      td::Ref<MasterchainState> state =
-          td::make_ref<State>(table.mc_time, shard_time_, set_until, std::vector<AdnlNodeIdShort>{}, parameter46());
+      auto state = make_state(table.mc_time, shard_time_, {});
       td::actor::send_closure(node_, &FullNodeImpl::on_new_masterchain_block, std::move(state),
                               std::set<ShardIdFull>{kMasterchain, kBasechain});
     });
@@ -580,6 +610,20 @@ class Net {
     CHECK(result);
     return std::move(*result);
   }
+  // What happened to the internal overlay of the shard since the last time, and whom it admits.
+  std::vector<std::string> changes(ShardIdFull shard) {
+    std::vector<std::string> result;
+    scheduler_->run_in_context([&] { result = std::exchange(overlays_.get_actor_unsafe().changes[shard], {}); });
+    return result;
+  }
+  std::set<AdnlNodeIdShort> relays(ShardIdFull shard) {
+    std::set<AdnlNodeIdShort> result;
+    scheduler_->run_in_context([&] { result = overlays_.get_actor_unsafe().relays[shard]; });
+    return result;
+  }
+  AdnlNodeIdShort own_id() const {
+    return table.rows[0].seats[kCurrent]->adnl_id;
+  }
   void in_scheduler(const std::function<void()> &run) {
     scheduler_->run_in_context(run);
     settle();
@@ -589,6 +633,27 @@ class Net {
   }
 
  private:
+  td::Ref<MasterchainState> make_state(UnixTime now, UnixTime shard_time, std::vector<AdnlNodeIdShort> in_set) {
+    std::set<AdnlNodeIdShort> names;
+    for (const auto &relay : table.relays) {
+      names.insert(relay.adnl_id);
+    }
+    names = listed.value_or(std::move(names));
+    // Most seconds have the same list, and the same cell then.
+    if (state_root_.is_null() || in_state_ != std::tuple(names, parameter46(), incomplete)) {
+      auto chain = registry_test::Chain::with({{1, 1, 1}}, {});
+      auto data = registry_test::registry_data({}, 0, registry_test::relays_named(names));
+      // The reader looks again only when the account is another one.
+      chain.registry().balance += incomplete ? 1 : 0;
+      chain.registry().data = incomplete ? vm::CellBuilder::create_pruned_branch(data, 1)->virtualize(0) : data;
+      if (!parameter46()) {
+        chain.params.erase(46);
+      }
+      state_root_ = chain.root();
+      in_state_ = {names, parameter46(), incomplete};
+    }
+    return td::make_ref<State>(now, shard_time, set_until, std::move(in_set), parameter46(), state_root_, key_block);
+  }
   bool parameter46() const {
     return table.status != RegistryTable::Status::unset;
   }
@@ -604,6 +669,8 @@ class Net {
   inline static const double kStart = td::Time::now();
   std::string directory_ = td::mkdtemp(td::get_temporary_dir(), "isolation-mode").move_as_ok();
   UnixTime shard_time_ = 0;
+  td::Ref<vm::Cell> state_root_;
+  std::tuple<std::set<AdnlNodeIdShort>, bool, bool> in_state_;
   std::unique_ptr<td::actor::Scheduler> scheduler_;
   td::actor::ActorOwn<keyring::Keyring> keyring_;
   td::actor::ActorOwn<adnl::AdnlPeerTableImpl> table_;
@@ -1101,6 +1168,149 @@ TEST(IsolationMode, WithoutARelayInTheRegistryItReturns) {
   net.run(610);
   ASSERT_EQ("isolated", net.state());
   ASSERT_TRUE(net.transport.back().only == members_and_relay());
+}
+
+// The snapshot and the state that decides who is admitted may be of two different blocks. For a new relay, a
+// removed one and a new address, each first in the one and then in the other: whoever is not in both does not
+// count, and the overlays follow the state alone.
+TEST(IsolationMode, TheSnapshotIsOfAnotherBlock) {
+  const std::set<AdnlNodeIdShort> none, one{id_of(kRelay)};
+  const auto relay_missing = [](Net &net) {
+    auto unmet = net.status().unmet;
+    return unmet[1].condition == IsolationCondition::relay ? unmet[1].detail : "not missing";
+  };
+  const auto name = id_of(kRelay).bits256_value().to_hex();
+  for (bool late : {true, false}) {
+    // A new relay. It keeps asking before it is admitted.
+    Net net;
+    net.answering = {{kMasterchain, {id_of(1)}}, {kBasechain, {id_of(1)}}};
+    const auto relays = std::exchange(net.table.relays, {});
+    net.start();
+    net.run(3);
+    ASSERT_EQ("none in the registry", relay_missing(net));
+    net.table.relays = late ? decltype(relays){} : relays;
+    net.listed = late ? one : none;
+    net.run(3);
+    ASSERT_TRUE(net.relays(kMasterchain) == (late ? one : none));
+    ASSERT_TRUE(net.relays(kBasechain) == (late ? one : none));
+    ASSERT_EQ(late ? name + " without a registered address" : "none in the registry", relay_missing(net));
+    net.table.relays = relays;
+    net.listed = one;
+    net.run(3);
+    ASSERT_TRUE(net.relays(kMasterchain) == one);
+    ASSERT_EQ("option waiting", net.unmet());
+  }
+  for (bool late : {true, false}) {
+    // One that is removed, while the node is isolated.
+    Net net;
+    net.enable();
+    net.answering = {{kMasterchain, {id_of(1)}}, {kBasechain, {id_of(1)}}};
+    net.start();
+    net.run(610);
+    ASSERT_EQ("isolated", net.state());
+    net.listed = late ? none : one;
+    if (!late) {
+      net.table.relays.clear();
+    }
+    net.run(2);
+    ASSERT_TRUE(net.relays(kMasterchain) == (late ? none : one));
+    ASSERT_EQ("public", net.state());
+    ASSERT_EQ("relay waiting", net.unmet());
+  }
+  // Another address: the transport goes by the snapshot, and nothing changes for the overlays.
+  Net net;
+  net.enable();
+  net.answering = {{kMasterchain, {id_of(1)}}, {kBasechain, {id_of(1)}}};
+  net.listed = one;
+  net.start();
+  net.run(610);
+  ASSERT_EQ("isolated", net.state());
+  net.changes(kMasterchain);
+  net.table.relays[0].endpoint = address(78);
+  net.run(3);
+  ASSERT_EQ("isolated", net.state());
+  ASSERT_TRUE(net.transport.back().only->contains(address(78).get_ipv4()));
+  ASSERT_TRUE(!net.transport.back().only->contains(address(kRelay).get_ipv4()));
+  ASSERT_TRUE(net.changes(kMasterchain).empty());
+}
+
+// What a relay showed before its removal is forgotten, also if it is added again a moment later.
+TEST(IsolationMode, ARelayThatIsAddedAgainHasToShowItself) {
+  Net net;
+  net.enable();
+  net.start();
+  net.run(3);
+  ASSERT_EQ("waiting", net.unmet());
+  net.relay = false;
+  net.run(2);
+  ASSERT_EQ("waiting", net.unmet());
+  const auto relays = std::exchange(net.table.relays, {});
+  net.run(2);
+  ASSERT_EQ("relay waiting", net.unmet());
+  net.table.relays = relays;
+  net.run(2);
+  ASSERT_EQ("relay waiting", net.unmet());
+  net.relay = true;
+  net.run(2);
+  ASSERT_EQ("waiting", net.unmet());
+}
+
+// The internal overlays are created once, with the list, and other
+// members come and go in place. Only when the node itself stops being a validator, or becomes one, are they
+// created again.
+TEST(InternalOverlays, MembersChangeInPlace) {
+  using Changes = std::vector<std::string>;
+  Net net;
+  net.answering = {{kMasterchain, {id_of(1)}}, {kBasechain, {id_of(1)}}};
+  net.start();
+  net.run(5);
+  const auto expect = [&](const Changes &changes) {
+    net.run(2);
+    const auto masterchain = net.changes(kMasterchain), basechain = net.changes(kBasechain);
+    ASSERT_TRUE(masterchain == changes);
+    ASSERT_TRUE(basechain == changes);
+  };
+  expect({"created with 4 and 1"});
+  // A key block that changes nothing.
+  net.key_block++;
+  expect({});
+  const std::vector<AdnlNodeIdShort> others{id_of(1), id_of(2), id_of(3), id_of(4)};
+  auto with_own = others;
+  with_own.push_back(net.own_id());
+  net.members = with_own;
+  net.key_block++;
+  expect({"now 5"});
+  net.listed = {id_of(kRelay + 1), id_of(kRelay + 2)};
+  expect({"relays +2 -1"});
+  // Listed itself, the node stays when it is no validator any more, but has to send in another way.
+  net.listed->insert(net.own_id());
+  expect({"relays +1 -0"});
+  // It is created for the new set, and again at once for what the node now asks the others to send.
+  net.members = others;
+  net.key_block++;
+  expect({"created with 4 and 3", "created with 4 and 3"});
+  net.members = with_own;
+  net.key_block++;
+  expect({"created with 5 and 3", "created with 5 and 3"});
+}
+
+// The registry cannot be read: there are no relays until it can, and the new validators do not wait for that.
+TEST(InternalOverlays, ValidatorsDoNotWaitForTheRegistry) {
+  using Changes = std::vector<std::string>;
+  Net net;
+  net.answering = {{kMasterchain, {id_of(1)}}, {kBasechain, {id_of(1)}}};
+  net.start();
+  net.run(3);
+  ASSERT_EQ(1u, net.relays(kMasterchain).size());
+  net.changes(kMasterchain);
+  net.incomplete = true;
+  net.members = std::vector{net.own_id(), id_of(1), id_of(2), id_of(3), id_of(4)};
+  net.key_block++;
+  net.run(2);
+  ASSERT_TRUE(net.changes(kMasterchain) == (Changes{"now 5", "relays +0 -1"}));
+  net.incomplete = false;
+  net.run(2);
+  ASSERT_TRUE(net.changes(kMasterchain) == Changes{"relays +1 -0"});
 }
 
 TEST(IsolationMode, ARefusedTransportOpensAgain) {

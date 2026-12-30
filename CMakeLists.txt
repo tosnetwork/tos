@@ -1307,9 +1307,11 @@ target_link_libraries(test-custom-overlay-addresses PRIVATE full-node validator 
 target_compile_definitions(test-custom-overlay-addresses PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
 # What the production full node knows when it decides to leave the public network, and what it does.
+# Its masterchain states hold the compiled registry contract, so it needs the generated code.
 add_executable(test-isolation-mode test/test-td-main.cpp test/test-isolation-mode.cpp)
 target_include_directories(test-isolation-mode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
-                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto ${CMAKE_CURRENT_BINARY_DIR}/crypto)
+add_dependencies(test-isolation-mode gen_fif)
 target_link_libraries(test-isolation-mode PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-isolation-mode PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")

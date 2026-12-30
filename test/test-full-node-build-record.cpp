@@ -265,8 +265,8 @@ class Overlays final : public overlay::Overlays {
   // Set to go on delivering through the callback of a shard that is gone, as
   // an overlay may for a moment.
   bool keep_callbacks = false;
-  void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id,
-                         overlay::OverlayPrivacyRules rules) override {
+  void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id, overlay::OverlayPrivacyRules rules,
+                         td::uint64) override {
     ++rule_updates;
     auto it = registered_.find(id);
     if (it == registered_.end()) {
@@ -362,12 +362,18 @@ class Overlays final : public overlay::Overlays {
                           std::shared_ptr<overlay::Certificate>) override {
     ++membership_updates;
   }
-  void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
-                                 overlay::OverlayMemberCertificate) override {
+  void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, overlay::OverlayMemberCertificate,
+                                 td::uint64) override {
+    ++membership_updates;
+  }
+  void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                           std::vector<adnl::AdnlNodeIdShort>, std::vector<adnl::AdnlNodeIdShort>,
+                                           td::uint64) override {
     ++membership_updates;
   }
   void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate) override {
+                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
+                               overlay::OverlayPrivacyRules, td::uint64) override {
     ++membership_updates;
   }
   void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override {

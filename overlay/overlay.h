@@ -94,7 +94,10 @@ class Overlay : public td::actor::Actor {
   virtual void update_peer_ip_str(adnl::AdnlNodeIdShort peer_id, td::string ip_str) = 0;
   virtual void update_member_certificate(OverlayMemberCertificate cert) = 0;
   virtual void update_root_member_list(std::vector<adnl::AdnlNodeIdShort> ids,
-                                       std::vector<PublicKeyHash> root_public_keys, OverlayMemberCertificate cert) = 0;
+                                       std::vector<PublicKeyHash> root_public_keys, OverlayMemberCertificate cert,
+                                       OverlayPrivacyRules rules) = 0;
+  virtual void update_semiprivate_authorized_nodes(std::vector<adnl::AdnlNodeIdShort> add,
+                                                   std::vector<adnl::AdnlNodeIdShort> remove) = 0;
   virtual void set_test_plumtree_neighbours(std::vector<adnl::AdnlNodeIdShort> neighbours) = 0;
   //virtual void receive_broadcast(td::BufferSlice data) = 0;
   //virtual void subscribe(std::unique_ptr<Overlays::Callback> callback) = 0;
