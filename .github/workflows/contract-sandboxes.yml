@@ -511,6 +511,9 @@ jobs:
 
       - name: Pool orders of a Quantum wallet owner, signed offline
         run: |
+          # The counted runs below go through a pipe; without this a test binary that
+          # prints its summary and then exits abnormally would pass the count check.
+          set -o pipefail
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p commands \
             --features owner-order-tests --lib wallet_owner_cmd::tests
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
