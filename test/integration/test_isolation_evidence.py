@@ -1035,6 +1035,63 @@ class CountsOfTheLoad(unittest.TestCase):
         self.assertIsNone(evidence.grown([self.line(at, at) for at in range(30)], 10, 50))
 
 
+class DownloadsInALog(unittest.TestCase):
+    LINE = (
+        b"[ 4][t 2][2026-12-30 09:00:0%d.500000][download-route.cpp:158]\t"
+        b"asking for %s in the %s network from %s"
+    )
+
+    def test_each_line_is_a_download(self):
+        lines = [
+            self.LINE % (1, b"block (0,8000000000000000,7):AB:CD", b"internal", b"F00D\x1b[0m"),
+            self.LINE % (2, b"the blocks after (-1,8,7)", b"public", b"BEEF"),
+            b"something else is asking for nothing",
+            b"[ 4][t 2][2026-12-30 09:00:01.500000] another line",
+        ]
+        self.assertEqual(
+            evidence.asks_in(lines),
+            [
+                evidence.Ask(
+                    1798621201.5, "block (0,8000000000000000,7):AB:CD", "internal", "F00D"
+                ),
+                evidence.Ask(1798621202.5, "the blocks after (-1,8,7)", "public", "BEEF"),
+            ],
+        )
+
+    def test_the_time_that_was_lost_inside(self):
+        def ask(at: float, what: str, network: str) -> evidence.Ask:
+            return evidence.Ask(at, what, network, "x")
+
+        asks = [
+            ask(7, "a", "public"),
+            ask(1, "a", "internal"),
+            ask(3, "a", "internal"),
+            # Only one of the two networks was asked for these.
+            ask(2, "b", "public"),
+            ask(2, "c", "internal"),
+            # The same thing once more, now without the members.
+            ask(9, "a", "public"),
+            ask(4, "d", "internal"),
+            ask(4.5, "d", "public"),
+        ]
+        self.assertEqual(evidence.lost_inside(asks), [0.5, 6])
+        self.assertEqual(evidence.lost_inside([]), [])
+
+    def test_what_a_console_says(self):
+        text = (
+            "status=ok block=7 dial_only=no\nrelay=AB address=1.2.3.4:5 usable=yes\n"
+            "relay=CD address=none usable=no\nregistered=x configured=y reason=no_row\n"
+            "state=public\nunmet=not-off: the console said off=1\nunmet=waiting: 5 of 60 s\n"
+        )
+        found = evidence.fields_of(text)
+        self.assertEqual(found["status"], ["ok"])
+        self.assertEqual((found["relay"], found["usable"]), (["AB", "CD"], ["yes", "no"]))
+        self.assertEqual((found["reason"], found["state"]), (["no_row"], ["public"]))
+        self.assertEqual(found["unmet"], ["not-off", "waiting"])
+        self.assertNotIn("off", found)
+        self.assertEqual(evidence.fields_of("unknown query\n"), {})
+
+
 class HowFar(unittest.TestCase):
     STATS: dict[str, str] = {
         "masterchainblock": "(-1,8000000000000000,120):AB:CD",

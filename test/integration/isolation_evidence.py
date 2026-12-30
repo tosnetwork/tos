@@ -20,6 +20,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
 from statistics import fmean, stdev
@@ -54,6 +55,8 @@ NO_RED = {
     "C5": "it is itself the red control of C1",
     "A0": "it only prepares the rows after it",
     "A19": "its checks have their controls in the groups",
+    "R2": "it shows what is possible, and forbids nothing",
+    "R8": "going back needs no condition; A10 has the control of the command",
     "B9": "it needs a node that forgets its relays when the set changes, and is run once on one",
 }
 
@@ -203,6 +206,14 @@ SUITES["more"] = {
     "a-wrong": Group("a", ("A1", "W1", "W2", "W3", "W4")),
     "a-wrong-relay": Group("a", ("A1", "A0", "W5")),
     "a-no-dht": Group("a", ("A1", "A0", "N1", "N2", "N3")),
+}
+# How the isolation gets to a network that runs: the nodes begin with the release before it, and the
+# operators go through all steps. In the second network one validator is forgotten.
+SUITES["rollout"] = {
+    "r-rollout": Group(
+        "r", ("R1", "R2", "R3", "R4", "R6", "R7", "R8"), Elections(600, 420, 300, 120)
+    ),
+    "r-left-behind": Group("r", ("R5",), Elections(420, 420, 300, 120)),
 }
 GROUPS = {name: group for suite in SUITES.values() for name, group in suite.items()}
 
@@ -2236,3 +2247,60 @@ def items(
             )
         )
     return result
+
+
+@dataclass(frozen=True)
+class Ask:
+    """A download that a node began, as its log tells it."""
+
+    at: float
+    # What it wants: a block, a proof of it, or those after it.
+    what: str
+    # internal or public
+    network: str
+    # Which node it asks, as the log writes it.
+    member: str
+
+
+ASKED_FOR = re.compile(
+    rb"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6})\d*\].*?asking for (.+) in the (internal|public) "
+    rb"network from ([^\s\x1b]+)"
+)
+
+
+def asks_in(lines: Iterable[bytes]) -> list[Ask]:
+    """The downloads in a log. They are there only if the node tells enough."""
+    return [
+        Ask(
+            datetime.fromisoformat(found[1].decode() + "+00:00").timestamp(),
+            *(part.decode(errors="replace") for part in found.groups()[1:]),
+        )
+        for line in lines
+        if b"asking for " in line and (found := ASKED_FOR.search(line))
+    ]
+
+
+def lost_inside(asks: Iterable[Ask]) -> list[float]:
+    """For each thing that a node asked the members for, and then the public network: how much later
+    that was. So much time it lost by asking the members first."""
+    first: dict[str, float] = {}
+    lost: list[float] = []
+    for ask in sorted(asks, key=lambda ask: ask.at):
+        if ask.network == "internal":
+            _ = first.setdefault(ask.what, ask.at)
+        elif (begun := first.pop(ask.what, None)) is not None:
+            lost.append(ask.at - begun)
+    return lost
+
+
+def fields_of(text: str) -> dict[str, list[str]]:
+    """What a console answers: `name=value` pairs, some of them several times. A condition that is not
+    met has a text after its name, and only the name is kept."""
+    found: dict[str, list[str]] = defaultdict(list)
+    for line in text.splitlines():
+        if line.startswith("unmet="):
+            found["unmet"].append(line.removeprefix("unmet=").split(":", 1)[0])
+            continue
+        for name, value in re.findall(r"(?:^|\s)([a-z_]+)=(\S+)", line):
+            found[name].append(value)
+    return dict(found)

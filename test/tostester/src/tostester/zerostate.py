@@ -185,6 +185,9 @@ class NetworkConfig:
     # override (60 s minimum storage, one win) to rehearse governance
     # activation of ordinary parameters.
     enable_config_voting: bool = False
+    # In how many rounds a proposal has to win under that profile. A round lasts as long as one
+    # validator set, so more than one needs a set that changes.
+    config_voting_min_wins: int = 1
 
 
 @dataclass
@@ -1079,10 +1082,14 @@ def create_zerostate(
     if config.enable_config_voting:
         # cfg_vote_setup#91 with identical normal/critical ConfigProposalSetup
         # (cfg_prop_setup#36: min_tot_rounds max_tot_rounds min_wins max_losses
-        # min_store_sec max_store_sec bit_price cell_price). min_wins = 1 lets
-        # a single validator's vote accept an ordinary proposal in one round.
+        # min_store_sec max_store_sec bit_price cell_price). min_wins = 1, the default
+        # here, lets a single validator's vote accept an ordinary proposal in one round.
+        wins = config.config_voting_min_wins
+        if isinstance(wins, bool) or not isinstance(wins, int) or not 1 <= wins <= 8:
+            raise ValueError("a proposal needs between one and eight won rounds")
         prop_setup = (
-            "<b x{36} s, 1 8 u, 8 8 u, 1 8 u, 8 8 u, 60 32 u, 31622400 32 u, 1 32 u, 500 32 u, b>"
+            f"<b x{{36}} s, {wins} 8 u, 8 8 u, {wins} 8 u, 8 8 u, "
+            "60 32 u, 31622400 32 u, 1 32 u, 500 32 u, b>"
         )
         voting_config_param = f"<b x{{91}} s, {prop_setup} ref, {prop_setup} ref, b> 11 config!\n"
     else:

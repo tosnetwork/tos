@@ -106,6 +106,29 @@ def test_voting_genesis_marks_global_version_mandatory_and_critical(tmp_path):
         assert members is not None and 8 in members
 
 
+@pytest.mark.parametrize("wins", [None, 1, 2])
+def test_voting_genesis_needs_as_many_won_rounds_as_asked(tmp_path, wins):
+    asked = {} if wins is None else {"config_voting_min_wins": wins}
+    config = generate(tmp_path / "wins", replace(CONFIG, enable_config_voting=True, **asked))
+    header = config[11].copy()
+    assert header.load_uint(8) == 0x91
+    for _ in ("ordinary", "critical"):
+        setup = header.load_ref().begin_parse()
+        # The tag and the rounds in all are before it, and the rounds that may be lost behind it.
+        assert setup.load_uint(8) == 0x36
+        fields = [setup.load_uint(8) for _ in range(4)]
+        assert fields == [wins or 1, 8, wins or 1, 8]
+
+
+@pytest.mark.parametrize("wins", [0, 9, True, "2"])
+def test_voting_genesis_refuses_other_numbers_of_won_rounds(tmp_path, wins):
+    with pytest.raises(ValueError):
+        generate(
+            tmp_path / "refused",
+            replace(CONFIG, enable_config_voting=True, config_voting_min_wins=wins),
+        )
+
+
 @pytest.mark.parametrize("algorithm, mask, key_size", [(MLDSA87, 2, 2592), (MLDSA65, 4, 1952)])
 def test_genesis_records_single_v17_suite_and_descriptor(tmp_path, algorithm, mask, key_size):
     config = generate(

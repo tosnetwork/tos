@@ -188,6 +188,7 @@ from registry_rehearsal import (
 )
 from tosapi import tos_api
 from toslib.toslibjson import ToslibError
+from tostester.install import Install
 from tostester.network import DHTNode, FullNode, Network, StartOptions
 from tostester.pq_election_fixture import make_pool_fixture
 from tostester.pq_initial_validator import (
@@ -216,7 +217,7 @@ SWITCHES = {
     **{
         name: (
             *((WAITS,) if g.waits != USUAL else ()),
-            *{"a": (SOURCES,), "b": (), "e": (LOAD, ANSWERS)}.get(g.kind, (LOAD,)),
+            *{"a": (SOURCES,), "b": (), "e": (LOAD, ANSWERS), "r": (ANSWERS,)}.get(g.kind, (LOAD,)),
         )
         for name, g in GROUPS.items()
     },
@@ -408,6 +409,10 @@ NEEDED_TO_STAY = frozenset(
 
 # How the checks of the gaps between blocks begin.
 GAP_ROW = ("longest time without a new block", "before the stop: longest time without a new block")
+
+
+# What runs one after the other, each with its rows and their titles.
+type Stage = tuple[Callable[[], Awaitable[None]], dict[str, str]]
 
 
 def free_space(path: Path) -> int:
@@ -935,6 +940,8 @@ class IsolationRehearsal(Rehearsal):
     group: Group | None = None
     waits: Waits = USUAL
     elections: Elections = Elections()
+    # In how many sets of validators a proposal has to win.
+    wins: int = 1
 
     def __init__(
         self,
@@ -956,6 +963,8 @@ class IsolationRehearsal(Rehearsal):
         # What v1 gives. The red control of run C changes it.
         self.allowance: int = self.group.allowance if self.group else HEAVY_ALLOWANCE
         self.kind: str = run
+        # Of the suite `rollout`: the release that its network begins with.
+        self.old_build: Path | None = None
         # Rows of other groups for which this one finds something.
         self.for_others: dict[str, Row] = {}
         self.with_red: bool = with_red
@@ -968,7 +977,7 @@ class IsolationRehearsal(Rehearsal):
         self.wave_began: float | None = None
         self.test_engine: Path | None = test_engine
         self.seats: list[str] = [
-            f"v{i + 1}" for i in range({"a": 6, "b": 7, "c": 4, "d": 4, "e": 4}[run])
+            f"v{i + 1}" for i in range({"a": 6, "b": 7, "c": 4, "d": 4, "e": 4, "r": 6}[run])
         ]
         self.genesis_seats: list[str] = self.seats[:6]
         # Runs C, D and E: one validator under load, on a network with delay.
@@ -985,7 +994,7 @@ class IsolationRehearsal(Rehearsal):
             self.loaders = ["v2", "v3", "c1", "c2"]
         self.outsiders: list[str] = [*self.relays, *self.clients]
         # The public nodes. Row A8 stops the first and starts it again after the validators are back.
-        self.public: list[str] = ["p2", "p"] if run == "a" else ["p"]
+        self.public: list[str] = ["p2", "p"] if run in ("a", "r") else ["p"]
         if self.group and "N3" in self.group.rows:
             self.public.append(NEWCOMER)
         self.space: Namespaces = Namespaces(
@@ -999,6 +1008,8 @@ class IsolationRehearsal(Rehearsal):
         self.table_fulls: int = 0
         self.most_neighbours: int = 0
         self.watching_since: float = math.inf
+        # Nodes that may end by themselves, because a row looks whether they do.
+        self.may_end: set[str] = set()
         self.rows_by_name: dict[str, Row] = {}
         self.sources_file: Path = out / "sources-v4"
         self.users: list[WalletV1] = []
@@ -1382,7 +1393,8 @@ class IsolationRehearsal(Rehearsal):
             now = time.time()
             for machine in self.machines.values():
                 pid = machine.node.process_id
-                if machine.running and pid is not None and not Path(f"/proc/{pid}").exists():
+                gone = pid is not None and not Path(f"/proc/{pid}").exists()
+                if machine.running and gone and machine.name not in self.may_end:
                     self.stop_with(Stopped(f"{machine.name} ended by itself"))
             for chain in (-1, 0):
                 grew = self.chain.grew[chain]
@@ -1711,8 +1723,10 @@ class IsolationRehearsal(Rehearsal):
 
         self.so_far.append(broken)
 
-    async def own_block(self, name: str, since: float, timeout: float = 60) -> float | None:
-        """When this validator first made a block that is in the chain."""
+    async def own_block(
+        self, name: str, since: float, timeout: float = 60, only: int | None = None
+    ) -> float | None:
+        """When this validator first made a block that is in the chain, or in that chain `only`."""
         machine = self.machines[name]
         rejected: set[bytes] = set()
         machine.none_until = None
@@ -1724,7 +1738,7 @@ class IsolationRehearsal(Rehearsal):
             machine.unasked = False
             machine.read_logs()
             for at, workchain, shard, seqno, root_hash in list(machine.collated):
-                if at < since or root_hash in rejected:
+                if at < since or root_hash in rejected or only not in (None, workchain):
                     continue
                 if seqno + 5 > self.chain.best[workchain]:
                     open_ones.append(at)
@@ -2126,6 +2140,19 @@ class IsolationRehearsal(Rehearsal):
         new.write_text("".join(f"{i.upper()}\n{i}\n" for i in ids))
         new.replace(self.sources_file)
 
+    @property
+    def base_install(self) -> Install:
+        """What the network is made with, and the program of the DHT."""
+        return self.install
+
+    def choose_programs(self):
+        """Before the first node starts, and after the engine for tests is chosen."""
+
+    async def first_order(self):
+        """The nodes begin with isolation, but it is not to begin before the rows that look."""
+        for name in self.seats:
+            await self.set_isolation(False, name)
+
     async def set_up(self, net: Network):
         self._net = net
         config = net.config
@@ -2134,6 +2161,7 @@ class IsolationRehearsal(Rehearsal):
         config.shard_validators = len(self.genesis_seats)
         config.auth_network_tag = hashlib.sha256(b"isolation rehearsal").digest()
         config.enable_config_voting = True
+        config.config_voting_min_wins = self.wins
         config.validator_economics_profile = True
         config.validator_election_stage_a_profile = True
         config.validator_election_stage_a_pq_genesis_count = len(self.genesis_seats)
@@ -2189,6 +2217,7 @@ class IsolationRehearsal(Rehearsal):
             for name in OTHER_THREE:
                 self.stores[name] = Growing(self.machines[name].node.directory)
 
+        self.choose_programs()
         for dht in self.dhts.values():
             await dht.run(StartOptions(threads=1, verbosity=1))
         await self.start(*self.first_nodes)
@@ -2202,8 +2231,7 @@ class IsolationRehearsal(Rehearsal):
         if self.kind == "d":
             watchers.append(self.watch_the_line())
         self.watchers = [asyncio.create_task(w) for w in (*watchers, self.watch_the_run())]
-        for name in self.seats:
-            await self.set_isolation(False, name)
+        await self.first_order()
 
         # The public node never stops, so the wallets keep their client.
         async with self.machines["p"].client_lock:
@@ -2220,7 +2248,9 @@ class IsolationRehearsal(Rehearsal):
         self._relay_operator = relay_operator.materialize(self.client)
         for pool in pools:
             await self.deploy(pool.state_init, POOL_FUNDS)
-        for blueprint in [WalletV1Blueprint(0) for _ in range(6 if self.kind == "b" else 24)]:
+        for blueprint in [
+            WalletV1Blueprint(0) for _ in range(6 if self.kind in ("b", "r") else 24)
+        ]:
             await self.fund(blueprint, (100 if self.under_load else 5) * TOS)
             self.users.append(blueprint.materialize(self.client))
         rows = self.group.rows if self.group else ()
@@ -2235,7 +2265,10 @@ class IsolationRehearsal(Rehearsal):
             await self.import_operator(f"operator-{seat + 1}", wallet)
             self.bind(seat, f"operator-{seat + 1}")
         await self.import_operator("relay-operator", self.relay_operator)
+        await self.first_registry()
 
+    async def first_registry(self):
+        """The registry, with the operators of all validators and without an address."""
         code = self.code("validator-registry")
         empty = begin_cell().store_uint(2, 8).store_uint(0, 32).store_uint(0, 16).store_uint(0, 2)
         assert code.hash.hex() == VECTORS["code_hash"]
@@ -5419,7 +5452,7 @@ class IsolationRehearsal(Rehearsal):
             self.space.create()
             self.space.prove_separation()
             async with Network(
-                self.install,
+                self.base_install,
                 self.out / "network",
                 base_port=23_500,
                 process_backend=self.space,
@@ -5556,7 +5589,7 @@ class IsolationRehearsal(Rehearsal):
 
     def programs(self) -> dict[str, Path]:
         """Those that the nodes run. With other waits than usual that is only the engine for tests."""
-        found = {"dht-server": self.install.dht_server_exe}
+        found = {"dht-server": self.base_install.dht_server_exe}
         if self.waits == USUAL:
             found["validator-engine"] = self.install.validator_engine_exe
         if self.test_engine is not None:
@@ -5605,8 +5638,9 @@ def contains(path: Path, text: bytes) -> bool:
     return text in path.read_bytes()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(make: type[IsolationRehearsal] = IsolationRehearsal, description: str | None = __doc__):
+    """`make` is what knows the rows. The suite `rollout` has a driver of its own."""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--run", choices=tuple(SWITCHES), required=True)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--tosctl", type=Path, required=True)
@@ -5619,6 +5653,11 @@ def main():
         "with TOS_INTERNAL_ANSWER_FAULT_INJECTION, for the validators of run e, and with "
         "TOS_SHORT_WAITS, for all nodes of a group",
     )
+    parser.add_argument(
+        "--old-build",
+        type=Path,
+        help="the build of the release that the suite `rollout` begins with",
+    )
     parser.add_argument("--out", type=Path, required=True, help="a new directory")
     parser.add_argument("--red-controls", action="store_true", help="run the red controls too")
     args = parser.parse_args()
@@ -5629,6 +5668,10 @@ def main():
         parser.error(
             "a run needs --test-engine, but the whole b and the usual one must not have it"
         )
+    old_build = args.old_build and args.old_build.resolve()
+    rollout = args.run in GROUPS and GROUPS[args.run].kind == "r"
+    if rollout != (old_build is not None) or rollout != (make is not IsolationRehearsal):
+        parser.error("isolation_rollout.py runs the suite rollout, with --old-build, and only that")
     enter_namespaces()
 
     if test_engine is not None and not all(contains(test_engine, s.encode()) for s in wanted):
@@ -5670,9 +5713,11 @@ def main():
     order_tool = args.stake_order_tool.resolve()
 
     async def rehearse() -> bool:
-        return await IsolationRehearsal(
+        rehearsal = make(
             args.run, build, args.tosctl.resolve(), order_tool, test_engine, out, args.red_controls
-        ).rehearse()
+        )
+        rehearsal.old_build = old_build
+        return await rehearsal.rehearse()
 
     sys.exit(0 if asyncio.run(rehearse()) else 1)
 

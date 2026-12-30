@@ -2116,6 +2116,9 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         whole = whole - {"C1", "C2", "C3"} | {"C5"}
         parts: set[str] = set()
         for name, group in (evidence.GROUPS | evidence.ALONE).items():
+            if group.kind == "r":
+                # These have a driver of their own, see test_isolation_rollout.py.
+                continue
             with self.subTest(group=name):
                 driver = self.driver(group.kind, {})
                 driver.group = group
