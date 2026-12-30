@@ -510,13 +510,14 @@ class Machine:
     )
     STAMP: re.Pattern[bytes] = re.compile(rb"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6})\d*\]")
 
-    # A list of ids is in braces.
+    # The log has ids in base64, and a list of them in braces.
+    KEY: str = r"[0-9A-Za-z+/]{43}="
     RELAYS: re.Pattern[bytes] = re.compile(
         rb"Relays in the internal network by masterchain block \d+: "
         rb"added (\{[^}]*\}), removed (\{[^}]*\})"
     )
     REFUSED: re.Pattern[bytes] = re.compile(
-        rb": received (?:query|message) in private overlay from unknown source ([0-9A-Fa-f]{64})"
+        rb": received (?:query|message) in private overlay from unknown source (%b)" % KEY.encode()
     )
 
     def read_logs(self):
@@ -533,12 +534,12 @@ class Machine:
             at = self.written(stamp[1])
             if match := self.RELAYS.search(line):
                 added, removed = (
-                    {key.decode().lower() for key in re.findall(rb"[0-9A-Fa-f]{64}", keys)}
+                    {base64.b64decode(key).hex() for key in re.findall(self.KEY.encode(), keys)}
                     for keys in match.groups()
                 )
                 self.lists.append((at, added, removed))
             elif match := self.REFUSED.search(line):
-                self.refusals.setdefault(match[1].decode().lower(), []).append(at)
+                self.refusals.setdefault(base64.b64decode(match[1]).hex(), []).append(at)
         for line in self.sessions.lines():
             if self.consensus is not None:
                 self.consensus.read(self.name, line)

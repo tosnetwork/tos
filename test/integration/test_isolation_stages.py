@@ -4,6 +4,7 @@ The driver is the real one, with made-up nodes. Needs the bindings, but no node 
 """
 
 import asyncio
+import base64
 import math
 import sys
 import tempfile
@@ -924,8 +925,12 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
     def test_what_a_validator_says_of_the_relays(self):
         path = self.out / "log"
-        one, two = "0A" * 32, "0B" * 32
-        head = "[ 2][t 1][2026-12-29 10:00:0{}.250000000][full-node.cpp:1][!x]\t{}\n"
+        # As a node writes them.
+        one = "lg6CGngq9+tULhEka4xQ62Dln6hbrkXHPzIiwvlY6kY="
+        two = "8n+K9Lc+w2td5Esd07+AwrNeD9Jdvs5HRXxNNI+EdjE="
+        head = (
+            "\x1b[1;33m[ 2][t 1][2026-12-29 10:00:0{}.250000000][full-node.cpp:1][!x]\t{}\x1b[0m\n"
+        )
         overlay = f"[overlay {two}@{two}]"
         refused = "{}: received {} in private overlay from unknown source {}"
         lines = [
@@ -948,9 +953,9 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         machine = rehearsal.Machine("v1", node)
         self.addCleanup(machine.log.close)
         zero = 1798538400.25
-        relay = one.lower()
+        relay, other = (base64.b64decode(key).hex() for key in (one, two))
         self.assertEqual(machine.changed(relay, 0, True), [zero])
-        self.assertEqual(machine.changed(two.lower(), 0, True), [zero])
+        self.assertEqual(machine.changed(other, 0, True), [zero])
         self.assertEqual(machine.changed(relay, 0, False), [zero + 2])
         self.assertEqual(machine.changed(relay, zero + 3, False), [])
         self.assertEqual(machine.refused(relay, 0), 2)
