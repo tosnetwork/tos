@@ -1716,14 +1716,18 @@ class ManyNetworks(unittest.TestCase):
                     period["longest"] = {"-1": 6.0, "0": 6.0}
             self.assertEqual(self.verdicts(results), ("FAIL", {"C1": "FAIL"}))
 
-    def join(self, at: Path, waves: Sequence[int], left_out: str = "") -> tuple[int, str, bool]:
+    def join(
+        self, at: Path, waves: Sequence[int], left_out: str = "", listed: bool = True
+    ) -> tuple[int, str, bool]:
         """The program that joins, after these waves were started. One group left nothing."""
         results = self.results(slow=1.3)
         commit = evidence.commit_of(HERE)
         for wave in waves:
             (at / f"{wave}").mkdir(exist_ok=True)
             names = [n for n, group in evidence.SUITES["cd"].items() if group.wave == wave]
-            _ = (at / f"{wave}/{evidence.WAVE_LIST}").write_text(json.dumps({"groups": names}))
+            if listed:
+                path = at / f"{wave}/{evidence.WAVE_LIST}"
+                _ = path.write_text(json.dumps({"groups": names}))
             for name in names:
                 if name == left_out:
                     continue
@@ -1744,9 +1748,9 @@ class ManyNetworks(unittest.TestCase):
 
     def test_nothing_is_said_before_both_waves_were_started(self):
         """Although what is there has failed."""
-        for wave in (1, 2):
-            with self.subTest(wave=wave), tempfile.TemporaryDirectory() as directory:
-                code, said, written = self.join(Path(directory), [wave])
+        for waves, listed in (([1], True), ([2], True), ([1, 2], False)):
+            with self.subTest((waves, listed)), tempfile.TemporaryDirectory() as directory:
+                code, said, written = self.join(Path(directory), waves, listed=listed)
                 self.assertEqual((code, written), (2, False))
                 self.assertIn("nothing is said before all waves were started", said)
                 self.assertNotIn("FAIL", said)
