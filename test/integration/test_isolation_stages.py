@@ -2243,6 +2243,115 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         for later in ("self.watch_heights(", ".toslib_client()", "self.until_the_chain_hears()"):
             self.assertLess(waits, source.index(later))
 
+    def commands(self, act: Callable[[rehearsal.Namespaces], None]) -> list[tuple[str, str]]:
+        """What two nodes make of it: in whose namespace, and which command or line of a batch."""
+        space, ran = rehearsal.Namespaces(["v1", "r1"]), list[tuple[str, str]]()
+
+        def sh(*command: str, text: str | None = None) -> str:
+            where = "the driver"
+            if command[0] == "nsenter":
+                where, command = command[1].rsplit("/", 1)[1], command[3:]
+            lines = text.splitlines() if text else [" ".join(command[1:])]
+            ran.extend((where, line) for line in lines)
+            return ""
+
+        with mock.patch.object(rehearsal, "sh", sh):
+            act(space)
+        return ran
+
+    def test_all_know_each_other_from_the_start(self):
+        ran = self.commands(rehearsal.Namespaces.create)
+        net, zero = rehearsal.SUBNET, "02:00:00:00:00:0"
+        fixed = [(w, line) for w, line in ran if line.startswith("neigh")]
+        macs = {rehearsal.DRIVER: f"{zero}0", f"{net}.1": f"{zero}1", f"{net}.2": f"{zero}2"}
+        own = {"the driver": rehearsal.DRIVER, "v1": f"{net}.1", "r1": f"{net}.2"}
+        wanted = [
+            (name, f"neigh add {ip} lladdr {mac} nud permanent dev {device}")
+            for name, mine in own.items()
+            for device in ("bridge" if name == "the driver" else "eth0",)
+            for ip, mac in macs.items()
+            if ip != mine
+        ]
+        self.assertEqual(sorted(fixed), sorted(wanted))
+        # These addresses are the ones of the devices, and a device that comes up later forgets.
+        self.assertIn(("the driver", f"link add bridge address {zero}0 type bridge"), ran)
+        for name, mac in (("v1", f"{zero}1"), ("r1", f"{zero}2")):
+            made = f"link add to-{name} type veth peer name eth0 address {mac} netns {name}"
+            self.assertIn(("the driver", made), ran)
+        ups = [i for i, (_, line) in enumerate(ran) if line.endswith(" up")]
+        self.assertLess(max(ups), min(map(ran.index, fixed)))
+
+    def test_nobody_keeps_the_address_that_a_node_has_left(self):
+        ran = self.commands(lambda space: space.move("r1", "10.0.0.2", "10.0.0.9"))
+        self.assertEqual(
+            ran,
+            [
+                ("the driver", "neigh del 10.0.0.2 dev bridge"),
+                ("v1", "neigh del 10.0.0.2 dev eth0"),
+                ("r1", "addr add 10.0.0.9/24 dev eth0"),
+                ("r1", "addr del 10.0.0.2/24 dev eth0"),
+            ],
+        )
+
+    async def test_a_full_table_of_neighbours_decides_nothing(self):
+        """Not even a run that has all its rows, and not one that ended for another reason."""
+        for before, now, cause, wanted in (
+            (7, 7, None, "PASS"),
+            (7, 7, Stopped("a node ended"), "FAIL"),
+            (7, 9, None, "NOT DECIDED"),
+            (7, 9, Stopped("a node ended"), "NOT DECIDED"),
+            (7, OSError("no answer"), None, "NOT DECIDED"),
+        ):
+            driver: Any = self.driver("a", {})
+            row = driver.rows_by_name["A2"] = evidence.Row("A2", "")
+            row.tell("x", "y")
+            row.finished, driver.with_red = cause is None, True
+            driver.table_fulls, driver.most_neighbours = before, 0
+            table = {"entries": 600, "thresh3": 1024, "table_fulls": now}
+            look = mock.Mock(side_effect=[now if isinstance(now, OSError) else table])
+            with (
+                self.subTest(before=before, now=now, cause=cause),
+                mock.patch.object(rehearsal, "neighbour_table", look),
+            ):
+                _ = driver.report(driver.unless_full(cause))
+                result = json.loads((self.out / "result.json").read_text())
+                self.assertEqual(result["result"], wanted)
+                if now == 9:
+                    self.assertIn("full 2 times (600 entries now, at most 1024", result["stopped"])
+                if cause:
+                    self.assertIn("a node ended", result["stopped"])
+
+    async def test_a_run_ends_when_the_table_of_neighbours_is_full(self):
+        driver: Any = self.driver("a", {})
+        driver.watching_since, driver.halt_limit = time.time(), 60
+        driver.loads, driver.load_log = [], mock.Mock()
+        driver.table_fulls, driver.most_neighbours = 7, 0
+        looks = [
+            {"entries": 900, "thresh3": 1024, "table_fulls": 7},
+            OSError("no answer"),
+            {"entries": 50, "thresh3": 1024, "table_fulls": 8},
+            asyncio.CancelledError(),
+        ]
+        with (
+            mock.patch.object(rehearsal, "neighbour_table", mock.Mock(side_effect=looks)),
+            mock.patch.object(asyncio, "sleep", mock.AsyncMock()),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await driver.watch_the_run()
+        self.assertIsInstance(driver.stopped.result(), NoEvidence)
+        self.assertEqual(driver.most_neighbours, 900)
+
+    def test_the_table_of_neighbours_is_read_before_and_after(self):
+        source = inspect.getsource(rehearsal.IsolationRehearsal.rehearse)
+        before = source.index('self.table_fulls = table["table_fulls"]')
+        self.assertLess(before, source.index("self.space.create()"))
+        self.assertTrue(source.rstrip().endswith("return self.report(self.unless_full(cause))"))
+
+    def test_the_table_of_neighbours_can_be_read(self):
+        table = rehearsal.neighbour_table()
+        self.assertEqual(set(table), {"entries", "thresh3", "table_fulls"})
+        self.assertGreater(table["thresh3"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
