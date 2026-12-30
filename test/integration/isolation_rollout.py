@@ -75,6 +75,9 @@ BALANCE = 60
 VOTERS = 5
 # A round has to be over before the set changes, so none begins later than this before it.
 ROUND = 90
+# And none begins earlier than this after a change of the set. A node may still sign for the old set
+# when the chain already has the new one, and the contract refuses such a vote.
+SETTLED = 30
 # How long a voter repeats the check if its node does not have the proposal yet. Taken from ROUND.
 REPEATS = 20
 # Longer than one command of the registry takes.
@@ -402,9 +405,11 @@ class Rollout(IsolationRehearsal):
     async def time_for_a_round(self) -> int:
         """The set in which the votes go out. If it ends too soon, that is the next one."""
         now = await self.active_set()
+        since = now["since"]
         if now["until"] - time.time() < ROUND:
-            return await self.another_set(now["since"])
-        return now["since"]
+            since = await self.another_set(since)
+        await self.until(since + SETTLED)
+        return since
 
     # The programs of the operators.
 
@@ -941,10 +946,13 @@ class Rollout(IsolationRehearsal):
         vote = self.private / f"vote-{name}-{time.time_ns()}.boc"
         _ = await self.ordered(name, f"create-proposal-vote 0x{digest} {vote}")
         async with self.wallet_locks[seat]:
+            number = (await self.operators[seat].current).seqno
             to = f"-1:{CONFIG.hash_part.hex()}"
             await self.send(
                 f"operator-{seat + 1}", to, 1, "--body-boc", self.as_text(vote), "--bounce"
             )
+            # A stake goes out from the same wallet. It must not take the same number.
+            await self.until_sent(seat, number)
 
     async def votes_for(self, digest: str) -> tuple[int, int] | None:
         """The voters of this round and the rounds won, by `tosctl vote offer diff`. None if the

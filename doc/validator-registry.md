@@ -791,8 +791,11 @@ tosctl vote offer diff --hash <hash>
 ```
 
 What is not used comes back. The last command shows the rounds that are won. With two rounds, as at the
-genesis, all vote once, wait until the validator set has changed (parameter 34), check again and vote once more. A
-vote in the same set counts only once.
+genesis, all vote once, wait until the validator set has changed (parameter 34) and half a minute more, check again
+and vote once more. A vote in the same set counts only once. A vote is signed for the set that the node knows at
+that moment. If the set changes before the vote arrives, the contract refuses it, although the wallet says
+`Transfer sent`. So do not vote in the last minutes of a set. If `Voters` has not grown a minute after your vote and
+the round is not won, vote again.
 
 **Confirm.** Within a minute after the last vote `show-registry` says `status=ok` on every validator, with
 `reason=no_row`, because nobody is registered yet. The chain goes on, and nobody is isolated.

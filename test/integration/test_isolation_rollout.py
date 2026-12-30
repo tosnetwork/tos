@@ -185,6 +185,21 @@ class MadeUpChain:
         return max(b - a for a, b in zip(marks, marks[1:], strict=False))
 
 
+class Operator:
+    """The wallet of an operator. Only its number is asked for."""
+
+    def __init__(self, numbers: list[int], seat: int):
+        self.numbers: list[int] = numbers
+        self.seat: int = seat
+
+    async def state(self) -> Any:
+        return mock.Mock(seqno=self.numbers[self.seat])
+
+    @property
+    def current(self) -> Awaitable[Any]:
+        return self.state()
+
+
 class Town(rollout.Rollout):
     """The rollout with nodes, a chain and commands that are made up. `wrong` is what is wrong."""
 
@@ -237,7 +252,7 @@ class Town(rollout.Rollout):
             Any, mock.Mock(validator_engine_exe=Path("old"), dht_server_exe=Path("old-dht"))
         )
         self.install = cast(Any, mock.Mock(validator_engine_exe=Path("new")))
-        self.operators = cast(Any, [None] * 6)
+        self.operators = cast(Any, [Operator([0] * 6, seat) for seat in range(6)])
         self.registered, self.relays_there, self.offers = set(), set(), {}
         self.offers_checked = {}
         self.value = self.voted_at = None
@@ -256,9 +271,9 @@ class Town(rollout.Rollout):
     def registry_says(self) -> str:
         return "unset" if self.value is None else "stale" if "unread" in self.wrong else "ok"
 
-    def set_number(self) -> int:
+    def set_number(self, when: float | None = None) -> int:
         """Which set of validators is active."""
-        past = self.clock.now - self.genesis - self.elections.first
+        past = (when or self.clock.now) - self.genesis - self.elections.first
         return 0 if past < 0 else 1 + int(past // self.elections.later)
 
     def second(self):
@@ -344,6 +359,10 @@ class Town(rollout.Rollout):
 
     @override
     async def until_staked(self):
+        await self.go(1)
+
+    @override
+    async def until_sent(self, seat: int, number: int):
         await self.go(1)
 
     @override
@@ -439,7 +458,9 @@ class Town(rollout.Rollout):
         if what == "show-custom-overlays":
             return True, "" if "forgets" in self.wrong else "\n".join(host.overlays)
         if what == "create-proposal-vote":
-            _ = Path(more[1]).write_text(f"{name} {more[0]}")
+            # For a moment after a change the node still signs for the set before.
+            knows = self.set_number(self.clock.now - rollout.SETTLED + 5)
+            _ = Path(more[1]).write_text(f"{name} {more[0]} {knows}")
         if what == "set-isolation":
             host.off = more[0] == "off"
         if what == "isolation-status":
@@ -538,7 +559,9 @@ class Town(rollout.Rollout):
         return "warning: read it\n" + json.dumps({"proposal_hash": digest})
 
     def hand_in(self, vote: str):
-        name, digest = vote.split()
+        name, digest, knew = vote.split()
+        if int(knew) != self.set_number():
+            return
         digest = digest.removeprefix("0x")
         offer = self.offers.get(digest)
         if "misled" in self.wrong:
@@ -862,17 +885,6 @@ class Rows(unittest.IsolatedAsyncioTestCase):
         sent: list[int] = []
         numbers = [0] * 6
 
-        async def number(seat: int) -> Any:
-            return mock.Mock(seqno=numbers[seat])
-
-        class Operator:
-            def __init__(self, seat: int):
-                self.seat: int = seat
-
-            @property
-            def current(self) -> Awaitable[Any]:
-                return number(self.seat)
-
         async def stake(seat: int, _election: int):
             sent.append(seat)
             numbers[seat] += 1
@@ -890,7 +902,7 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             cast(Any, host).console_lock = asyncio.Lock()
         town.pools = cast(Any, [mock.Mock(hash_part=bytes([i])) for i in range(6)])
         town.staked, town.stakes = set(), {}
-        town.operators = cast(Any, [Operator(seat) for seat in range(6)])
+        town.operators = cast(Any, [Operator(numbers, seat) for seat in range(6)])
         town.hosts["v5"].running = False
         with (
             mock.patch.object(rollout.time, "time", town.clock.time),
@@ -911,6 +923,45 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(town.staked, {7})
             await town.stake_the_rest()
             self.assertEqual(len(sent), 7)
+
+    async def test_no_round_near_a_change_of_the_set(self):
+        for left, wanted in ((200, 0), (rollout.ROUND, 0), (rollout.ROUND - 10, 1)):
+            with self.subTest(left=left):
+                town = self.town("r-rollout")
+                ends = int(town.genesis + town.elections.first)
+                begins = (await town.active_set())["since"]
+                town.clock.now = ends - left
+
+                async def eventually(_: str, check: Callable[[], Awaitable[Any]], _limit: int):
+                    while (found := await check()) is None:
+                        await town.go(1)
+                    return found
+
+                with (
+                    mock.patch.object(rollout.time, "time", town.clock.time),
+                    mock.patch.object(rehearsal.asyncio, "sleep", town.go),
+                    mock.patch.object(rollout, "eventually", eventually),
+                ):
+                    since = await town.time_for_a_round()
+                self.assertEqual(since, ends if wanted else begins)
+                self.assertGreaterEqual(town.clock.now, since + rollout.SETTLED)
+                self.assertLess(town.clock.now - ends, rollout.SETTLED + 3)
+
+    async def test_a_vote_and_a_stake_do_not_take_the_same_number(self):
+        town, numbers, order = self.town("r-rollout"), [4] * 6, list[str]()
+        town.operators = cast(Any, [Operator(numbers, seat) for seat in range(6)])
+
+        async def send(*_: object):
+            assert town.wallet_locks[2].locked()
+            order.append("sent")
+
+        async def until_sent(seat: int, number: int):
+            assert town.wallet_locks[2].locked()
+            order.append(f"{seat}: {number} is taken")
+
+        with mock.patch.multiple(town, send=send, until_sent=until_sent):
+            await town.cast(2, "aa")
+        self.assertEqual(order, ["sent", "2: 4 is taken"])
 
     async def test_no_command_of_the_registry_beside_an_election(self):
         """The wallet of an operator has one number for both, and the stake is more important."""
