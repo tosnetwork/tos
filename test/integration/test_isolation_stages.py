@@ -204,7 +204,9 @@ class Peer:
         self.backs: list[tuple[float, str]] = []
         self.allowed: set[str] = set()
         self.made: list[float] = []
-        self.log_complete: bool = True
+        self.log_complete: bool = not (name == "v6" and "cut" in world.faults)
+        # Whether it went back at once after an entry, since its start or since it had a reason to.
+        self.turned: bool = False
         self.sessions: Any = mock.Mock(complete=True)
         self.unasked: bool = False
         self.none_until: float | None = None
@@ -290,6 +292,8 @@ class World(Clock):
         self.lost: set[str] = {"p3"}
         self.chain: evidence.Chain = evidence.Chain()
         self.next: float = self.now
+        # When the first block came without the DHT.
+        self.resumed: float | None = None
 
     @property
     def validators(self) -> list[Peer]:
@@ -318,7 +322,11 @@ class World(Clock):
         if up:
             chain.asked.append(self.now)
         height = chain.best[-1]
-        if len(makers) >= 4 and "halted" not in self.faults:
+        stands = False
+        if len(makers) >= 4 and self.table and not self.dht:
+            self.resumed = self.resumed or self.now
+            stands = "stands" in self.faults and 20 <= self.now - self.resumed < 40
+        if len(makers) >= 4 and not stands:
             height += 1
             for number in (-1, 0):
                 chain.best[number] = height
@@ -376,8 +384,11 @@ class World(Clock):
         v.unmet = unmet
         allowed = {ip for ip, _ in self.table.values()}
         if v.isolated and unmet:
-            v.isolated = False
+            v.isolated = v.turned = False
             v.backs.append((self.now, ": ".join(next(iter(unmet.items())))))
+        elif v.isolated and "turns" in self.faults and not v.turned:
+            v.isolated, v.turned = False, True
+            v.backs.append((self.now, "in-step: for a moment"))
         elif v.isolated and allowed != v.allowed:
             v.allowed = allowed
             v.lists.append(self.now)
@@ -418,6 +429,7 @@ class FurtherRows(unittest.IsolatedAsyncioTestCase):
             for name in names:
                 peer = peers[name]
                 peer.running, peer.isolated, peer.good_since = True, False, None
+                peer.turned = False
                 peer.grew = world.now
                 peer.seen.clear()
             begun = world.now
@@ -588,12 +600,17 @@ class FurtherRows(unittest.IsolatedAsyncioTestCase):
                 # The isolation shuts nobody out, and the controls notice that.
                 ("open",): {"W1", "W2", "W3", "W4"},
                 ("quiet",): {"W1"},
+                # The log of v6 is cut: that it never left or returned is not known then.
+                ("cut",): {"W1", "W2", "W3"},
+                # Each goes back once, before the last one is isolated.
+                ("turns",): {"W1", "W2", "W3"},
                 ("slow",): {"W1", "W2", "W3", "W4"},
             },
         )
 
     async def test_a_relay_with_a_wrong_address(self):
-        await self.check("a-wrong-relay", {("loop",): {"W5"}, ("open",): {"W5"}, ("slow",): {"W5"}})
+        faults = ("loop", "open", "slow", "cut", "turns")
+        await self.check("a-wrong-relay", {(fault,): {"W5"} for fault in faults})
 
     async def test_without_the_dht(self):
         await self.check(
@@ -602,6 +619,10 @@ class FurtherRows(unittest.IsolatedAsyncioTestCase):
                 ("no-registry",): {"N1", "N2", "N3"},
                 ("remembers",): {"N1", "N3"},
                 ("announces",): {"N3"},
+                # For 20 s, after the blocks have come again and before anybody is isolated.
+                ("stands",): {"N1"},
+                ("cut",): {"N1", "N2", "N3"},
+                ("turns",): {"N1", "N2"},
             },
         )
 

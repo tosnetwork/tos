@@ -306,6 +306,8 @@ CUT_OFF = 60
 FINDS_NOBODY = 120
 # How long a validator that went back to the public network may need until it is level again.
 BACK_IN_STEP = 120
+# So long one that has gone in again is watched, whether it stays there.
+STAYS_IN = 30
 # So long the wrong address of a relay is in the registry while another relay works.
 UNNOTICED = 150
 # How a validator names a relay that asks it from another address than the registered one.
@@ -3225,8 +3227,8 @@ class IsolationRehearsal(Rehearsal):
         good = status.state == "public" and "mismatch" in why.get("registered", "")
         shown = f"{status.state}, {why}"
         row.check(f"{MISTAKEN} stays public and says why", shown, "registered: mismatch", good)
-        left = self.machines[MISTAKEN].left_for_isolation(since)
-        row.check(f"{MISTAKEN} never left", left or "never", "never", left is None)
+        left = self.entries([MISTAKEN], since) or "none"
+        row.check(f"entries of {MISTAKEN}", left, "none", self.none_entered([MISTAKEN], since))
         self.check_the_others(row, begun)
 
     async def in_step_again(self, row: Row, name: str, since: float, limit: float):
@@ -3247,6 +3249,9 @@ class IsolationRehearsal(Rehearsal):
         what = f"until {MISTAKEN} makes blocks again"
         await self.first_block(row, what, MISTAKEN, written, 180, 180)
         _ = await self.isolated(row, [MISTAKEN], written, self.waits.settle + 300)
+        await self.until(time.time() + STAYS_IN)
+        gone = self.leavers([MISTAKEN], written)
+        row.check(f"returns of {MISTAKEN} with the right address", gone, "none", gone.none)
 
     async def w2_corrected(self):
         row, begun = self.row("W2"), time.time()
@@ -3371,7 +3376,7 @@ class IsolationRehearsal(Rehearsal):
         entered = max(at for _, at in times.values())
         # Longer than a relay counts as seen.
         await self.until(entered + FRESH + 30)
-        gone = self.leavers(names, entered)
+        gone = self.leavers(names, written)
         row.check("returns with this relay alone, at its right address", gone, "none", gone.none)
         await self.start(*others)
         interval = self.chain.interval(begun, time.time())
@@ -3415,13 +3420,16 @@ class IsolationRehearsal(Rehearsal):
         self.note("the DHT is back")
         return time.time()
 
-    async def chain_goes_on(self, row: Row, what: str, since: float):
-        height = self.chain.best[-1]
+    async def chain_goes_on(self, row: Row, what: str, since: float) -> float:
+        """Waits until the masterchain and the shard have new blocks, and says since when they do."""
+        before = dict(self.chain.best)
 
         async def grows(_: str) -> tuple[float, bool]:
-            return self.chain.asked[-1], self.chain.best[-1] > height + 5
+            good = all(self.chain.best[chain] > height + 5 for chain, height in before.items())
+            return self.chain.asked[-1], good
 
         await self.needed(row, what, ["the chain"], grows, since, HALT)
+        return time.time()
 
     async def n1_without_addresses(self):
         """The control: with an empty registry nobody finds another one, until the DHT is back. The
@@ -3440,9 +3448,8 @@ class IsolationRehearsal(Rehearsal):
         if still and not self.chain.watched(since, time.time()):
             still = None
         row.red("blocks without the DHT and without addresses in the registry", grew, still)
-        await self.chain_goes_on(
-            row, "until blocks come again with the DHT", await self.dht_again()
-        )
+        again = await self.dht_again()
+        _ = await self.chain_goes_on(row, "until blocks come again with the DHT", again)
         self.halt_limit = HALT
         for name in public:
             unblock(name)
@@ -3460,23 +3467,27 @@ class IsolationRehearsal(Rehearsal):
         self.forget("p2")
         _ = await self.all_down()
         started = await self.start(*self.seats, *self.relays)
-        await self.chain_goes_on(row, "until blocks come again without the DHT", started)
+        what = "until blocks come again without the DHT"
+        since = await self.chain_goes_on(row, what, started)
         self.halt_limit = HALT
-        since = self.chain.grew[-1][-1]
+        # From here on, and not only once they are isolated.
+        _ = self.meanwhile(row, names, since)
         times = await self.entered_in_time(
             *(row, started, dict.fromkeys(names, since), "{}, from the first blocks to leaving"),
             *(settle - 15, settle + 60, settle + 300),
         )
-        entered = max(at for _, at in times.values())
-        _ = self.meanwhile(row, names, entered)
-        await self.until(entered + 60)
-        gone = self.leavers(names, entered)
+        await self.until(max(at for _, at in times.values()) + 60)
+        gone = self.leavers(names, started)
         row.check("returns", gone, "none", gone.none)
-        interval = self.chain.interval(entered, time.time())
-        row.at_most("longest time without a new block, isolated", interval, INTERVAL)
+        interval = self.chain.interval(since, time.time())
+        row.at_most("longest time without a new block after that", interval, INTERVAL)
 
     async def n2_one_again(self):
-        await self.restarts(self.row("N2"), self.forget)
+        row, begun = self.row("N2"), time.time()
+        await self.restarts(row, self.forget)
+        await self.until(time.time() + STAYS_IN)
+        gone = self.leavers(["v2"], begun)
+        row.check("returns of v2", gone, "none", gone.none)
 
     async def height_of(self, name: str) -> int | None:
         """The masterchain block that a node has. One that has none after the zero state says that it
