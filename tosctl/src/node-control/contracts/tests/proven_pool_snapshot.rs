@@ -1204,6 +1204,12 @@ async fn raw_account_read_from_recorded_proof() {
 // These tests deliberately corrupt the trusted verifier's output to exercise
 // the Rust response-binding boundary. They are not cryptographic proof tests.
 async fn raw_account_response_binding(mutation: &str, expected: Option<&str>) {
+    account_response_binding(mutation, expected, false).await
+}
+
+/// `presence` selects the reader that also answers for an absent or frozen account; it
+/// binds the same response fields as the plain reader.
+async fn account_response_binding(mutation: &str, expected: Option<&str>, presence: bool) {
     use base64::Engine as _;
     let case = Case::new();
     let mut files = historical_material();
@@ -1246,13 +1252,20 @@ async fn raw_account_response_binding(mutation: &str, expected: Option<&str>) {
         ),
     );
     let config = case.config(wrapper, case.material(&files), false);
-    let result = ProvenGetterProvider::new(&config)
-        .unwrap()
-        .read_account(&address(ELECTOR), &historical())
-        .await;
+    let provider = ProvenGetterProvider::new(&config).unwrap();
+    let result = if presence {
+        provider.read_account_presence(&address(ELECTOR), &historical()).await.map(|presence| {
+            assert!(
+                matches!(presence, contracts::proven_getters::ProvenPresence::Present(_)),
+                "a present account was reported absent"
+            );
+        })
+    } else {
+        provider.read_account(&address(ELECTOR), &historical()).await.map(|_| ())
+    };
     match expected {
         None => {
-            assert!(result.is_ok(), "positive wrapper control failed");
+            assert!(result.is_ok(), "positive wrapper control failed: {result:?}");
         }
         Some(reason) => match result {
             Ok(_) => panic!("accepted corrupted {mutation}"),
@@ -1291,6 +1304,25 @@ async fn raw_binding_data() {
 #[tokio::test]
 async fn raw_binding_balance() {
     raw_account_response_binding("balance", Some("raw account balance mismatch")).await;
+}
+
+// The same corruptions through the presence reader. The names keep clear of the `raw_`
+// filter the guard controls count.
+#[tokio::test]
+async fn presence_binding_positive_control() {
+    account_response_binding("none", None, true).await;
+}
+#[tokio::test]
+async fn presence_binding_refuses_each_corrupted_field() {
+    for (mutation, reason) in [
+        ("state_hash", "raw account state hash mismatch"),
+        ("address", "raw account address mismatch"),
+        ("code_hash", "raw account code/data mismatch"),
+        ("data_hash", "raw account code/data mismatch"),
+        ("balance", "raw account balance mismatch"),
+    ] {
+        account_response_binding(mutation, Some(reason), true).await;
+    }
 }
 
 #[tokio::test]
