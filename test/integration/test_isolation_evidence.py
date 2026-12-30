@@ -1748,6 +1748,9 @@ class ManyNetworks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             campaign = evidence.Campaign.begin("cd", root, self.DRIVER)
+            # Not in another order either.
+            with self.assertRaises(evidence.NoCampaign):
+                _ = campaign.begin_wave(root, 2)
             for wave in (0, 1):
                 if wave:
                     self.wave(campaign, root, wave)
@@ -1812,7 +1815,8 @@ class ManyNetworks(unittest.TestCase):
             self.assertIn(f"is of the campaign {campaigns[1].id}", said)
             # By their names they are not taken at all.
             places = [str(root / f"{wave}/d{wave}-01") for wave, root in enumerate(roots, 1)]
-            for more in (places, ["--campaign", str(roots[1]), *places]):
+            one_wave = ["--suite", "look", "--campaign", str(roots[1])]
+            for more in (places, ["--campaign", str(roots[1]), *places], one_wave):
                 code, said, written = self.join(roots[0], *more)
                 self.assertEqual((code, written), (2, False))
                 self.assertIn("needs its campaign", said)
@@ -1854,6 +1858,8 @@ class ManyNetworks(unittest.TestCase):
             _ = (root / "look" / evidence.WAVE_LIST).write_text(json.dumps(names))
             look = root / "look/look-01"
             self.assertIsNone(evidence.campaign_of("look-01", look, self.DRIVER))
+            # The others look for it by its name.
+            refused("look-01", "look/elsewhere")
 
     def test_a_network_counts_once(self):
         """However alike its pairs are, they are not two proofs."""
