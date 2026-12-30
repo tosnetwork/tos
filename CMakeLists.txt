@@ -803,7 +803,7 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 # 2.9 percent; 300 seeds vary by 0.15 around it.
 add_test(NAME plumtree-graph-sim-simple-loss
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/plumtree/loss-rate.py
-          --seeds 300 --max-missed-percent 3.9 $<TARGET_FILE:plumtree-graph-sim>
+          --seeds 300 --due-per-run 60 --max-missed-percent 3.9 $<TARGET_FILE:plumtree-graph-sim>
           --smoke --broadcast-mode simple --packet-loss 0.08 --broadcast-count 5)
 add_test(NAME plumtree-graph-sim-partition-recovery
   COMMAND plumtree-graph-sim --smoke --isolate-node 11 --isolate-broadcasts 2 --broadcast-count 3 --seed 23)
