@@ -291,8 +291,8 @@ AES-256-GCM). The named fields are sealed with the key: a file in which one of t
 changed does not open. The command has no way to write a rescue key. It reads the file
 back from the disk and opens it before it does anything else. With `--remove-from-vault`
 it then takes the daily key out of this machine's vault; without it the last line says
-that the key remains. Choose a passphrase of twelve characters or more, and carry it
-apart from the file. Removing the record does not erase earlier copies of the vault file
+that the key remains. Choose a passphrase of twelve bytes or more (at most 1024), and
+carry it apart from the file. Removing the record does not erase earlier copies of the vault file
 that a disk or a backup may still hold.
 
 `import-daily-key` asks for the passphrase and stores the key only when all of this

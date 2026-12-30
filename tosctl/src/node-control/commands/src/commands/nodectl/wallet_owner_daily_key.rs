@@ -263,11 +263,11 @@ fn new_passphrase(
     let first = ask("Passphrase for the transfer file (hidden): ")?;
     ensure!(
         first.len() >= MIN_PASSPHRASE_BYTES,
-        "the passphrase must have at least {MIN_PASSPHRASE_BYTES} characters; nothing was written"
+        "the passphrase must have at least {MIN_PASSPHRASE_BYTES} bytes; nothing was written"
     );
     ensure!(
         first.len() <= MAX_PASSPHRASE_BYTES,
-        "the passphrase must have at most {MAX_PASSPHRASE_BYTES} characters; nothing was written"
+        "the passphrase must have at most {MAX_PASSPHRASE_BYTES} bytes; nothing was written"
     );
     let second = ask("The same passphrase again (hidden): ")?;
     ensure!(first == second, "the two passphrases differ; nothing was written");
@@ -375,7 +375,7 @@ fn identity_error(error: &anyhow::Error) -> anyhow::Error {
 
 /// The vault of this machine, which must be there already. The address holds the vault's
 /// password, so no message repeats any part of it.
-async fn existing_vault(vault_url: &str) -> anyhow::Result<std::sync::Arc<SecretVault>> {
+pub(super) async fn existing_vault(vault_url: &str) -> anyhow::Result<std::sync::Arc<SecretVault>> {
     let (vault_file, _) = SecretVaultBuilder::file_persistence_paths(vault_url)
         .map_err(|_| anyhow::anyhow!("VAULT_URL is not a valid vault address"))?
         .context("the daily key is exported from a vault in a local file")?;
@@ -412,6 +412,20 @@ pub(super) async fn export_daily_key(
     vault_url: &str,
     ask: impl Fn(&str) -> anyhow::Result<Zeroizing<Vec<u8>>>,
 ) -> anyhow::Result<Exported> {
+    export_from(cmd, vault_url, existing_vault(vault_url), ask, |_| ()).await
+}
+
+/// The export, from the vault that `vault` gives once the files have been read. `written`
+/// is told the path of the transfer file when the file exists and before it is read back;
+/// the command does nothing there. The two parameters are the places where a test lets
+/// the vault or the disk fail.
+pub(super) async fn export_from(
+    cmd: &ExportDailyKeyCmd,
+    vault_url: &str,
+    vault: impl std::future::Future<Output = anyhow::Result<std::sync::Arc<SecretVault>>>,
+    ask: impl Fn(&str) -> anyhow::Result<Zeroizing<Vec<u8>>>,
+    written: impl FnOnce(&Path),
+) -> anyhow::Result<Exported> {
     let wallet = Authorities::read(&cmd.quantum_identity, cmd.successor.as_deref())?;
     let wanted = if cmd.successor.is_some() { NamedAs::Successor } else { NamedAs::Current };
     let key = wallet
@@ -439,7 +453,7 @@ pub(super) async fn export_daily_key(
             "the transfer file must be separate from the vault and its lock"
         );
     }
-    let store = existing_vault(vault_url).await?;
+    let store = vault.await?;
     let id = wallet.daily_id(&key);
     ensure!(
         store.exists(&id).await?,
@@ -472,6 +486,7 @@ pub(super) async fn export_daily_key(
     write_private_new_atomic(&output, &text)
         .map_err(|error| anyhow::anyhow!("{}", plain(&format!("{error:#}"))))
         .context("the transfer file was not written, and the vault is unchanged")?;
+    written(&output);
     // From here on the file exists. It is proven to open, and to hold the seed of the key
     // it names, before anything leaves the vault.
     let unusable = || {
@@ -495,9 +510,17 @@ pub(super) async fn export_daily_key(
                 plain(&output.display().to_string())
             )
         };
+        // After a removal that the vault did not confirm, the record may be gone or not.
+        let unsure = || {
+            format!(
+                "the transfer file {} is written and checked, but the removal of the daily key \
+                 from this vault was not confirmed. Read the vault with `key ls`",
+                plain(&output.display().to_string())
+            )
+        };
         store.delete(&id).await.with_context(left)?;
-        store.flush().await.with_context(left)?;
-        ensure!(!store.exists(&id).await.with_context(left)?, left());
+        store.flush().await.with_context(unsure)?;
+        ensure!(!store.exists(&id).await.with_context(unsure)?, left());
     }
     Ok(Exported {
         address: wallet.address,

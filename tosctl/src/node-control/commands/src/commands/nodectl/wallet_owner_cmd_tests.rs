@@ -7272,7 +7272,7 @@ async fn an_export_with_removal_leaves_the_rescue_key_alone() {
     let before = names_in(&pair.path("made"));
     // No passphrase, a short one, and two that differ: nothing is written or removed.
     for (first, second, reason) in [
-        ("short", "short", "at least 12 characters"),
+        ("short", "short", "at least 12 bytes"),
         (PASSPHRASE, "a passphrase for the tesT", "the two passphrases differ"),
     ] {
         let turn = std::sync::atomic::AtomicUsize::new(0);
@@ -7311,6 +7311,186 @@ async fn an_export_with_removal_leaves_the_rescue_key_alone() {
     std::fs::rename(pair.path("made/daily.key"), pair.path("daily.key")).unwrap();
     pair.import("daily.key").await.unwrap();
     assert_eq!(Handover::records(&pair.signing).await, [pair.daily_id().to_string()]);
+}
+
+/// A vault file of a test that fails where the test says.
+mod failing_vault {
+    use secrets_vault::{
+        crypto::{factory::AutoCryptoFactory, key_material::KeyMaterial, master_key::MasterKey},
+        events::null_handler::NullEventHandler,
+        memory::protected_memory::ProtectedMemory,
+        storage::{file_json::FileJsonStorage, storage_trait::Storage},
+        types::{
+            metadata::Metadata, secret::Secret, secret_id::SecretId, secret_spec::SecretSpec,
+            store_mode::StoreMode,
+        },
+        vault::SecretVault,
+    };
+    use std::{path::Path, sync::Arc};
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Failure {
+        /// The removal of a record is refused, and the record stays.
+        Delete,
+        /// The removal of a record reports success and removes nothing.
+        DeleteDoesNothing,
+        /// The record is removed, and the flush after it fails.
+        Flush,
+    }
+
+    struct FailingStorage {
+        inner: FileJsonStorage,
+        failure: Failure,
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for FailingStorage {
+        async fn flush(&self) -> anyhow::Result<()> {
+            self.inner.flush().await?;
+            anyhow::ensure!(!matches!(self.failure, Failure::Flush), "injected flush failure");
+            Ok(())
+        }
+        async fn generate_secret(
+            &self,
+            spec: &SecretSpec,
+            id: &SecretId,
+        ) -> anyhow::Result<Secret> {
+            self.inner.generate_secret(spec, id).await
+        }
+        async fn store(&self, secret: &Secret, mode: StoreMode) -> anyhow::Result<()> {
+            self.inner.store(secret, mode).await
+        }
+        async fn store_vec(
+            &self,
+            records: Vec<(ProtectedMemory, Metadata, StoreMode)>,
+        ) -> anyhow::Result<()> {
+            self.inner.store_vec(records).await
+        }
+        async fn load(&self, id: &SecretId) -> anyhow::Result<Secret> {
+            self.inner.load(id).await
+        }
+        async fn load_metadata(&self, id: &SecretId) -> anyhow::Result<Option<Metadata>> {
+            self.inner.load_metadata(id).await
+        }
+        async fn list_metadata(&self) -> anyhow::Result<Vec<Metadata>> {
+            self.inner.list_metadata().await
+        }
+        async fn delete(&self, id: &SecretId) -> anyhow::Result<()> {
+            match self.failure {
+                Failure::Delete => anyhow::bail!("injected delete failure"),
+                Failure::DeleteDoesNothing => Ok(()),
+                Failure::Flush => self.inner.delete(id).await,
+            }
+        }
+        fn format_version(&self) -> anyhow::Result<u32> {
+            self.inner.format_version()
+        }
+    }
+
+    /// The vault in `file` under `master_key`, failing as `failure` says.
+    pub(super) async fn open(
+        file: &Path,
+        master_key: [u8; 32],
+        failure: Failure,
+    ) -> anyhow::Result<Arc<SecretVault>> {
+        let key = ProtectedMemory::from_slice(&master_key).await?;
+        let master =
+            MasterKey::from_key_material(KeyMaterial::new_symmetric_key(key).await?).await?;
+        let inner =
+            FileJsonStorage::new(master, file, Box::new(AutoCryptoFactory {}), false).await?;
+        let storage = FailingStorage { inner, failure };
+        Ok(Arc::new(SecretVault::new(Arc::new(storage), Arc::new(NullEventHandler {}))))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transfer_file_that_does_not_read_back_takes_no_key_out_of_the_vault() {
+    let pair = Handover::new(Profile::MlDsa87).await;
+    let both = Handover::records(&pair.made).await;
+    assert_eq!(both.len(), 2);
+    // What happens to the file between its writing and its reading back.
+    type Damage = Box<dyn FnOnce(&Path)>;
+    let damages: Vec<(&str, Damage)> = vec![
+        ("cut short", Box::new(|path| std::fs::write(path, b"{\"schema\": \"tos-ow").unwrap())),
+        (
+            "another sealed part",
+            Box::new(|path| {
+                let mut file: daily_key::TransferFile = read_json(path).unwrap();
+                file.sealed = other_digit(&file.sealed);
+                std::fs::write(path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+            }),
+        ),
+        (
+            "another described key",
+            Box::new(|path| {
+                let mut file: daily_key::TransferFile = read_json(path).unwrap();
+                file.generation = "later".to_owned();
+                std::fs::write(path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+            }),
+        ),
+        ("gone", Box::new(|path| std::fs::remove_file(path).unwrap())),
+    ];
+    for (at, (case, damage)) in damages.into_iter().enumerate() {
+        let name = format!("made/daily-{at}.key");
+        let cmd = pair.export_cmd(&name, true);
+        let vault = daily_key::existing_vault(&pair.made);
+        let error = daily_key::export_from(&cmd, &pair.made, vault, typed(PASSPHRASE), damage)
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        let told = format!(
+            "the transfer file {} was written and could not be checked. Destroy it; the vault \
+             is unchanged",
+            pair.path(&name).display()
+        );
+        assert!(error.starts_with(&told), "{case}: {error}");
+        // The vault holds both keys as before, and the daily key still signs.
+        assert_eq!(Handover::records(&pair.made).await, both, "{case}");
+        pair.seed().await;
+    }
+    // The same call without damage takes the key out.
+    let cmd = pair.export_cmd("made/daily.key", true);
+    let vault = daily_key::existing_vault(&pair.made);
+    let exported =
+        daily_key::export_from(&cmd, &pair.made, vault, typed(PASSPHRASE), |_| ()).await.unwrap();
+    assert!(exported.removed);
+    assert_eq!(Handover::records(&pair.made).await, [pair.rescue_id().to_string()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_that_fails_leaves_a_good_transfer_file_and_says_what_the_vault_holds() {
+    use failing_vault::Failure;
+    let pair = Handover::new(Profile::MlDsa87).await;
+    let both = Handover::records(&pair.made).await;
+    let rescue = pair.rescue_id().to_string();
+    assert!(both.len() == 2 && both.contains(&rescue));
+    let not_taken_out = "is written and checked, but the daily key was not taken out of this vault";
+    let not_confirmed = "is written and checked, but the removal of the daily key from this \
+                         vault was not confirmed. Read the vault with `key ls`";
+    let cases = [
+        (Failure::Delete, not_taken_out, both.clone()),
+        (Failure::DeleteDoesNothing, not_taken_out, both.clone()),
+        // The last one: the record is gone, and the command could not know.
+        (Failure::Flush, not_confirmed, vec![rescue.clone()]),
+    ];
+    for (at, (failure, told, left)) in cases.into_iter().enumerate() {
+        let name = format!("daily-{at}.key");
+        let cmd = pair.export_cmd(&name, true);
+        let vault_file = pair.path("made/vault.json");
+        let vault = failing_vault::open(&vault_file, [0xab; 32], failure);
+        let error = daily_key::export_from(&cmd, &pair.made, vault, typed(PASSPHRASE), |_| ())
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        let told = format!("the transfer file {} {told}", pair.path(&name).display());
+        assert!(error.starts_with(&told), "{failure:?}: {error}");
+        assert_eq!(Handover::records(&pair.made).await, left, "{failure:?}");
+        // The file is the key: the signing machine takes it, the first time and again.
+        let imported = pair.import(&name).await.unwrap();
+        assert_eq!(imported.fingerprint, key_fingerprint(&pair.birth.primary_key));
+        assert_eq!(imported.already, at > 0, "{failure:?}");
+        assert_eq!(Handover::records(&pair.signing).await, [pair.daily_id().to_string()]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
