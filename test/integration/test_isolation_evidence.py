@@ -1845,6 +1845,7 @@ class ManyNetworks(unittest.TestCase):
             ([(6.8, 6.2, 50)], [(6.9, 0, 50)], [], False),
             ([(6.8, 6.2, 50)], [(6.9, 6.2, 50)], [], None),
             ([(6.8, 6.2, 50)], [(2.1, 0, 50)], [], True),
+            ([(6.8, 6.2, 50)], [(2.4, 0, 50)], [], False),
             # The others stood at the same moment, as long, or not so long, or at another moment.
             ([], [(3.0, 0, 50)], [(2.9, 0, 50.1)], None),
             ([], [(3.0, 0, 50)], [(1.9, 0, 50)], False),
@@ -1933,6 +1934,17 @@ class ManyNetworks(unittest.TestCase):
         text = evidence.Joined("cd", results(0.0, True)).text()
         self.assertIn("d1-01, pair 1 with load, chain -1, 00:01:40 for 6.8 s", text)
         self.assertIn("stood 0.0 s of them, others without load then 6.8 s", text)
+
+    def test_a_look_at_who_is_behind_while_the_disk_stands(self):
+        """It is left out, but there was one: that is no time without a look."""
+        heights: list[tuple[float, str, int]] = []
+        for second in range(0, 20):
+            heights += [(second + 0.1, name, 10 + second) for name in OTHERS]
+            heights.append((second + 0.2, "v1", 10 + second - (4 if 5 <= second < 15 else 0)))
+        for stood, most, count in (([], 4, 20), ([(5, 15)], 0, 10), ([(5, 14)], 4, 11)):
+            found = evidence.behind(heights, "v1", OTHERS, 0, 20, stood)
+            assert found is not None
+            self.assertEqual((max(found), len(found)), (most, count))
 
     def test_the_disk_of_the_host(self):
         disk = evidence.HostDisk()
