@@ -393,9 +393,27 @@ status 1 for the size of a key, not with status 3.
 
 ### One order from start to end
 
+The first order on a machine starts that machine's ledger. `prepare` and `sign` each take
+`--new-ledger` once, on the machine they run on: `prepare` prints a warning, `sign` asks for
+the words "new ledger". Without the option the first use stops when the ledger is opened.
+This is the first enrolment of a machine only; a ledger that was lost is a different case
+with its own steps, described under recovery below.
+
 ```sh
-# Online. The first use on a machine needs --new-ledger once, here and at sign.
-# Here it prints a warning; at sign it asks for the words "new ledger".
+# Online, first use of this machine only.
+"$wallet_tosctl" wallet owner prepare --new-ledger --quantum-identity wallet-identity.json \
+  --owner-config owner-online.json --operation 2027-01-deposit-1 --output request-1 \
+  deposit --pool main --amount-nanotos 250000000000000
+
+# Offline, first use of this machine only, with the directory request-1 on removable media.
+"$wallet_tosctl" wallet owner sign --new-ledger --quantum-identity wallet-identity.json \
+  --owner-config owner-offline.json --request request-1 --output signed-1.json
+```
+
+Every later order leaves the option out:
+
+```sh
+# Online.
 "$wallet_tosctl" wallet owner prepare --quantum-identity wallet-identity.json \
   --owner-config owner-online.json --operation 2027-01-deposit-1 --output request-1 \
   deposit --pool main --amount-nanotos 250000000000000
