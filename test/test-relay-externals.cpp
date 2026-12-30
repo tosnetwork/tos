@@ -563,6 +563,7 @@ class Fixture {
     held_back_.insert({ids_.at(from), ids_.at(to)});
     set_filter([this](auto src, auto dst, td::Slice) { return !held_back_.contains({src, dst}); });
   }
+  // Called until the fixture is gone, for the last messages of its overlays too.
   void set_filter(Wire::Filter filter) {
     wire_.get_actor_unsafe().passes = std::move(filter);
   }
@@ -1200,8 +1201,8 @@ TEST(RemovedRelay, ItsPlacesAreNotGivenTwice) {
 // The rest of a message in parts is refused like everything else from it.
 TEST(RemovedRelay, TheRestOfItsPartsIsRefused) {
   for (bool removed : {false, true}) {
+    std::vector<td::BufferSlice> rest;  // The filter uses it until f is gone.
     Fixture f{Fixture::relay_defaults(), kMaxUserMessage, {kRelay}};
-    std::vector<td::BufferSlice> rest;
     f.set_filter([&](auto src, auto dst, td::Slice data) {
       if (src != f.id(kRelay) || part_number(data).value_or(0) < 5) {
         return src != f.id(kRelay) || dst == f.id(kValidator);
@@ -1359,8 +1360,8 @@ TEST(RelayExternals, ArrivesRightAfterAStart) {
 
 // Every message goes out in the plain form, that of a relay too.
 TEST(RelayExternals, NobodySendsACertificate) {
+  std::map<adnl::AdnlNodeIdShort, std::set<bool>> plain;  // The filter uses it until f is gone.
   Fixture f;
-  std::map<adnl::AdnlNodeIdShort, std::set<bool>> plain;
   f.set_filter([&](auto src, auto, td::Slice data) {
     plain[src].insert(fetch_tl_prefix<tos_api::overlay_message>(data, true).is_ok());
     return true;
@@ -1379,8 +1380,8 @@ TEST(RelayExternals, NobodySendsACertificate) {
 TEST(RelayExternals, TheLargestMessagesFit) {
   const std::size_t envelope = Fixture::wrap(message('x', 1000)).size() - 1000;
   const std::size_t largest = (kMaxUserMessage + 1024) & ~std::size_t{3};
+  std::size_t seen = 0;  // The filter uses it until f is gone.
   Fixture f;
-  std::size_t seen = 0;
   f.set_filter([&](auto src, auto, td::Slice data) {
     if (src == f.id(kRelay)) {
       seen = std::max(seen, data.size());

@@ -1351,9 +1351,9 @@ TEST(IsolationMode, ARunningDownloadFailsAtTheSwitch) {
 // The transport never says that it is limited. The node goes back all the same, with a new number, when a
 // condition fails and when it is told to; it does not wait for the answer.
 TEST(IsolationMode, ASilentTransportDoesNotKeepTheNode) {
+  std::vector<td::Promise<td::Unit>> unanswered;  // The node uses it until net is gone.
   Net net;
   net.enable();
-  std::vector<td::Promise<td::Unit>> unanswered;
   net.options.isolation_.set_transport_ = [&](td::uint64 number, std::optional<std::set<td::uint32>> only,
                                               td::Promise<td::Unit> promise) {
     net.transport.push_back({number, std::move(only)});
