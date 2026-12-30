@@ -2267,7 +2267,11 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             nothing = mock.Mock(return_value=evidence.Returns([], True))
             begins = mock.AsyncMock(return_value=time.time())
             with mock.patch.multiple(
-                driver, meanwhile=mock.Mock(), leavers=nothing, wave_begins=begins
+                driver,
+                meanwhile=mock.Mock(),
+                leavers=nothing,
+                wave_begins=begins,
+                room_for=lambda *_: True,
             ):
                 await driver.d_signatures()
             row.finished = True
