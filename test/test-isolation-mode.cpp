@@ -317,6 +317,8 @@ class Net {
   RegistryReport::Reason reason = RegistryReport::Reason::none;
   FullNodeOptions options;
   bool chain = true, shard_client = true, shard = true, sources = true, relay = true, paths = true;
+  // Where the relay is, if not at its registered address.
+  std::optional<td::IPAddress> relay_at;
   UnixTime set_until;
   // The relays in the masterchain states, if they are not those of the snapshot.
   std::optional<std::set<AdnlNodeIdShort>> listed;
@@ -354,6 +356,12 @@ class Net {
         if (paths && row.endpoint && std::ranges::find(peers, peer) != peers.end()) {
           quic::QuicSender::PathProof proof{1, *row.endpoint, td::Timestamp::now()};
           records.push_back({local, peer, 1, proof, proof});
+        }
+      }
+      for (const auto &row : table.relays) {
+        if (std::ranges::find(peers, row.adnl_id) != peers.end()) {
+          quic::QuicSender::PathProof proof{relay_at ? 0u : 1u, relay_at.value_or(*row.endpoint), td::Timestamp::now()};
+          records.push_back({local, row.adnl_id, 1, {}, proof});
         }
       }
       promise.set_value(std::move(records));
@@ -491,7 +499,10 @@ class Net {
       auto state = make_state(table.mc_time, shard_time_, in_set);
       td::actor::send_closure(node_, &FullNodeImpl::on_new_masterchain_block, std::move(state),
                               std::set<ShardIdFull>{kMasterchain, kBasechain});
-      if (relay) {
+      // A limited transport takes nothing from an address that is not listed.
+      bool shut_out = relay_at && !transport.empty() && transport.back().only &&
+                      !transport.back().only->contains(relay_at->get_ipv4());
+      if (relay && !shut_out) {
         td::actor::send_closure(node_, &FullNodeImpl::internal_member_seen, id_of(kRelay).pubkey_hash());
       }
       if (sources) {
@@ -710,7 +721,8 @@ TEST(IsolationMode, EveryInputArrives) {
       {"option relay waiting", [](Net &net) { net.relay = false; }},
       {"option internal-sources waiting", [](Net &net) { net.sources = false; }},
       {"option reachable waiting", [](Net &net) { net.paths = false; }},
-      {"option reachable waiting", [](Net &net) { net.options.isolation_.get_path_records_ = {}; }},
+      {"option relay waiting", [](Net &net) { net.relay_at = address(77); }},
+      {"option relay reachable waiting", [](Net &net) { net.options.isolation_.get_path_records_ = {}; }},
   };
   for (const auto &[unmet, spoil] : cases) {
     Net net;
@@ -1166,6 +1178,34 @@ TEST(IsolationMode, WithoutARelayInTheRegistryItReturns) {
   net.run(610);
   ASSERT_EQ("isolated", net.state());
   ASSERT_TRUE(net.transport.back().only == members_and_relay());
+}
+
+// The only relay is not where the registry says. The node stays in the public network until that is right, and
+// does not go in and out.
+TEST(IsolationMode, ARelayAtAnotherAddressKeepsItPublic) {
+  Net net;
+  net.enable();
+  net.relay_at = address(77);
+  net.start();
+  std::vector<std::string> states;
+  for (int i = 0; i < 2100; i++) {
+    net.second();
+    if (states.empty() || states.back() != net.state()) {
+      states.push_back(net.state());
+      LOG(INFO) << "after " << i << " s: " << states.back();
+    }
+  }
+  ASSERT_EQ(1u, states.size());
+  ASSERT_EQ("public", states[0]);
+  ASSERT_TRUE(net.transport.empty());
+  ASSERT_EQ("relay waiting", net.unmet());
+
+  net.table.relays[0].endpoint = address(77);
+  net.relay_at.reset();
+  net.run(610);
+  ASSERT_EQ("isolated", net.state());
+  net.run(300);
+  ASSERT_EQ("isolated", net.state());
 }
 
 // The snapshot and the state that decides who is admitted may be of two different blocks. For a new relay, a

@@ -569,7 +569,7 @@ An answer that is missing counts as a condition that is not met:
 | `member` | The node is in the current set, and in the next one if the current one ends within ten minutes |
 | `registered` | Every member of the current set has a usable row, and the node's own row is as it is configured |
 | `in-step` | The newest masterchain block, the newest block of every shard and the block this node has fully applied are less than 60 seconds old |
-| `relay` | A [relay in the registry](#setting-up-a-relay) with a usable address has been seen within 60 seconds |
+| `relay` | A [relay in the registry](#setting-up-a-relay) with a usable address has been seen within 60 seconds. To leave the public network, it has to have been seen at that address |
 | `internal-sources` | In the internal overlay of the masterchain and of every shard, a member has answered a ping sent within the last 60 seconds |
 | `reachable` | This node and other members of the current set have reached each other at the registered addresses within 60 seconds: with this node, at least two thirds of the members by count. Asked for only before the node leaves |
 | `waiting` | All of this has held for ten minutes, and for six hours after a node returned because it was not `in-step` |
@@ -648,13 +648,17 @@ again. Its last certificates for the public overlays end within an hour, unless 
 `--auto-sign`.
 
 **Does a relay work?** `isolation-status` of a validator needs one relay with a usable address that has
-asked it something in the last 60 seconds. Otherwise it says what is missing:
+asked it something in the last 60 seconds. As long as the validator is public, the relay also has to ask from the
+registered IP address, because an isolated validator lets in no other. Otherwise it says what is missing:
 
 | `unmet=relay:` | What to do |
 | --- | --- |
 | `none in the registry` | The validators have to add a relay |
 | `<id> without a registered address` | The operator of the relay sets its address |
-| `<id> not seen` | The relay is down, has not caught up, or cannot reach this validator |
+| `<id> not seen` | The relay is down, has not caught up, or cannot reach this validator. An isolated validator says so too when the relay is not at its registered address |
+| `<id> seen, but not at its registered address <a.b.c.d:port>` | The relay asks from another IP address than the registered one. Its operator corrects the registry, or the network of the relay |
+
+The port is not checked: with a wrong port the relay is let in, but the validators cannot dial it.
 
 While one relay works, nothing shows how another one does. So before isolation is switched on, test each
 one alone: stop the others for more than a minute, and look at `isolation-status` on every validator. Later,

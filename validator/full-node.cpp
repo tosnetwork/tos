@@ -1494,6 +1494,9 @@ void FullNodeImpl::ask_paths() {
       peers.push_back(row.seats[current]->adnl_id);
     }
   }
+  for (const auto &relay : registry_report_.snapshot->relays) {
+    peers.push_back(relay.adnl_id);
+  }
   if (!std::exchange(asking_paths_, true)) {
     opts_.isolation_.get_path_records_(
         own->seats[current]->adnl_id, std::move(peers),

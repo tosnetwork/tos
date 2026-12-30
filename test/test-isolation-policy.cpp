@@ -92,6 +92,10 @@ struct Net {
   void add_relay(td::uint32 n, td::uint32 ip) {
     table.relays.push_back({adnl::AdnlNodeIdShort{number(n)}, RegistryRow::State::ok, address(ip)});
   }
+  void add_relay_path(adnl::AdnlNodeIdShort id, td::IPAddress from, td::uint64 version) {
+    from.set_port(40000);
+    in.paths.push_back({adnl_id(0), id, 7, {}, quic::QuicSender::PathProof{version, from, in.now}});
+  }
   void set_next(std::set<size_t> members) {
     table.totals[kNext].members = static_cast<td::uint32>(members.size());
     for (size_t i = 0; i < table.rows.size(); i++) {
@@ -128,6 +132,12 @@ struct Net {
     }
     in.registry = {};
     change(*this);
+    // The relays ask, and nobody asks them.
+    for (const auto &relay : table.relays) {
+      if (!std::ranges::any_of(in.paths, [&](const auto &path) { return path.peer == relay.adnl_id; })) {
+        add_relay_path(relay.adnl_id, *relay.endpoint, 7);
+      }
+    }
     in.registry.snapshot = std::make_shared<RegistrySnapshot>(table);
     in.registry.validator_id = table.rows[0].validator_id;
     if (table.rows[0].seats[kCurrent] || table.rows[0].seats[kNext]) {
@@ -829,6 +839,91 @@ TEST(IsolationPolicy, ASnapshotThatIsLateOrEarly) {
     ASSERT_EQ(1.0, net.run(5));
     ASSERT_TRUE(net.last() == Action::restrict);
     ASSERT_TRUE(!lets_in(net, 100) && lets_in(net, 101));
+  }
+}
+
+// The registry has a wrong address for the only relay. In the public network it reaches the node all the same,
+// but an isolated node would not let it in. So the node must not go in and out for as long as that lasts.
+TEST(IsolationPolicy, ARelayAtAnotherAddressIsNotEnough) {
+  const adnl::AdnlNodeIdShort relay{number(500)};
+  Net net;
+  double seen = net.now;
+  net.table.relays[0].endpoint = address(102);
+  net.change = [&](Net &n) {
+    if (n.policy.state() != State::isolated || n.policy.allowed().contains(address(100).get_ipv4())) {
+      seen = n.now;
+      n.add_relay_path(relay, address(100), 0);
+    }
+    n.in.relays[relay.pubkey_hash()] = n.now - seen;
+  };
+  int entered = 0, returned = 0;
+  for (const double end = net.now + 2500; net.now < end;) {
+    net.run(end - net.now);
+    if (net.last() == Action::leave) {
+      net.left(true);
+      entered++;
+    }
+    returned += net.last() == Action::open;
+  }
+  LOG(INFO) << "entered " << entered << " times and returned " << returned << " times";
+  ASSERT_EQ(0, entered);
+  ASSERT_EQ(0, returned);
+  ASSERT_TRUE(net.policy.unmet().front().condition == Condition::relay);
+  ASSERT_EQ(relay.bits256_value().to_hex() + " seen, but not at its registered address 192.0.2.102:1000",
+            net.policy.unmet().front().detail);
+
+  // One that works is enough, and then the other one is needed neither to enter nor to stay.
+  Net two;
+  two.add_relay(501, 101);
+  two.table.relays[0].endpoint = address(102);
+  two.change = [&](Net &n) {
+    n.add_relay_path(relay, address(100), 0);
+    n.in.relays[PublicKeyHash{number(501)}] = 0;
+  };
+  two.isolate();
+  ASSERT_EQ(1200.0, two.run(1200));
+
+  // Its operator corrects the address.
+  net.table.relays[0].endpoint = address(100);
+  net.change = [](Net &) {};
+  net.isolate();
+  ASSERT_EQ(1200.0, net.run(1200));
+}
+
+TEST(IsolationPolicy, WhatProvesTheAddressOfARelay) {
+  using Path = quic::QuicSender::PathRecord;
+  const std::vector<std::pair<const char *, std::function<void(Path &, td::Timestamp)>>> insufficient = {
+      {"it never asked", [](Path &path, td::Timestamp) { path.in.reset(); }},
+      {"from the address before", [](Path &path, td::Timestamp) { path.in->version = 6; }},
+      {"from another address", [](Path &path, td::Timestamp) { path.in->remote = address(99); }},
+      {"long ago", [](Path &path, td::Timestamp now) { path.in->at = now - 60.0; }},
+      {"another relay", [](Path &path, td::Timestamp) { path.peer = adnl_id(77); }},
+      {"another identity of this node", [](Path &path, td::Timestamp) { path.local = adnl_id(77); }},
+  };
+  for (const auto &[name, spoil] : insufficient) {
+    LOG(INFO) << name;
+    auto spoiled = [&](Net &n) {
+      n.add_relay_path(adnl::AdnlNodeIdShort{number(500)}, address(100), 7);
+      spoil(n.in.paths.back(), n.in.now);
+      if (n.in.paths.back().peer == adnl_id(77)) {
+        n.add_relay_path(adnl::AdnlNodeIdShort{number(500)}, address(99), 0);
+      }
+    };
+    Net open;
+    open.change = spoiled;
+    ASSERT_EQ(1300.0, open.run(1300));
+    ASSERT_TRUE(open.policy.unmet().front().condition == Condition::relay);
+    Net leaving;
+    leaving.leave();
+    leaving.change = spoiled;
+    ASSERT_EQ(1.0, leaving.run(5));
+    ASSERT_TRUE(leaving.last() == Action::open);
+    // Inside, the transport takes the registered addresses only. Whoever is seen there is at one of them, and a
+    // new set, with a new identity of this node, sends nobody back.
+    Net isolated;
+    isolated.isolate();
+    isolated.change = spoiled;
+    ASSERT_EQ(1200.0, isolated.run(1200));
   }
 }
 

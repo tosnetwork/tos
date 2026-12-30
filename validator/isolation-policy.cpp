@@ -101,22 +101,54 @@ std::optional<std::string> not_registered(const RegistryReport &report) {
   return std::nullopt;
 }
 
-std::optional<std::string> no_relay(const IsolationInputs &in) {
-  std::set<PublicKeyHash> registered;
+// The answer about the paths may be older than the snapshot. So a proof has to be of the address that is
+// registered now, and not only of the one the transport went by.
+bool proves(const std::optional<quic::QuicSender::PathProof> &proof, td::uint64 version,
+            const std::optional<td::IPAddress> &registered, td::Timestamp now) {
+  return version != 0 && proof && proof->version == version && is_fresh(proof->at, now) && registered &&
+         proof->remote.get_ipv4() == registered->get_ipv4();
+}
+
+// Before this node limits its transport to the registered addresses, a relay has to have asked from its own.
+// Nobody asks a relay, so there is no proof of the port. Afterwards whoever is seen came from such an address.
+std::optional<std::string> no_relay(const IsolationInputs &in, bool isolated) {
+  std::map<PublicKeyHash, std::optional<td::IPAddress>> registered;
   if (in.registry.snapshot) {
     for (const auto &relay : in.registry.snapshot->relays) {
       if (relay.state == RegistryRow::State::ok) {
-        registered.insert(relay.adnl_id.pubkey_hash());
+        registered.emplace(relay.adnl_id.pubkey_hash(), relay.endpoint);
       }
     }
   }
+  const auto &row = in.registry.row;
+  auto is_there = [&](const PublicKeyHash &id, const std::optional<td::IPAddress> &address) {
+    // Without a seat there is no identity to look for, and `member` keeps the node public.
+    if (isolated || !row || !seat(*row, RegistrySet::current)) {
+      return true;
+    }
+    auto self = seat(*row, RegistrySet::current)->adnl_id;
+    return std::ranges::any_of(in.paths, [&](const auto &path) {
+      return path.local == self && path.peer.pubkey_hash() == id &&
+             proves(path.in, path.current_version, address, in.now);
+    });
+  };
   std::vector<std::string> names;
   for (const auto &[id, seen_ago] : in.relays) {
-    bool can_be_dialled = registered.contains(id);
-    if (can_be_dialled && seen_ago && *seen_ago < IsolationPolicy::kFreshSeconds) {
+    auto relay = registered.find(id);
+    std::string problem;
+    if (relay == registered.end()) {
+      problem = " without a registered address";
+    } else if (!seen_ago || *seen_ago >= IsolationPolicy::kFreshSeconds) {
+      problem = " not seen";
+    } else if (!is_there(id, relay->second)) {
+      problem = " seen, but not at its registered address";
+      if (relay->second) {
+        problem += PSTRING() << " " << relay->second->get_ip_str() << ":" << relay->second->get_port();
+      }
+    } else {
       return std::nullopt;
     }
-    names.push_back(id.bits256_value().to_hex() + (can_be_dialled ? " not seen" : " without a registered address"));
+    names.push_back(id.bits256_value().to_hex() + problem);
   }
   return names.empty() ? "none in the registry" : list(names);
 }
@@ -125,12 +157,6 @@ std::optional<std::string> no_relay(const IsolationInputs &in) {
 // keeps nobody else public.
 std::optional<std::string> not_reachable(const IsolationInputs &in) {
   auto self = seat(*in.registry.row, RegistrySet::current)->adnl_id;
-  // The answer about the paths may be older than the snapshot. So a proof has to be of the address that is
-  // registered now, and not only of the one the transport went by.
-  auto proves = [&](const auto &proof, td::uint64 version, const RegistryRow &row) {
-    return version != 0 && proof && proof->version == version && is_fresh(proof->at, in.now) && row.endpoint &&
-           proof->remote.get_ipv4() == row.endpoint->get_ipv4();
-  };
   std::vector<std::string> names;
   size_t members = 0;
   for (const auto &row : in.registry.snapshot->rows) {
@@ -144,9 +170,9 @@ std::optional<std::string> not_reachable(const IsolationInputs &in) {
     }
     auto record = std::ranges::find_if(
         in.paths, [&](const auto &path) { return path.local == self && path.peer == member->adnl_id; });
-    bool out = record != in.paths.end() && proves(record->out, record->current_version, row) &&
+    bool out = record != in.paths.end() && proves(record->out, record->current_version, row.endpoint, in.now) &&
                record->out->remote.get_port() == row.endpoint->get_port();
-    bool back = record != in.paths.end() && proves(record->in, record->current_version, row);
+    bool back = record != in.paths.end() && proves(record->in, record->current_version, row.endpoint, in.now);
     if (!out || !back) {
       names.push_back(name(row) + (out ? " (inbound)" : back ? " (outbound)" : ""));
     }
@@ -300,7 +326,7 @@ void IsolationPolicy::examine(const IsolationInputs &in) {
     check(IsolationCondition::registered, not_registered(in.registry));
   }
   check(IsolationCondition::in_step, lag(in));
-  check(IsolationCondition::relay, no_relay(in));
+  check(IsolationCondition::relay, no_relay(in, state_ == State::isolated));
   std::vector<std::string> without_source;
   for (const auto &[shard, sources] : sources_) {
     bool answered = sources.last_answer && is_fresh(*sources.last_answer, in.now);
