@@ -837,9 +837,14 @@ An owner wallet keeps its two keys on two machines
 ([The two keys on two machines](#the-two-keys-on-two-machines)), so it has two ledgers, and
 the rule that neither ledger can enforce is yours. Sign a payment with the rescue key only
 while the daily key is paused, or after every request of the daily key for the same
-business has shown its result or expired. A pause, a lock and a migration pay nothing and
-void the daily key's open requests; they need no such wait, and the first one of them on
-the rescue machine may start its ledger with `--new-ledger` at once.
+business has shown its result or expired. A pause, a lock and a migration pay nothing;
+they need no such wait, and the first one of them on the rescue machine may start its
+ledger with `--new-ledger` at once. Once one of them is confirmed, a request of the daily
+key that has not been executed can no longer be executed, but nothing is proved about a
+request that was executed before it. So a payment that takes the place of one the daily
+key may already have made is signed only after you have checked on the chain whether the
+first one was executed, also while the wallet is paused and after a migration: a result of
+`unknown` is not "not paid", and an expired request does not undo a payment.
 
 When you must change a signing machine:
 
