@@ -1816,7 +1816,13 @@ class ManyNetworks(unittest.TestCase):
             # By their names they are not taken at all.
             places = [str(root / f"{wave}/d{wave}-01") for wave, root in enumerate(roots, 1)]
             one_wave = ["--suite", "look", "--campaign", str(roots[1])]
-            for more in (places, ["--campaign", str(roots[1]), *places], one_wave):
+            for more in (
+                places,
+                ["--campaign", str(roots[1]), *places],
+                one_wave,
+                [*one_wave, *places],
+                ["--suite", "cd"],
+            ):
                 code, said, written = self.join(roots[0], *more)
                 self.assertEqual((code, written), (2, False))
                 self.assertIn("needs its campaign", said)
