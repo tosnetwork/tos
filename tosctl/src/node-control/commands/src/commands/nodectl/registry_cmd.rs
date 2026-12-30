@@ -1,16 +1,22 @@
 // Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
-//! `tosctl registry`: the operator's own address in the validator registry.
+//! `tosctl registry`: the operator's own address in the validator registry, and its list of
+//! relays.
 //!
 //! One run sends at most one message and never repeats it. What became of it is read from the
 //! chain; when that is not possible, the next run looks at the old message first, because it
-//! could still arrive and undo the new one. Two runs for one account exclude each other.
+//! could still arrive and undo the new one. Two runs for one row exclude each other. Other uses
+//! of the wallet that pays are not held back: when two messages of it take the same sequence
+//! number, one of them is not sent, and its run says so.
 mod live;
+mod relay;
 #[cfg(test)]
 mod tests;
 
 use super::config_wallet_cmd::resolve_pool_address;
 use anyhow::{Context, ensure};
-use chain_block::{Cell, MsgAddressInt, TrComputePhase, Transaction, TransactionDescr};
+use chain_block::{
+    Cell, MsgAddressInt, TrComputePhase, Transaction, TransactionDescr, UInt256, ValidatorSet,
+};
 use common::{
     app_config::{AppConfig, PoolConfig},
     chain_utils::display_tos,
@@ -19,6 +25,7 @@ use contracts::{
     WalletContract,
     validator_registry::{
         RegistryRow, known_registry, refusal, registration_body, registry_data, registry_row,
+        relay_address_body, relay_rows,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -29,8 +36,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The most a registration may carry. The contract asks for about a quarter of it at the
-/// genesis prices and returns the rest.
+/// The most a message may carry. The contract asks for about a quarter of it for a registration
+/// and for half of it for a relay change with 21 signatures at the genesis prices, and returns
+/// the rest.
 const MAX_VALUE: u64 = 1_000_000_000;
 /// Together with the pauses this is longer than a message lives.
 const POLLS: usize = 100;
@@ -38,7 +46,7 @@ const POLLS: usize = 100;
 const HISTORY_PAGES: usize = 32;
 
 #[derive(clap::Args, Clone)]
-#[command(about = "Register this validator's address")]
+#[command(about = "The validator registry: this validator's address, and the relays")]
 pub struct RegistryCmd {
     #[arg(
         short = 'c',
@@ -57,14 +65,24 @@ pub struct RegistryCmd {
 pub enum RegistryAction {
     /// Set or clear the address other validators reach this node at
     SetAddress(SetAddressCmd),
+    /// The relays that carry messages between the public and isolated validators
+    Relay(relay::RelayCmd),
 }
 
 #[derive(clap::Args, Clone)]
 #[command(group(clap::ArgGroup::new("what").required(true).args(["address", "clear"])))]
+#[command(group(clap::ArgGroup::new("who").required(true).args(["node", "wallet"])))]
 pub struct SetAddressCmd {
     /// Node whose binding names the wallet and the pool
     #[arg(short = 'n', long = "node")]
-    node: String,
+    node: Option<String>,
+    /// The wallet itself, in place of a node. Only with --relay: a relay needs no validator
+    #[arg(short = 'w', long = "wallet", requires = "relay")]
+    wallet: Option<String>,
+    /// Change the address of this relay instead, by its ADNL id in hexadecimal. The wallet has to
+    /// be the operator the validators have named
+    #[arg(long, value_parser = relay::parse_id)]
+    relay: Option<relay::Id>,
     /// Public IPv4 address and QUIC port, as <ip>:<port>
     #[arg(long)]
     address: Option<SocketAddrV4>,
@@ -81,11 +99,34 @@ pub struct SetAddressCmd {
 
 impl RegistryCmd {
     pub async fn run(&self) -> anyhow::Result<()> {
-        let RegistryAction::SetAddress(cmd) = &self.action;
         let path = Path::new(&self.config);
-        let (chain, account) = live::LiveChain::open(path, &cmd.node).await?;
-        let order =
-            Order { address: cmd.address, yes: cmd.yes, forget_earlier: cmd.forget_earlier };
+        let cmd = match &self.action {
+            RegistryAction::SetAddress(cmd) => cmd,
+            RegistryAction::Relay(cmd) => return cmd.run(path).await,
+        };
+        let chain = live::LiveChain::open(path)?;
+        // The row of a relay belongs to no staking account, and no node is asked for its address.
+        let of_relay = |(chain, wallet): (live::LiveChain, MsgAddressInt)| {
+            (Account { validator_id: wallet.clone(), wallet }, chain)
+        };
+        let (account, chain) = match (&cmd.node, &cmd.wallet, cmd.relay) {
+            (Some(node), None, None) => {
+                let (chain, wallet) = chain.with_wallet_of(node).await?;
+                let account = Account::from_config(chain.config(), node, wallet)?;
+                (account, chain.with_node(node).await?)
+            }
+            (Some(node), None, Some(_)) => of_relay(chain.with_wallet_of(node).await?),
+            (None, Some(name), Some(_)) => of_relay(chain.with_wallet(name).await?),
+            (_, Some(_), None) | (Some(_), Some(_), _) | (None, None, _) => {
+                anyhow::bail!("give --node, or --wallet together with --relay")
+            }
+        };
+        let order = Order {
+            relay: cmd.relay.map(|id| id.0),
+            address: cmd.address,
+            yes: cmd.yes,
+            forget_earlier: cmd.forget_earlier,
+        };
         // One name for one file, so that two paths to it do not have two records.
         let config = std::fs::canonicalize(path)?;
         let outcome = set_address(&chain, &account, &order, &config, &mut live::Terminal).await?;
@@ -134,6 +175,8 @@ impl Account {
 }
 
 struct Order {
+    /// The relay to change. Empty for the row of the staking account.
+    relay: Option<[u8; 32]>,
     /// Empty to clear the row.
     address: Option<SocketAddrV4>,
     yes: bool,
@@ -165,6 +208,8 @@ struct AccountView {
     code: Vec<u8>,
     data: Vec<u8>,
     last: Position,
+    /// The time of the block.
+    time: u64,
 }
 
 /// The wallet at one block.
@@ -199,8 +244,19 @@ trait RegistryChain: Sync {
     async fn named_registry(&self) -> anyhow::Result<Option<[u8; 32]>>;
     async fn account(&self, address: &MsgAddressInt) -> anyhow::Result<AccountView>;
     async fn wallet(&self, address: &MsgAddressInt) -> anyhow::Result<WalletView>;
-    /// The contract's own price of a message, with or without a sweep of old rows.
-    async fn min_value(&self, registry: &MsgAddressInt, sweep: bool) -> anyhow::Result<u64>;
+    /// The contract's own price of a message, from one of its getters.
+    async fn price(
+        &self,
+        registry: &MsgAddressInt,
+        getter: &str,
+        arguments: &[i64],
+    ) -> anyhow::Result<u64>;
+    /// Parameter 34 with the hash of its cell, which is what a vote names it by.
+    async fn validators(&self) -> anyhow::Result<(UInt256, ValidatorSet)>;
+    /// The most bytes an external message may have, from parameter 43.
+    async fn message_limit(&self) -> anyhow::Result<usize>;
+    /// Lets the node vote for a hash. Returns the identity of its validator and the vote.
+    async fn vote(&self, hash: &UInt256) -> anyhow::Result<(UInt256, Vec<u8>)>;
     /// Transactions from `from` on, the newest first.
     async fn history(&self, address: &MsgAddressInt, from: &Position) -> anyhow::Result<Vec<Step>>;
     /// The accounts that have staked in the open election; empty when none is open.
@@ -225,7 +281,8 @@ trait Ui: Send {
 struct Attempt {
     wallet: String,
     registry: String,
-    address: Option<SocketAddrV4>,
+    /// What it writes, for a person to read.
+    entry: String,
     seqno: u32,
     valid_until: u32,
     message_hash: String,
@@ -235,19 +292,27 @@ struct Attempt {
     settled: bool,
 }
 
-/// The last attempt for one staking account, in a file beside the configuration.
+/// The last attempt for one row, in a file beside the configuration.
 #[derive(Debug)]
 struct Journal {
     path: PathBuf,
     /// Held for as long as this value lives. The system releases it when the process ends.
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Journal {
+    /// Closing the file is not enough while a child process that was just started has a copy.
+    fn drop(&mut self) {
+        // The system still does it at the end of this process.
+        let _ = fs2::FileExt::unlock(&self.lock);
+    }
 }
 
 impl Journal {
-    /// Opens the record and keeps every other run for this account out. Without that, a second
+    /// Opens the record and keeps every other run for this row out. Without that, a second
     /// run could read the record before the first one writes it, and pay as well.
-    fn open(config: &Path, validator_id: &MsgAddressInt) -> anyhow::Result<Self> {
-        let id = hex::encode(validator_id.address().get_bytestring(0));
+    fn open(config: &Path, key: &[u8; 32]) -> anyhow::Result<Self> {
+        let id = hex::encode(key);
         let name = config.file_name().context("the configuration path names no file")?;
         let beside = |suffix: &str| {
             let mut file = name.to_os_string();
@@ -268,11 +333,11 @@ impl Journal {
             .with_context(|| format!("cannot open the lock file {}", lock_path.display()))?;
         fs2::FileExt::try_lock_exclusive(&lock).with_context(|| {
             format!(
-                "another run of this command for {validator_id} is not finished; nothing is sent. \
+                "another run of this command for {id} is not finished; nothing is sent. \
                  Wait for its result"
             )
         })?;
-        Ok(Self { path, _lock: lock })
+        Ok(Self { path, lock })
     }
 
     fn load(&self) -> anyhow::Result<Option<Attempt>> {
@@ -331,7 +396,7 @@ impl Outcome {
             Self::NotSent(why) => anyhow::bail!("not sent: {why}. Nothing was changed"),
             Self::Unknown(why) => anyhow::bail!(
                 "unknown: {why}. The message may still take effect. Run the same command again \
-                 later, with the same address"
+                 later"
             ),
         }
         Ok(())
@@ -416,8 +481,8 @@ async fn fate(chain: &dyn RegistryChain, attempt: &Attempt) -> anyhow::Result<Fa
 /// expiry. Returns whether this run may go on.
 async fn settle_earlier(
     chain: &dyn RegistryChain,
-    account: &Account,
-    order: &Order,
+    wallet: &MsgAddressInt,
+    forget_earlier: bool,
     journal: &Journal,
     ui: &mut dyn Ui,
 ) -> anyhow::Result<bool> {
@@ -429,7 +494,7 @@ async fn settle_earlier(
     }
     let undecided = "an earlier message of this command may still take effect, and its result \
                      cannot be read; nothing is sent";
-    let now = chain.wallet(&account.wallet).await.context(undecided)?.time;
+    let now = chain.wallet(wallet).await.context(undecided)?.time;
     let (reason, waiting) = match fate(chain, &attempt).await {
         Ok(Fate::Executed | Fate::Refused(_) | Fate::NotSent(_)) => {
             attempt.settled = true;
@@ -451,14 +516,10 @@ async fn settle_earlier(
         );
     }
     let earlier = format!(
-        "address {}, wallet {}, sequence number {}, expired at {valid_until} (Unix time), \
-         message {}",
-        shown(attempt.address),
-        attempt.wallet,
-        attempt.seqno,
-        attempt.message_hash
+        "{}, wallet {}, sequence number {}, expired at {valid_until} (Unix time), message {}",
+        attempt.entry, attempt.wallet, attempt.seqno, attempt.message_hash
     );
-    if !order.forget_earlier {
+    if !forget_earlier {
         anyhow::bail!(
             "the result of an earlier message is unknown: {reason}. Nothing is sent, because it \
              may still take effect ({earlier}). Repeat the command in a minute. If the result \
@@ -470,7 +531,7 @@ async fn settle_earlier(
     }
     ui.show(&format!("earlier message: {earlier}"));
     ui.show(&format!("its result is unknown: {reason}"));
-    ui.show("If it still arrives, it replaces the address that this command sets now.");
+    ui.show("If it still arrives, it replaces what this command writes now.");
     if !ui.confirm("Have you seen in an explorer that it cannot arrive any more?")? {
         return Ok(false);
     }
@@ -479,14 +540,31 @@ async fn settle_earlier(
     Ok(true)
 }
 
-async fn read_row(
+/// The registry of this network. Only a deployment this release knows is accepted.
+async fn find_registry(chain: &dyn RegistryChain) -> anyhow::Result<MsgAddressInt> {
+    let named = chain.named_registry().await?.filter(|named| named != &[0; 32]).context(
+        "this network has no validator registry: configuration parameter 46 is absent or zero",
+    )?;
+    known_registry(&named)
+}
+
+/// The registry's data and the time of the block it was read at.
+async fn read_registry(
     chain: &dyn RegistryChain,
     registry: &MsgAddressInt,
-    validator_id: &MsgAddressInt,
-) -> anyhow::Result<Option<RegistryRow>> {
+) -> anyhow::Result<(Cell, u64)> {
     let view = chain.account(registry).await?;
     ensure!(view.active, "the validator registry {registry} is not deployed, or is frozen");
-    registry_row(registry_data(&view.code, &view.data)?, validator_id)
+    Ok((registry_data(&view.code, &view.data)?, view.time))
+}
+
+/// The row an order changes. A relay that was removed has none.
+fn row_of(data: Cell, account: &Account, order: &Order) -> anyhow::Result<Option<RegistryRow>> {
+    let Some(relay) = &order.relay else {
+        return registry_row(data, &account.validator_id);
+    };
+    let row = relay_rows(data)?.remove(relay);
+    Ok(row.and_then(|row| Some(RegistryRow { address: row.address, operator: row.operator? })))
 }
 
 /// A fifth more than the contract asks for, because prices can change before it arrives.
@@ -520,34 +598,44 @@ async fn set_address(
     config: &Path,
     ui: &mut dyn Ui,
 ) -> anyhow::Result<Outcome> {
+    let body = |query_id| match &order.relay {
+        None => registration_body(query_id, &account.validator_id, &account.wallet, order.address),
+        Some(relay) => relay_address_body(query_id, relay, order.address),
+    };
     // Refuses an address the contract would refuse, before anything is read.
-    registration_body(0, &account.validator_id, &account.wallet, order.address)?;
-    let named = chain.named_registry().await?.filter(|named| named != &[0; 32]).context(
-        "this network has no validator registry: configuration parameter 46 is absent or zero",
-    )?;
-    let registry = known_registry(&named)?;
+    body(0)?;
+    let registry = find_registry(chain).await?;
+    let staking_id = account.validator_id.address().get_bytestring(0);
+    let (key, name, authority) = match order.relay {
+        None => (
+            staking_id.as_slice().try_into()?,
+            account.validator_id.to_string(),
+            format!("the owner of {}", account.validator_id),
+        ),
+        Some(id) => (id, format!("relay {}", hex::encode(id)), "the validators".to_owned()),
+    };
     // Kept until this function returns: over reading, signing, sending and the record.
-    let journal = Journal::open(config, &account.validator_id)?;
+    let journal = Journal::open(config, &key)?;
     // First, because it could change the row that is read next.
-    if !settle_earlier(chain, account, order, &journal, ui).await? {
+    if !settle_earlier(chain, &account.wallet, order.forget_earlier, &journal, ui).await? {
         return Ok(Outcome::Cancelled);
     }
 
-    let direct = account.validator_id == account.wallet;
-    let row = read_row(chain, &registry, &account.validator_id).await?;
+    let direct = order.relay.is_none() && account.validator_id == account.wallet;
+    let row = row_of(read_registry(chain, &registry).await?.0, account, order)?;
     let is_operator = row.is_some_and(|row| row.operator[..] == account.wallet_id()[..]);
     match row {
         Some(row) if !is_operator && !direct => anyhow::bail!(
-            "wallet {} may not write this row: the owner of {} has named the operator -1:{}",
+            "wallet {} may not write this row: {authority} named the operator -1:{} for {name}",
             account.wallet,
-            account.validator_id,
             hex::encode(row.operator)
         ),
-        None if !direct => anyhow::bail!(
-            "the owner of {} has to name {} as the operator first",
-            account.validator_id,
-            account.wallet
-        ),
+        None if !direct => {
+            anyhow::bail!(
+                "{name} has no row: {authority} must name {} as the operator first",
+                account.wallet
+            )
+        }
         Some(_) | None => {}
     }
     let current = row.and_then(|row| row.address);
@@ -555,10 +643,10 @@ async fn set_address(
         return Ok(Outcome::NothingToDo);
     }
 
-    if let Some(staked) = chain.open_election().await? {
-        let id = account.validator_id.address().get_bytestring(0);
+    let election = chain.open_election().await?;
+    if let (None, Some(staked)) = (order.relay, &election) {
         ensure!(
-            staked.contains(&id),
+            staked.contains(&staking_id),
             "an election is open and {} has not staked yet. Both messages would use the same \
              sequence number of the wallet, and the stake is more important: repeat the command \
              once the stake is accepted",
@@ -566,107 +654,162 @@ async fn set_address(
         );
     }
 
-    // Before a new row is written the table may have filled up, so it has to pay for a sweep.
-    let value = attached_value(chain.min_value(&registry, row.is_none()).await?)?;
-    let wallet = chain.wallet(&account.wallet).await?;
-    // The time of the chain: a wrong clock of this machine must not make a message that lives long.
-    let valid_until = u32::try_from(wallet.time)
-        .ok()
-        .and_then(|time| time.checked_add(WalletContract::LIFETIME))
-        .context("the time of the chain does not fit an expiry")?;
-    let body = registration_body(
-        query_id(wallet.seqno, valid_until),
-        &account.validator_id,
-        &account.wallet,
-        order.address,
-    )?;
-    let needed = u128::from(value)
-        .checked_add(chain.wallet_fees(&body).await?)
-        .context("the required balance overflows")?;
-    ensure!(
-        u128::from(wallet.balance) >= needed,
-        "wallet {} holds {} TOS, and {needed} nanoTOS are needed with the fees",
-        account.wallet,
-        display_tos(wallet.balance)
-    );
-
-    ui.show(&format!("network:  {}", chain.network_id().await?));
-    ui.show(&format!("registry: {registry}"));
-    ui.show(&format!("account:  {}", account.validator_id));
-    ui.show(&format!("wallet:   {}", account.wallet));
-    ui.show(&format!("address:  {} -> {}", shown(current), shown(order.address)));
-    ui.show(&format!("value:    {} TOS, the unused part returns", display_tos(value)));
-    if let Some(address) = order.address {
+    let mut lines = vec![
+        format!("account:  {name}"),
+        format!("address:  {} -> {}", shown(current), shown(order.address)),
+    ];
+    if order.relay.is_some() && election.is_some() {
+        lines.push(relay::ELECTION_WARNING.to_owned());
+    }
+    if let (None, Some(address)) = (order.relay, order.address) {
         match chain.advertised().await {
             Ok(Some(advertised)) if advertised == address => {}
-            Ok(advertised) => ui.show(&format!(
+            Ok(advertised) => lines.push(format!(
                 "warning: the node itself advertises {}, not this address",
                 shown(advertised)
             )),
             Err(error) => {
-                ui.show(&format!("warning: the node's own address is unknown: {error:#}"));
+                lines.push(format!("warning: the node's own address is unknown: {error:#}"));
             }
         }
     }
-    if !order.yes && !ui.confirm("Send it?")? {
-        return Ok(Outcome::Cancelled);
-    }
+    // Before a new row is written the table may have filled up, so it has to pay for a sweep.
+    let sweep = if row.is_none() { -1 } else { 0 };
+    let entry = Entry {
+        registry: &registry,
+        wallet: &account.wallet,
+        name: format!("address {}", shown(order.address)),
+        price: chain.price(&registry, "get_min_value", &[sweep]).await?,
+        body: &body,
+        missing: &|data| {
+            let row = row_of(data, account, order)?;
+            let written = row.is_some_and(|row| {
+                row.address == order.address && row.operator[..] == account.wallet_id()[..]
+            });
+            Ok((!written).then(|| shown(row.and_then(|row| row.address))))
+        },
+    };
+    entry.write(chain, &lines, order.yes, &journal, ui).await
+}
 
-    let payment =
-        Payment { destination: registry.clone(), value, body, seqno: wallet.seqno, valid_until };
-    let signed = chain.sign(&payment).await?;
-    let mut attempt = Attempt {
-        wallet: account.wallet.to_string(),
-        registry: registry.to_string(),
-        address: order.address,
-        seqno: payment.seqno,
-        valid_until,
-        message_hash: hex::encode(signed.hash),
-        after_lt: wallet.last_lt,
-        settled: false,
-    };
-    // Written before it is sent: afterwards a crash must not forget it.
-    journal.save(&attempt)?;
-    let mut last = match chain.send(&signed).await {
-        Ok(()) => "the message was handed over, and nothing has been seen of it".to_owned(),
-        // It may have been forwarded before the answer was lost.
-        Err(error) => format!("the node did not confirm that it took the message: {error:#}"),
-    };
-    for _ in 0..POLLS {
-        chain.pause().await;
-        let outcome = match fate(chain, &attempt).await {
-            Ok(Fate::Waiting | Fate::OnTheWay) => continue,
-            Ok(Fate::Refused(code)) => Outcome::Refused(code),
-            Ok(Fate::NotSent(why)) => Outcome::NotSent(why),
-            Ok(Fate::Executed) => match read_row(chain, &registry, &account.validator_id).await {
-                Ok(Some(row))
-                    if row.address == order.address
-                        && row.operator[..] == account.wallet_id()[..] =>
-                {
-                    Outcome::Done
-                }
-                Ok(row) => {
-                    last = format!(
-                        "the registry accepted the message, but shows {}",
-                        shown(row.and_then(|row| row.address))
-                    );
-                    continue;
+/// One entry of the registry and the message that writes it.
+struct Entry<'a> {
+    registry: &'a MsgAddressInt,
+    wallet: &'a MsgAddressInt,
+    /// For the record, so that a person can recognise the message.
+    name: String,
+    /// What the contract asks for.
+    price: u64,
+    /// The body with a query id.
+    body: &'a (dyn Fn(u64) -> anyhow::Result<Cell> + Sync),
+    /// What the registry's data shows instead of the entry; empty when the entry is there.
+    missing: &'a (dyn Fn(Cell) -> anyhow::Result<Option<String>> + Sync),
+}
+
+impl Entry<'_> {
+    /// Shows the message, asks, sends it once and follows it.
+    async fn write(
+        &self,
+        chain: &dyn RegistryChain,
+        lines: &[String],
+        yes: bool,
+        journal: &Journal,
+        ui: &mut dyn Ui,
+    ) -> anyhow::Result<Outcome> {
+        let value = attached_value(self.price)?;
+        let wallet = chain.wallet(self.wallet).await?;
+        // The time of the chain: a wrong clock of this machine must not make a message that lives
+        // long.
+        let valid_until = u32::try_from(wallet.time)
+            .ok()
+            .and_then(|time| time.checked_add(WalletContract::LIFETIME))
+            .context("the time of the chain does not fit an expiry")?;
+        let body = (self.body)(query_id(wallet.seqno, valid_until))?;
+        let needed = u128::from(value)
+            .checked_add(chain.wallet_fees(&body).await?)
+            .context("the required balance overflows")?;
+        ensure!(
+            u128::from(wallet.balance) >= needed,
+            "wallet {} holds {} TOS, and {needed} nanoTOS are needed with the fees",
+            self.wallet,
+            display_tos(wallet.balance)
+        );
+
+        ui.show(&format!("network:  {}", chain.network_id().await?));
+        ui.show(&format!("registry: {}", self.registry));
+        ui.show(&format!("wallet:   {}", self.wallet));
+        for line in lines {
+            ui.show(line);
+        }
+        ui.show(&format!("value:    {} TOS, the unused part returns", display_tos(value)));
+        if !yes && !ui.confirm("Send it?")? {
+            return Ok(Outcome::Cancelled);
+        }
+
+        let payment = Payment {
+            destination: self.registry.clone(),
+            value,
+            body,
+            seqno: wallet.seqno,
+            valid_until,
+        };
+        let signed = chain.sign(&payment).await?;
+        let limit = chain.message_limit().await?;
+        ensure!(
+            signed.boc.len() <= limit,
+            "the message has {} bytes, and this network takes at most {limit}; nothing is sent. For \
+             a change of the relays, collect more signatures: of validators with more weight, or \
+             with the shorter ones of ML-DSA-44",
+            signed.boc.len()
+        );
+        let mut attempt = Attempt {
+            wallet: self.wallet.to_string(),
+            registry: self.registry.to_string(),
+            entry: self.name.clone(),
+            seqno: payment.seqno,
+            valid_until,
+            message_hash: hex::encode(signed.hash),
+            after_lt: wallet.last_lt,
+            settled: false,
+        };
+        // Written before it is sent: afterwards a crash must not forget it.
+        journal.save(&attempt)?;
+        let mut last = match chain.send(&signed).await {
+            Ok(()) => "the message was handed over, and nothing has been seen of it".to_owned(),
+            // It may have been forwarded before the answer was lost.
+            Err(error) => format!("the node did not confirm that it took the message: {error:#}"),
+        };
+        for _ in 0..POLLS {
+            chain.pause().await;
+            let outcome = match fate(chain, &attempt).await {
+                Ok(Fate::Waiting | Fate::OnTheWay) => continue,
+                Ok(Fate::Refused(code)) => Outcome::Refused(code),
+                Ok(Fate::NotSent(why)) => Outcome::NotSent(why),
+                Ok(Fate::Executed) => {
+                    let data = read_registry(chain, self.registry).await;
+                    match data.and_then(|(data, _)| (self.missing)(data)) {
+                        Ok(None) => Outcome::Done,
+                        Ok(Some(found)) => {
+                            last = format!("the registry accepted the message, but shows {found}");
+                            continue;
+                        }
+                        Err(error) => {
+                            last = format!("{error:#}");
+                            continue;
+                        }
+                    }
                 }
                 Err(error) => {
                     last = format!("{error:#}");
                     continue;
                 }
-            },
-            Err(error) => {
-                last = format!("{error:#}");
-                continue;
-            }
-        };
-        attempt.settled = true;
-        journal.save(&attempt)?;
-        return Ok(outcome);
+            };
+            attempt.settled = true;
+            journal.save(&attempt)?;
+            return Ok(outcome);
+        }
+        Ok(Outcome::Unknown(last))
     }
-    Ok(Outcome::Unknown(last))
 }
 
 /// Reads what following a message needs out of a transaction. `hash` is the one it was asked

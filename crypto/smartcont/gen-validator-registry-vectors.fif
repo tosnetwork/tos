@@ -52,7 +52,7 @@ registry created-at 1+ adnl-id 0 0 0 registry-relay-change =: removal
 0x88 248 << =: signed-set
 3 =: signed-idx
 5 =: position
-<b 0x99 8 u, b> =: signature
+<b 1 32 u, <b 0x99 8 u, b> ref, b> =: signature  // one byte, encoded like a real one
 signed-set signed-idx signature registry-relay-signature
 position dictnew 16 b>udict! not abort"cannot add the signature" =: signatures
 query-id change signatures registry-relay-submission =: submission

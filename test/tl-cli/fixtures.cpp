@@ -95,6 +95,8 @@ auto make_tos_api_engine_validator_controlqueryerror(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_controlQueryError>;
 auto make_tos_api_engine_validator_createpqstakeauthorization(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_createPqStakeAuthorization>;
+auto make_tos_api_engine_validator_createproposalvote(std::size_t length)
+    -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_createProposalVote>;
 auto make_tos_api_engine_validator_customoverlay(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_customOverlay>;
 auto make_tos_api_engine_validator_customoverlaynode(std::size_t length)
@@ -531,6 +533,15 @@ auto make_tos_api_engine_validator_createpqstakeauthorization(std::size_t length
   out->adnl_addr_ = bits(37);
   out->src_addr_ = bits(7);
   return out;
+}
+auto make_tos_api_engine_validator_createproposalvote(std::size_t length)
+    -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_createProposalVote> {
+  // The hash as text, as the console sends it.
+  std::string vote = "0x";
+  for (int i = 0; i < 32; i++) {
+    vote += "07";
+  }
+  return tos::tos_api::make_object<tos::tos_api::engine_validator_createProposalVote>(td::BufferSlice(vote));
 }
 auto make_tos_api_engine_validator_customoverlay(std::size_t length)
     -> tos::tos_api::object_ptr<tos::tos_api::engine_validator_customOverlay> {
@@ -1034,6 +1045,7 @@ std::vector<Case> cases() {
   add("liteServer.getConfigParams", make_lite_api_liteserver_getconfigparams(16));
   add("engine.validator.sign", make_tos_api_engine_validator_sign(16));
   add("engine.validator.createPqStakeAuthorization", make_tos_api_engine_validator_createpqstakeauthorization(16));
+  add("engine.validator.createProposalVote", make_tos_api_engine_validator_createproposalvote(16));
   add("engine.validator.generateKeyPair", make_tos_api_engine_validator_generatekeypair(16));
   add("engine.validator.exportPublicKey", make_tos_api_engine_validator_exportpublickey(16));
   add("engine.validator.addValidatorPermanentKey", make_tos_api_engine_validator_addvalidatorpermanentkey(16));
@@ -1122,6 +1134,9 @@ std::vector<Case> cases() {
   add("control/engine.validator.createPqStakeAuthorization",
       tos::tos_api::make_object<tos::tos_api::engine_validator_controlQuery>(
           encode(*make_tos_api_engine_validator_createpqstakeauthorization(16))));
+  add("control/engine.validator.createProposalVote",
+      tos::tos_api::make_object<tos::tos_api::engine_validator_controlQuery>(
+          encode(*make_tos_api_engine_validator_createproposalvote(16))));
   add("control/engine.validator.generateKeyPair",
       tos::tos_api::make_object<tos::tos_api::engine_validator_controlQuery>(
           encode(*make_tos_api_engine_validator_generatekeypair(16))));
