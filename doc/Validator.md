@@ -67,6 +67,50 @@ its two public ports. That is about 1.3 TB received and 0.9 TB sent a day.
   out within weeks and the provider then throttles or bills the link.
 - Expect more with more validators or with user traffic.
 
+#### Limiting the history that is served
+
+A node also sends archives, states and blocks to other nodes that ask for them. This shares
+the line with its votes, and votes have no priority. When the line is full they wait in it.
+The limits are launch parameters, so no rebuild is needed; a change takes effect at the next
+start:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `--fullnode-ratelimit-heavy <N>` | 64 | slices of up to 2 MiB, of archives and states, in each window |
+| `--fullnode-ratelimit-medium <N>` | 72 | blocks and proofs in each window |
+| `--fullnode-ratelimit-global <N>` | 96 | heavy and medium requests together in each window |
+| `--fullnode-ratelimit-window-size <seconds>` | 1.0 | length of the window for all of these |
+
+The public network and the internal networks of the validators are counted separately, each with
+these limits, so a validator that serves both can send up to twice as much. While it is isolated
+only the internal ones are left.
+
+Heavy requests can take up to `N * 16.8 / window` Mbit/s: about 1,070 Mbit/s with the defaults.
+On a slower line, lower `N` first. The smallest `N` that the node accepts is 29, about
+490 Mbit/s; with less, one peer could not load the largest piece that it needs, and the node
+refuses to start and says so. To go below that, make the window longer: `N = 29` with a window
+of 4 seconds is about 120 Mbit/s on average. The slices of a window may still leave in one
+burst, and a longer window slows down blocks and proofs in the same way.
+
+For example, for a line of 1 Gbit/s that should keep half of it free:
+
+```
+--fullnode-ratelimit-heavy 29
+```
+
+Measured in December 2026 on local networks of four validators whose lines were limited to
+1 Gbit/s, while other validators asked one of them for as much as it would give:
+
+| `--fullnode-ratelimit-heavy` | Sent by it | Median wait in its line | Final certificates with its signature, without and with the load |
+|---|---|---|---|
+| 64 | about 890 Mbit/s | about 28 ms | 67 % and 19 % |
+| 29 | about 480 Mbit/s | about 10 ms | 67 % and 49 % |
+
+Its votes were all cast in time. A certificate needs three of the four votes, and the ones that
+arrive later are left out. The row for 29 was computed afterwards from the records of a run
+whose own acceptance check did not count it. The numbers belong to that network, with nearly
+no distance between its validators; they show the direction, not what a real network will lose.
+
 The production values are aligned with the validator-engine, consensus,
 storage, and peer-to-peer operating model that TOS inherits from the network
 this codebase derives from. The testnet minimum is not a production capacity
@@ -759,6 +803,8 @@ These parameters are required for the node to accept external connections (lite-
 - `--celldb-cache-min-size <bytes>`: explicit CellDB RocksDB block-cache floor
 - `--celldb-cell-cache-max-size <N>`: maximum V2 Cell-object cache entries (default: 1,000,000)
 - `--parallel-validation`: enable account-level parallel validation
+- `--fullnode-ratelimit-heavy <N>`: history served in each window, see
+  [Limiting the history that is served](#limiting-the-history-that-is-served)
 - `--collect-validator-telemetry`: export validator telemetry
 - `--db-event-fifo`: publish DB events
 - `--exporter-address`: bind metrics exporter
