@@ -259,7 +259,7 @@ class CountingOverlays final : public overlay::OverlayManager {
     } else if (name == "get_block_full") {
       downloads.push_back(std::move(promise));
     } else if (name == "ping_member" && answering[internal.at(id)].contains(to)) {
-      promise.set_value(create_serialize_tl_object<tos_api::tosNode_capabilities>(3, 2, 0));
+      promise.set_value(create_serialize_tl_object<tos_api::tosNode_capabilities>(3, version_minor, 0));
     } else {
       promise.set_error(td::Status::Error("not here"));
     }
@@ -308,6 +308,8 @@ class CountingOverlays final : public overlay::OverlayManager {
   std::map<ShardIdFull, std::set<AdnlNodeIdShort>> relays;
   // The members that answer pings, by the shard of the overlay.
   std::map<ShardIdFull, std::set<AdnlNodeIdShort>> answering;
+  // The minor protocol version that they report.
+  td::int32 version_minor = 3;
 };
 
 class Net {
@@ -329,6 +331,8 @@ class Net {
   BlockSeqno key_block = 1;
   // The members that answer in the internal overlays. The node is in none unless this is set at the start.
   std::map<ShardIdFull, std::set<AdnlNodeIdShort>> answering;
+  // The minor protocol version that they report.
+  td::int32 version_minor = 3;
 
   Net() {
     // An actor that never comes to rest ends the test here.
@@ -480,6 +484,7 @@ class Net {
     in_set = members.value_or(std::move(in_set));
     scheduler_->run_in_context([&] {
       overlays_.get_actor_unsafe().answering = answering;
+      overlays_.get_actor_unsafe().version_minor = version_minor;
       auto &manager = manager_.get_actor_unsafe();
       manager.report.snapshot = std::make_shared<RegistrySnapshot>(table);
       manager.report.validator_id = table.rows[0].validator_id;
@@ -754,6 +759,21 @@ TEST(IsolationMode, TheInternalOverlaysAreAsked) {
   ASSERT_EQ(3u, unmet.size());
   ASSERT_TRUE(unmet[1].condition == IsolationCondition::internal_sources);
   ASSERT_EQ(kBasechain.to_str(), unmet[1].detail);
+}
+
+// Members of the release before the internal downloads answer the pings and nothing else. A node that left the public
+// network with only these would have nobody to download from.
+TEST(IsolationMode, MembersThatOnlyAnswerPingsAreNoSource) {
+  Net net;
+  net.sources = false;
+  net.answering = {{kMasterchain, {id_of(1), id_of(2)}}, {kBasechain, {id_of(1), id_of(2)}}};
+  net.version_minor = 2;
+  net.start();
+  net.run(5);
+  ASSERT_EQ("option internal-sources waiting", net.unmet());
+  net.version_minor = 3;
+  net.run(5);
+  ASSERT_EQ("option waiting", net.unmet());
 }
 
 // What stops later leaves its last answer, which grows old.

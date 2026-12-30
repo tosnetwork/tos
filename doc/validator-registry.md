@@ -588,7 +588,7 @@ An answer that is missing counts as a condition that is not met:
 | `registered` | Every member of the current set has a usable row, and the node's own row is as it is configured |
 | `in-step` | The newest masterchain block, the newest block of every shard and the block this node has fully applied are less than 60 seconds old |
 | `relay` | A [relay in the registry](#setting-up-a-relay) with a usable address has been seen within 60 seconds. To leave the public network, it has to have been seen at that address |
-| `internal-sources` | In the internal overlay of the masterchain and of every shard, a member has answered a ping sent within the last 60 seconds |
+| `internal-sources` | In the internal overlay of the masterchain and of every shard, a member that serves downloads there (protocol version 3.3 or later) has answered a ping sent within the last 60 seconds. Members of an older release do not count |
 | `reachable` | This node and other members of the current set have reached each other at the registered addresses within 60 seconds: with this node, at least two thirds of the members by count. Asked for only before the node leaves |
 | `waiting` | All of this has held for ten minutes, and for six hours after a node returned because it was not `in-step` |
 

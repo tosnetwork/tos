@@ -462,11 +462,13 @@ void FullNodeFastSyncOverlay::ping(adnl::AdnlNodeIdShort id) {
 
 void FullNodeFastSyncOverlay::got_pong(adnl::AdnlNodeIdShort id, td::Timestamp asked_at,
                                        td::Result<td::BufferSlice> answer) {
-  // An answer that says nothing is as good as none. And while it was asked, it
-  // may have ceased to be a member, or become a local identity.
+  // An answer that says nothing is as good as none, and so is one of a member
+  // that serves no downloads here. And while it was asked, it may have ceased to
+  // be a member, or become a local identity.
   auto capabilities = answer.is_ok() ? fetch_tl_object<tos_api::tosNode_capabilities>(answer.move_as_ok(), true)
                                      : answer.move_as_error();
-  if (capabilities.is_error() || !may_be_source(id)) {
+  if (capabilities.is_error() || !FullNodeQueryHandler::serves_internal_overlays(*capabilities.ok()) ||
+      !may_be_source(id)) {
     remove_source(id);
     return;
   }

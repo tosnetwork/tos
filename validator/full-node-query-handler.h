@@ -43,7 +43,16 @@ class FullNodeQueryHandler {
     return 3;
   }
   static constexpr td::uint32 proto_version_minor() {
-    return 2;
+    return 3;
+  }
+  // Whether a node that reports this version answers downloads in the internal
+  // overlays. One before 3.3 answers only the question for its version there,
+  // and leaves the others without an answer. Raising the version above does not
+  // change this.
+  static bool serves_internal_overlays(const tos_api::tosNode_capabilities &capabilities) {
+    const auto major = capabilities.version_major_;
+    const auto minor = capabilities.version_minor_;
+    return major > 3 || (major == 3 && minor >= 3);
   }
 
   FullNodeQueryHandler(td::actor::ActorId<ValidatorManagerInterface> validator_manager,

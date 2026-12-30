@@ -990,7 +990,7 @@ class NodeHarness {
   }
   // The members that answer pings and say what they support.
   void set_answering(std::vector<adnl::AdnlNodeIdShort> ids) {
-    const auto capabilities = create_serialize_tl_object<tos_api::tosNode_capabilities>(3, 2, 0);
+    const auto capabilities = create_serialize_tl_object<tos_api::tosNode_capabilities>(3, 3, 0);
     on(overlays_, [&](Overlays &overlays) {
       overlays.capabilities.clear();
       for (auto id : ids) {
@@ -1333,7 +1333,7 @@ void everyQueryIsServed(Route route) {
          bytes<tos_api::tosNode_archiveInfo>(99), {"get_archive_id 31 " + ShardIdFull{basechainId}.to_str()});
   expect(h, h.ask<tos_api::tosNode_getArchiveSlice>(3, 4, kLargestSlice), "data", {"get_archive_slice 3 4 16777216"});
   expect(h, h.ask<tos_api::tosNode_getCapabilities>(),
-         bytes<tos_api::tosNode_capabilities>(3, 2,
+         bytes<tos_api::tosNode_capabilities>(3, 3,
                                               static_cast<td::int32>(block::workchain_execution_capability_flags(
                                                   block::default_workchain_execution_registry()))),
          {});
@@ -2063,7 +2063,7 @@ TEST(InternalDownloads, NoAnswerOverQuicIsPingedAtOnce) {
 TEST(InternalDownloads, NonsenseIsNoAnswer) {
   auto &h = validator_node({member(1)});
   h.leave_public_overlays();
-  const auto good = bytes<tos_api::tosNode_capabilities>(3, 2, 0);
+  const auto good = bytes<tos_api::tosNode_capabilities>(3, 3, 0);
   for (const auto &nonsense : {std::string{}, bytes<tos_api::tosNode_dataFullEmpty>(), good.substr(0, good.size() - 4),
                                good + std::string(4, 'x')}) {
     h.set_pong(member(1), good);
@@ -2403,6 +2403,52 @@ TEST(InternalDownloads, ASmallDownloadDoesNotWaitForASilentMember) {
   h.finish();
 }
 
+// A member of the release before the internal downloads answers a ping, and leaves every other question there without
+// an answer. It is no source: not one download waits for it, and it says nothing about who could serve this node.
+TEST(InternalDownloads, AMemberThatOnlyAnswersPingsIsNotAsked) {
+  const auto before = bytes<tos_api::tosNode_capabilities>(3, 2, 0);
+  const SentBlock missed{2};
+  auto &h = validator_node({});
+  h.set_answer([missed](const Overlays::Query &query) -> td::Result<td::BufferSlice> {
+    if (query.type == tos_api::tosNode_downloadBlockFull::ID) {
+      return serialize_tl_object(missed.full(), true);
+    }
+    return td::Status::Error(ErrorCode::notready, "not asked for in this test");
+  });
+  h.hold_internal_downloads();
+  auto from_public = [&] {
+    const auto start = td::Timestamp::now();
+    auto [asked, status] = h.download_all([&](FullNodeImpl &node, auto done) {
+      node.download_block(missed.id, 1, td::Timestamp::in(2.0), report<ReceivedBlock>(done));
+    });
+    LOG_CHECK(status.is_ok()) << status;
+    ASSERT_TRUE(td::Timestamp::now().at() - start.at() < 0.5);
+    ASSERT_EQ(1u, asked.size());
+    ASSERT_TRUE(!asked[0].internal);
+  };
+  for (auto id : kAllMembers) {
+    h.set_pong(id, before);
+  }
+  h.run_for(2.2);
+  from_public();
+  ASSERT_TRUE(h.sources(kLocal).empty());
+  for (const auto &request : bulk_requests()) {
+    expect_internal(h, request, false);
+  }
+
+  // The others are upgraded one after the other. Each one is a source with its next answer.
+  h.set_pong(member(2), bytes<tos_api::tosNode_capabilities>(3, 3, 0));
+  h.set_pong(member(4), bytes<tos_api::tosNode_capabilities>(4, 0, 0));
+  h.run_for(2.2);
+  ASSERT_EQ((std::vector{member(2), member(4)}), h.sources(kLocal));
+  from_public();
+  // And one that goes back is none any more.
+  h.set_pong(member(4), before);
+  h.run_for(2.2);
+  ASSERT_EQ((std::vector{member(2)}), h.sources(kLocal));
+  h.finish();
+}
+
 // The first side has no newer key block, which it says with an empty list. That is no reason not to ask the second
 // one, and if that has none or does not answer, the empty list is the result.
 TEST(InternalDownloads, KeyBlocksThatTheFirstSideHasNotComeFromTheSecond) {
@@ -2552,7 +2598,7 @@ TEST(InternalDownloads, DeletedOverlayFailsTheRequest) {
   Harness h{make_limiter(1), true, Route::own};
   auto overlay = h.own_overlay();
   ASSERT_TRUE(h.download(overlay, kBlock)->value().starts_with("error: no member"));
-  h.overlays().capabilities[kPeer] = bytes<tos_api::tosNode_capabilities>(3, 2, 0);
+  h.overlays().capabilities[kPeer] = bytes<tos_api::tosNode_capabilities>(3, 3, 0);
   h.settle_for(2.2);
   h.overlays().hold_downloads = true;
   auto under_way = h.download(overlay, kBlock);
