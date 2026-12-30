@@ -54,6 +54,7 @@
 #include "td/utils/filesystem.h"
 #include "td/utils/port/Clocks.h"
 #include "td/utils/port/path.h"
+#include "td/utils/port/sleep.h"
 #include "td/utils/tests.h"
 #include "tl-utils/tl-utils.hpp"
 #include "tos/tos-tl.hpp"
@@ -876,9 +877,19 @@ class NodeHarness {
                              bool with_external_master = false) {
     return *new NodeHarness(initial_sync_delay, std::move(peers), std::move(capabilities), with_external_master);
   }
-  // Ends the threads of the node. Otherwise it goes on beside the tests that follow, and while the process ends.
+  // Holds the only thread of the node for good. Otherwise the node goes on beside the tests that follow, and while the
+  // process ends. Stopping the scheduler would drop what the catching up waits for, which is a fatal error too.
   void finish() {
-    scheduler_.stop();
+    auto held = std::make_shared<std::atomic<bool>>(false);
+    scheduler_.run_in_context([&] {
+      td::actor::send_lambda_later(node_.get(), [held] {
+        held->store(true);
+        while (true) {
+          td::usleep_for(1000000);
+        }
+      });
+    });
+    run_until([&] { return held->load(); });
     td::rmrf(directory_).ignore();
   }
 
