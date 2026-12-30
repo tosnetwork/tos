@@ -4,8 +4,8 @@
 A row may have its checks and its red control in different groups. A group without a result leaves
 its rows undecided. The exit status is 0 only if every row is PASS.
 
-A suite of several waves is judged only when all of them have been started. Before that nothing is
-said, not even of what has already failed: what a wave shows must not decide whether the next is run.
+A suite of several waves is joined from the directory of its campaign, and from no other place. That is
+done only when all waves have begun. Before that nothing is said, not even of what has already failed.
 """
 
 import argparse
@@ -14,20 +14,28 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from isolation_evidence import SUITES, WAVE_LIST, Joined, commit_of, not_started
+from isolation_evidence import SUITES, Campaign, Joined, NoCampaign, commit_of
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=tuple(SUITES), default="ab")
-    parser.add_argument("directory", type=Path, nargs="+", help="where a group has run")
+    parser.add_argument("--campaign", type=Path, help="the directory of all waves")
+    parser.add_argument("directory", type=Path, nargs="*", help="where a group has run")
     parser.add_argument("--out", type=Path, required=True, help="a new file")
     args = parser.parse_args()
-    waves = {group.wave for group in SUITES[args.suite].values()}
-    lists = {directory.parent / WAVE_LIST for directory in args.directory}
-    if len(waves) > 1 and (missing := not_started(args.suite, lists)):
-        parser.error(f"nothing is said before all waves were started: no {', '.join(missing)}")
+    several = len({group.wave for group in SUITES[args.suite].values()}) > 1
+    if several != (args.campaign is not None) or several == bool(args.directory):
+        parser.error("a suite of several waves needs its campaign, and any other one directories")
     results: dict[str, dict[str, Any]] = {}
+    if several:
+        try:
+            campaign = Campaign.read(args.campaign)
+            if campaign.suite != args.suite:
+                raise NoCampaign(f"the campaign is of the suite {campaign.suite}")
+            results = campaign.results(args.campaign)
+        except NoCampaign as error:
+            parser.error(str(error))
     for directory in args.directory:
         path = directory / "result.json"
         if not path.exists():

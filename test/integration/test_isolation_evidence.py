@@ -10,6 +10,7 @@ import json
 import math
 import os
 import random
+import shutil
 import signal
 import struct
 import subprocess
@@ -17,7 +18,7 @@ import sys
 import tempfile
 import unittest
 import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, override
@@ -564,6 +565,12 @@ class ConsensusOfFour(unittest.TestCase):
                 own = [gap[3] for gap in with_them.long if gap[0] == -1]
                 self.assertAlmostEqual(own[0], evidence.shared(spans, start, end))
         # One of the usual length stays what it is.
+        self.assertAlmostEqual(whole.usual[-1] or 0, 0.5)
+        # The edges count. Here the first block comes 1.2 s after the beginning.
+        consensus = self.session(silent=range(20, 22))
+        edge = consensus.period("v1", OTHERS, 10, 190, RECORD)
+        self.assertEqual((edge.usual, edge.long), (edge.longest, []))
+        self.assertGreater(edge.usual[-1] or 0, max(edge.gaps[-1]))
         usual = self.session().period("v1", OTHERS, 10, 190, RECORD, [(50.0, 50.4)], True)
         self.assertAlmostEqual(usual.interval[-1] or 0, 0.5)
         self.assertAlmostEqual(min(usual.gaps[-1]), 0.5)
@@ -1716,54 +1723,137 @@ class ManyNetworks(unittest.TestCase):
                     period["longest"] = {"-1": 6.0, "0": 6.0}
             self.assertEqual(self.verdicts(results), ("FAIL", {"C1": "FAIL"}))
 
-    def join(
-        self, at: Path, waves: Sequence[int], left_out: str = "", listed: bool = True
-    ) -> tuple[int, str, bool]:
-        """The program that joins, after these waves were started. One group left nothing."""
-        results = self.results(slow=1.3)
-        commit = evidence.commit_of(HERE)
-        for wave in waves:
-            (at / f"{wave}").mkdir(exist_ok=True)
-            names = [n for n, group in evidence.SUITES["cd"].items() if group.wave == wave]
-            if listed:
-                path = at / f"{wave}/{evidence.WAVE_LIST}"
-                _ = path.write_text(json.dumps({"groups": names}))
-            for name in names:
-                if name == left_out:
-                    continue
-                result = results[name] | {"run": name}
-                result["driver"]["commit"] = commit
-                (at / f"{wave}/{name}").mkdir(exist_ok=True)
-                _ = (at / f"{wave}/{name}/result.json").write_text(json.dumps(result))
-        places = [
-            str(at / f"{group.wave}/{name}")
-            for name, group in evidence.SUITES["cd"].items()
-            if group.wave in waves
-        ]
-        command = [sys.executable, str(HERE / "isolation_join.py"), "--suite", "cd", *places]
-        done = subprocess.run(
-            [*command, "--out", str(at / "joined.txt")], capture_output=True, text=True
-        )
-        return done.returncode, done.stdout + done.stderr, (at / "joined.txt").exists()
+    DRIVER: Mapping[str, str] = {"commit": "a" * 40, "plan": "p"}
 
-    def test_nothing_is_said_before_both_waves_were_started(self):
+    def wave(self, campaign: evidence.Campaign, root: Path, wave: int, *left_out: str):
+        """It begins, and all networks but these leave a result."""
+        results = self.results(slow=1.3)
+        for name in campaign.begin_wave(root, wave):
+            (root / f"{wave}/{name}").mkdir()
+            if name not in left_out:
+                result = results[name] | {"run": name, "campaign": campaign.id}
+                _ = (root / f"{wave}/{name}/result.json").write_text(json.dumps(result))
+
+    @staticmethod
+    def join(root: Path, *more: str) -> tuple[int, str, bool]:
+        """What the program that joins says, with its status, and whether it wrote a result."""
+        out = root / "joined.txt"
+        command = [sys.executable, str(HERE / "isolation_join.py"), "--suite", "cd"]
+        command += [*(more or ("--campaign", str(root))), "--out", str(out)]
+        done = subprocess.run(command, capture_output=True, text=True)
+        return done.returncode, done.stdout + done.stderr, out.exists()
+
+    def test_nothing_is_said_before_both_waves_have_begun(self):
         """Although what is there has failed."""
-        for waves, listed in (([1], True), ([2], True), ([1, 2], False)):
-            with self.subTest((waves, listed)), tempfile.TemporaryDirectory() as directory:
-                code, said, written = self.join(Path(directory), waves, listed=listed)
-                self.assertEqual((code, written), (2, False))
-                self.assertIn("nothing is said before all waves were started", said)
-                self.assertNotIn("FAIL", said)
         with tempfile.TemporaryDirectory() as directory:
-            code, said, written = self.join(Path(directory), [1, 2])
+            root = Path(directory)
+            campaign = evidence.Campaign.begin("cd", root, self.DRIVER)
+            for wave in (0, 1):
+                if wave:
+                    self.wave(campaign, root, wave)
+                code, said, written = self.join(root)
+                self.assertEqual((code, written), (2, False))
+                self.assertIn("nothing is said before all waves have begun", said)
+                self.assertNotIn("FAIL", said)
+            self.wave(campaign, root, 2)
+            code, said, written = self.join(root)
             self.assertEqual((code, written), (1, True))
             self.assertRegex(said, "FAIL +C1 ")
-        # One that was started and left nothing keeps nobody from judging the others.
+
+    def test_a_wave_that_did_not_come_to_its_end(self):
+        """It has begun, so it is not run again. What it did not leave is not decided."""
         with tempfile.TemporaryDirectory() as directory:
-            code, said, written = self.join(Path(directory), [1, 2], "l2-01")
+            root = Path(directory)
+            campaign = evidence.Campaign.begin("cd", root, self.DRIVER)
+            self.wave(campaign, root, 1, "l1-01", "c-archives")
+            again = evidence.Campaign.read(root)
+            self.assertEqual((again, again.begun(root)), (campaign, [1]))
+            with self.assertRaises(evidence.NoCampaign):
+                _ = again.begin_wave(root, 1)
+            self.wave(again, root, 2)
+            for wave in (1, 2, 3):
+                with self.assertRaises(evidence.NoCampaign):
+                    _ = again.begin_wave(root, wave)
+            code, said, written = self.join(root)
             self.assertEqual((code, written), (1, True))
-            self.assertIn("l2-01 has no result", said)
-            self.assertRegex(said, "NOT DECIDED +C1L ")
+            self.assertIn("l1-01 has no result", said)
+            for row in ("C1L", "C4"):
+                self.assertRegex(said, f"NOT DECIDED +{row} ")
+
+    def test_waves_of_two_campaigns_are_not_joined(self):
+        """Neither a whole wave of another one, nor a result, nor one of another driver."""
+        with tempfile.TemporaryDirectory() as directory:
+            roots = [Path(directory) / name for name in ("one", "other")]
+            campaigns = [evidence.Campaign.begin("cd", root, self.DRIVER) for root in roots]
+            self.assertNotEqual(campaigns[0].id, campaigns[1].id)
+            with self.assertRaises(FileExistsError):
+                _ = evidence.Campaign.begin("cd", roots[0], self.DRIVER)
+            for root, campaign in zip(roots, campaigns, strict=True):
+                for wave in (1, 2):
+                    self.wave(campaign, root, wave)
+            self.assertEqual(self.join(roots[0])[0], 1)
+            (roots[0] / "joined.txt").unlink()
+            result = roots[0] / "2/d2-01/result.json"
+            mine, theirs = result.read_text(), (roots[1] / "2/d2-01/result.json").read_text()
+            changed = [json.loads(mine) for _ in range(3)]
+            changed[0]["driver"]["plan"] = "q"
+            changed[1]["run"] = "d2-02"
+            changed[2]["campaign"] = None
+            for text in (theirs, *map(json.dumps, changed)):
+                _ = result.write_text(text)
+                code, said, written = self.join(roots[0])
+                self.assertEqual((code, written), (2, False), said)
+                self.assertIn("is not of this campaign, group and driver", said)
+            _ = result.write_text(mine)
+            shutil.rmtree(roots[0] / "2")
+            _ = shutil.copytree(roots[1] / "2", roots[0] / "2")
+            code, said, written = self.join(roots[0])
+            self.assertEqual((code, written), (2, False))
+            self.assertIn(f"is of the campaign {campaigns[1].id}", said)
+            # By their names they are not taken at all.
+            places = [str(root / f"{wave}/d{wave}-01") for wave, root in enumerate(roots, 1)]
+            for more in (places, ["--campaign", str(roots[1]), *places]):
+                code, said, written = self.join(roots[0], *more)
+                self.assertEqual((code, written), (2, False))
+                self.assertIn("needs its campaign", said)
+
+    def test_a_driver_that_is_not_as_it_was_committed_begins_no_campaign(self):
+        for commit in ("a" * 40 + "-dirty", "not known"):
+            with tempfile.TemporaryDirectory() as directory:
+                driver = {"commit": commit, "plan": "p"}
+                with self.assertRaises(evidence.NoCampaign):
+                    _ = evidence.Campaign.begin("cd", Path(directory), driver)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_for_which_campaign_a_network_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def refused(run: str, out: str, driver: Mapping[str, str] = self.DRIVER):
+                with self.assertRaises(evidence.NoCampaign):
+                    _ = evidence.campaign_of(run, root / out, driver)
+
+            refused("d1-01", "1/d1-01")
+            # A group of run C alone is for none.
+            self.assertIsNone(evidence.campaign_of("c-delayed", root / "x/c-delayed", self.DRIVER))
+            campaign = evidence.Campaign.begin("cd", root, self.DRIVER)
+            _ = campaign.begin_wave(root, 1)
+            for run in ("d1-01", "c-archives"):
+                found = evidence.campaign_of(run, root / f"1/{run}", self.DRIVER)
+                self.assertEqual(found, campaign.id)
+            refused("d1-01", "1/d1-02")
+            refused("d2-01", "1/d2-01")
+            refused("d2-01", "2/d2-01")
+            refused("d1-01", "1/d1-01", {"commit": "b" * 40, "plan": "p"})
+            path = root / "1" / evidence.WAVE_LIST
+            _ = path.write_text(path.read_text().replace(campaign.id, "0"))
+            refused("d1-01", "1/d1-01")
+            # A suite of one wave needs none.
+            names = {"groups": evidence.wave_of("look-01")}
+            (root / "look").mkdir()
+            _ = (root / "look" / evidence.WAVE_LIST).write_text(json.dumps(names))
+            look = root / "look/look-01"
+            self.assertIsNone(evidence.campaign_of("look-01", look, self.DRIVER))
 
     def test_a_network_counts_once(self):
         """However alike its pairs are, they are not two proofs."""
@@ -1917,8 +2007,9 @@ class ManyNetworks(unittest.TestCase):
             def period(least: float, stalls: bool = True, made: Any = made) -> evidence.Period:
                 most = max([least, *(b - a - (0 if stalls else s) for _, a, b, s in made)])
                 gaps = {-1: [0.4] * 20, 0: [0.4] * 20}
+                usual: dict[int, float | None] = {-1: least, 0: least}
                 args = ([0.1] * 20, 100, 0, gaps, {-1: most, 0: most}, [0.14] * 20)
-                return evidence.Period(*args, long=made)
+                return evidence.Period(*args, long=made, usual=usual)
 
             look = evidence.Look(period(1.2), [0], 0.9, start, start + 500)
             look.stood = [(start + at, start + at + stood) for _, stood, at in gaps if stood]
@@ -1989,11 +2080,19 @@ class ManyNetworks(unittest.TestCase):
             with self.subTest((loaded, others)):
                 elsewhere = [self.pair([], gaps)[1] for gaps in others]
                 self.longest(self.pair([], loaded), elsewhere, wanted)
-        # Below NAMED_GAP a time that breaks the limit is not among the long ones. It is not excused by
-        # them.
+        # A usual time breaks a limit below NAMED_GAP, and the long ones do not excuse it.
         quiet, loaded = self.pair([], six)
         quiet.period.longest = {-1: 0.3, 0: 0.3}
-        self.longest([quiet, loaded], [self.pair([], six)[1]] * 2, False)
+        idle = [self.pair([], six)[1]] * 2
+        loaded.period.usual = {-1: 1.4, 0: 1.4}
+        self.longest([quiet, loaded], idle, False)
+        loaded.period.usual = {-1: 1.2, 0: 1.2}
+        self.longest([quiet, loaded], idle, None)
+        # Not known how long the usual ones were: that is no failure and nothing good, and it hides
+        # no failure of a long one.
+        loaded.period.usual = {-1: None, 0: None}
+        self.longest([quiet, loaded], idle, None)
+        self.longest([quiet, loaded], [], False)
         # It has to be the same chain.
         other = self.pair([], six)[1]
         other.period.long = [[-1 - gap[0], *gap[1:]] for gap in other.period.long if gap[0] == 0]
@@ -2012,6 +2111,15 @@ class ManyNetworks(unittest.TestCase):
         ):
             with self.subTest(others):
                 self.longest(pair, [self.pair(others, [])[0]], wanted)
+        # What remains is the longest usual one, of 1.2 s, and no round number above it.
+        for longest, wanted in ((2.4, False), (2.1, True)):
+            for quiet, others in (([(6.0, 0, 50)], [(6.0, 0, 50)]), ([(6.0, 6.0, 50)], [])):
+                pair = self.pair(quiet, [(longest, 0, 50)])
+                self.longest(pair, [self.pair(others, [])[0]], wanted)
+        # Not known: nothing can be said, however short the longest one with the load is.
+        pair = self.pair([(6.0, 0, 50)], [])
+        pair[0].period.usual = {-1: None, 0: None}
+        self.longest(pair, [self.pair([(6.0, 0, 50)], [])[0]], None)
 
     def test_every_pair_has_to_keep_the_longest_interval(self):
         good, bad = self.pair([(6.8, 6.2, 50)], []), self.pair([], [(6.8, 0, 50)])
@@ -2066,6 +2174,8 @@ class ManyNetworks(unittest.TestCase):
                         for one in (look, rest):
                             long = [[c, base + 100, base + 106.8, stood] for c in (-1, 0)]
                             one["period"]["long"] = long
+                            one["period"]["usual"] = {"-1": 1.0, "0": 1.0}
+                            one["stood"] = [[base + 100, base + 100 + stood]]
                         if stood:
                             look["rest"] = rest
             return found

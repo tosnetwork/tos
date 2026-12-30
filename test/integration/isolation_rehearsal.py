@@ -91,7 +91,6 @@ from isolation_evidence import (
     SUITES,
     TOGETHER_WITHIN,
     USUAL,
-    WAVE_LIST,
     WAY_IN,
     WHOLE_NETWORK,
     Answer,
@@ -109,6 +108,7 @@ from isolation_evidence import (
     Look,
     Looks,
     NoArchives,
+    NoCampaign,
     NoEvidence,
     NoRoom,
     Pair,
@@ -133,6 +133,7 @@ from isolation_evidence import (
     asked_after,
     behind,
     block_ids,
+    campaign_of,
     certificates,
     commit_of,
     compare,
@@ -465,6 +466,15 @@ class Seen:
     late: list[float]
     # Of each of these blocks, when each validator cast its final vote.
     cast: dict[int, dict[str, float]] = field(default_factory=dict)
+
+
+def driver_of(suite: str | None) -> dict[str, str]:
+    """This program as it was committed, and what it is going to do."""
+    load = numbers(globals()) | {"ASKED": ASKED, "DELAY": DELAY, "HARMED": HARMED}
+    return {
+        "commit": commit_of(Path(__file__).parent),
+        "plan": digest_of_plan(suite, load),
+    }
 
 
 # The network.
@@ -978,6 +988,7 @@ class IsolationRehearsal(Rehearsal):
         test_engine: Path | None,
         out: Path,
         with_red: bool,
+        campaign: str | None = None,
     ):
         super().__init__(build, tosctl, order_tool, out)
         self.name: str = run
@@ -992,11 +1003,8 @@ class IsolationRehearsal(Rehearsal):
         # Rows of other groups for which this one finds something.
         self.for_others: dict[str, Row] = {}
         self.with_red: bool = with_red
-        load = numbers(globals()) | {"ASKED": ASKED, "DELAY": DELAY, "HARMED": HARMED}
-        self.driver: dict[str, str] = {
-            "commit": commit_of(Path(__file__).parent),
-            "plan": digest_of_plan(suite_of(self.name), load),
-        }
+        self.driver: dict[str, str] = driver_of(suite_of(self.name))
+        self.campaign: str | None = campaign
         # When the networks of this wave began to measure, all at the same time.
         self.wave_began: float | None = None
         self.test_engine: Path | None = test_engine
@@ -5602,6 +5610,7 @@ class IsolationRehearsal(Rehearsal):
         document = {
             "run": self.name,
             "driver": self.driver,
+            "campaign": self.campaign,
             "began": self.wave_began,
             "waits": self.waits.named,
             "programs": {copy.name: was for copy, was in self.space.copies.values()},
@@ -5722,11 +5731,12 @@ def main():
     if any(contains(engine, s.encode()) for s in (SOURCES, LOAD, ANSWERS, WAITS)):
         parser.error("the ordinary engine contains a switch for tests")
     out = args.out.resolve()
-    if args.run in GROUPS and GROUPS[args.run].kind == "d":
-        wave = out.parent / WAVE_LIST
-        started = json.loads(wave.read_text())["groups"] if wave.exists() else []
-        if out.name != args.run or not set(started) >= set(wave_of(args.run)):
-            parser.error(f"{args.run} measures with others, and {wave} does not name them all")
+    campaign = None
+    if args.run in GROUPS and GROUPS[args.run].kind in ("c", "d"):
+        try:
+            campaign = campaign_of(args.run, out, driver_of(suite_of(args.run)))
+        except NoCampaign as error:
+            parser.error(str(error))
     out.parent.mkdir(parents=True, exist_ok=True)
     # Runs a and b and the groups of one suite may go on beside each other. What measures under load
     # wants to be alone with its suite.
@@ -5757,7 +5767,14 @@ def main():
 
     async def rehearse() -> bool:
         return await IsolationRehearsal(
-            args.run, build, args.tosctl.resolve(), order_tool, test_engine, out, args.red_controls
+            args.run,
+            build,
+            args.tosctl.resolve(),
+            order_tool,
+            test_engine,
+            out,
+            args.red_controls,
+            campaign,
         ).rehearse()
 
     sys.exit(0 if asyncio.run(rehearse()) else 1)

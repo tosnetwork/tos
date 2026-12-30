@@ -8,6 +8,7 @@ import asyncio
 import base64
 import hashlib
 import inspect
+import io
 import json
 import math
 import os
@@ -18,7 +19,7 @@ import time
 import unittest
 from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext, redirect_stdout, suppress
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast, override
@@ -26,6 +27,7 @@ from unittest import mock
 
 # The driver also imports from the scripts, which are found from the root of the sources.
 sys.path.append(str(Path(__file__).resolve().parents[2]))
+import isolation_campaign as campaigns  # noqa: E402
 import isolation_evidence as evidence  # noqa: E402
 import isolation_rehearsal as rehearsal  # noqa: E402
 from isolation_evidence import NoEvidence, Stopped  # noqa: E402
@@ -800,7 +802,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         new.rows_by_name, new.so_far, new.watchers = {}, [], []
         new.archives, new.allowance = evidence.ARCHIVES, evidence.HEAVY_ALLOWANCE
         new.name, new.for_others, new.ended = kind, {}, {}
-        new.driver, new.wave_began = {}, None
+        new.driver, new.wave_began, new.campaign = {}, None, "7"
         new.space = rehearsal.Namespaces([])
         new.stopped = asyncio.get_running_loop().create_future()
         new.chain = evidence.Chain()
@@ -2105,6 +2107,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(driver.report(None), not changed)
                 result = json.loads((self.out / "result.json").read_text())
                 self.assertEqual((result["result"], result["programs_kept"]), (wanted, not changed))
+                self.assertEqual(result["campaign"], "7")
                 was = hashlib.sha256(b"first").hexdigest()
                 self.assertEqual(result["programs"], {"engine-for-tests": was})
 
@@ -2129,6 +2132,38 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parts, whole | {"A0"})
         more = {row for group in evidence.SUITES["more"].values() for row in group.rows}
         self.assertEqual(more & parts, {"A0", "A1"})
+
+    async def test_the_program_that_begins_the_waves(self):
+        """Once the campaign, and each wave once. After the last one it has nothing more to say."""
+        root = self.out / "campaign"
+        driver = {"commit": "a" * 40, "plan": "p"}
+
+        def said(*args: str, of: Mapping[str, str] = driver) -> str:
+            shown = io.StringIO()
+            command = ["isolation_campaign.py", *args, str(root)]
+            with (
+                mock.patch.object(sys, "argv", command),
+                mock.patch.object(campaigns, "driver_of", return_value=dict(of)),
+                redirect_stdout(shown),
+            ):
+                campaigns.main()
+            return shown.getvalue()
+
+        with self.assertRaises(SystemExit):
+            _ = said("next")
+        number = said("begin").strip()
+        self.assertEqual(evidence.Campaign.read(root).id, number)
+        with self.assertRaises(SystemExit):
+            _ = said("begin")
+        with self.assertRaises(SystemExit):
+            _ = said("next", of=driver | {"plan": "q"})
+        for wave in ("1", "2"):
+            first, *names = said("next").split()
+            self.assertEqual(first, wave)
+            self.assertEqual({str(evidence.GROUPS[name].wave) for name in names}, {wave})
+            self.assertEqual(len(names), 5)
+        self.assertEqual(said("next"), "")
+        self.assertEqual(evidence.Campaign.read(root).id, number)
 
     async def test_what_the_engine_of_a_group_has_to_understand(self):
         for name, wanted in {

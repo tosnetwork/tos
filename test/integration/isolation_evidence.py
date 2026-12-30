@@ -11,6 +11,7 @@ import math
 import os
 import random
 import re
+import secrets
 import signal
 import stat
 import struct
@@ -167,6 +168,8 @@ PAIRS_OF_ONE = 3
 WAVES = 2
 # The starter of a wave writes there, beside its networks, which ones it starts.
 WAVE_LIST = "wave.json"
+# And all of a suite with several waves belong to one campaign, laid down here before the first.
+CAMPAIGN = "campaign.json"
 # Of the order, drawn before there were any data: of the waves, and of the two short looks.
 WAVE_SEED = 20261230
 LOWERED_SEED = 20270100
@@ -245,14 +248,113 @@ def suite_of(run: str) -> str | None:
     return next((name for name, groups in SUITES.items() if run in groups), None)
 
 
-def not_started(suite: str, lists: Iterable[Path]) -> list[str]:
-    """The groups that none of these lists of waves names. As long as there is one, the suite is not
-    to be judged. One that was started and left no result is judged as that."""
-    started: set[str] = set()
-    for path in lists:
-        if path.exists():
-            started |= set(json.loads(path.read_text())["groups"])
-    return sorted(SUITES[suite].keys() - started)
+class NoCampaign(Exception):
+    """What is there is not of one campaign, or not of this one."""
+
+
+@dataclass(frozen=True)
+class Campaign:
+    """All waves of one suite, laid down before the first of them. Each wave and each result carries
+    its number, so nobody can put together waves of different ones: with a choice, the good wave of
+    each could be taken."""
+
+    id: str
+    suite: str
+    # The commit and the digest of the plan.
+    driver: dict[str, str]
+    # Where each group runs, below the directory of the campaign.
+    directories: dict[str, str]
+
+    @staticmethod
+    def begin(suite: str, root: Path, driver: Mapping[str, str]) -> "Campaign":
+        if not re.fullmatch("[0-9a-f]{40}", driver["commit"]):
+            raise NoCampaign(f"the driver is not as it was committed: {driver['commit']}")
+        places = {name: f"{group.wave}/{name}" for name, group in SUITES[suite].items()}
+        new = Campaign(secrets.token_hex(16), suite, dict(driver), places)
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / CAMPAIGN).open("x") as file:
+            json.dump(asdict(new), file, indent=1)
+        return new
+
+    @staticmethod
+    def read(root: Path) -> "Campaign":
+        try:
+            return Campaign(**json.loads((root / CAMPAIGN).read_text()))
+        except (OSError, ValueError, TypeError) as error:
+            raise NoCampaign(f"no campaign can be read in {root}: {error}") from error
+
+    @property
+    def waves(self) -> list[int]:
+        return sorted({int(place.split("/")[0]) for place in self.directories.values()})
+
+    def groups(self, wave: int) -> list[str]:
+        return [name for name, place in self.directories.items() if place == f"{wave}/{name}"]
+
+    def begun(self, root: Path) -> list[int]:
+        """The waves that have begun, whether they came to an end or not. None of them runs again."""
+        found: list[int] = []
+        for wave in self.waves:
+            path = root / str(wave) / WAVE_LIST
+            if not path.exists():
+                continue
+            if (whose := json.loads(path.read_text()).get("campaign")) != self.id:
+                raise NoCampaign(f"{path} is of the campaign {whose}, not of {self.id}")
+            found.append(wave)
+        return found
+
+    def begin_wave(self, root: Path, wave: int) -> list[str]:
+        """Once, and in order. Returns the groups that have to be started."""
+        left = [other for other in self.waves if other not in self.begun(root)]
+        if not left or wave != left[0]:
+            raise NoCampaign(f"wave {wave} is not the next one, of those that are left: {left}")
+        directory = root / str(wave)
+        directory.mkdir(exist_ok=True)
+        names = self.groups(wave)
+        with (directory / WAVE_LIST).open("x") as file:
+            json.dump({"campaign": self.id, "wave": wave, "groups": names}, file)
+        return names
+
+    def results(self, root: Path) -> dict[str, dict[str, Any]]:
+        """Of all groups that left one. Nothing before all waves have begun, not even of what has
+        failed: what a wave shows must not decide whether the next is run."""
+        if missing := [wave for wave in self.waves if wave not in self.begun(root)]:
+            raise NoCampaign(f"nothing is said before all waves have begun: not {missing}")
+        found: dict[str, dict[str, Any]] = {}
+        for name, place in self.directories.items():
+            path = root / place / "result.json"
+            if not path.exists():
+                continue
+            result = json.loads(path.read_text())
+            whose = (result.get("campaign"), result.get("run"), result.get("driver"))
+            if whose != (self.id, name, self.driver):
+                raise NoCampaign(f"{path} is not of this campaign, group and driver: {whose}")
+            found[name] = result
+        return found
+
+
+def campaign_of(run: str, out: Path, driver: Mapping[str, str]) -> str | None:
+    """The number of the campaign that this network runs for. A group of run C may also run alone, for
+    none. Nobody can join it then."""
+    path, group = out.parent / WAVE_LIST, GROUPS[run]
+    if not path.exists():
+        if group.kind == "d":
+            raise NoCampaign(f"{run} measures with others, and there is no {path}")
+        return None
+    names = json.loads(path.read_text())["groups"]
+    if out.name != run or run not in names or not set(names) >= set(wave_of(run)):
+        raise NoCampaign(f"{run} measures with others, and {path} does not name them all")
+    suite = suite_of(run) or ""
+    if len({other.wave for other in SUITES[suite].values()}) == 1:
+        return None
+    root = out.parent.parent
+    campaign = Campaign.read(root)
+    if group.wave not in campaign.begun(root) or campaign.directories.get(run) != str(
+        out.relative_to(root)
+    ):
+        raise NoCampaign(f"{out} is no place of the campaign in {root}")
+    if campaign.driver != dict(driver) or campaign.suite != suite:
+        raise NoCampaign(f"the campaign in {root} is of another driver: {campaign.driver}")
+    return campaign.id
 
 
 def wave_of(run: str) -> list[str]:
@@ -1311,6 +1413,8 @@ class Period:
     # The times without a block above NAMED_GAP: the chain, from when, until when, and how much of it
     # the disk of the host stood.
     long: list[list[float]] = field(default_factory=list)
+    # The longest one that is not among them, also with the edges.
+    usual: dict[int, float | None] = field(default_factory=lambda: {-1: None, 0: None})
 
     @property
     def receive_to_vote(self) -> float | None:
@@ -1332,8 +1436,9 @@ class Period:
     def read(found: Mapping[str, Any]) -> "Period":
         """From JSON, which has only text for keys."""
         values = dict(found)
-        for name in ("gaps", "longest"):
-            values[name] = {int(chain): value for chain, value in found[name].items()}
+        for name in ("gaps", "longest", "usual"):
+            if name in found:
+                values[name] = {int(chain): value for chain, value in found[name].items()}
         return Period(**values)
 
     @staticmethod
@@ -1345,9 +1450,12 @@ class Period:
 
         led = [period.windows_led for period in periods]
         longest: dict[int, float | None] = {}
+        usual: dict[int, float | None] = {}
         for chain in (-1, 0):
             known = [value for p in periods if (value := p.longest[chain]) is not None]
             longest[chain] = max(known) if known and len(known) == len(periods) else None
+            known = [value for p in periods if (value := p.usual[chain]) is not None]
+            usual[chain] = max(known) if known and len(known) == len(periods) else None
         return Period(
             together([period.votes for period in periods]),
             sum(led) if all(led) else 0,
@@ -1360,6 +1468,7 @@ class Period:
                 for key in FINALS
             },
             [gap for period in periods for gap in period.long],
+            usual,
         )
 
 
@@ -1564,6 +1673,7 @@ class Consensus:
         long: list[list[float]] = []
         between: dict[int, list[float]] = {}
         longest: dict[int, float | None] = {}
+        usual: dict[int, float | None] = {}
         for chain in (-1, 0):
             heights: dict[int, float] = {}
             for slot, at in made.items():
@@ -1581,6 +1691,8 @@ class Consensus:
             ]
             between[chain] = gaps[1:-1]
             longest[chain] = max(gaps) if times else None
+            few = [b - a for a, b in spans if times and b - a <= NAMED_GAP]
+            usual[chain] = max(few, default=None)
         firsts: dict[Slot, float] = {}
         for times_of_one in self.received.values():
             for slot, at in times_of_one.items():
@@ -1603,7 +1715,7 @@ class Consensus:
                 led = slot[1] // session.slots_per_window % session.leaders == place
                 finals_of["led" if led else "not_led"].append(at - firsts[slot])
         led, skipped = self._windows(name, start, end, stood if without else ()) or (0, 0)
-        return Period(waits, led, skipped, between, longest, finals, finals_of, long)
+        return Period(waits, led, skipped, between, longest, finals, finals_of, long, usual)
 
 
 def behind(
@@ -1741,30 +1853,31 @@ def longest_kept(
     no block either: then the host stood in a way that its disk did not show. `elsewhere` are the
     periods without load of other networks."""
 
-    def left_of(look: Look, others: int) -> list[float]:
-        """Of each long time without a block, what is not the host's."""
+    def left_of(look: Look, others: int) -> list[float | None]:
+        """How long the longest usual time without a block was, or None if nobody knows that; and of
+        each long one the parts that are not the host's."""
+        long = [(a, b, [chain, a, b, 0]) for of, a, b, _ in look.period.long if of == chain]
+        usual = look.period.usual[chain] if long else look.period.longest[chain]
         return [
-            b - a - shared(merged([*look.stood, *stood_with(gap, elsewhere, others)]), a, b)
-            for gap in look.period.long
-            if gap[0] == chain
-            for a, b in [(gap[1], gap[2])]
+            usual,
+            *(
+                b - a - shared(merged([*look.stood, *stood_with(gap, elsewhere, others)]), a, b)
+                for a, b, gap in long
+            ),
         ]
 
-    before = quiet.without_stalls.period.longest[chain]
+    # This network has no load itself, so it is one of those that stand together.
+    found = left_of(quiet, IDLE_TOGETHER - 1)
+    before = [value for value in found if value is not None]
     whole = loaded.period.longest[chain]
-    left = loaded.without_stalls.period.longest[chain]
-    if before is None or whole is None or left is None:
+    if len(before) < len(found) or whole is None:
         return None, None
-    # This network has no load itself, so it is one of those that stand together. All times without a
-    # block that are not among the long ones are no longer than NAMED_GAP.
-    limit = min(before, max([*left_of(quiet, IDLE_TOGETHER - 1), NAMED_GAP])) + 1
+    limit = max(before) + 1
     if whole <= limit:
         return True, limit
-    if left <= limit:
-        return None, limit
-    # What breaks a limit below NAMED_GAP is not among the long ones, and is the load's.
-    rest = max(left_of(loaded, IDLE_TOGETHER), default=left)
-    return (None if limit >= NAMED_GAP and rest <= limit else False), limit
+    # One that is not known does not hide another one that breaks the limit.
+    kept = [None if left is None else left <= limit for left in left_of(loaded, IDLE_TOGETHER)]
+    return (False if False in kept else None), limit
 
 
 def stood_with(gap: Sequence[float], looks: Iterable[Look], count: int) -> list[Span]:
