@@ -28,6 +28,8 @@ sys.path.append(str(Path(__file__).resolve().parents[2]))
 import isolation_evidence as evidence  # noqa: E402
 import isolation_rehearsal as rehearsal  # noqa: E402
 from isolation_evidence import NoEvidence, Stopped  # noqa: E402
+from tosapi import toslib_api  # noqa: E402
+from toslib.toslibjson import ToslibError  # noqa: E402
 
 
 class Node:
@@ -181,6 +183,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
     out: Path = Path()
     # Of row B10: how long after the relay was let out its messages counted.
     quiet_for: float = 0
+    asked: Counter[str] = Counter()
 
     @override
     def setUp(self):
@@ -2017,6 +2020,58 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
         evidence.keep_failures(row, judge)
         self.assertEqual([check.good for check in row.checks], [None])
+
+    NOT_IN_DB = "LITE_SERVER_NOTREADY: cannot load block (-1,8000000000000000,0) : not in db"
+
+    def answering(self, **answers: Callable[[int], int | str]) -> rehearsal.IsolationRehearsal:
+        """Each node tells its height, or refuses with a text, by how often it was asked."""
+
+        def node(name: str, answer: Callable[[int], int | str]):
+            async def ask():
+                asked[name] += 1
+                what = answer(asked[name])
+                if isinstance(what, str):
+                    raise ToslibError(toslib_api.Error(code=500, message=what))
+                return mock.Mock(last=mock.Mock(seqno=what))
+
+            client = mock.Mock(get_masterchain_info=ask)
+            return mock.Mock(
+                client_lock=asyncio.Lock(),
+                node=mock.Mock(toslib_client=mock.AsyncMock(return_value=client)),
+            )
+
+        asked: Counter[str] = Counter()
+        driver = self.driver("b", {})
+        driver.machines = cast(Any, {name: node(name, a) for name, a in answers.items()})
+        self.asked = asked
+        return driver
+
+    async def test_the_run_begins_when_the_last_node_answers(self):
+        driver = self.answering(
+            v1=lambda _: 4,
+            r3=lambda n: self.NOT_IN_DB if n < 3 else 3 if n < 4 else 4,
+            p=lambda n: "LITE_SERVER_NETWORKconn not ready" if n < 2 else 0 if n < 3 else 9,
+        )
+        await driver.until_all_answer(4, 10)
+        self.assertEqual(self.asked, {"v1": 1, "r3": 4, "p": 3})
+
+    async def test_a_node_that_never_answers_is_named(self):
+        driver = self.answering(v1=lambda _: 4, r3=lambda _: self.NOT_IN_DB, p=lambda _: 0)
+        with self.assertRaises(Stopped) as stop:
+            await driver.until_all_answer(4, 0.5)
+        told = f"without block 4 after 0.5 s: r3: {self.NOT_IN_DB}; p: at block 0"
+        self.assertEqual(str(stop.exception), told)
+
+    async def test_another_refusal_of_a_node_ends_the_run(self):
+        driver = self.answering(v1=lambda _: 4, p=lambda n: "broken" if n < 2 else 4)
+        with self.assertRaises(ToslibError):
+            await driver.until_all_answer(4, 10)
+
+    def test_nothing_is_read_before_all_nodes_answer(self):
+        source = inspect.getsource(rehearsal.IsolationRehearsal.set_up)
+        waits = source.index("await self.until_all_answer(FIRST_HEIGHT)")
+        for later in ("self.watch_heights(", ".toslib_client()", "self.until_the_chain_hears()"):
+            self.assertLess(waits, source.index(later))
 
 
 if __name__ == "__main__":
