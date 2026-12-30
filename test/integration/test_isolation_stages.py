@@ -776,31 +776,83 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 row.red("see A14", "", True)
                 self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
 
+    async def test_a_gap_on_a_busy_machine(self):
+        what = "longest time without a new block"
+        cases = [
+            ("busy", 151, 8, what, "NOT DECIDED"),
+            ("not busy", 150, 8, what, "FAIL"),
+            ("busy, but later", 151, 100, what, "FAIL"),
+            ("another check", 151, 8, "messages", "FAIL"),
+        ]
+        for name, load, when, checked, wanted in cases:
+            with self.subTest(name):
+                driver: Any = self.driver("a", {})
+                row = driver.rows_by_name["A4"] = evidence.Row("A4", "")
+                row.at_most(checked, 6, 5)
+                row.red("a control", "", True)
+                row.finished = True
+                driver.spans = {"A4": (1000, 1300)}
+                blocks = [float(at) for at in range(1001, 1300) if not 1006 < at < 1013]
+                driver.chain.grew = {-1: blocks, 0: blocks}
+                driver.chain.asked = blocks
+                driver.loads = [(1000 + when, load), (1200, 20)]
+                driver.excuse_the_machine(row)
+                self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
+
     def test_blocks_from_archives(self):
-        line = "x archive import attempt summary: mode=legacy start={} mc_top={} shard_client=1 error={}\n"
-        self.assertEqual(rehearsal.imported("asking for something\n"), 0)
-        self.assertEqual(rehearsal.imported(line.format(101, 100, "[Error : 651 : none]")), 0)
-        log = line.format(101, 200, "none") + line.format(201, 250, "none")
-        self.assertEqual(rehearsal.imported(log), 150)
+        def attempt(start: int, top: int, error: str = "none") -> str:
+            text = "archive import attempt summary: mode=legacy start={} mc_top={} shard_client=1 "
+            return (text + "total=1.0 error={}\x1b[0m\n").format(start, top, error)
+
+        failed = "[Error : 651 : none]"
+        cases = [
+            ("no attempt", "asking for something\n", 0),
+            ("it failed, and the shards were behind the masterchain", attempt(101, 110, failed), 0),
+            ("the same, and nothing came", attempt(101, 110), 0),
+            ("one", attempt(101, 200), 90),
+            ("two", attempt(101, 200) + attempt(201, 250), 140),
+            ("what the failed one brought", attempt(101, 200, failed) + attempt(201, 250), 50),
+        ]
+        for name, log, wanted in cases:
+            with self.subTest(name):
+                self.assertEqual(rehearsal.imported(log, 110), wanted)
 
     def test_packets_of_the_public_overlays(self):
         line = (
-            "\x1b[1;33m[ 2][t 1][2026-12-30 10:0{}:00.250000000][overlay.cpp:397][!overlay.x][&W]\t"
-            "Overlay_traffic overlay_name={}(0,8000000000000000) overlay_id=9D07 "
+            "\x1b[1;33m[ 2][t 1][2026-12-30 10:{:02}:{:02}.250000000][overlay.cpp:397][!overlay.x][&W]\t"
+            "Overlay_traffic overlay_name={},8000000000000000) overlay_id=9D07 "
             "duration_sec=50.000000 out_bytes=1 in_bytes=2 out_pckts=3 in_pckts={}\x1b[0m\n"
         )
-        path = self.out / "log"
-        periods = [(1, "shard", 9), (2, "shard", 700), (2, "fast-sync", 5), (3, "shard", 600)]
-        _ = path.write_text("".join(line.format(*period) for period in periods))
-        node: Any = mock.Mock(log_path=path, session_log_path=self.out / "session")
-        machine = rehearsal.Machine("p", node)
-        self.addCleanup(machine.log.close)
-        first = machine.written(b"2026-12-30 10:01:00.250000")
-        name = "shard(0,8000000000000000)"
-        self.assertEqual(machine.least_traffic(first, first + 300), {name: 600})
-        self.assertEqual(machine.least_traffic(first, first + 60), {name: 700})
-        # None of them is whole within that time.
-        self.assertIsNone(machine.least_traffic(first + 20, first + 110))
+        whole = [
+            (at, chain, 700 + at) for at in range(0, 201, 50) for chain in ("shard(-1", "shard(0")
+        ]
+        both = {rehearsal.PUBLIC_OVERLAYS[0]: 750, rehearsal.PUBLIC_OVERLAYS[1]: 750}
+        cases = [
+            ("whole", whole, 0, 200, both),
+            ("cut at both ends", whole, -40, 240, both),
+            ("without the masterchain", [p for p in whole if p[1] != "shard(-1"], 0, 200, None),
+            (
+                "only the internal ones",
+                [(at, "fast-sync(0", n) for at, _, n in whole],
+                0,
+                200,
+                None,
+            ),
+            ("one is missing", [p for p in whole if p[:2] != (100, "shard(0")], 0, 200, None),
+            ("the first ones are missing", [p for p in whole if p[0] > 100], 0, 200, None),
+            ("the last ones are missing", [p for p in whole if p[0] < 150], 0, 200, None),
+            ("no whole one", whole, 20, 90, None),
+        ]
+        for name, periods, start, end, wanted in cases:
+            with self.subTest(name):
+                path = self.out / "log"
+                text = (line.format(*divmod(at, 60), chain, n) for at, chain, n in periods)
+                _ = path.write_text("".join(text))
+                node: Any = mock.Mock(log_path=path, session_log_path=self.out / "session")
+                machine = rehearsal.Machine("p", node)
+                zero = machine.written(b"2026-12-30 10:00:00.250000")
+                self.assertEqual(machine.least_traffic(zero + start, zero + end), wanted)
+                machine.log.close()
 
     async def test_a_node_moves(self):
         """The start writes the file of a node that is no validator anew, as the framework does."""

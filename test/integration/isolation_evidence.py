@@ -656,6 +656,16 @@ class Chain:
         )
         return None if holes and worst <= INTERVAL else worst
 
+    def gaps(self, start: float, end: float) -> list[tuple[float, float]]:
+        """Each time above the limit in which one of the chains did not grow. The last one may still
+        go on."""
+        found: list[tuple[float, float]] = []
+        for times in self.grew.values():
+            inside = [at for at in times if start < at < end]
+            marks = [start, *inside, min(end, self.asked[-1] if self.asked else start)]
+            found += [(a, b) for a, b in pairwise(marks) if b - a > INTERVAL]
+        return found
+
     def behind(
         self, looks: Sequence[tuple[float, int]], start: float, end: float, limit: float
     ) -> float | None:

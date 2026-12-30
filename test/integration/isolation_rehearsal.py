@@ -54,9 +54,10 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from ipaddress import IPv4Address
+from itertools import pairwise
 from pathlib import Path
 from statistics import median
 from typing import Any, TextIO, override
@@ -199,12 +200,17 @@ FREE_TO_START = {
 SETTLE = 600
 FRESH = 60
 # Of the rehearsal, in seconds.
+# So long the DHT keeps the address of a validator that it announced before it was isolated.
 RECORD_LIFETIME = 3600
 HALT = 300
 # So long a relay is away that it takes whole archives when it is back.
 AWAY = 600
-FIRST_SET = {"a": 5 * 3600, "b": 9000, "c": 5 * 3600, "d": 20 * 3600, "e": 5 * 3600}
+# In run B the first election opens 102 minutes after the genesis. The rows before it take about 90.
+FIRST_SET = {"a": 5 * 3600, "b": 7500, "c": 5 * 3600, "d": 20 * 3600, "e": 5 * 3600}
 LATER_SETS = 2700
+# The machine is shared. A gap between two blocks while its load was above this, up to a minute before
+# or after, says nothing about the validators.
+BUSY = 150
 ELECTION_OPENS = 1380
 ELECTION_CLOSES = 780
 # How long a message that is sent once may take.
@@ -225,6 +231,9 @@ KEEPS_UP = 60
 # broadcast. With one relay it was more than 12000, and less than 1200 when it had to download them all.
 TRAFFIC_WINDOW = 50
 BY_BROADCAST = 5000
+PUBLIC_OVERLAYS = ("shard(-1,8000000000000000)", "shard(0,8000000000000000)")
+# So much later than after 50 s the next one of these lines may come.
+LATE_LINE = 5
 # Until the last validator is back in the public network after no relay is left: the time to take over
 # the change, and the time for which a relay counts as seen.
 NOBODY_LEFT = TAKEN_OVER + FRESH
@@ -295,6 +304,10 @@ NEEDED_TO_STAY = frozenset(
         "internal-sources",
     )
 )
+
+
+# How the checks of the gaps between blocks begin.
+GAP_ROW = ("longest time without a new block", "before the stop: longest time without a new block")
 
 
 def free_space(path: Path) -> int:
@@ -612,19 +625,25 @@ class Machine:
 
     def least_traffic(self, start: float, end: float) -> dict[str, int] | None:
         """How many packets came in each public overlay in 50 s, at least, of the periods that are
-        whole within that time. None if there is no such period for one of them."""
+        whole within that time. None if one of the overlays is missing, or if its periods do not
+        follow each other from the beginning of that time to its end."""
         self.read_logs()
         least: dict[str, int] = {}
-        for overlay, periods in self.traffic.items():
-            came = [
-                n / long * TRAFFIC_WINDOW
-                for at, long, n in periods
+        for overlay in PUBLIC_OVERLAYS:
+            whole = sorted(
+                (at - long, at, n / long * TRAFFIC_WINDOW)
+                for at, long, n in self.traffic.get(overlay, ())
                 if start <= at - long < at <= end
-            ]
-            if not came:
+            )
+            if not whole:
                 return None
-            least[overlay] = int(min(came))
-        return least or None
+            # At both ends a period may be cut, so there up to a whole one may be missing.
+            holes = [b[0] - a[1] for a, b in pairwise(whole)]
+            edges = [whole[0][0] - start, end - whole[-1][1]]
+            if max(holes, default=0) > LATE_LINE or max(edges) > TRAFFIC_WINDOW + LATE_LINE:
+                return None
+            least[overlay] = int(min(came for _, _, came in whole))
+        return least
 
     def at(self, what: str, since: float) -> tuple[float, str] | None:
         """The first line of the log since then that says so."""
@@ -671,10 +690,17 @@ class Machine:
         return self.states[-1][1]
 
 
-def imported(log: str) -> int:
-    """How many masterchain blocks the archives brought that a node imported, by its log."""
-    line = r"archive import attempt summary: .* start=(\d+) mc_top=(\d+) "
-    return sum(max(0, int(top) - int(start) + 1) for start, top in re.findall(line, log))
+def imported(log: str, known: int) -> int:
+    """How many masterchain blocks a node took from whole archives while it started, by its log.
+    `known` is the last one it had before. An attempt tells only where the masterchain is after it,
+    and nothing else brings blocks between the attempts. One that failed counts for nothing."""
+    line = r"archive import attempt summary: .* mc_top=(\d+) .*error=([^\s\x1b]+)"
+    brought = 0
+    for top, error in re.findall(line, log):
+        if error == "none":
+            brought += max(0, int(top) - known)
+        known = max(known, int(top))
+    return brought
 
 
 async def ended(*tasks: asyncio.Task[Any]):
@@ -755,6 +781,9 @@ class IsolationRehearsal(Rehearsal):
         # Of runs C and D.
         self.more_options: dict[str, list[str]] = {}
         self.verbosity: dict[str, int] = {}
+        self.loads: list[tuple[float, float]] = []
+        # When the stage of a row began and ended.
+        self.spans: dict[str, tuple[float, float]] = {}
         self.consensus: Consensus = Consensus()
         self.looks: list[tuple[float, str, int]] = []
         self.full: list[int] = []
@@ -1067,6 +1096,7 @@ class IsolationRehearsal(Rehearsal):
                 last = max(self.watching_since, grew[-1] if grew else 0)
                 if now - last > self.halt_limit:
                     self.stop_with(Stopped(f"chain {chain} stands for {now - last:.0f} s"))
+            self.loads.append((now, os.getloadavg()[0]))
             # The last one, because the first reason counts.
             if free_space(self.out) < FREE_TO_GO_ON:
                 self.stop_with(
@@ -2088,15 +2118,16 @@ class IsolationRehearsal(Rehearsal):
         block_all_but(public, [self.ip(name), *servers])
         block_all_but(name, without)
         since = await self.start(name, public)
+        await self.until(since + 20)
+        before = low = await self.read_progress(name)
         if self.with_red:
-            await self.until(since + 20)
-            low = await self.read_progress(name)
             await self.until(since + 60)
             high = await self.read_progress(name)
             still = None
             if low is not None and high is not None:
                 still = (low.masterchain, low.shards) == (high.masterchain, high.shards)
             row.red("with the public node alone nothing more is applied", (low, high), still)
+            before = high
         # Anew, because a node that found nothing for a minute no longer asks for archives.
         await self.halt(name)
         block_all_but(name, [*without, *(self.ip(seat) for seat in self.genesis_seats)])
@@ -2117,8 +2148,8 @@ class IsolationRehearsal(Rehearsal):
         what = f"until {name} is within {IN_STEP} blocks, from the validators alone"
         _ = await self.wait_for(row, what, [name], level, since, 600)
         log = self.machines[name].node.log_path.read_text(errors="replace")
-        brought = imported(log)
-        good = brought > 0 or None
+        brought = imported(log, before.masterchain) if before is not None else None
+        good = bool(brought) or None
         row.check("masterchain blocks that it took from whole archives", brought, "above 0", good)
         unblock(name)
         unblock(public)
@@ -4245,7 +4276,9 @@ class IsolationRehearsal(Rehearsal):
                     for stage, rows in plan:
                         self.note(f"rows {', '.join(rows) or 'of the red controls'} begin")
                         begun = time.time()
+                        self.spans |= dict.fromkeys(rows, (begun, math.inf))
                         await self.guarded(stage())
+                        self.spans |= dict.fromkeys(rows, (begun, time.time()))
                         self.judge_the_watch(rows, begun, time.time())
                         for name in rows:
                             self.row(name).finished = True
@@ -4264,9 +4297,33 @@ class IsolationRehearsal(Rehearsal):
             self.log.write(traceback.format_exc())
         return self.report(cause)
 
+    def excuse_the_machine(self, row: Row):
+        """If the chain had a longer gap, and the machine was too busy at each of those, the row has
+        to be repeated and has not failed."""
+        if row.name not in self.spans:
+            return
+        gaps = self.chain.gaps(*self.spans[row.name])
+        most = [
+            max((load for at, load in self.loads if a - 60 <= at <= b + 60), default=0)
+            for a, b in gaps
+        ]
+        if gaps and min(most) > BUSY:
+            row.checks = [
+                replace(
+                    check,
+                    good=None,
+                    limit=f"{check.limit}; the load of the machine was {min(most):.0f} or more",
+                )
+                if check.what.startswith(GAP_ROW) and check.good is False and not check.red
+                else check
+                for check in row.checks
+            ]
+
     def report(self, cause: Exception | None) -> bool:
         why = f"{type(cause).__name__}: {cause}" if cause else ""
         rows = list(self.rows_by_name.values())
+        for row in rows:
+            self.excuse_the_machine(row)
         for row in rows:
             row.no_evidence = isinstance(cause, NoEvidence)
         verdicts = {row.name: row.verdict(self.with_red) for row in rows}
@@ -4390,10 +4447,13 @@ def main():
         parser.error("the ordinary engine contains a switch for tests")
     out = args.out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    # One run at a time: both write to the same disk, and the intervals are what is measured.
+    # Runs a and b may go on beside each other. The others measure under load and want to be alone.
+    beside = args.run in ("a", "b")
     lock = (out.parent / "isolation-rehearsal.lock").open("w")
+    own = (out.parent / f"isolation-rehearsal-{args.run}.lock").open("w")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lock, (fcntl.LOCK_SH if beside else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        fcntl.flock(own, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         parser.error("another run is going on")
     if free_space(out.parent) < FREE_TO_START[args.run]:
