@@ -101,9 +101,6 @@ class OverlayManager : public Overlays {
   void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                            std::vector<adnl::AdnlNodeIdShort> add,
                                            std::vector<adnl::AdnlNodeIdShort> remove, td::uint64 owner_number) override;
-  void set_test_plumtree_neighbours(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                    std::vector<adnl::AdnlNodeIdShort> neighbours);
-
   void get_overlay_random_peers(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, td::uint32 max_peers,
                                 td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) override;
   void get_overlay_neighbours_count(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay,

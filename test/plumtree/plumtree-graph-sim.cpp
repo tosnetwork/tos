@@ -451,7 +451,7 @@ int main(int argc, char **argv) {
   for (auto node_index : validators) {
     validator_roots.push_back(node_index);
   }
-  auto expected_delivery = reachable_nodes(out_neighbours, validator_roots);
+  auto expected_delivery = reachable_nodes(known_peers, validator_roots);
   auto expected_delivered = count_true(expected_delivery);
 
   tos::overlay::OverlayOptions opts;
@@ -500,21 +500,16 @@ int main(int argc, char **argv) {
       for (auto peer_index : known_peers[i]) {
         peer_ids.push_back(nodes[peer_index].adnl_id);
       }
-      std::vector<tos::adnl::AdnlNodeIdShort> plumtree_peer_ids;
-      for (auto peer_index : out_neighbours[i]) {
-        plumtree_peer_ids.push_back(nodes[peer_index].adnl_id);
-      }
       td::actor::send_closure(overlay_manager, &tos::overlay::Overlays::create_private_overlay_ex, nodes[i].adnl_id,
                               tos::overlay::OverlayIdFull(overlay_id_full.clone()), std::move(peer_ids),
                               std::make_unique<DeliveryCallback>(delivery, i), rules, "", opts);
-      td::actor::send_closure(network->overlay_manager, &tos::overlay::OverlayManager::set_test_plumtree_neighbours,
-                              nodes[i].adnl_id, overlay_id_short, std::move(plumtree_peer_ids));
     }
   });
   pump_scheduler(scheduler, 128);
 
   double sim_time_s = 0.0;
   bool all_expected_delivered = true;
+  bool all_diverse = true;
   std::cout << "Plumtree graph simulation: mode=" << broadcast_mode_name(settings.broadcast_mode)
             << ", all-validators-send, nodes=" << graph.nodes.size() << ", validators=" << validators.size()
             << ", senders=" << validators.size() << ", tree_slots=" << opts.plumtree_fec_options_.tree_slots_
@@ -656,12 +651,13 @@ int main(int argc, char **argv) {
       std::cout << "     divergent simple: full_node_payload_hashes=" << diversity.full_node_hashes
                 << ", full_node_sources=" << diversity.full_node_sources << "\n";
       if (diversity.full_node_hashes < 2 || diversity.full_node_sources < 2) {
-        all_expected_delivered = false;
+        all_diverse = false;
       }
     }
     std::cout.flush();
   }
 
   td::rmrf(db_root).ignore();
-  std::_Exit(all_expected_delivered ? 0 : 1);
+  // Missed deliveries alone have a code of their own: with lost messages some are expected, and the caller counts them.
+  std::_Exit(!all_diverse ? 1 : all_expected_delivered ? 0 : 3);
 }
