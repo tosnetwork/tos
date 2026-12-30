@@ -794,6 +794,23 @@ TEST(RegistryRelays, a_member_goes_before_a_relay_with_its_identity) {
   ASSERT_EQ(2000, chain.read().addresses().at(adnl_id(101)).get_port());
 }
 
+TEST(RegistryRelays, certificates_are_signed_by_a_current_list_only) {
+  auto chain = Chain::with(kFour, kFourRows);
+  chain.registry().data = registry_data(kFourRows, 0, relay_list(relay_rows(2, 1)));
+  const std::set<adnl::AdnlNodeIdShort> configured{adnl_id(502), adnl_id(900)};
+  const std::set<adnl::AdnlNodeIdShort> with_the_list{adnl_id(501), adnl_id(502), adnl_id(900)};
+  RegistryReader reader{{}};
+  auto old = chain.read(reader, true);
+  ASSERT_EQ(2u, old.relays.size());
+  ASSERT_TRUE(certificate_targets(configured, old) == configured);
+  ASSERT_TRUE(certificate_targets(configured, chain.read(reader)) == with_the_list);
+  // Another validator set does not make the list an old one.
+  chain.params[35] = chain.params[34];
+  auto alternate = chain.read(reader);
+  ASSERT_TRUE(alternate.alternate_set);
+  ASSERT_TRUE(certificate_targets(configured, alternate) == with_the_list);
+}
+
 TEST(RegistryRelays, a_change_of_the_list_is_noticed) {
   RegistryReader reader{{}};
   auto chain = Chain::with(kFour, kFourRows);

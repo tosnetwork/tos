@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <vector>
 
 #include "adnl/adnl-node-id.hpp"
@@ -125,6 +126,13 @@ struct RegistrySnapshot : RegistryTable {
   // goes to the holder in the current set, then the next, then the previous, and last to a relay.
   std::map<adnl::AdnlNodeIdShort, td::IPAddress> addresses() const;
 };
+
+// For whom a validator signs certificates to publish in the public overlays: for `configured`, and for the relays
+// of the registry. A certificate is good for an hour with every other node, and an old state may still list a
+// relay that was removed since, so a node that is catching up signs for none of them. Parameters 35 and 37
+// make no difference: they replace validators, while the list is that of the newest state all the same.
+std::set<adnl::AdnlNodeIdShort> certificate_targets(std::set<adnl::AdnlNodeIdShort> configured,
+                                                    const RegistrySnapshot &snapshot);
 
 const char *registry_status_name(RegistryTable::Status status);
 

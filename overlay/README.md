@@ -88,7 +88,8 @@ An unlisted relay without that certificate cannot publish candidates or
 finality, even with `AnySender` set.
 
 1. On an authorized validator, add `--auto-sign <relay-full-node-adnl-id-hex>`.
-   A relay in the validator registry needs no such option: every validator signs for it.
+   A relay in the validator registry needs no such option: every validator signs for it,
+   except while it is catching up with the chain: an old list may still name a removed relay.
 2. On the relay, add `--accept-certs-from <issuer-validator-adnl-id-hex>`.
    Use the issuer's validator transport ID and the relay's full-node ID.
    Keep both options configured for certificate renewal.
