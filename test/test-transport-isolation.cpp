@@ -80,6 +80,15 @@ struct SwitchTest {
         [done](td::Result<td::Unit> result) { *done = result.is_ok() ? "ok" : result.error().message().str(); });
     return done;
   }
+  // As a node with neither QUIC servers nor native ports says it: the parts count as confirmed.
+  std::string described() {
+    return describe(TransportIsolationStatus{.generation = isolation.generation(),
+                                             .enabled = isolation.enabled(),
+                                             .quic_servers = {},
+                                             .adnl_ports = {},
+                                             .dht_enabled = isolation.dht_enabled(),
+                                             .dht_confirmed_generation = isolation.confirmed_generation(Part::dht)});
+  }
   std::vector<std::string> take_asked() {
     return std::exchange(parts.asked, {});
   }
@@ -172,11 +181,18 @@ TEST(TransportIsolationSwitch, TurnsBackHalfway) {
   ASSERT_TRUE(test.take_asked().empty());
   ASSERT_EQ("waiting", *off);
 
-  for (auto part : {Part::quic, Part::adnl, Part::dht}) {
+  for (auto part : {Part::quic, Part::adnl}) {
     test.isolation.confirmed(part, 2);
   }
+  // The DHT was never switched off, but nothing is searched or published until it has answered.
+  ASSERT_TRUE(test.take_asked() == (Asked{"dht 2 on"}));
+  ASSERT_EQ("waiting", *off);
+  ASSERT_EQ("open, still outstanding: DHT", test.described());
+  test.isolation.confirmed(Part::dht, 2);
+  ASSERT_TRUE(test.take_asked() == (Asked{"search 2 on", "publish"}));
   ASSERT_EQ("ok", *off);
   ASSERT_TRUE(test.isolation.dht_enabled());
+  ASSERT_EQ("open", test.described());
 
   // And from off to on.
   test.isolate(3);
@@ -187,9 +203,12 @@ TEST(TransportIsolationSwitch, TurnsBackHalfway) {
   ASSERT_EQ(tos::kSupersededGeneration, *half_off);
   test.isolation.confirmed(Part::dht, 4);
   ASSERT_TRUE(test.take_asked().empty());
-  for (auto part : {Part::quic, Part::dht, Part::adnl}) {
+  test.isolation.confirmed(Part::quic, 5);
+  ASSERT_EQ("limited, still outstanding: DHT", test.described());
+  for (auto part : {Part::dht, Part::adnl}) {
     test.isolation.confirmed(part, 5);
   }
+  ASSERT_EQ("limited", test.described());
   ASSERT_EQ("ok", *on_again);
   ASSERT_TRUE(!test.isolation.dht_enabled());
 }
@@ -360,7 +379,8 @@ class NodeOwner final : public td::actor::Actor {
                                                .enabled = switch_.enabled(),
                                                .quic_servers = {},
                                                .adnl_ports = {},
-                                               .dht_enabled = switch_.dht_enabled()},
+                                               .dht_enabled = switch_.dht_enabled(),
+                                               .dht_confirmed_generation = switch_.confirmed_generation(Part::dht)},
                       std::move(promise));
   }
 

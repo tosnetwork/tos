@@ -2459,12 +2459,15 @@ void ValidatorEngine::set_transport_isolation(tos::TransportIsolation want, td::
 }
 
 void ValidatorEngine::get_transport_isolation(td::Promise<tos::TransportIsolationStatus> promise) {
-  transport_parts_.get_status(tos::TransportIsolationStatus{.generation = transport_isolation_.generation(),
-                                                            .enabled = transport_isolation_.enabled(),
-                                                            .quic_servers = {},
-                                                            .adnl_ports = {},
-                                                            .dht_enabled = transport_isolation_.dht_enabled()},
-                              std::move(promise));
+  transport_parts_.get_status(
+      tos::TransportIsolationStatus{
+          .generation = transport_isolation_.generation(),
+          .enabled = transport_isolation_.enabled(),
+          .quic_servers = {},
+          .adnl_ports = {},
+          .dht_enabled = transport_isolation_.dht_enabled(),
+          .dht_confirmed_generation = transport_isolation_.confirmed_generation(tos::TransportParts::Part::dht)},
+      std::move(promise));
 }
 
 void ValidatorEngine::transport_part_confirmed(tos::TransportParts::Part part, td::uint64 generation) {

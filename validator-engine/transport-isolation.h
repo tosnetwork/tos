@@ -48,7 +48,10 @@ struct TransportIsolationStatus {
   bool enabled = false;
   std::vector<quic::QuicSender::ServerAllowlistStatus> quic_servers;
   std::vector<adnl::AdnlNetworkManager::PortStatus> adnl_ports;
+  // As the DHT last confirmed it, which may have been for an older request.
   bool dht_enabled = true;
+  // The generation it has confirmed last.
+  td::uint64 dht_confirmed_generation = 0;
 };
 
 // In one line for the operator, naming what is still outstanding.
@@ -104,6 +107,8 @@ class TransportIsolationSwitch {
   bool dht_enabled() const {
     return dht_enabled_;
   }
+  // The last request a part has confirmed.
+  td::uint64 confirmed_generation(TransportParts::Part part) const;
 
  private:
   struct Progress {
