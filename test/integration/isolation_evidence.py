@@ -5,6 +5,7 @@ What was not seen is never good: a counter, a log or a state with a hole in it d
 """
 
 import asyncio
+import base64
 import hashlib
 import json
 import math
@@ -16,7 +17,7 @@ import stat
 import struct
 import subprocess
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
@@ -2291,6 +2292,91 @@ def lost_inside(asks: Iterable[Ask]) -> list[float]:
         elif (begun := first.pop(ask.what, None)) is not None:
             lost.append(ask.at - begun)
     return lost
+
+
+@dataclass(frozen=True)
+class Fetched:
+    """A masterchain block that a node stored with the bytes of a download, and applied."""
+
+    seqno: int
+    # Its root hash, in hex.
+    root: str
+    # Which node it came from, as the log writes it.
+    member: str
+    applied: float
+
+
+STAMP = re.compile(rb"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6})")
+STORING = re.compile(rb"\[!apply\(-1,8000000000000000,(\d+)\)\].*storing block data")
+APPLIED = re.compile(
+    rb"successfully finishing apply block query for \(-1,8000000000000000,(\d+)\):([0-9A-F]{64}):"
+)
+GOT_ONE = re.compile(rb"Downloaded block \[ w=-1 s=\d+ seq=(\d+) (\S+) \S+ \]")
+GOT_ALL = re.compile(
+    rb"downloaded next blocks after \[ w=-1 s=\d+ seq=(\d+) \] from (\S+) up to "
+    rb"\[ w=-1 s=\d+ seq=(\d+) \]"
+)
+
+
+def fetched_in(lines: Iterable[bytes]) -> list[Fetched] | None:
+    """The masterchain blocks that a node, of either release, has got by asking another one. None if
+    its log does not tell so much that it would name them.
+
+    That a block was downloaded is not enough: the consensus may have handed it over before, and then
+    the bytes are thrown away. So the block has to be stored while it is applied, which happens only if
+    it was not there, and before the download ends, because that one waits until it is applied."""
+    told = False
+    stored: dict[int, float] = {}
+    applied: dict[tuple[int, str], float] = {}
+    got: dict[int, tuple[str, float]] = {}
+    found: dict[int, Fetched] = {}
+    for line in lines:
+        stamp = STAMP.search(line)
+        if stamp is None:
+            continue
+        told |= b"[ 4]" in line
+        at = datetime.fromisoformat(stamp[1].decode() + "+00:00").timestamp()
+        if match := STORING.search(line):
+            _ = stored.setdefault(int(match[1]), at)
+        elif match := APPLIED.search(line):
+            _ = applied.setdefault((int(match[1]), match[2].decode()), at)
+        elif match := GOT_ONE.search(line):
+            root = base64.b64decode(match[2]).hex().upper()
+            _ = got.setdefault(int(match[1]), (root, at))
+        elif match := GOT_ALL.search(line):
+            for seqno in range(int(match[1]) + 1, int(match[3]) + 1):
+                if seqno in found or seqno not in got or seqno not in stored:
+                    continue
+                root, end = got[seqno]
+                done = applied.get((seqno, root))
+                if done is not None and stored[seqno] <= done <= end:
+                    found[seqno] = Fetched(seqno, root, match[2].decode(), done)
+    return list(found.values()) if told else None
+
+
+def root_of(block: str) -> str:
+    """The root hash in the whole name of a block."""
+    return block.split(":")[1].upper()
+
+
+def judge_fetched(
+    row: Row,
+    what: str,
+    gap: range,
+    fetched: Sequence[Fetched] | None,
+    names: Mapping[str, str],
+    servers: Collection[str],
+):
+    """Whether a node that was away got blocks of that time from these. `names` says whose id it is.
+    Without a log nobody knows it, and without a gap it was not tried."""
+    counted = Counter(
+        names[one.member]
+        for one in fetched or ()
+        if one.seqno in gap and names.get(one.member) in servers
+    )
+    shown = f"{counted.total()} of the {len(gap)} blocks made while it was away, {dict(counted)}"
+    good = None if fetched is None or not gap else counted.total() > 0
+    row.check(what, "its log cannot tell" if fetched is None else shown, "at least 1", good)
 
 
 def fields_of(text: str) -> dict[str, list[str]]:

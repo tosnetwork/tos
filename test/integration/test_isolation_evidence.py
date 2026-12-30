@@ -5,6 +5,7 @@ Needs no node, no right and no package.
 """
 
 import asyncio
+import base64
 import hashlib
 import json
 import math
@@ -1076,6 +1077,86 @@ class DownloadsInALog(unittest.TestCase):
         ]
         self.assertEqual(evidence.lost_inside(asks), [0.5, 6])
         self.assertEqual(evidence.lost_inside([]), [])
+
+    HANDED = [
+        # A block that the consensus had handed over before the download of it ended.
+        "12:00:01.000000100][a.cpp:62][!apply(-1,8000000000000000,5)]\t"
+        "running apply_block for (-1,8000000000000000,5)",
+        "12:00:01.000000200][a.cpp:116][!apply(-1,8000000000000000,5)]\talready received",
+    ]
+
+    @staticmethod
+    def one(
+        seqno: int,
+        *,
+        storing: str = "02",
+        finished: str = "03",
+        ended: str = "04",
+        root: str = "AB",
+    ) -> list[str]:
+        """The lines of the download of one block. The times are seconds of the same minute."""
+        actor, mc = f"[!apply(-1,8000000000000000,{seqno})]", "w=-1 s=9223372036854775808 seq="
+        name = base64.b64encode(b"\xab" * 32).decode()
+        return [
+            f"12:00:{storing}.100000000][a.cpp:1]{actor}\tstoring block data",
+            f"12:00:{finished}.100000000][a.cpp:1]{actor}\tsuccessfully finishing apply block query "
+            + f"for (-1,8000000000000000,{seqno}):{root * 32}:{'CD' * 32} in 0.1 s",
+            f"12:00:{ended}.100000000][d.cpp:1][!d]\tDownloaded block [ {mc}{seqno} {name} {name} ]",
+            f"12:00:{ended}.200000000][d.cpp:1][!d]\tdownloaded next blocks after "
+            + f"[ {mc}{seqno - 1} ] from abc+/= up to [ {mc}{seqno} ]",
+        ]
+
+    @staticmethod
+    def fetched(lines: Iterable[str], level: int = 4) -> list[tuple[int, str]] | None:
+        whole = (f"[ {level}][t 1][2026-12-30 {line}\x1b[0m\n".encode() for line in lines)
+        found = evidence.fetched_in(whole)
+        return None if found is None else [(one.seqno, one.member) for one in found]
+
+    def test_a_block_that_came_by_a_download(self):
+        good = [(5, "abc+/=")]
+        self.assertEqual(self.fetched(self.one(5)), good)
+        for lines in (
+            # Handed over by somebody else, or applied before it was stored or after the download.
+            [*self.HANDED, *self.one(5)[1:]],
+            self.one(5, storing="05"),
+            self.one(5, finished="05"),
+            # Another block of the same height, and one that was never applied.
+            self.one(5, root="EF"),
+            [line for line in self.one(5) if "finishing" not in line],
+            # The download did not end well.
+            self.one(5)[:3],
+            [*self.one(5)[:2], self.one(5)[3]],
+            ["12:00:01.000000000] nothing"],
+        ):
+            with self.subTest(lines=lines):
+                self.assertEqual(self.fetched(lines), [])
+        # Several blocks in one answer.
+        many = [line for n in (5, 6) for line in self.one(n)[:3]]
+        last = self.one(6)[3].replace("seq=5 ]", "seq=4 ]")
+        self.assertEqual(self.fetched([*many, last]), [*good, (6, "abc+/=")])
+        # A log that names no blocks says nothing.
+        self.assertIsNone(self.fetched(self.one(5), level=2))
+        self.assertIsNone(self.fetched([]))
+
+    def test_who_gave_the_blocks(self):
+        def one(seqno: int, member: str) -> evidence.Fetched:
+            return evidence.Fetched(seqno, "AB", member, 1)
+
+        names = {"a=": "v2", "b=": "p", "c=": "v3"}
+        for fetched, gap, wanted in (
+            ([one(5, "a="), one(6, "b=")], range(5, 9), True),
+            ([one(6, "b="), one(7, "z=")], range(5, 9), False),
+            # Blocks from before or after it was away do not count.
+            ([one(4, "a="), one(9, "c=")], range(5, 9), False),
+            ([], range(5, 9), False),
+            (None, range(5, 9), None),
+            ([one(5, "a=")], range(5, 5), None),
+        ):
+            row = evidence.Row("R1", "")
+            evidence.judge_fetched(row, "x", gap, fetched, names, ["v2", "v3"])
+            with self.subTest(fetched=fetched, gap=gap):
+                self.assertIs(row.checks[0].good, wanted)
+        self.assertEqual(evidence.root_of("(-1,8000000000000000,5):ab:CD"), "AB")
 
     def test_what_a_console_says(self):
         text = (

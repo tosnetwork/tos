@@ -21,7 +21,6 @@ import subprocess
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, override
@@ -30,21 +29,28 @@ import isolation_rehearsal as rehearsal
 from isolation_evidence import (
     INTERVAL,
     Ask,
+    Fetched,
     Row,
     Stopped,
     all_arrived,
     all_there,
     arrivals,
     asks_in,
+    fetched_in,
     fields_of,
     in_time,
+    judge_fetched,
     lost_inside,
+    root_of,
 )
 from isolation_rehearsal import (
     ANSWERS,
     BACK_IN_STEP,
+    IN_STEP,
     TAKEN_OVER,
     IsolationRehearsal,
+    block_all_but,
+    unblock,
 )
 from pq_mixed_election_rehearsal import CONFIG, eventually, read_parameter
 from pytosiq_core import Cell
@@ -73,12 +79,16 @@ BEFORE_AN_ELECTION = 30
 NEW_OPTIONS = ("--validator-isolation", "--registry-allow-private")
 # How long after the last block a halted chain is watched, for the control.
 STANDS = 4 * INTERVAL
+# How long a node is away to see that it gets what it missed by asking for it. The network makes more
+# than ten blocks in that time. It then has as long as after any restart to be in step.
+AWAY = 30
 # How long the network of the forgotten validator is watched after parameter 46.
 LEFT_BEHIND = 120
 # After a new state that is over there may still come something that was on its way.
 AFTER = 10
 # How long after all conditions but the wait were met a validator may go in, beyond its wait.
 LATE = 10
+NOT_HERE = "not judged here: rows A7 and W5 of the other suites cover it"
 # From the command to the answer that it is public. A console is started for each of the two.
 OFF = 5
 # A node tells of each download at this level.
@@ -129,6 +139,8 @@ class Exchange:
     name: str
     stopped: float
     started: float
+    # The masterchain blocks that came meanwhile.
+    missed: range
     # From the start until it was in step.
     took: float = 0
 
@@ -152,6 +164,9 @@ class Rollout(IsolationRehearsal):
         self.made: bool = False
         # When the first validator got the option. It goes in as soon as it can, whatever row runs.
         self.first_on: float = 0
+        # Who was not in step when the upgrade of another node had ended.
+        self.others_behind: list[str] = []
+        self.others_unknown: list[str] = []
         self._before: Install | None = None
 
     # Two releases in one network.
@@ -242,8 +257,17 @@ class Rollout(IsolationRehearsal):
         """The operators do that later."""
         self.made = True
 
-    async def exchange(self, row: Row, name: str, old: bool = False, tell: int = 0) -> Exchange:
-        """Stops a node, and starts it with the other release or with other options."""
+    async def exchange(
+        self,
+        row: Row,
+        name: str,
+        old: bool = False,
+        tell: int = 0,
+        away: float = 0,
+        only: Sequence[str] | None = None,
+    ) -> Exchange:
+        """Stops a node, and starts it with the other release or with other options, after `away`
+        seconds. Until it is in step it reaches `only` those nodes, if they are named."""
         if tell:
             self.verbosity[name] = tell
         else:
@@ -252,13 +276,37 @@ class Rollout(IsolationRehearsal):
         self.run_with(old, name)
         if not old:
             self.may_end.discard(name)
-        done = Exchange(name, stopped, await self.start(name))
-        await self.in_step_again(row, name, done.started, BACK_IN_STEP)
+        first = self.chain.best[-1] + 1
+        if only is not None:
+            block_all_but(name, [self.space.ip(other) for other in (*self.dhts, *only)])
+        try:
+            await self.until(stopped + away)
+            missed = range(first, self.chain.best[-1] + 1)
+            done = Exchange(name, stopped, await self.start(name), missed)
+            await self.in_step_again(row, name, done.started, BACK_IN_STEP)
+        finally:
+            if only is not None:
+                unblock(name)
         done.took = time.time() - done.started
         return done
 
-    async def upgrade(self, row: Row, name: str, tell: int = 0) -> Exchange:
-        done = await self.exchange(row, name, tell=tell)
+    async def upgrade(
+        self,
+        row: Row,
+        name: str,
+        tell: int = 0,
+        away: float = 0,
+        only: Sequence[str] | None = None,
+    ) -> Exchange:
+        done = await self.exchange(row, name, tell=tell, away=away, only=only)
+        for other in self.seats:
+            if other == name:
+                continue
+            height = self.machines[other].fresh_height()
+            if height is None:
+                self.others_unknown.append(f"{other} after {name}")
+            elif height[1] < self.chain.best[-1] - IN_STEP:
+                self.others_behind.append(f"{other} after {name}")
         if name in self.seats:
             what = f"until {name} makes a block after the upgrade"
             await self.first_block(row, what, name, done.started, 180, 180)
@@ -305,6 +353,16 @@ class Rollout(IsolationRehearsal):
             return True if (await self.operators[seat].current).seqno > number else None
 
         await eventually(f"the message of operator {seat + 1}", later, 20)
+
+    def judge_the_others(self, row: Row):
+        """An upgrade is felt by the node itself and by no other."""
+        row.check(
+            "validators that were not in step after the upgrade of another node",
+            [*self.others_behind, *(f"{one}: not known" for one in self.others_unknown)] or "none",
+            "none",
+            False if self.others_behind else None if self.others_unknown else True,
+        )
+        self.others_behind, self.others_unknown = [], []
 
     async def until_staked(self):
         """While an election is open the command of the registry refuses until the stake is there. So
@@ -387,7 +445,12 @@ class Rollout(IsolationRehearsal):
         return dict(zip(self.seats, await asyncio.gather(*map(one, self.seats)), strict=True))
 
     async def all_show(
-        self, row: Row, what: str, good: Callable[[dict[str, list[str]]], bool], limit: float
+        self,
+        row: Row,
+        what: str,
+        good: Callable[[dict[str, list[str]]], bool],
+        limit: float,
+        names: Sequence[str] | None = None,
     ):
         """Until `show-registry` says so on every validator, by the program of the operators."""
         shown: dict[str, str] = {}
@@ -403,7 +466,7 @@ class Rollout(IsolationRehearsal):
         def judge(row: Row, took: float | None):
             row.check(what, shown, f"all, within {limit:g} s", in_time(took, limit))
 
-        took = await self.wait_for(row, "", self.seats, look, time.time(), limit, judge)
+        took = await self.wait_for(row, "", names or self.seats, look, time.time(), limit, judge)
         if in_time(took, limit) is not True:
             raise Stopped(f"not in time: {what}")
 
@@ -437,32 +500,64 @@ class Rollout(IsolationRehearsal):
             _ = await self.send_round(False, seen=took)
         judge(row)
 
-    def asks_of(self, name: str, since: float) -> list[Ask]:
-        """All downloads that it began since then, from all its logs."""
-        directory = self.machines[name].node.log_path.parent
-        found: list[Ask] = []
-        for path in sorted(directory.glob("log*")):
-            with suppress(OSError), path.open("rb") as log:
-                found += [ask for ask in asks_in(log) if ask.at >= since]
+    def ids(self) -> dict[str, str]:
+        """Whose id it is, for all ids that the nodes are known by, as the logs write them."""
+        found: dict[str, str] = {}
+        for name in self.machines:
+            document = json.loads((self.directory_of(name) / "config.json").read_text())
+            found |= {str(item["id"]): name for item in document["adnl"]}
         return found
 
-    def tell_the_downloads(self, row: Row, name: str, done: Exchange, new_ones: Sequence[str]):
-        """Where an upgraded node downloads from while the others are partly old, and what it costs."""
-        asks = self.asks_of(name, done.started)
+    def read_downloads_of(self, name: str) -> tuple[list[Ask], list[Fetched] | None]:
+        """What it asked for since its last start, and what came of it."""
+        machine = self.machines[name]
+        machine.read_logs()
+        try:
+            with machine.node.log_path.open("rb") as log:
+                asks = asks_in(log)
+                _ = log.seek(0)
+                fetched = fetched_in(log)
+        except OSError:
+            return [], None
+        return asks, fetched if machine.log.complete else None
+
+    async def judge_downloads(self, row: Row, done: Exchange, servers: Sequence[str]):
+        """Whether a node that was away got the blocks it had missed by asking these for them, and
+        where it asked first."""
+        name = done.name
+        release = "old" if name in self.old else "new"
+        other = "new" if name in self.old else "old"
+        # A log that tells so much is long, and the watchers must go on meanwhile.
+        asks, fetched = await asyncio.to_thread(self.read_downloads_of, name)
+        if name not in self.old:
+            # The new release, as an engine for tests, also says it of the bytes themselves.
+            applied = {root_of(one.block) for one in self.downloads_of(name)}
+            if fetched and not applied:
+                self.note(f"{name} did not write down what it applied")
+                fetched = None
+            fetched = fetched and [one for one in fetched if one.root in applied]
+        judge_fetched(
+            row,
+            f"blocks that {name}, which is {release}, got from {other} nodes and applied",
+            done.missed,
+            fetched,
+            self.ids(),
+            servers,
+        )
+        # `exchange` has judged it: a node has as long as after any other restart.
+        row.tell(
+            f"{name} was away for {AWAY} s and in step again after",
+            f"{done.took:.0f} s, of at most {BACK_IN_STEP} s",
+        )
+        if name in self.old:
+            return
         lost = lost_inside(asks)
         by_network = Counter(ask.network for ask in asks)
-        row.tell(
-            f"downloads that {name} began while {len(new_ones)} others were new",
-            f"{by_network['internal']} internal, {by_network['public']} public"
-            if asks
-            else "its log has none",
-        )
+        row.tell(f"where {name} asked while the others were old", dict(by_network) or "nowhere")
         row.tell(
             f"asked inside first and then outside, by {name}",
             f"{len(lost)}, {sum(lost):.1f} s lost in all, {max(lost, default=0):.1f} s at most",
         )
-        used = Counter(d.route for d in self.downloads_of(name) if d.downloaded >= done.started)
-        row.tell(f"blocks that {name} applied from a download", dict(used) or "none")
 
     def tell_the_upgrades(self, row: Row, done: Iterable[Exchange]):
         shown = {
@@ -486,10 +581,14 @@ class Rollout(IsolationRehearsal):
         )
         done: list[Exchange] = []
         for name in FIRST_HALF:
-            done.append(await self.upgrade(r1, name, TELLS_DOWNLOADS))
-            self.tell_the_downloads(r1, name, done[-1], [e.name for e in done[:-1]])
-            if name == FIRST:
-                await self.r2_back_and_forth(r2)
+            if name != FIRST:
+                done.append(await self.upgrade(r1, name))
+                continue
+            # The driver's reader is new from the start, so this one does not reach it meanwhile.
+            others = sorted(self.old - {FIRST})
+            done.append(await self.upgrade(r1, name, TELLS_DOWNLOADS, AWAY, others))
+            await self.judge_downloads(r1, done[-1], others)
+            await self.r2_back_and_forth(r2)
         await self.messages(r1, "with three old and three new validators")
         interval = self.chain.interval(begun, time.time())
         r1.at_most("longest time without a new block, first half", interval, INTERVAL)
@@ -513,7 +612,12 @@ class Rollout(IsolationRehearsal):
         await self.messages(r1, "after the set changed")
         for name in (*SECOND_HALF, *self.relays, READER):
             done.append(await self.upgrade(r1, name))
+        # Now the other way round: only this one is old.
+        others = [name for name in self.machines if name not in self.old]
+        last = await self.exchange(r1, LAST, old=True, tell=TELLS_DOWNLOADS, away=AWAY)
+        await self.judge_downloads(r1, last, others)
         self.tell_the_upgrades(r1, done)
+        self.judge_the_others(r1)
         interval = self.chain.interval(begun_again, time.time())
         r1.at_most("longest time without a new block, second half", interval, INTERVAL)
         self.so_far.remove(goes_on)
@@ -588,9 +692,13 @@ class Rollout(IsolationRehearsal):
         # So that the new release writes the file once.
         for value in ("0", "1"):
             _ = await self.ordered(FIRST, f"set-state-serializer-enabled {value}")
-        row.tell(
+        # What the document says of going back.
+        kept = self.has_clients(FIRST)
+        row.check(
             "the overlay clients in config.json after the new release wrote it",
-            self.has_clients(FIRST),
+            "there" if kept else "gone",
+            "gone",
+            not kept,
         )
         with_quic = self.overlay_file("with-quic", True)
         _ = await self.ordered(FIRST, f"add-custom-overlay {with_quic}")
@@ -625,11 +733,29 @@ class Rollout(IsolationRehearsal):
             "True",
             "with-quic" in shown,
         )
-        row.tell("the QUIC addresses before the old release writes the file", self.quic_kept(FIRST))
+        kept = self.quic_kept(FIRST)
+        row.check(
+            "the QUIC addresses before the old release writes the file",
+            "there" if kept else "gone",
+            "there",
+            kept,
+        )
         without = self.overlay_file("without-quic", False)
         _ = await self.ordered(FIRST, f"add-custom-overlay {without}", before=True)
-        row.tell("the QUIC addresses after the old release wrote the file", self.quic_kept(FIRST))
-        row.tell("the overlay clients in config.json after going back", self.has_clients(FIRST))
+        kept = self.quic_kept(FIRST)
+        row.check(
+            "the QUIC addresses after the old release wrote the file",
+            "there" if kept else "gone",
+            "gone",
+            not kept,
+        )
+        kept = self.has_clients(FIRST)
+        row.check(
+            "the overlay clients in config.json after going back",
+            "there" if kept else "gone",
+            "gone",
+            not kept,
+        )
 
         forth = await self.upgrade(row, FIRST)
         shown = await self.ordered(FIRST, "show-custom-overlays")
@@ -685,16 +811,16 @@ class Rollout(IsolationRehearsal):
             "validators that do not know `show-registry`", unknown, f"['{LAST}']", unknown == [LAST]
         )
         _ = await self.upgrade(row, LAST)
+        self.judge_the_others(row)
         await self.all_show(
             row,
             "all know it, and there is no registry",
             lambda f: f["status"] == ["unset"],
             TAKEN_OVER,
         )
+        # It cannot know that all are upgraded now. If it did not refuse, this would end the run.
         _ = await self.create(value, fails="only after every validator supports its schema")
-        row.tell(
-            "without that word it refuses also now, when all are upgraded", "it cannot know it"
-        )
+        row.check("without that word, when all are upgraded", "refused", "refused", True)
         row.red_in(
             "with it the same command succeeds after the upgrade",
             "R4",
@@ -825,6 +951,13 @@ class Rollout(IsolationRehearsal):
             lambda f: f["status"] == ["ok"] and f.get("reason") == ["no_row"],
             TAKEN_OVER,
         )
+        await self.all_show(
+            row,
+            "the relays and the public nodes read it too",
+            lambda f: f["status"] == ["ok"],
+            TAKEN_OVER,
+            [*self.relays, *self.public],
+        )
         await self.until(seen + 30)
         interval = self.chain.interval(begun, time.time())
         row.at_most(
@@ -865,7 +998,8 @@ class Rollout(IsolationRehearsal):
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block, for all others", interval, INTERVAL)
         for name, what in ((LAST, "the old validator"), (READER, "the old public node")):
-            row.tell(f"{what}, {time.time() - seen:.0f} s later", self.how_far(name))
+            later = f"{time.time() - seen:.0f} s later"
+            row.tell(f"{what}, {later}, only observed and not judged", self.how_far(name))
 
         done = await self.exchange(row, LAST)
         self.tell_the_upgrades(row, [done])
@@ -921,6 +1055,8 @@ class Rollout(IsolationRehearsal):
         self.first_on = early.started
         for seat, operator in enumerate(self.operators):
             await self.owner_registers(seat, operator)
+        if self.with_red:
+            await self.nobody_enters(early.started, "registered", early.started)
         for seat, lock in enumerate(self.wallet_locks):
             await self.until_staked()
             async with lock:
@@ -932,6 +1068,7 @@ class Rollout(IsolationRehearsal):
             lambda f: f.get("reason") == ["none"] and "not_registered" not in f,
             TAKEN_OVER,
         )
+        registered = time.time()
 
         changes: list[tuple[str, Path, list[Path]]] = []
         for name in self.relays:
@@ -941,7 +1078,7 @@ class Rollout(IsolationRehearsal):
             name, change, signatures = changes[0]
             said = await self.submit(change, signatures[:-1], fails="not enough signatures")
             row.red(f"{name} with one signature less", "refused", "not enough signatures" in said)
-            await self.nobody_enters(early)
+            await self.nobody_enters(early.started, "relay", registered)
         for name, change, signatures in changes:
             await self.submit_signed(name, self.relay_address(name), change, signatures)
         wanted = sorted(self.relay_id(name) for name in self.relays)
@@ -959,18 +1096,20 @@ class Rollout(IsolationRehearsal):
         row.at_most("longest time without a new block", interval, INTERVAL)
         self.so_far.remove(goes_on)
 
-    async def nobody_enters(self, early: Exchange):
-        """While the relays are missing, for longer than the wait."""
+    async def nobody_enters(self, on: float, missing: str, since: float):
+        """While this is missing, for longer than the wait. Only that is missing `since` then."""
         row = self.row("R7")
-        await self.until(early.started + 2 * self.waits.settle)
+        await self.until(since + self.waits.settle + LATE)
         output = await self.ordered(FIRST, "isolation-status")
         fields = fields_of(output)
         unmet = fields.get("unmet", [])
-        nobody = self.none_entered([FIRST], early.started)
-        caught = all_there([nobody, fields.get("state") == ["public"], "relay" in unmet])
+        waited = time.time() - since
+        nobody = self.none_entered([FIRST], on)
+        public = fields.get("state") == ["public"]
+        caught = all_there([nobody, public, missing in unmet, waited > self.waits.settle])
         row.red(
-            f"{FIRST} has the option and there is no relay",
-            f"{fields.get('state')}, {unmet}",
+            f"{FIRST} has the option, and `{missing}` is not met",
+            f"{fields.get('state')}, {unmet}, {waited:.0f} s",
             caught,
         )
 
@@ -990,7 +1129,7 @@ class Rollout(IsolationRehearsal):
     async def r7_one_by_one(self):
         row, begun = self.row("R7"), time.time()
         goes_on = self.meanwhile(row, (), begun)
-        row.tell("each relay alone, which operators test before this", "not here: rows A7 and W5")
+        row.tell("each relay alone, which operators test before this", NOT_HERE)
         for name in self.others(FIRST):
             done = await self.turn_on(row, name)
             await self.first_block(

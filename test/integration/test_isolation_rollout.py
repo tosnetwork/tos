@@ -10,7 +10,8 @@ import json
 import sys
 import tempfile
 import unittest
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast, override
 from unittest import mock
@@ -49,10 +50,20 @@ class Host:
         self.backs: list[tuple[float, str]] = []
         self.log_complete: bool = True
         self.overlays: list[str] = []
+        self.downloads: list[evidence.Download] = []
         self.quic: bool = False
         self.clients: bool = False
         self.height: tuple[float, int, int] | None = None
-        self.node: Any = mock.Mock(process_id=1)
+        directory = town.out / name
+        directory.mkdir(exist_ok=True)
+        self.node: Any = mock.Mock(
+            process_id=1, directory=directory, log_path=directory / "log-of-now"
+        )
+        _ = (directory / "config.json").write_text(json.dumps({"adnl": [{"id": f"{name}="}]}))
+        self.log: Any = mock.Mock(complete="cut" not in town.wrong)
+        # The first block that it missed.
+        self.missed: int = 0
+        self.behind: bool = False
 
     @property
     def old(self) -> bool:
@@ -67,9 +78,9 @@ class Host:
             found.add("not-off")
         if town.registry_says() != "ok":
             found.add("registry")
-        if self.name not in town.registered:
+        if self.name not in town.registered and "unasked" not in town.wrong:
             found.add("registered")
-        if not town.relays_there and "early" not in town.wrong:
+        if not town.relays_there and not {"early", "unasked"} & set(town.wrong):
             found.add("relay")
         return found
 
@@ -92,6 +103,54 @@ class Host:
                 self.lefts.append(now)
         state, transport = ("isolated", "limited") if self.isolated else ("public", "open")
         self.states.append((now, state, transport, frozenset(self.unmet())))
+
+    def read_logs(self):
+        """They are all there."""
+
+    def fresh_height(self) -> tuple[float, int, int] | None:
+        if self.height is None or not self.behind:
+            return self.height
+        return None if "hidden" in self.town.wrong else (self.height[0], 0, 0)
+
+    def catch_up(self):
+        """What the log says of the blocks that it missed, and what the engine for tests writes."""
+        town, lines = self.town, list[str]()
+        seconds = datetime.fromtimestamp(town.clock.now, UTC).strftime("%Y-%m-%d %H:%M:%S")
+        servers = [n for n in town.hosts if n != self.name and town.hosts[n].running]
+        servers = [n for n in servers if town.reached.get(self.name, servers).count(n)]
+        # Those of the other release first.
+        servers.sort(key=lambda n: (n in town.old) == self.old)
+        member = "p" if self.old == ("p" in town.old) else "x"
+        member = member if "own-kind" in town.wrong else servers[0]
+        applied: list[str] = []
+
+        def tell(actor: str, text: str):
+            level = 2 if "silent" in town.wrong else 4
+            lines.append(f"[ {level}][t 1][{seconds}.{len(lines):09}][a.cpp:1][!{actor}]\t{text}")
+
+        for seqno in range(self.missed, town.chain.best[-1] + 1):
+            if "nobody-asks" in town.wrong:
+                break
+            mc, root = f"w=-1 s=9223372036854775808 seq={seqno}", bytes([seqno % 256]) * 32
+            before, short = f"[ w=-1 s=9223372036854775808 seq={seqno - 1} ]", root.hex().upper()
+            whole = f"(-1,8000000000000000,{seqno}):{short}:{short}"
+            if "refused" in town.wrong:
+                tell("d", f"failed to download next blocks after {before} from {member}=: [Error]")
+                continue
+            apply, base = f"apply(-1,8000000000000000,{seqno})", base64.b64encode(root).decode()
+            tell(apply, "already received" if "handed" in town.wrong else "storing block data")
+            tell(apply, f"successfully finishing apply block query for {whole} in 0.1 s")
+            tell("d", f"Downloaded block [ {mc} {base} {base} ]")
+            tell("d", f"downloaded next blocks after {before} from {member}= up to [ {mc} ]")
+            applied.append(whole)
+        tell("x", "something else")
+        _ = self.node.log_path.write_text("\n".join(lines))
+        if not self.old and "unwritten" not in town.wrong:
+            other = "other-bytes" in town.wrong
+            self.downloads = [
+                evidence.Download(f"x:{'00' * 32}:y" if other else one, "public", 1, 2)
+                for one in applied
+            ]
 
     def state(self) -> str | None:
         return self.states[-1][1] if self.running and self.states else None
@@ -141,6 +200,12 @@ class Town(rollout.Rollout):
     offers: dict[str, dict[str, Any]] = {}
     genesis: float = 0
     made_up: MadeUpChain = cast(Any, None)
+    # With which start the third validator falls behind.
+    trouble_after: str = ""
+    # Of a node that is cut off: whom it reaches.
+    reached: dict[str, list[str]] = {}
+    # Each such time: who, and whom it reached.
+    cuts: list[tuple[str, list[str]]] = []
     owed: float = 0
     # The commands of the operators, by their names and options.
     used: set[str] = set()
@@ -152,6 +217,7 @@ class Town(rollout.Rollout):
         self.elections, self.with_red = group.elections, True
         self.seats = self.genesis_seats = [f"v{i}" for i in range(1, 7)]
         self.relays, self.public = ["r1", "r2"], ["p2", "p"]
+        names = (*self.seats, *self.relays, *self.public)
         self.clock, self.used = Clock(), set()
         self.genesis = self.clock.now
         self.old, self.with_option, self.may_end = set(), set(), set()
@@ -159,14 +225,17 @@ class Town(rollout.Rollout):
         self.wallet_locks = [asyncio.Lock() for _ in self.seats]
         self.rows_by_name, self.so_far, self.watchers = {}, [], []
         self.stopped = asyncio.get_running_loop().create_future()
-        self.space = rehearsal.Namespaces([])
+        self.space = rehearsal.Namespaces(["d1", *names])
+        self.dhts, self.reached, self.cuts = cast(Any, {"d1": None}), {}, []
+        self.others_behind, self.others_unknown = [], []
+        late = "v6" if "lagging-late" in wrong else "none"
+        self.trouble_after = "v2" if {"lagging", "hidden"} & set(wrong) else late
         self.test_engine = Path("new")
         self._before = cast(Any, mock.Mock(validator_engine_exe=Path("old")))
         self.install = cast(Any, mock.Mock(validator_engine_exe=Path("new")))
         self.operators = cast(Any, [None] * 6)
         self.registered, self.relays_there, self.offers = set(), set(), {}
         self.value = self.voted_at = None
-        names = (*self.seats, *self.relays, *self.public)
         self.hosts = {n: Host(self, n) for n in names}
         self.machines = cast(Any, self.hosts)
         self.made_up = MadeUpChain(self)
@@ -225,6 +294,7 @@ class Town(rollout.Rollout):
         for name in names:
             host = self.hosts[name]
             host.running = host.isolated = False
+            host.missed = self.chain.best[-1] + 1
             host.met_since = None
         await self.go(1)
         return self.clock.now
@@ -235,6 +305,9 @@ class Town(rollout.Rollout):
         await self.go(3)
         for name in names:
             self.hosts[name].running = True
+            self.hosts[name].catch_up()
+            # The third one is in trouble as soon as another one is new.
+            self.hosts["v3"].behind = name == self.trouble_after
         return begun
 
     @override
@@ -280,7 +353,7 @@ class Town(rollout.Rollout):
     ) -> list[float | None]:
         await self.go(5)
         inside = [self.hosts[n].isolated for n in self.seats]
-        lost = "mute" in self.wrong and all(inside) or "cut" in self.wrong and not any(inside)
+        lost = "mute" in self.wrong and all(inside) or "lost" in self.wrong and not any(inside)
         took: list[float | None] = [float("inf") if lost else 5.0] * 6
         if seen is not None:
             seen += took
@@ -291,12 +364,15 @@ class Town(rollout.Rollout):
         return dict.fromkeys(self.seats, self.clock.now)
 
     @override
-    def asks_of(self, name: str, since: float) -> list[evidence.Ask]:
-        return []
-
-    @override
     def downloads_of(self, name: str) -> list[evidence.Download]:
-        return []
+        return self.hosts[name].downloads
+
+    def cut_from_others(self, name: str, allowed: Iterable[str]):
+        self.reached[name] = [self.space.names[int(ip.split(".")[-1]) - 1] for ip in allowed]
+        self.cuts.append((name, self.reached[name]))
+
+    def reaches_all_again(self, name: str):
+        del self.reached[name]
 
     @override
     def has_ended(self, name: str) -> bool:
@@ -343,10 +419,10 @@ class Town(rollout.Rollout):
             host.clients = before
             return host.old, ""
         if what == "set-state-serializer-enabled" and not host.old:
-            host.clients = False
+            host.clients = "hoards" in self.wrong
         if what == "add-custom-overlay":
             host.overlays.append(json.loads(Path(more[0]).read_text())["name"])
-            host.quic = not host.old
+            host.quic = not host.old or "keeps-quic" in self.wrong
         if what == "del-custom-overlay":
             host.overlays.remove(more[0])
         if what == "show-custom-overlays":
@@ -363,7 +439,8 @@ class Town(rollout.Rollout):
         return True, ""
 
     def registry_of(self, name: str) -> str:
-        head = f"status={self.registry_says()} block=7 dial_only=no\ncontract=none balance=0\n"
+        says = "unset" if "apart-46" in self.wrong and name == "r2" else self.registry_says()
+        head = f"status={says} block=7 dial_only=no\ncontract=none balance=0\n"
         if self.value is None:
             return head
         there = name in self.registered
@@ -487,6 +564,7 @@ class Rows(unittest.IsolatedAsyncioTestCase):
     out: Path = Path()
     lines: list[str] = []
     used: set[str] = set()
+    cuts: list[tuple[str, list[str]]] = []
     gave: str = ""
 
     @override
@@ -521,6 +599,8 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(rehearsal.asyncio, "sleep", town.go),
             mock.patch.object(rollout, "eventually", eventually),
             mock.patch.object(rollout, "read_parameter", town.parameter),
+            mock.patch.object(rollout, "block_all_but", town.cut_from_others),
+            mock.patch.object(rollout, "unblock", town.reaches_all_again),
             mock.patch.object(Town, "client", None),
         ):
             for stage, rows in plan:
@@ -535,7 +615,8 @@ class Rows(unittest.IsolatedAsyncioTestCase):
                 for n in rows:
                     town.rows_by_name[n].finished = True
         evidence.look_up(town.rows_by_name)
-        self.used = town.used
+        self.used, self.cuts = town.used, town.cuts
+        self.assertEqual(town.reached, {})
         every = town.rows_by_name.values()
         self.lines = [line for row in every for line in evidence.describe(row)]
         return {row.name: row.verdict(with_red=True) for row in every}
@@ -556,26 +637,40 @@ class Rows(unittest.IsolatedAsyncioTestCase):
                 missing = {one for one in self.used if one not in document}
                 self.assertLessEqual(missing, {*OF_THE_DRIVER, "--yes"})
                 self.assertGreater(len(self.used - missing), 9)
+                # The first one that is upgraded cannot get a block from another new node.
+                rest = ["d1", "p2", "r1", "r2", "v2", "v3", "v4", "v5", "v6"]
+                self.assertEqual(self.cuts, [("v1", rest)] if name == "r-rollout" else [])
 
     async def test_what_is_wrong_is_found(self):
         """Each fault, the first row that has to see it, and what that one says."""
         cases = {
             # The releases do not work together.
             "apart": ("R1", "longest time without a new block"),
-            "cut": ("R1", "with three old and three new validators"),
+            "lost": ("R1", "with three old and three new validators"),
+            "nobody-asks": ("R1", "v1, which is new, got from old nodes and applied: 0 of the"),
+            "refused": ("R1", "v6, which is old, got from new nodes and applied: 0 of the"),
+            "handed": ("R1", "v6, which is old, got from new nodes and applied: 0 of the"),
+            "own-kind": ("R1", "v1, which is new, got from old nodes and applied: 0 of the"),
+            "other-bytes": ("R1", "v1, which is new, got from old nodes and applied: 0 of the"),
+            "lagging": ("R1", "not in step after the upgrade of another node: ['v3 after v2'"),
             "stuck": ("R1", "until v2 is in step"),
             "tolerant": ("R2", "is refused by the old and by the new release"),
             "forgets": ("R2", "reads the custom overlay"),
+            "hoards": ("R2", "after the new release wrote it: there"),
+            "keeps-quic": ("R2", "after the old release wrote the file: there"),
             # The vote.
+            "lagging-late": ("R3", "not in step after the upgrade of another node: ['v3 after v6'"),
             "willing": ("R3", "proposal_hash"),
             "swapped": ("R4", "the hash that a voter computes is on the chain"),
             "misled": ("R4", "votes for that one"),
             "one-round": ("R4", "parameter 46 after round 1"),
             "halt": ("R4", "also while 46 came into force"),
             "unread": ("R4", "all read the registry"),
+            "apart-46": ("R4", "the relays and the public nodes read it too"),
             # The registrations and the isolation.
             "forgotten": ("R6", "all validators are registered"),
-            "early": ("R7", "has the option and there is no relay"),
+            "early": ("R7", "has the option, and `relay` is not met"),
+            "unasked": ("R7", "has the option, and `registered` is not met"),
             "hasty": ("R7", "v3, from the last condition to leaving"),
             "late": ("R7", "v3, from the last condition to leaving"),
             "mute": ("R7", "messages on chain"),
@@ -585,6 +680,18 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             with self.subTest(fault=fault):
                 shown = await self.verdicts("r-rollout", fault)
                 self.assertEqual(shown[row], "FAIL", self.failed())
+                self.assertIn(words, self.failed())
+
+    async def test_what_nobody_knows_is_not_decided(self):
+        """Without a log that tells enough nobody knows where the blocks came from."""
+        for fault, words in {
+            "silent": "got from old nodes and applied: its log cannot tell",
+            "cut": "got from new nodes and applied: its log cannot tell",
+            "unwritten": "got from old nodes and applied: its log cannot tell",
+            "hidden": "v3 after v2: not known",
+        }.items():
+            with self.subTest(fault=fault):
+                self.assertEqual((await self.verdicts("r-rollout", fault))["R1"], "NOT DECIDED")
                 self.assertIn(words, self.failed())
 
     async def test_the_one_that_was_forgotten(self):
