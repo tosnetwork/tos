@@ -1123,7 +1123,9 @@ TEST(Relays, TheListAdmits) {
   f.hold_back(kOtherValidator, kValidator);
   f.submit(kRelay, "directly after a start");
   ASSERT_EQ(1u, f.times_checked(kValidator, "directly after a start"));
-  f.set_filter({});
+  // The relay goes on sending parts of the large message for a while after everybody has it. They would
+  // count as refused once it is no longer listed.
+  f.set_filter([](auto, auto, td::Slice data) { return !part_number(data).has_value(); });
   expect({});
   expect({kSecondRelay});
   expect({kRelay, kSecondRelay});
