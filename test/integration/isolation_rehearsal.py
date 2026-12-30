@@ -3483,11 +3483,7 @@ class IsolationRehearsal(Rehearsal):
         row.at_most("longest time without a new block after that", interval, INTERVAL)
 
     async def n2_one_again(self):
-        row, begun = self.row("N2"), time.time()
-        await self.restarts(row, self.forget)
-        await self.until(time.time() + STAYS_IN)
-        gone = self.leavers(["v2"], begun)
-        row.check("returns of v2", gone, "none", gone.none)
+        await self.restarts(self.row("N2"), self.forget, STAYS_IN)
 
     async def height_of(self, name: str) -> int | None:
         """The masterchain block that a node has. One that has none after the zero state says that it
@@ -3549,8 +3545,11 @@ class IsolationRehearsal(Rehearsal):
     async def b1_restart(self):
         await self.restarts(self.row("B1"))
 
-    async def restarts(self, row: Row, prepare: Callable[[str], None] = lambda _: None):
-        """v2 alone, while the others are isolated. `prepare` is called each time when it is down."""
+    async def restarts(
+        self, row: Row, prepare: Callable[[str], None] = lambda _: None, watched: float = 0
+    ):
+        """v2 alone, while the others are isolated. `prepare` is called each time when it is down.
+        For the time `watched` after it has gone in all of them have to stay there."""
         rest = self.others("v2")
         begun = time.time()
         _ = self.meanwhile(row, rest, begun)
@@ -3576,6 +3575,10 @@ class IsolationRehearsal(Rehearsal):
             *(row, started, {"v2": started}, "{}, from its start to leaving"),
             *(self.waits.settle, self.waits.settle + 60, self.waits.settle + 300),
         )
+        if watched:
+            await self.until(time.time() + watched)
+            gone = self.leavers(["v2"], begun)
+            row.check("returns of v2", gone, "none", gone.none)
         gone = self.leavers(rest, begun)
         row.check("returns of the others", gone, "none", gone.none)
         interval = self.chain.interval(begun, time.time())

@@ -295,6 +295,15 @@ class World(Clock):
         # When the first block came without the DHT.
         self.resumed: float | None = None
 
+    def since_the_last(self) -> float:
+        """How long ago one validator went in, if it was making blocks and the others were isolated
+        long before."""
+        ages = {v.name: self.now - v.lefts[-1] if v.lefts else math.inf for v in self.validators}
+        last, before = sorted(ages, key=lambda name: ages[name])[:2]
+        entry = self.now - ages[last]
+        works = any(entry - 5 <= at <= entry for at in self.peers[last].made)
+        return ages[last] if works and ages[last] + 10 < ages[before] < math.inf else math.inf
+
     @property
     def validators(self) -> list[Peer]:
         return [peer for peer in self.peers.values() if peer.validator]
@@ -326,6 +335,8 @@ class World(Clock):
         if len(makers) >= 4 and self.table and not self.dht:
             self.resumed = self.resumed or self.now
             stands = "stands" in self.faults and 20 <= self.now - self.resumed < 40
+        if "late-stands" in self.faults and 3 <= self.since_the_last() < 15:
+            stands = True
         if len(makers) >= 4 and not stands:
             height += 1
             for number in (-1, 0):
@@ -386,6 +397,15 @@ class World(Clock):
         if v.isolated and unmet:
             v.isolated = v.turned = False
             v.backs.append((self.now, ": ".join(next(iter(unmet.items())))))
+        elif (
+            v.isolated
+            and "late-return" in self.faults
+            and v.name == "v3"
+            and not v.turned
+            and 3 <= self.since_the_last() < 15
+        ):
+            v.isolated, v.turned = False, True
+            v.backs.append((self.now, "in-step: for a moment"))
         elif v.isolated and "turns" in self.faults and not v.turned:
             v.isolated, v.turned = False, True
             v.backs.append((self.now, "in-step: for a moment"))
@@ -604,6 +624,9 @@ class FurtherRows(unittest.IsolatedAsyncioTestCase):
                 ("cut",): {"W1", "W2", "W3"},
                 # Each goes back once, before the last one is isolated.
                 ("turns",): {"W1", "W2", "W3"},
+                # After one has gone in as the last one, and is still watched.
+                ("late-stands",): {"W2", "W3", "W4"},
+                ("late-return",): {"W2", "W3", "W4"},
                 ("slow",): {"W1", "W2", "W3", "W4"},
             },
         )
@@ -623,6 +646,8 @@ class FurtherRows(unittest.IsolatedAsyncioTestCase):
                 ("stands",): {"N1"},
                 ("cut",): {"N1", "N2", "N3"},
                 ("turns",): {"N1", "N2"},
+                ("late-stands",): {"N2"},
+                ("late-return",): {"N2"},
             },
         )
 
