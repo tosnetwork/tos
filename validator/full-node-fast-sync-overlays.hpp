@@ -220,6 +220,9 @@ class FullNodeFastSyncOverlays {
   // Whether the key is the transport key of a validator of the previous, the
   // current or the next set. The overlays let these send without a check.
   bool is_validator(PublicKeyHash key) const;
+  // Whether this node is in the internal network as a relay in the registry, and with no identity as a validator of
+  // these sets.
+  bool is_only_relay() const;
   // The relays in the validator registry, of the same masterchain state as the validators above.
   const std::set<adnl::AdnlNodeIdShort>& relays() const {
     return relays_;
