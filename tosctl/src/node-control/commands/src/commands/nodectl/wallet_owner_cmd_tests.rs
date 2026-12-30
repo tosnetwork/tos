@@ -7334,6 +7334,8 @@ mod failing_vault {
         Delete,
         /// The removal of a record reports success and removes nothing.
         DeleteDoesNothing,
+        /// The record is removed, and the removal reports an error all the same.
+        DeleteThenError,
         /// The record is removed, and the flush after it fails.
         Flush,
     }
@@ -7379,6 +7381,10 @@ mod failing_vault {
             match self.failure {
                 Failure::Delete => anyhow::bail!("injected delete failure"),
                 Failure::DeleteDoesNothing => Ok(()),
+                Failure::DeleteThenError => {
+                    self.inner.delete(id).await?;
+                    anyhow::bail!("injected failure after the removal")
+                }
                 Failure::Flush => self.inner.delete(id).await,
             }
         }
@@ -7491,6 +7497,31 @@ async fn a_removal_that_fails_leaves_a_good_transfer_file_and_says_what_the_vaul
         assert_eq!(imported.already, at > 0, "{failure:?}");
         assert_eq!(Handover::records(&pair.signing).await, [pair.daily_id().to_string()]);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_that_reports_an_error_after_it_happened_does_not_say_the_key_stayed() {
+    let pair = Handover::new(Profile::MlDsa87).await;
+    let rescue = pair.rescue_id().to_string();
+    let cmd = pair.export_cmd("daily.key", true);
+    let vault_file = pair.path("made/vault.json");
+    let vault =
+        failing_vault::open(&vault_file, [0xab; 32], failing_vault::Failure::DeleteThenError);
+    let error = daily_key::export_from(&cmd, &pair.made, vault, typed(PASSPHRASE), |_| ())
+        .await
+        .unwrap_err();
+    let error = format!("{error:#}");
+    let told = format!(
+        "the transfer file {} is written and checked, but the removal of the daily key from \
+         this vault was not confirmed. Read the vault with `key ls`",
+        pair.path("daily.key").display()
+    );
+    assert!(error.starts_with(&told), "{error}");
+    assert!(!error.contains("was not taken out"), "{error}");
+    // The record is gone, as the message allows for, and the file is the key.
+    assert_eq!(Handover::records(&pair.made).await, [rescue]);
+    let imported = pair.import("daily.key").await.unwrap();
+    assert_eq!(imported.fingerprint, key_fingerprint(&pair.birth.primary_key));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

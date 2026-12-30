@@ -518,7 +518,12 @@ pub(super) async fn export_from(
                 plain(&output.display().to_string())
             )
         };
-        store.delete(&id).await.with_context(left)?;
+        if let Err(error) = store.delete(&id).await {
+            // A vault file may be rewritten without the record before its removal
+            // reports an error, so only a record that is still there says "not taken out".
+            let still_there = matches!(store.exists(&id).await, Ok(true));
+            return Err(error.context(if still_there { left() } else { unsure() }));
+        }
         store.flush().await.with_context(unsure)?;
         ensure!(!store.exists(&id).await.with_context(unsure)?, left());
     }
