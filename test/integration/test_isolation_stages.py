@@ -1539,7 +1539,10 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
             driver.d_pairs = pairs
             nothing = mock.Mock(return_value=evidence.Returns([], True))
-            with mock.patch.multiple(driver, meanwhile=mock.Mock(), leavers=nothing):
+            begins = mock.AsyncMock(return_value=time.time())
+            with mock.patch.multiple(
+                driver, meanwhile=mock.Mock(), leavers=nothing, wave_begins=begins
+            ):
                 await driver.d_signatures()
             row.finished = True
             self.assertEqual(row.part_verdict(), "NOT DECIDED" if broken else "PASS")
@@ -1549,6 +1552,99 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(joined[0][0]["tally"]["counted"], 3)
             told = next(c.measured for c in row.checks if c.what == "where they wait with load")
             self.assertIn("cast: 1.0000, and with the wait in the line: 0.0000", told)
+
+    @staticmethod
+    @contextmanager
+    def patched_time(clock: Clock) -> Generator[None]:
+        with (
+            mock.patch.object(rehearsal, "time", clock),
+            mock.patch.object(asyncio, "sleep", clock.sleep),
+        ):
+            yield
+
+    async def test_the_networks_of_a_wave_begin_together(self):
+        names, clock = evidence.wave_of("look-01"), SharedClock()
+        for late, wanted in ((100, True), (rehearsal.WAIT_FOR_THE_WAVE + 100, False)):
+            with tempfile.TemporaryDirectory() as directory, self.patched_time(clock):
+                drivers = [self.driver("d", {}) for _ in names]
+
+                async def begins(i: int, late: int = late, drivers: Any = drivers) -> float:
+                    await clock.sleep(late if i == 3 else i)
+                    return await drivers[i].wave_begins()
+
+                for driver, name in zip(drivers, names, strict=True):
+                    driver.name, driver.out = name, Path(directory) / name
+                    driver.out.mkdir()
+                started = clock.time()
+                found = await asyncio.gather(*map(begins, range(4)), return_exceptions=True)
+                if wanted:
+                    self.assertEqual(set(found), {started + late + rehearsal.ALL_KNOW})
+                else:
+                    self.assertIsInstance(found[0], evidence.NoEvidence)
+                    self.assertIn(names[3], str(found[0]))
+
+    async def test_a_period_that_would_begin_late_is_not_measured(self):
+        """What a pair has shown takes too long to read, or the load was changed too late."""
+        for reading, changed_late, wanted in ((100, 0, ""), (130, 0, "pair 2"), (0, 10, "pair 1")):
+            clock, driver = Clock(), self.driver("d", {})
+            began = driver.wave_began = clock.time()
+            driver.load_changed, begun = 0.0, []
+
+            def switch(
+                on: bool, driver: Any = driver, clock: Any = clock, late: int = changed_late
+            ):
+                driver.load_changed = clock.time() + late * on
+
+            async def measure(
+                seconds: float, begun: list[float] = begun, clock: Any = clock
+            ) -> tuple[float, float, int]:
+                begun.append(clock.time())
+                await clock.sleep(seconds)
+                return begun[-1], clock.time(), 0
+
+            async def seen(*_: object, clock: Any = clock, reading: int = reading) -> str:
+                await clock.sleep(reading - 30)
+                return ""
+
+            with (
+                self.patched_time(clock),
+                mock.patch.multiple(
+                    driver,
+                    switch_load=switch,
+                    measure=measure,
+                    d_seen=seen,
+                    room_for=lambda *_: True,
+                ),
+            ):
+                why = await driver.d_pairs((True, False))
+            self.assertIn(wanted, why)
+            self.assertEqual(bool(why), bool(wanted))
+            if not wanted:
+                planned = [evidence.period_begins(p, s) for p in (0, 1) for s in (False, True)]
+                self.assertEqual([at - began for at in begun], planned)
+
+    async def test_ten_times_the_load_has_to_be_there(self):
+        """Else what broke a limit was something else, and the control says nothing."""
+        full = rehearsal.IsolationRehearsal.allowing(640)
+        for asked, words, sent, wanted in (
+            (500, full, 0.9, True),
+            (70, full, 0.9, None),
+            (None, full, 0.9, None),
+            (500, rehearsal.IsolationRehearsal.allowing(64), 0.9, None),
+            (500, full, 0.5, None),
+        ):
+            machine = mock.Mock()
+            machine.node.process_id = 7
+            driver = self.driver("c", {"v1": machine})
+            driver.group, driver.loaders = evidence.GROUPS["c-tenfold"], ["v2", "v3", "v4", "c1"]
+            driver.rows_by_name = {"C5": evidence.Row("C5", "")}
+            counts = None if asked is None else {"slices asked": asked * 10}
+            line = "\0".join(["engine", *words, "--more", ""]).encode()
+            with (
+                mock.patch.object(driver, "asked", return_value=counts),
+                mock.patch.object(Path, "read_bytes", return_value=line),
+            ):
+                self.assertIs(driver.tenfold_there(10, sent, 0, 10), wanted, (asked, sent))
 
     async def test_a_control_in_another_row_is_there(self):
         """The driver names a row and how its checks begin. The stage of that row has to write one

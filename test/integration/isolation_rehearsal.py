@@ -83,6 +83,7 @@ from isolation_evidence import (
     SIGNATURE_PERIOD,
     SIGNATURE_SETTLE,
     SUITES,
+    TOGETHER_WITHIN,
     USUAL,
     WAY_IN,
     Answer,
@@ -122,8 +123,10 @@ from isolation_evidence import (
     asked_after,
     behind,
     block_ids,
+    commit_of,
     compare,
     describe,
+    digest_of_plan,
     end_by_signals_again,
     grown,
     how_long,
@@ -141,8 +144,10 @@ from isolation_evidence import (
     namespaces,
     none_arrived,
     none_sent,
+    numbers,
     outcome,
     pairs_to_add,
+    period_begins,
     prove_own_world,
     quiet_first,
     read_answers,
@@ -154,8 +159,10 @@ from isolation_evidence import (
     signature_loss,
     slowest,
     space_needed,
+    suite_of,
     tally,
     until_enough,
+    wave_of,
     whole_archives,
 )
 from pq_mixed_election_rehearsal import (
@@ -320,6 +327,14 @@ ARCHIVE = 100
 # The isolation takes ten minutes, and ten archives of a chain that goes on less than that.
 FILLING = 1200
 SLICE = 2**21
+
+# Networks that measure at the same time agree on it by these files, each in its own directory. They
+# begin so long after the last one is ready, and none waits longer than this for the others.
+READY = "ready"
+ALL_KNOW = 30
+WAIT_FOR_THE_WAVE = 600
+# The starter writes there which networks it starts.
+WAVE_LIST = "wave.json"
 
 # Of run E. How long a validator stands, so that it misses blocks and has half a minute to get them.
 MISSED = 30
@@ -821,6 +836,13 @@ class IsolationRehearsal(Rehearsal):
         # Rows of other groups for which this one finds something.
         self.for_others: dict[str, Row] = {}
         self.with_red: bool = with_red
+        load = numbers(globals()) | {"ASKED": ASKED, "DELAY": DELAY}
+        self.driver: dict[str, str] = {
+            "commit": commit_of(Path(__file__).parent),
+            "plan": digest_of_plan(suite_of(self.name), load),
+        }
+        # When the networks of this wave began to measure, all at the same time.
+        self.wave_began: float | None = None
         self.test_engine: Path | None = test_engine
         self.seats: list[str] = [
             f"v{i + 1}" for i in range({"a": 6, "b": 7, "c": 4, "d": 4, "e": 4}[run])
@@ -3744,6 +3766,9 @@ class IsolationRehearsal(Rehearsal):
             return len(order) - len(self.seen) if self.group else pairs_to_add(self.pairs())
 
         growth, why = GROWTH, ""
+        if self.group:
+            self.wave_began = await self.wave_begins()
+            await self.until(self.wave_began)
         while not why and (more := missing()):
             done = len(self.seen)
             if done:
@@ -3860,6 +3885,20 @@ class IsolationRehearsal(Rehearsal):
             self.begin_load() if on else self.end_load()
             self.loading, self.load_changed = on, time.time()
 
+    async def wave_begins(self) -> float:
+        """The moment that all networks of the wave read from the same files. A network that is
+        alone would have its load whenever it likes, and not half of them at any time."""
+        new = self.out / f"{READY}.new"
+        new.write_text(repr(time.time()))
+        new.replace(self.out / READY)
+        files = {name: self.out.parent / name / READY for name in wave_of(self.name)}
+        latest = time.time() + WAIT_FOR_THE_WAVE
+        while missing := [name for name, file in files.items() if not file.exists()]:
+            if time.time() > latest:
+                raise NoEvidence(f"not ready to measure with the others: {', '.join(missing)}")
+            await self.until(time.time() + 1)
+        return max(float(file.read_text()) for file in files.values()) + ALL_KNOW
+
     async def d_pairs(self, order: Sequence[bool]) -> str:
         """Why it ended early, if it did. What a pair has shown is read while the next settles."""
         ended = time.time()
@@ -3870,7 +3909,14 @@ class IsolationRehearsal(Rehearsal):
                 found: dict[bool, tuple[float, float, int]] = {}
                 for loaded in (not quiet, quiet):
                     self.switch_load(loaded)
-                    await self.until(max(ended, self.load_changed) + SIGNATURE_SETTLE)
+                    begins = max(ended, self.load_changed) + SIGNATURE_SETTLE
+                    if self.wave_began is not None:
+                        second = loaded == quiet
+                        begins = self.wave_began + period_begins(place, second)
+                    await self.until(begins)
+                    late = max(time.time(), self.load_changed + SIGNATURE_SETTLE) - begins
+                    if self.wave_began is not None and late > TOGETHER_WITHIN:
+                        return f"pair {place + 1} is {late:.1f} s behind the other networks"
                     found[loaded] = await self.measure(SIGNATURE_PERIOD)
                     ended = found[loaded][1]
                 self.switch_load(place + 1 < len(order) and not order[place + 1])
@@ -4064,6 +4110,7 @@ class IsolationRehearsal(Rehearsal):
         finally:
             self.end_load()
         look = await self.look(*loaded)
+        there = self.tenfold_there(factor, look.sent, *loaded[:2])
         broken = [
             f"{what}: {measured}"
             for what, measured, _, good in compare(self.quiet_look, look)
@@ -4071,7 +4118,28 @@ class IsolationRehearsal(Rehearsal):
         ]
         for name, row in self.rows_by_name.items():
             if name not in ("C0", "C4"):
-                row.red("ten times the allowance", broken or "no limit broken", bool(broken))
+                caught = bool(broken) if there else None
+                row.red("ten times the allowance", broken or "no limit broken", caught)
+
+    def tenfold_there(self, factor: int, sent: float, start: float, end: float) -> bool | None:
+        """Whether v1 was given so much more to do. If not, a limit was broken by something else."""
+        counts = self.asked(start, end) or {}
+        # A client has only so many questions open, so on a full line it cannot ask for all.
+        wanted = factor / 2 * sum(ASKED[w] for w in ("masterchain", "shard")) * len(self.loaders)
+        asked = counts.get("slices asked", 0) / (end - start)
+        pid = self.machines["v1"].node.process_id
+        words = Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0") if pid else []
+        limits = self.allowing(HEAVY_ALLOWANCE * factor)
+        in_force = any(words[i : i + len(limits)] == limits for i in range(len(words)))
+        row = self.row("C5") if "C5" in self.rows_by_name else self.row("C1")
+        there = asked >= wanted and in_force and sent >= 0.8
+        row.tell(
+            f"whether the load was {factor} times as much: {'yes' if there else 'NO'}",
+            f"{asked:.0f} slices asked for in a second, at least {wanted:.0f}; "
+            f"v1 runs with that allowance: {in_force}; "
+            f"share of the uplink used {sent:.3f}, at least 0.80",
+        )
+        return there or None
 
     async def c5_tenfold(self):
         """The same for the pairs of many networks: here the validator gives ten times as much from
@@ -4088,9 +4156,10 @@ class IsolationRehearsal(Rehearsal):
         looks = [await self.look(*period) for period in (quiet, loaded)]
         lines = compare(looks[0], looks[1])
         broken = [f"{what}: {measured}" for what, measured, _, good in lines if good is False]
-        self.row("C5").tell("share of the uplink used", f"{looks[1].sent:.3f}")
+        there = self.tenfold_there(factor, looks[1].sent, *loaded[:2])
         self.row("C5").tell("limits that are not kept", broken)
-        self.row("C1").red(f"{factor} times the allowance", broken or "none", bool(broken))
+        caught = bool(broken) if there else None
+        self.row("C1").red(f"{factor} times the allowance", broken or "none", caught)
 
     # Run E.
 
@@ -4695,6 +4764,8 @@ class IsolationRehearsal(Rehearsal):
         (self.out / "result.txt").write_text(text + "\n")
         document = {
             "run": self.name,
+            "driver": self.driver,
+            "began": self.wave_began,
             "waits": self.waits.named,
             "programs": {copy.name: was for copy, was in self.space.copies.values()},
             "programs_kept": kept,
@@ -4814,11 +4885,16 @@ def main():
     if any(contains(engine, s.encode()) for s in (SOURCES, LOAD, ANSWERS, WAITS)):
         parser.error("the ordinary engine contains a switch for tests")
     out = args.out.resolve()
+    if args.run in GROUPS and GROUPS[args.run].kind == "d":
+        wave = out.parent / WAVE_LIST
+        started = json.loads(wave.read_text())["groups"] if wave.exists() else []
+        if out.name != args.run or not set(started) >= set(wave_of(args.run)):
+            parser.error(f"{args.run} measures with others, and {wave} does not name them all")
     out.parent.mkdir(parents=True, exist_ok=True)
     # Runs a and b and the groups of one suite may go on beside each other. What measures under load
     # wants to be alone with its suite.
     beside = args.run in ("a", "b", *GROUPS, *ALONE)
-    suite = next((name for name, groups in SUITES.items() if args.run in groups), "ab")
+    suite = suite_of(args.run) or "ab"
     suites = {name: (out.parent / f"isolation-suite-{name}.lock").open("w") for name in SUITES}
     turn = (out.parent / "isolation-start.lock").open("w")
     lock = (out.parent / "isolation-rehearsal.lock").open("w")

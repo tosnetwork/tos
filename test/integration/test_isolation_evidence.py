@@ -21,6 +21,7 @@ from collections.abc import Iterable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, override
+from unittest import mock
 
 import isolation_evidence as evidence
 
@@ -1454,12 +1455,14 @@ class ManyNetworks(unittest.TestCase):
             spread = 0.002 if number % 2 else -0.002
             pairs = self.network(loss + spread, slow) if group.kind == "d" else []
             result = {"waits": {}, "programs": {}, "rows": rows, "pairs": pairs, "stopped": ""}
+            result["driver"] = {"commit": "a" * 40, "plan": "p"}
+            result["began"] = 1000.0 * group.wave if group.kind == "d" else None
             results[name] = result | {"result": "PASS", "red_controls": True, "programs_kept": True}
         # As they come from the files.
         return json.loads(json.dumps(results))
 
-    def verdicts(self, results: dict[str, Any]) -> tuple[str, dict[str, str]]:
-        joined = evidence.Joined("cd", results)
+    def verdicts(self, results: dict[str, Any], waves: int = 1) -> tuple[str, dict[str, str]]:
+        joined = evidence.Joined("cd", results, waves)
         rows = {name: row.verdict(with_red=True) for name, row in joined.rows.items()}
         self.assertEqual("ISOLATION_REHEARSAL_OK" in joined.text(), joined.verdict() == "PASS")
         return joined.verdict(), {name: v for name, v in rows.items() if v != "PASS"}
@@ -1502,7 +1505,7 @@ class ManyNetworks(unittest.TestCase):
 
     def test_all_good(self):
         for waves in (1, 2, 3):
-            self.assertEqual(self.verdicts(self.results(waves)), ("PASS", {}), waves)
+            self.assertEqual(self.verdicts(self.results(waves), waves), ("PASS", {}), waves)
 
     def test_it_loses_signatures(self):
         self.assertEqual(self.verdicts(self.results(loss=0.05)), ("FAIL", {"D1": "FAIL"}))
@@ -1519,8 +1522,64 @@ class ManyNetworks(unittest.TestCase):
         for waves, name in ((1, "d1-03"), (2, "d2-03"), (2, "d1-03")):
             results = self.results(waves)
             del results[name]
-            verdict, rows = self.verdicts(results)
+            verdict, rows = self.verdicts(results, waves)
             self.assertEqual((verdict, rows.keys()), wanted)
+
+    def test_a_wave_that_left_nothing(self):
+        """The first one would be good for itself."""
+        self.assertEqual(self.verdicts(self.results(1), 1)[0], "PASS")
+        verdict, rows = self.verdicts(self.results(1), 2)
+        self.assertEqual((verdict, rows.keys()), ("NOT DECIDED", {"D0", "D1", "C1"}))
+
+    def test_networks_that_did_not_measure_together(self):
+        for began in (1001.0, None):
+            results = self.results(2)
+            self.assertEqual(self.verdicts(results, 2)[0], "PASS")
+            results["d2-05"]["began"] = began
+            self.assertEqual(self.verdicts(results, 2), ("NOT DECIDED", {}))
+
+    def test_results_of_another_driver(self):
+        for change in ({"commit": "b" * 40}, {"plan": "q"}, {"commit": "a" * 40 + "-dirty"}):
+            results = self.results()
+            results["d1-05"]["driver"] |= change
+            self.assertEqual(self.verdicts(results), ("NOT DECIDED", {}), change)
+        results = self.results()
+        for result in results.values():
+            result["driver"]["commit"] += "-dirty"
+        self.assertEqual(self.verdicts(results), ("NOT DECIDED", {}))
+        for result in results.values():
+            del result["driver"]
+        self.assertEqual(self.verdicts(results), ("NOT DECIDED", {}))
+        for commit, wanted in (("a" * 40, "PASS"), ("b" * 40, "NOT DECIDED")):
+            joined = evidence.Joined("cd", self.results(), 1, commit)
+            self.assertEqual(joined.verdict(), wanted)
+
+    def test_the_plan(self):
+        """A limit, the order of the pairs or the load that is another one changes the digest."""
+        plan = evidence.digest_of_plan("cd", {"UPLINK": 1})
+        self.assertEqual(plan, evidence.digest_of_plan("cd", {"UPLINK": 1}))
+        changed = [evidence.digest_of_plan("cd", {"UPLINK": 2})]
+        with mock.patch.object(evidence, "SIGNATURE_LIMIT", 0.02):
+            changed.append(evidence.digest_of_plan("cd", {"UPLINK": 1}))
+        one = evidence.SUITES["cd"]["d1-01"]
+        other = evidence.replace(one, order=tuple(not first for first in one.order))
+        with mock.patch.dict(evidence.SUITES["cd"], {"d1-01": other}):
+            changed.append(evidence.digest_of_plan("cd", {"UPLINK": 1}))
+        self.assertEqual(len({plan, *changed}), 4)
+
+    def test_half_of_the_networks_have_the_load_at_any_time(self):
+        """By the timetable, from the first change of the load to the end of the last period."""
+        waves = [evidence.wave_of(name) for name in ("look-01", "d1-01", "d3-14")]
+        self.assertEqual([len(wave) for wave in waves], [4, 14, 14])
+        for wave in waves:
+            orders = [evidence.GROUPS[name].order for name in wave]
+            ends = 0.0
+            for pair in range(len(orders[0])):
+                for second in (False, True):
+                    begins = evidence.period_begins(pair, second)
+                    self.assertGreaterEqual(begins - ends, evidence.SIGNATURE_SETTLE)
+                    self.assertEqual(sum(o[pair] == second for o in orders), len(wave) / 2)
+                    ends = begins + evidence.SIGNATURE_PERIOD
 
     def test_a_pair_that_was_not_measured(self):
         results = self.results()
@@ -1588,6 +1647,7 @@ class Groups(unittest.TestCase):
                     | {"no_evidence": False, "checks": checks}
                 )
             results[name] = {"waits": {"settle": 60}, "programs": {"engine": "1"}, "rows": rows}
+            results[name]["driver"] = {"commit": "a" * 40, "plan": "p"}
             results[name] |= {"result": "PASS", "stopped": "", "red_controls": True}
             results[name]["programs_kept"] = True
         return results

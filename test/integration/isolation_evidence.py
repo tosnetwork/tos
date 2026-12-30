@@ -14,6 +14,7 @@ import re
 import signal
 import stat
 import struct
+import subprocess
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -185,6 +186,40 @@ GROUPS = {name: group for suite in SUITES.values() for name, group in suite.item
 
 # Not a part of the whole: the program of the operators, with the usual waits.
 ALONE = {"usual": Group("a", ("A1", "A0", "A19", "A10"), waits=USUAL)}
+
+
+def suite_of(run: str) -> str | None:
+    """What a group is joined in. None of a whole run and of the usual one."""
+    return next((name for name, groups in SUITES.items() if run in groups), None)
+
+
+def wave_of(run: str) -> list[str]:
+    """The networks of run D that measure at the same time as this one."""
+    groups = SUITES[suite_of(run) or ""]
+    return [n for n, g in groups.items() if g.kind == "d" and g.wave == groups[run].wave]
+
+
+def commit_of(directory: Path) -> str:
+    """The commit that the files there are of. It says so if they are not as they were committed."""
+    command = ("git", "-C", str(directory), "describe", "--always", "--abbrev=40", "--exclude=*")
+    try:
+        done = subprocess.run((*command, "--dirty"), check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return "not known"
+    return done.stdout.strip()
+
+
+def numbers(names: Mapping[str, Any]) -> dict[str, float]:
+    """The constants of a module that are numbers: its limits and its times."""
+    return {n: v for n, v in names.items() if n.isupper() and isinstance(v, (int, float))}
+
+
+def digest_of_plan(suite: str | None, load: Mapping[str, Any]) -> str:
+    """Of what is laid down before a suite runs: its groups with the order of the pairs, all
+    limits, and the load."""
+    groups = {name: asdict(group) for name, group in SUITES.get(suite or "", {}).items()}
+    plan = {"groups": groups, "limits": numbers(globals()), "load": load}
+    return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
 
 
 class Stopped(Exception):
@@ -382,9 +417,18 @@ def describe(row: Row) -> list[str]:
 
 class Joined:
     """The rows of all groups, from the results that each of them wrote. A row that has parts in
-    several groups is good only if all of them are, and one red control is enough for it."""
+    several groups is good only if all of them are, and one red control is enough for it.
 
-    def __init__(self, suite: str, results: Mapping[str, Mapping[str, Any]]):
+    `waves` were started, whether they left a result or not. `commit` is that of the program that
+    joins: another one may understand a result differently."""
+
+    def __init__(
+        self,
+        suite: str,
+        results: Mapping[str, Mapping[str, Any]],
+        waves: int = 1,
+        commit: str | None = None,
+    ):
         self.suite: str = suite
         self.lines: list[str] = []
         self.rows: dict[str, Row] = {}
@@ -402,11 +446,27 @@ class Joined:
         self.comparable: bool = len(same) == 1
         if not self.comparable:
             self.lines.append("the groups did not run with the same waits and the same programs")
+        drivers = {json.dumps(r.get("driver"), sort_keys=True) for r in results.values()}
+        commits = {(r.get("driver") or {}).get("commit", "not known") for r in results.values()}
+        if len(drivers) > 1 or not all(re.fullmatch("[0-9a-f]{40}", one) for one in commits):
+            self.comparable = False
+            self.lines.append(f"not all are of one driver with one plan: {sorted(commits)}")
+        if commit is not None and commits != {commit}:
+            self.comparable = False
+            self.lines.append(f"joined by {commit}, and that is not the driver that ran")
+        for wave in range(1, waves + 1):
+            began = {
+                result.get("began")
+                for group, result in results.items()
+                if SUITES[suite][group].kind == "d" and SUITES[suite][group].wave == wave
+            }
+            if len(began) > 1 or None in began:
+                self.comparable = False
+                self.lines.append(f"the networks of wave {wave} did not measure at the same time")
         for name, result in results.items():
             waits = " ".join(f"{what}={value}" for what, value in result["waits"].items())
             self.lines.append(f"{name} ran with the waits {waits}")
-        last = max((SUITES[suite][group].wave for group in results), default=1)
-        groups = {n: plan for n, plan in SUITES[suite].items() if plan.wave <= last}
+        groups = {n: plan for n, plan in SUITES[suite].items() if plan.wave <= waves}
         self.passed: bool = results.keys() >= groups.keys()
         for group, plan in groups.items():
             result = results.get(group)
@@ -1372,8 +1432,19 @@ SIGNATURE_PERIOD = 250
 # After each change of the load; not counted.
 SIGNATURE_SETTLE = 45
 PAIR_SECONDS = 2 * (SIGNATURE_SETTLE + SIGNATURE_PERIOD)
+# With other networks at the same time there is a pause after a pair, until it has been read in all.
+SIGNATURE_READING = 75
+# So much later than the others a network may begin a period or change its load.
+TOGETHER_WITHIN = 2
 # What decides, for every pair, whether the quiet or the loaded period comes first.
 ORDER_SEED = 20261229
+
+
+def period_begins(pair: int, second: bool) -> float:
+    """When a period is counted from, in seconds after the wave began. Its load begins
+    SIGNATURE_SETTLE before that. The first pair is 0."""
+    before = pair * (PAIR_SECONDS + SIGNATURE_READING)
+    return before + SIGNATURE_SETTLE + second * (SIGNATURE_PERIOD + SIGNATURE_SETTLE)
 
 
 def quiet_first(pairs: int = MOST_PAIRS) -> list[bool]:
