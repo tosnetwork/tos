@@ -51,6 +51,10 @@ SLOW_FLUSH = 0.25
 SAME_STALL = 2
 # Longer times without a block are taken down one by one.
 NAMED_GAP = 1.5
+# So many networks without load have to stand at the same time before that is the host's doing and not
+# their own. One alone may have had a trouble of its own just then, and with four networks at a time a
+# loaded one has no more than two others without load.
+IDLE_TOGETHER = 2
 
 # The result.
 
@@ -1171,6 +1175,25 @@ def shared(spans: Iterable[Span], start: float, end: float) -> float:
     return sum(max(0.0, min(b, end) - max(a, start)) for a, b in spans)
 
 
+def merged(spans: Iterable[Span]) -> list[Span]:
+    """The same times, and none of them overlaps another."""
+    found: list[Span] = []
+    for a, b in sorted(spans):
+        if found and a <= found[-1][1]:
+            found[-1] = (found[-1][0], max(b, found[-1][1]))
+        else:
+            found.append((a, b))
+    return found
+
+
+def in_so_many(spans: Collection[Span], count: int) -> list[Span]:
+    """The times that lie in at least so many of them."""
+    edges = sorted({edge for span in spans for edge in span})
+    return merged(
+        (a, b) for a, b in pairwise(edges) if sum(c <= a and b <= d for c, d in spans) >= count
+    )
+
+
 def touched(spans: Iterable[Span], start: float, end: float) -> bool:
     return any(a <= end and start <= b for a, b in spans)
 
@@ -1695,44 +1718,48 @@ def longest_kept(
 
     With the load, one that keeps the limit as it was measured is good. One that breaks it with what
     is left of it after the times of the host is a failure. One that breaks it only through these
-    times is not decided: nobody can tell what the load would have done meanwhile. And neither is one
-    that networks without load had at the same moment, as long to a second: `elsewhere` are the
-    periods without load of other networks. Then the host stood in a way that its disk did not show."""
+    times is not decided: nobody can tell what the load would have done meanwhile. The times of the
+    host are those in which its disk stood, and those in which IDLE_TOGETHER networks without load had
+    no block either: then the host stood in a way that its disk did not show. `elsewhere` are the
+    periods without load of other networks."""
 
-    def of_all(gap: Sequence[float]) -> bool:
-        return (same_moment(gap, elsewhere) or 0) >= gap[2] - gap[1] - 1
-
-    def of_chain(look: Look) -> list[list[float]]:
-        return [gap for gap in look.period.long if gap[0] == chain]
+    def left_of(look: Look, others: int) -> list[float]:
+        """Of each long time without a block, what is not the host's."""
+        return [
+            b - a - shared(merged([*look.stood, *stood_with(gap, elsewhere, others)]), a, b)
+            for gap in look.period.long
+            if gap[0] == chain
+            for a, b in [(gap[1], gap[2])]
+        ]
 
     before = quiet.without_stalls.period.longest[chain]
     whole = loaded.period.longest[chain]
     left = loaded.without_stalls.period.longest[chain]
     if before is None or whole is None or left is None:
         return None, None
-    own = [gap[2] - gap[1] - gap[3] for gap in of_chain(quiet) if not of_all(gap)]
-    # All others are no longer than that.
-    limit = min(before, max([*own, NAMED_GAP])) + 1
+    # This network has no load itself, so it is one of those that stand together. All times without a
+    # block that are not among the long ones are no longer than NAMED_GAP.
+    limit = min(before, max([*left_of(quiet, IDLE_TOGETHER - 1), NAMED_GAP])) + 1
     if whole <= limit:
         return True, limit
     if left <= limit:
         return None, limit
-    alone = [gap for gap in of_chain(loaded) if gap[2] - gap[1] - gap[3] > limit]
-    return (None if alone and all(map(of_all, alone)) else False), limit
+    # What breaks a limit below NAMED_GAP is not among the long ones, and is the load's.
+    rest = max(left_of(loaded, IDLE_TOGETHER), default=left)
+    return (None if limit >= NAMED_GAP and rest <= limit else False), limit
 
 
-def same_moment(gap: Sequence[float], looks: Iterable[Look]) -> float | None:
-    """The longest time without a block that networks without load had while this one stood. None if
-    none of them was looked at in all that time."""
+def stood_with(gap: Sequence[float], looks: Iterable[Look], count: int) -> list[Span]:
+    """The parts of a time without a block in which at least so many of these networks had none on
+    the same chain. No two of the looks are of one network at the same time."""
     chain, start, end, _ = gap
-    there = [look for look in looks if look.start <= start and end <= look.end]
-    found = [
-        b - a
-        for look in there
+    theirs = [
+        (max(a, start), min(b, end))
+        for look in looks
         for other, a, b, _ in look.period.long
         if other == chain and a < end and start < b
     ]
-    return max(found, default=0.0) if there else None
+    return in_so_many(theirs, count)
 
 
 def compare(
@@ -1782,18 +1809,21 @@ WITHOUT_STALLS = "without the times in which the disk of the host stood"
 def named_gaps(
     pairs: Mapping[str, Sequence[Look]], elsewhere: Mapping[str, Sequence[Look]] | None = None
 ) -> list[str]:
-    """Every long time without a block: whether the disk of the host stood meanwhile, and whether
-    networks without load had one at the same moment."""
+    """Every long time without a block: how long the disk of the host stood meanwhile, and how long
+    networks without load had none either."""
     found: list[str] = []
     for name, pair in pairs.items():
+        looks = (elsewhere or {}).get(name, ())
         for look, load in zip(pair, ("without", "with"), strict=True):
             for gap in sorted(look.period.long, key=lambda gap: gap[1]):
                 chain, start, end, stood = gap
-                other = same_moment(gap, (elsewhere or {}).get(name, ()))
-                near = "" if other is None else f", others without load then {other:.1f} s"
+                count = sum(other.start <= start and end <= other.end for other in looks)
+                needed = IDLE_TOGETHER - (load == "without")
+                both = shared(stood_with(gap, looks, needed), start, end)
+                near = f", and at least {needed} of {count} others without load {both:.1f} s"
                 found.append(
                     f"{name} {load} load, chain {chain:.0f}, {clock(start)} for {end - start:.1f} s: "
-                    f"the disk of the host stood {stood:.1f} s of them{near}"
+                    f"the disk of the host stood {stood:.1f} s of them{near if looks else ''}"
                 )
     return found
 

@@ -17,7 +17,7 @@ import sys
 import tempfile
 import unittest
 import zlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, override
@@ -1823,6 +1823,7 @@ class ManyNetworks(unittest.TestCase):
                 return evidence.Period(*args, long=made)
 
             look = evidence.Look(period(1.2), [0], 0.9, start, start + 500)
+            look.stood = [(start + at, start + at + stood) for _, stood, at in gaps if stood]
             if any(stood for _, stood, _ in gaps):
                 look.rest = evidence.Look(period(1.2, False), [0], 0.9, start, start + 500)
             found.append(look)
@@ -1830,44 +1831,84 @@ class ManyNetworks(unittest.TestCase):
         return [evidence.Look.read(json.loads(json.dumps(asdict(look)))) for look in found]
 
     def test_the_longest_interval_of_a_pair(self):
-        """No row turns a failure into something good. The third column is what other networks had
-        without load, at the time of the loaded period."""
-        for quiet, loaded, elsewhere, wanted in (
-            ([], [], [], True),
-            ([], [(2.1, 0, 50)], [], True),
-            ([], [(2.3, 0, 50)], [], False),
+        """No row turns a failure into something good."""
+        for quiet, loaded, wanted in (
+            ([], [], True),
+            ([], [(2.1, 0, 50)], True),
+            ([], [(2.3, 0, 50)], False),
             # Only through the host.
-            ([], [(6.8, 6.2, 50)], [], None),
+            ([], [(6.8, 6.2, 50)], None),
             # What the load added to it, or what it did beside it.
-            ([], [(9.8, 6.2, 50)], [], False),
-            ([], [(6.8, 6.2, 50), (4.0, 0, 200)], [], False),
+            ([], [(9.8, 6.2, 50)], False),
+            ([], [(6.8, 6.2, 50), (4.0, 0, 200)], False),
             # A stall without the load is no measure for what the load may do.
-            ([(6.8, 6.2, 50)], [(6.9, 0, 50)], [], False),
-            ([(6.8, 6.2, 50)], [(6.9, 6.2, 50)], [], None),
-            ([(6.8, 6.2, 50)], [(2.1, 0, 50)], [], True),
-            ([(6.8, 6.2, 50)], [(2.4, 0, 50)], [], False),
-            # The others stood at the same moment, as long, or not so long, or at another moment.
-            ([], [(3.0, 0, 50)], [(2.9, 0, 50.1)], None),
-            ([], [(3.0, 0, 50)], [(1.9, 0, 50)], False),
-            ([], [(3.0, 0, 50)], [(2.9, 0, 80)], False),
-            # One of its two is its own.
-            ([], [(3.0, 0, 50), (3.0, 0, 90)], [(2.9, 0, 50.1)], False),
+            ([(6.8, 6.2, 50)], [(6.9, 0, 50)], False),
+            ([(6.8, 6.2, 50)], [(6.9, 6.2, 50)], None),
+            ([(6.8, 6.2, 50)], [(2.1, 0, 50)], True),
+            ([(6.8, 6.2, 50)], [(2.4, 0, 50)], False),
         ):
-            with self.subTest((quiet, loaded, elsewhere)):
-                pair = self.pair(quiet, loaded)
-                other = self.pair([], elsewhere)[1]
-                lines = evidence.compare({"one": pair}, {"one": [other]})
-                for chain in (-1, 0):
-                    line = next(x for x in lines if x[0] == f"longest interval of chain {chain}")
-                    self.assertIs(line[3], wanted, line)
-                self.assertTrue(all(line[3] for line in lines if "longest" not in line[0]))
-                if not wanted:
-                    self.assertIn("one: ", lines[-1][1])
-        # The network without the load stood with all others: no measure either.
+            with self.subTest((quiet, loaded)):
+                self.longest(self.pair(quiet, loaded), [], wanted)
+
+    def longest(self, pair: Any, elsewhere: Sequence[evidence.Look], wanted: bool | None):
+        lines = evidence.compare({"one": pair}, {"one": elsewhere})
+        for chain in (-1, 0):
+            line = next(x for x in lines if x[0] == f"longest interval of chain {chain}")
+            self.assertIs(line[3], wanted, line)
+            if not wanted:
+                self.assertIn("one: ", line[1])
+        self.assertTrue(all(line[3] for line in lines if "longest" not in line[0]))
+
+    def test_other_networks_that_stood_at_the_same_time(self):
+        """Only the time that is common to two of them without load is the host's, and what is left
+        has to keep the limit of 2.2 s."""
+        six = [(6.0, 0, 50)]
+        for loaded, others, wanted in (
+            (six, [six, six], None),
+            # One within the other, both ways.
+            (six, [[(4.0, 0, 51)]] * 2, None),
+            (six, [[(3.0, 0, 51)]] * 2, False),
+            (six, [[(9.0, 0, 48)]] * 2, None),
+            # As long, and only the ends touch.
+            (six, [[(6.0, 0, 55.9)]] * 2, False),
+            (six, [[(6.0, 0, 44.1)]] * 2, False),
+            (six, [[(6.0, 0, 56)]] * 2, False),
+            # Nobody without load, one, and two of which only one stood.
+            (six, [], False),
+            (six, [six], False),
+            (six, [six, []], False),
+            (six, [six, [], six], None),
+            # Two that have too little in common with each other.
+            (six, [[(4.0, 0, 50)], [(4.0, 0, 53)]], False),
+            (six, [[(6.0, 0, 48)], [(6.0, 0, 51)]], False),
+            (six, [[(5.0, 0, 50)], [(5.0, 0, 51)]], None),
+            # Of two times one is its own.
+            ([*six, (3.0, 0, 90)], [six, six], False),
+            # A part is the disk's, and another the others'. Nothing counts twice.
+            ([(6.0, 2.5, 50)], [[(2.0, 0, 53)]] * 2, None),
+            ([(6.0, 2.5, 50)], [[(2.0, 0, 50.5)]] * 2, False),
+        ):
+            with self.subTest((loaded, others)):
+                elsewhere = [self.pair([], gaps)[1] for gaps in others]
+                self.longest(self.pair([], loaded), elsewhere, wanted)
+        # It has to be the same chain.
+        other = self.pair([], six)[1]
+        other.period.long = [[-1 - gap[0], *gap[1:]] for gap in other.period.long if gap[0] == 0]
+        lines = evidence.compare({"": self.pair([], six)}, {"": [other, other]})
+        self.assertEqual([line[3] for line in lines[-2:]], [None, False])
+
+    def test_a_network_without_load_stood_with_another(self):
+        """It is one of the two itself. Such a time is no measure for what the load may do, and one
+        that it had alone is."""
         pair = self.pair([(6.0, 0, 50)], [(5.0, 0, 50)])
-        for elsewhere, wanted in ((6.0, False), (0, True)):
-            other = self.pair([(elsewhere, 0, 50)], [])[0]
-            self.assertIs(evidence.compare({"": pair}, {"": [other]})[-1][3], wanted)
+        for others, wanted in (
+            ([(6.0, 0, 50)], False),
+            ([], True),
+            ([(6.0, 0, 55.9)], True),
+            ([(3.0, 0, 50)], False),
+        ):
+            with self.subTest(others):
+                self.longest(pair, [self.pair(others, [])[0]], wanted)
 
     def test_every_pair_has_to_keep_the_longest_interval(self):
         good, bad = self.pair([(6.8, 6.2, 50)], []), self.pair([], [(6.8, 0, 50)])
@@ -1933,7 +1974,7 @@ class ManyNetworks(unittest.TestCase):
                 self.assertEqual((verdict, rows), (wanted, {"C1": wanted}))
         text = evidence.Joined("cd", results(0.0, True)).text()
         self.assertIn("d1-01, pair 1 with load, chain -1, 00:01:40 for 6.8 s", text)
-        self.assertIn("stood 0.0 s of them, others without load then 6.8 s", text)
+        self.assertIn("stood 0.0 s of them, and at least 2 of 7 others without load 6.8 s", text)
 
     def test_a_look_at_who_is_behind_while_the_disk_stands(self):
         """It is left out, but there was one: that is no time without a look."""
@@ -1945,6 +1986,14 @@ class ManyNetworks(unittest.TestCase):
             found = evidence.behind(heights, "v1", OTHERS, 0, 20, stood)
             assert found is not None
             self.assertEqual((max(found), len(found)), (most, count))
+
+    def test_the_times_that_several_have_in_common(self):
+        spans = [(0.0, 4.0), (1.0, 3.0), (2.0, 6.0), (8.0, 9.0), (9.0, 10.0)]
+        self.assertEqual(evidence.merged(spans), [(0, 6), (8, 10)])
+        self.assertEqual(evidence.in_so_many(spans, 1), [(0, 6), (8, 10)])
+        self.assertEqual(evidence.in_so_many(spans, 2), [(1, 4)])
+        self.assertEqual(evidence.in_so_many(spans, 3), [(2, 3)])
+        self.assertEqual(evidence.in_so_many([], 1), [])
 
     def test_the_disk_of_the_host(self):
         disk = evidence.HostDisk()
