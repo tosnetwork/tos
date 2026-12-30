@@ -990,6 +990,7 @@ class Rollout(IsolationRehearsal):
     async def r7_one_by_one(self):
         row, begun = self.row("R7"), time.time()
         goes_on = self.meanwhile(row, (), begun)
+        row.tell("each relay alone, which operators test before this", "not here: rows A7 and W5")
         for name in self.others(FIRST):
             done = await self.turn_on(row, name)
             await self.first_block(
