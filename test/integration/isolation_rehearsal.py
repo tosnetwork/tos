@@ -632,14 +632,17 @@ class Machine:
             periods = sorted(
                 (at - long, at, n / long * TRAFFIC_WINDOW)
                 for at, long, n in self.traffic.get(overlay, ())
-                if start < at <= end
+                if at > start and at - long < end
             )
-            whole = [came for begun, _, came in periods if begun >= start]
+            whole = [came for begun, over, came in periods if start <= begun and over <= end]
             if not whole or periods[0][0] > start:
                 return None
-            due = [*(begun for begun, _, _ in periods[1:]), end - TRAFFIC_WINDOW]
+            # The one that was going on at the end may not be over yet.
+            due = [*(begun for begun, _, _ in periods[1:]), end]
+            most = [*(LATE_LINE for _ in periods[1:]), TRAFFIC_WINDOW]
             if any(
-                late - over > LATE_LINE for late, (_, over, _) in zip(due, periods, strict=True)
+                late - over >= limit
+                for late, limit, (_, over, _) in zip(due, most, periods, strict=True)
             ):
                 return None
             least[overlay] = int(min(whole))
@@ -2275,7 +2278,7 @@ class IsolationRehearsal(Rehearsal):
         row.check("packets to its new address", sent, "above 0 for each", all_sent(sent.values()))
         # Whoever does not see it at its new address by now has no relay any more in a minute.
         stopped = await self.halt(*self.others_of(RELAY_MOVER))
-        with self.public_keeps_up(row, RELAY_MOVER):
+        async with self.public_keeps_up(row, RELAY_MOVER):
             await self.until(stopped + 90)
             await self.check_messages(row, 1)
             await self.until(stopped + 150)
@@ -2285,14 +2288,14 @@ class IsolationRehearsal(Rehearsal):
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
 
-    @contextmanager
-    def public_keeps_up(self, row: Row, relay: str, *more: str) -> Generator[None]:
+    @asynccontextmanager
+    async def public_keeps_up(self, row: Row, relay: str, *more: str) -> AsyncGenerator[None]:
         """From now on only this relay has the blocks from the validators. The public nodes have to
         go on with it alone. The nodes that tell their heights are itself, `more`, and the clients."""
         names, since = [relay, *more, "p", "p2"], time.time()
 
-        def judge(row: Row):
-            start, end = since + ALONE_AFTER, time.time()
+        def judge(row: Row, end: float | None = None):
+            start, end = since + ALONE_AFTER, end or time.time()
             took = {
                 name: self.chain.behind(self.machines[name].looks, start, end, KEEPS_UP)
                 for name in names
@@ -2320,7 +2323,10 @@ class IsolationRehearsal(Rehearsal):
 
         with self.if_stopped(row, judge):
             yield
-        judge(row)
+            # A period that ended just before is told a moment later.
+            end = time.time()
+            await self.until(end + 2 * LATE_LINE)
+        judge(row, end)
 
     def others_of(self, relay: str) -> list[str]:
         return [name for name in self.relays if name != relay]
@@ -2422,7 +2428,7 @@ class IsolationRehearsal(Rehearsal):
             return self.moments(names, REMOVED, begun, CHANGES, CHANGES)
 
         # The one that comes and goes is a public node all the time, and may get no blocks elsewhere.
-        with self.public_keeps_up(row, relay, REMOVED):
+        async with self.public_keeps_up(row, relay, REMOVED):
             async with self.steady(row, relay, names, changes):
                 await self.come_and_go(row, address)
 
@@ -2460,7 +2466,7 @@ class IsolationRehearsal(Rehearsal):
         begun = await self.counted(*names)
         _ = self.meanwhile(row, names, begun)
         block_all_but(REMOVED, [self.ip(name) for name in names])
-        with self.public_keeps_up(row, other):
+        async with self.public_keeps_up(row, other):
             if self.with_red:
                 took = await self.only_through(REMOVED, self.users[:4], [])
                 what = "messages given only to it while it is in the list"

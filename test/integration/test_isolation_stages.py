@@ -569,8 +569,8 @@ class Stages(unittest.IsolatedAsyncioTestCase):
 
         driver.chain = Steady()
 
-        @contextmanager
-        def public_keeps_up(row: evidence.Row, relay: str) -> Generator[None]:
+        @asynccontextmanager
+        async def public_keeps_up(row: evidence.Row, relay: str) -> AsyncGenerator[None]:
             done.append(f"{relay} alone")
             yield
             done.append("until here")
@@ -764,9 +764,13 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 since = -99 if until == 999 else 40
                 quiet = driver.machines["p"]
                 quiet.looks = [look for look in quiet.looks if not since < look[0] - begun < until]
-            with self.subTest(name), mock.patch.object(rehearsal, "time", clock):
+            with (
+                self.subTest(name),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(asyncio, "sleep", clock.sleep),
+            ):
                 try:
-                    with driver.public_keeps_up(row, "r2"):
+                    async with driver.public_keeps_up(row, "r2"):
                         clock.now += 149
                         if stopped:
                             raise Stopped("over")
@@ -825,8 +829,8 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("the first whole one is missing", whole[2:], -40, 240, None),
             ("the one before it is missing", whole[2:], -1, 200, None),
             ("the last whole one is missing", whole[:-2], -40, 240, None),
-            ("the last one is just late", whole[:-2], 0, 201.5, both),
-            ("and not there", whole[:-2], 0, 202.5, None),
+            ("one that ended with it is missing", whole[:-2], 0, 200, None),
+            ("one is still going on", whole[:-2], 0, 199, both),
             ("without the masterchain", [p for p in whole if p[1] != "shard(-1"], 0, 200, None),
             (
                 "only the internal ones",
@@ -889,8 +893,10 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             driver.chain = mock.Mock(interval=lambda *_: 1.0)
             alone: list[Any] = []
 
-            @contextmanager
-            def public_keeps_up(_: object, *of: str, alone: Any = alone) -> Generator[None]:
+            @asynccontextmanager
+            async def public_keeps_up(
+                _: object, *of: str, alone: Any = alone
+            ) -> AsyncGenerator[None]:
                 yield
                 alone.append(of)
 
