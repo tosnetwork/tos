@@ -1002,6 +1002,22 @@ async fn a_person_can_take_back_a_time_that_is_too_high() {
     }
 }
 
+/// The way out looks at the present state first. That look counts, also when nothing is lowered.
+#[tokio::test]
+async fn what_the_way_out_has_seen_counts() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let mut desk = Desk::new();
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+    let before = chain.registry_now();
+    chain.change(|state| {
+        state.row = row(WALLET, Some(OLD));
+        append(&mut state.registry_steps, 2000, id(3), vec![], None);
+    });
+    chain.show_later(1, 1, &before);
+    assert_eq!(desk.forget(&chain, Some(NEW)).await.unwrap(), Outcome::Done);
+    assert_eq!(chain.sent(), 2);
+}
+
 /// The way out does not give up what the chain still settles by itself.
 #[tokio::test]
 async fn a_message_that_can_still_be_taken_is_not_given_up() {

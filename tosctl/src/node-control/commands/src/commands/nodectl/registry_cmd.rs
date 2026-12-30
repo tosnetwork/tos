@@ -578,7 +578,9 @@ async fn lower(
     for _ in 0..OLDER_ANSWERS {
         // A read that fails says nothing about the time.
         newest = newest.max(chain.account(&address).await.ok().map(|view| view.last.lt));
-        if newest >= Some(*known) {
+        if let Some(present) = newest.filter(|newest| newest >= known) {
+            // Nothing to lower. What has been seen counts all the same.
+            *known = present;
             return Ok(None);
         }
         chain.pause().await;
