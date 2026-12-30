@@ -112,14 +112,10 @@ never replaces or removes a record that is already in the vault.
 or `--only rescue` is given. With it the vault receives that one key; the
 other exists in the 24 words alone until it is restored somewhere. Both keys
 follow from the same 24 words: `--only` decides what a vault holds, not what
-the words can restore. Use this to keep the daily key and the rescue key on
-different machines:
-
-```sh
-# On the daily signing machine.
-"$wallet_tosctl" wallet self-pay-restore --quantum-identity wallet-identity.json \
-  --mnemonic-backup-file wallet-words.txt --only daily
-```
+the words can restore. A machine that is given the words can make both keys,
+whatever `--only` says. To give a signing machine the daily key without the
+words, see
+[Hand the daily key to the signing machine](#hand-the-daily-key-to-the-signing-machine).
 
 Send funds to the printed basechain address and leave a balance for fees.
 Construct a payment locally after that deposit is finalized. Provide a proof
@@ -229,16 +225,20 @@ see [Pause, lock and new keys](#pause-lock-and-new-keys).
 The daily key signs the orders. The rescue key pauses, locks and migrates the wallet, and
 signs orders when the daily key must not. A vault that holds both gives whoever gets it
 both powers, so an owner wallet has two offline machines: the daily signing machine holds
-the daily key only, and a second machine holds the rescue key only, or is given it from
-the paper when it is needed.
+the daily key only, and a second one, the rescue machine, holds the rescue key only.
 
-Make the wallet on the daily signing machine with `--only daily`:
+Both keys follow from the same 24 words, so a machine that has read the words could have
+made both keys. The words therefore never reach the daily signing machine. The wallet is
+made on the rescue machine, and the signing machine is given the daily key alone, in a
+transfer file.
+
+Make the wallet on the rescue machine, without `--only`:
 
 ```sh
 "$wallet_tosctl" wallet create --name my-owner-wallet --type quantum --algorithm mldsa87 \
   --quantum-global-id "$GLOBAL_ID" --quantum-namespace "$AUTH_NAMESPACE_HEX" \
   --quantum-identity wallet-identity.json \
-  --mnemonic-backup-file "$WORDS_DIRECTORY/wallet-words.txt" --only daily
+  --mnemonic-backup-file "$WORDS_DIRECTORY/wallet-words.txt"
 ```
 
 The command writes the 24 words to that file and never to the screen. Whoever has the
@@ -249,30 +249,72 @@ words has both keys, so the file does not stay on the machine:
    written to a disk can outlive its deletion.
 2. Write the words on paper by hand, twice, and keep the two papers apart from each other
    and from both machines.
-3. Prove a paper before you fund the wallet. On the second offline machine, with the public
-   identity file, type the words into a file of mode 0600 in such a directory and run:
+3. Prove a paper before you fund the wallet. Still on the rescue machine, type the words
+   from the paper into a new file of mode 0600 in such a directory and run:
 
    ```sh
    "$wallet_tosctl" wallet self-pay-restore --quantum-identity wallet-identity.json \
-     --mnemonic-backup-file "$WORDS_DIRECTORY/wallet-words.txt" --only rescue
+     --mnemonic-backup-file "$WORDS_DIRECTORY/typed-words.txt" --only rescue
    ```
 
    It answers `restored the wallet's first keys`. Words that do not derive both keys of
-   the identity file are refused, so the answer covers the daily key as well.
-4. Destroy the words files on both machines.
-5. Leave the rescue key in the second machine's vault and keep that machine offline,
-   switched off and locked away; or destroy that vault file and repeat step 3 when the
-   rescue key is needed. Keep that machine's signing ledger in both cases. Never restore
-   the rescue key on the daily signing machine, and never the daily key on the second.
+   the identity file are refused, so the answer covers the daily key as well. The record
+   that is already in the vault is checked and left as it is.
+4. Destroy the words files.
+5. Hand the daily key to the signing machine and take it out of this vault, as
+   [the next section](#hand-the-daily-key-to-the-signing-machine) describes.
+6. Keep the rescue machine offline, switched off and locked away, with its vault and its
+   signing ledger. Never type the words on the daily signing machine, and never restore a
+   key there with `self-pay-restore`: a machine that has read the words is a machine that
+   could hold the rescue key.
 
-The tools have no command that names the role of each key in a vault. To check what a
-vault holds:
+#### Hand the daily key to the signing machine
 
-- `"$wallet_tosctl" key ls` prints `Keys: (N)` and one line per record. A record of the
-  wallet begins `self-pay:<address>`; the listing cuts the name after 30 characters, so it
-  does not say which key a record is. A new vault made with `--only` shows one record, a
-  vault made without it two. The commands never remove a key, so a vault that received
-  new keys in a migration shows more.
+Two commands carry the daily key, and only the daily key, from the machine that made it
+to the signing machine. Neither reads the network, and neither takes the 24 words.
+
+```sh
+# Offline, on the rescue machine. The passphrase is typed twice and not shown.
+"$wallet_tosctl" wallet owner export-daily-key --quantum-identity wallet-identity.json \
+  --output daily-key.transfer --remove-from-vault
+
+# Offline, on the daily signing machine, with the public identity file and the transfer
+# file. The passphrase is typed once.
+"$wallet_tosctl" wallet owner import-daily-key --quantum-identity wallet-identity.json \
+  --transfer-file daily-key.transfer
+```
+
+`export-daily-key` writes a new private file that names the wallet, the network, the
+algorithm of the daily key, whether it is the wallet's first daily key or a later one,
+and the public key, and holds the key itself sealed under the passphrase (Argon2id, then
+AES-256-GCM). The named fields are sealed with the key: a file in which one of them was
+changed does not open. The command has no way to write a rescue key. It reads the file
+back from the disk and opens it before it does anything else. With `--remove-from-vault`
+it then takes the daily key out of this machine's vault; without it the last line says
+that the key remains. Choose a passphrase of twelve characters or more, and carry it
+apart from the file. Removing the record does not erase earlier copies of the vault file
+that a disk or a backup may still hold.
+
+`import-daily-key` asks for the passphrase and stores the key only when all of this
+holds: the file opens, it names this wallet and this network, the algorithm is that of
+the wallet's daily key, the public key is the daily key that the identity file names as
+current (or that of a change recorded in it), and the sealed key gives exactly that
+public key. It then makes one signature with the stored key and verifies it with the
+public key of the identity file. Any other file, and a wrong passphrase, is refused and
+nothing is written. A vault that holds a rescue key of this wallet takes no daily key.
+An existing record is never replaced, and the same file a second time changes nothing.
+Destroy the transfer file after the import.
+
+To check what a vault holds:
+
+- `"$wallet_tosctl" key ls` prints `Keys: (N)` and one row per record, with the
+  algorithm and a `Role` column: `daily` or `rescue` for a key of a self-pay wallet. The
+  row cuts a long name, so the full name of such a record follows on a line of its own,
+  `record self-pay:<address>:<algorithm>`; a key that a migration installed has the first
+  32 digits of the SHA-256 of its public key after the algorithm. After the hand-over the
+  rescue machine shows one `rescue` row for the wallet and the signing machine one `daily`
+  row. Apart from `--remove-from-vault` and `key rm`, the commands never remove a key, so a
+  vault that received new keys in a migration shows more.
 - On the daily signing machine, `wallet owner new-keys` with two new file names must be
   refused with `this vault does not hold the wallet's current rescue key. ... nothing was
   written`. Do not try this on the machine that holds the rescue key: there it succeeds,
@@ -1078,8 +1120,8 @@ with the current keys.
 #### Machines and keys after a migration
 
 The design keeps the daily key and the rescue key apart: the daily signing machine holds the
-daily key only, and the rescue key is restored on another offline machine when it is needed.
-A migration touches both, in this order.
+daily key only, and the rescue machine holds the rescue key. A migration touches both, in
+this order.
 
 1. **Rescue machine, before.** Restore the wallet's present rescue key there if it is not
    there (`self-pay-restore --only rescue` with the present words). Run `new-keys`. This
@@ -1091,11 +1133,16 @@ A migration touches both, in this order.
    names the new keys as `current`, as the trusted copy from here on, and keep a copy of it
    with the new words. The new words are useless for a restore without an identity file
    that names their keys.
-3. **Daily machine.** Copy that identity file to it and run
-   `self-pay-restore --only daily` with the new words. Its vault then holds the old daily
-   key and the new one; it signs with the new one. This step may also be done before
-   `submit`, with the identity file of the rescue machine, which has the change as a
-   `candidate`; the daily machine's file then follows at its first request.
+3. **Daily machine.** On the rescue machine, write the new daily key into a transfer
+   file with `export-daily-key --successor new-keys.json --output new-daily.transfer`,
+   and add `--remove-from-vault` to take it out of that vault at the same time. Copy the
+   identity file of step 2 and the transfer file to the daily machine and run
+   `import-daily-key` there; the new words are not typed on it. Its vault then holds the
+   old daily key and the new one; it signs with the new one. The import may also be done
+   before `submit`, with the identity file of the rescue machine, which has the change as
+   a `candidate`, or before `sign`, with `--successor new-keys.json`; the daily machine's
+   file then follows at its first request. Before `sign` the export refuses
+   `--remove-from-vault`: `sign` proves both new keys from the rescue machine's vault.
 4. **Check, with the key that signs from now on.** After `migrate --policy 1`: sign and
    submit one small order with the new daily key on the daily machine. After
    `migrate --policy 2` the new daily key is switched off and `prepare` refuses an order
@@ -1106,19 +1153,22 @@ A migration touches both, in this order.
    check of step 4 for the policy used has worked. After that: the old words and the old identity copies give no power over the
    wallet any more, and may be destroyed, together with the vault records of the old keys
    (the commands leave them where they are; they do no harm). The rescue machine's vault
-   holds the new daily key beside the new rescue key. To return to one key per machine,
-   destroy that vault file after step 4 and restore the rescue key from the new words with
-   `--only rescue` when it is next needed; after policy 2 that is at the next order, so the
-   vault may as well be restored with `--only rescue` at once. Never destroy the new words: they are then the
-   only backup of both keys.
+   holds the new daily key beside the new rescue key until it is taken out. To return to
+   one key per machine, run `export-daily-key --successor new-keys.json
+   --remove-from-vault` there after step 4, if step 3 did not, and destroy the file it
+   writes once the daily machine has the key. Never destroy the new words: they are then
+   the only backup of both keys.
 
 If the migration fails or expires, the old keys remain the wallet's keys. Destroy nothing;
 the unused new keys and words may be kept for the next attempt or destroyed.
 
-A wallet whose signing machine is lost after a migration is restored the same way: the new
-words and an identity file that names the new keys, on a new machine with a new vault and,
-as [the signing ledger](#the-signing-ledger) describes, a ledger started with
-`--new-ledger` after the deadlines of all earlier signatures have passed.
+A wallet whose signing machine is lost, before or after a migration, gets a new one
+without the words leaving the rescue machine. There, with the identity file that names the
+wallet's present keys, type the present words into a file in memory and run
+`self-pay-restore --only daily`; then `export-daily-key --remove-from-vault`, and
+`import-daily-key` on the new machine with a new vault and, as
+[the signing ledger](#the-signing-ledger) describes, a ledger started with `--new-ledger`
+after the deadlines of all earlier signatures have passed.
 
 When the wallet was already in the state the operation leads to, `prepare` refuses with
 `already in that state`, and `submit` answers `already` for a request that executed all

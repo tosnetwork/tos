@@ -39,6 +39,15 @@ debug = true
 debug-assertions = false
 opt-level = 3
 
+# Argon2id at the memory cost of a wallet key transfer file takes seconds for one
+# derivation without optimization, and the tests of that file derive many keys. Debug
+# builds (and `cargo test`) derive as release builds do.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
 #Uncomment for profiling
 #[profile.release]
 #debug = 1

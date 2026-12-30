@@ -7024,3 +7024,683 @@ async fn the_check_of_an_identity_asks_for_no_vault_configuration_or_ledger() {
     assert_eq!(crate::exit_code(&anyhow::anyhow!("another failure")), 1);
     checked.lock(false);
 }
+
+use contracts::wallet_self_pay::Birth;
+use secrets_vault::{memory::protected_memory::ProtectedMemory, types::secret_id::SecretId};
+
+const PASSPHRASE: &str = "a passphrase for the test";
+
+/// The same text with another last hex digit.
+fn other_digit(text: &str) -> String {
+    let mut text = text.to_owned();
+    let last = if text.ends_with('0') { "1" } else { "0" };
+    text.replace_range(text.len() - 1.., last);
+    text
+}
+
+/// A passphrase as a person would type it, the same at every prompt.
+fn typed(passphrase: &str) -> impl Fn(&str) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let passphrase = passphrase.as_bytes().to_vec();
+    move |_| Ok(Zeroizing::new(passphrase.clone()))
+}
+
+fn names_in(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The two offline machines of one owner, each a directory with a vault of its own: the
+/// one that made the keys, and the signing machine, which has the public identity file
+/// and nothing else.
+struct Handover {
+    dir: tempfile::TempDir,
+    made: String,
+    signing: String,
+    address: String,
+    birth: Birth,
+    _guard: Option<MutexGuard<'static, ()>>,
+}
+
+impl Handover {
+    async fn new(profile: Profile) -> Self {
+        let guard = process_test_guard();
+        Self { _guard: Some(guard), ..Self::beside(profile, NAMESPACE).await }
+    }
+
+    /// The machines of another wallet, in a test that has its machines from `new`.
+    async fn beside(profile: Profile, namespace: [u8; 32]) -> Self {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        for machine in ["made", "signing"] {
+            std::fs::create_dir(dir.path().join(machine)).unwrap();
+        }
+        let url = |machine: &str, key: &str| {
+            let vault = dir.path().join(machine).join("vault.json");
+            format!("file://{}?master_key={}", vault.display(), key.repeat(32))
+        };
+        let (made, signing) = (url("made", "ab"), url("signing", "cd"));
+        let identity = dir.path().join("made/identity.json");
+        enroll_fixture(&made, &identity, profile, (GLOBAL_ID, namespace), Vec::new())
+            .await
+            .unwrap();
+        std::fs::copy(&identity, dir.path().join("signing/identity.json")).unwrap();
+        let identity = read_identity(&identity).unwrap();
+        let birth = identity.birth().unwrap();
+        Self { dir, made, signing, address: identity.address, birth, _guard: None }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn role(&self) -> Role {
+        primary_role(self.birth.profile)
+    }
+
+    fn daily_id(&self) -> SecretId {
+        role_id(&self.address, self.role())
+    }
+
+    fn rescue_id(&self) -> SecretId {
+        role_id(&self.address, Role::Rescue)
+    }
+
+    fn export_cmd(&self, output: &str, remove_from_vault: bool) -> ExportDailyKeyCmd {
+        ExportDailyKeyCmd {
+            quantum_identity: self.path("made/identity.json"),
+            successor: None,
+            output: self.path(output),
+            remove_from_vault,
+        }
+    }
+
+    fn import_cmd(&self, file: &str) -> ImportDailyKeyCmd {
+        ImportDailyKeyCmd {
+            quantum_identity: self.path("signing/identity.json"),
+            transfer_file: self.path(file),
+            successor: None,
+        }
+    }
+
+    async fn export(&self, output: &str, remove_from_vault: bool) -> daily_key::Exported {
+        let cmd = self.export_cmd(output, remove_from_vault);
+        export_daily_key(&cmd, &self.made, typed(PASSPHRASE)).await.unwrap()
+    }
+
+    async fn import(&self, file: &str) -> anyhow::Result<daily_key::Imported> {
+        import_daily_key(&self.import_cmd(file), &self.signing, typed(PASSPHRASE)).await
+    }
+
+    /// The refusal of an import, after which the signing machine has no vault and no
+    /// other new file.
+    async fn refused(&self, file: &str, passphrase: &str) -> String {
+        let cmd = self.import_cmd(file);
+        let error = import_daily_key(&cmd, &self.signing, typed(passphrase)).await.unwrap_err();
+        assert_eq!(names_in(&self.path("signing")), ["identity.json"], "{error:#}");
+        format!("{error:#}")
+    }
+
+    /// The names of the records in a vault.
+    async fn records(url: &str) -> Vec<String> {
+        let vault = SecretVaultBuilder::from_url(url).await.unwrap();
+        let mut names: Vec<String> = vault
+            .list_metadata()
+            .await
+            .unwrap()
+            .iter()
+            .map(|record| record.secret_id.as_ref().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn file(&self, name: &str) -> daily_key::TransferFile {
+        read_json(&self.path(name)).unwrap()
+    }
+
+    fn write(&self, name: &str, file: &daily_key::TransferFile) {
+        std::fs::write(self.path(name), serde_json::to_vec_pretty(file).unwrap()).unwrap();
+    }
+
+    /// The seed of the daily key, as the machine that made the keys holds it.
+    async fn seed(&self) -> ProtectedMemory {
+        let vault = SecretVaultBuilder::from_url(&self.made).await.unwrap();
+        let key = &self.birth.primary_key;
+        vault::export_daily_seed(&vault, &self.daily_id(), self.role(), key).await.unwrap()
+    }
+
+    /// A transfer file that was sealed as this description says, with the true passphrase.
+    async fn sealed_as(&self, name: &str, change: impl FnOnce(&mut daily_key::TransferFile)) {
+        let mut description = self.file("true.key");
+        change(&mut description);
+        let role = [Role::Primary, Role::Primary65, Role::Primary87]
+            .into_iter()
+            .find(|role| vault::role_tag(*role) == description.role)
+            .unwrap();
+        let seed = self.seed().await;
+        let file = daily_key::seal(description, role, &seed, PASSPHRASE.as_bytes()).await.unwrap();
+        self.write(name, &file);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daily_key_goes_to_the_signing_machine_in_a_sealed_file() {
+    use fips204::traits::{SerDes, Verifier};
+    for profile in [Profile::MlDsa44, Profile::MlDsa65, Profile::MlDsa87] {
+        let pair = Handover::new(profile).await;
+        let (daily, rescue) = (pair.daily_id().to_string(), pair.rescue_id().to_string());
+        let both = {
+            let mut both = vec![daily.clone(), rescue.clone()];
+            both.sort();
+            both
+        };
+        assert_eq!(Handover::records(&pair.made).await, both);
+
+        // Without the option the key stays where it was, and the command says so.
+        let exported = pair.export("made/daily.key", false).await;
+        assert_eq!(exported.named, daily_key::NamedAs::Current);
+        assert_eq!(exported.fingerprint, key_fingerprint(&pair.birth.primary_key));
+        assert!(!exported.removed);
+        let lines = export_lines(&exported);
+        assert_eq!(lines.last().map(String::as_str), Some(daily_key::KEY_REMAINS));
+        assert_eq!(Handover::records(&pair.made).await, both);
+        let mode = pair.path("made/daily.key").metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let file = pair.file("made/daily.key");
+        assert_eq!(file.schema, daily_key::TRANSFER_SCHEMA);
+        assert_eq!(file.wallet, pair.address);
+        assert_eq!((file.global_id, file.wallet_id), (GLOBAL_ID, pair.birth.wallet_id));
+        assert_eq!(file.namespace, hex::encode(NAMESPACE));
+        assert_eq!(file.role, vault::role_tag(pair.role()));
+        assert_eq!(file.generation, "first");
+        assert_eq!(file.public_key, hex::encode(&pair.birth.primary_key));
+        // An existing file is never replaced.
+        let again = pair.export_cmd("made/daily.key", false);
+        let error = export_daily_key(&again, &pair.made, typed(PASSPHRASE)).await.unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error:#}");
+        assert_eq!(pair.file("made/daily.key"), file);
+
+        // The signing machine has the public identity file and the transfer file.
+        std::fs::rename(pair.path("made/daily.key"), pair.path("daily.key")).unwrap();
+        let imported = pair.import("daily.key").await.unwrap();
+        assert_eq!(imported.named, daily_key::NamedAs::Current);
+        assert_eq!(imported.fingerprint, exported.fingerprint);
+        assert!(!imported.already);
+        assert!(import_lines(&imported).iter().any(|line| line.contains("is stored")));
+        assert_eq!(Handover::records(&pair.signing).await, [daily.clone()]);
+
+        // The stored key signs for the daily public key of the identity file.
+        let key = pair.birth.primary_key.clone();
+        let digest = [0x33; 32];
+        // The first algorithm also signs under a context that the other implementation
+        // below knows; the later two sign payments only.
+        let purpose = if profile == Profile::MlDsa44 { Purpose::Auth } else { Purpose::SelfPay };
+        let signature = {
+            let vault = SecretVaultBuilder::from_url(&pair.signing).await.unwrap();
+            let mut signer =
+                vault::load_bound(&vault, &pair.daily_id(), pair.role(), &key).await.unwrap();
+            signer.sign_bound(pair.role(), &key, purpose, &digest).unwrap()
+        };
+        assert_eq!(signature.len(), pair.role().signature_bytes());
+        if profile == Profile::MlDsa44 {
+            // An implementation of the algorithm that shares no code with the signer.
+            let public =
+                fips204::ml_dsa_44::PublicKey::try_from_bytes(key.clone().try_into().unwrap())
+                    .unwrap();
+            let signature: [u8; 2420] = signature.try_into().unwrap();
+            assert!(public.verify(&digest, &signature, b"TOS-AUTH-V2-ML-DSA-44-v1"));
+            assert!(!public.verify(&[0x34; 32], &signature, b"TOS-AUTH-V2-ML-DSA-44-v1"));
+        }
+
+        // The same file again changes nothing.
+        let imported = pair.import("daily.key").await.unwrap();
+        assert!(imported.already);
+        assert!(import_lines(&imported).iter().any(|line| line.contains("nothing was changed")));
+        assert_eq!(Handover::records(&pair.signing).await, [daily]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_export_with_removal_leaves_the_rescue_key_alone() {
+    let pair = Handover::new(Profile::MlDsa87).await;
+    let before = names_in(&pair.path("made"));
+    // No passphrase, a short one, and two that differ: nothing is written or removed.
+    for (first, second, reason) in [
+        ("short", "short", "at least 12 characters"),
+        (PASSPHRASE, "a passphrase for the tesT", "the two passphrases differ"),
+    ] {
+        let turn = std::sync::atomic::AtomicUsize::new(0);
+        let ask = |_: &str| -> anyhow::Result<Zeroizing<Vec<u8>>> {
+            let typed = if turn.fetch_add(1, Ordering::SeqCst) == 0 { first } else { second };
+            Ok(Zeroizing::new(typed.as_bytes().to_vec()))
+        };
+        let cmd = pair.export_cmd("made/daily.key", true);
+        let error = export_daily_key(&cmd, &pair.made, ask).await.unwrap_err().to_string();
+        assert!(error.contains(reason) && error.contains("nothing was written"), "{error}");
+        assert_eq!(names_in(&pair.path("made")), before);
+    }
+    let cmd = pair.export_cmd("made/daily.key", true);
+    let no_terminal = |_: &str| -> anyhow::Result<Zeroizing<Vec<u8>>> { bail!("no terminal") };
+    assert!(export_daily_key(&cmd, &pair.made, no_terminal).await.is_err());
+    assert_eq!(names_in(&pair.path("made")), before);
+    assert_eq!(Handover::records(&pair.made).await.len(), 2);
+
+    let stored_before = std::fs::read_to_string(pair.path("made/vault.json")).unwrap();
+    let exported = pair.export("made/daily.key", true).await;
+    assert!(exported.removed);
+    let last = export_lines(&exported).pop().unwrap();
+    assert!(last.contains("was taken out of this machine's vault"), "{last}");
+    assert_eq!(Handover::records(&pair.made).await, [pair.rescue_id().to_string()]);
+    // The vault file holds no record of the daily key any more.
+    let stored = std::fs::read_to_string(pair.path("made/vault.json")).unwrap();
+    assert!(stored_before.contains(vault::role_tag(Role::Primary87)));
+    assert!(!stored.contains(vault::role_tag(Role::Primary87)), "the record is still there");
+    // The key is gone from here: a second export finds none, and writes nothing.
+    let cmd = pair.export_cmd("made/second.key", false);
+    let error = export_daily_key(&cmd, &pair.made, typed(PASSPHRASE)).await.unwrap_err();
+    assert!(error.to_string().contains("does not hold the daily key to export"), "{error:#}");
+    assert!(!pair.path("made/second.key").exists());
+
+    // The file that was written before the removal is the key.
+    std::fs::rename(pair.path("made/daily.key"), pair.path("daily.key")).unwrap();
+    pair.import("daily.key").await.unwrap();
+    assert_eq!(Handover::records(&pair.signing).await, [pair.daily_id().to_string()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_passphrase_or_a_changed_file_stores_nothing() {
+    let pair = Handover::new(Profile::MlDsa87).await;
+    pair.export("true.key", false).await;
+    let file = pair.file("true.key");
+
+    let error = pair.refused("true.key", "another passphrase!").await;
+    assert_eq!(error, daily_key::NOT_OPENED);
+    let error = pair.refused("true.key", "").await;
+    assert_eq!(error, daily_key::NOT_OPENED);
+
+    // Every field that describes the key is sealed with it.
+    type Change = Box<dyn Fn(&mut daily_key::TransferFile)>;
+    let sealed_fields: Vec<(&str, Change)> = vec![
+        ("wallet", Box::new(|file| file.wallet = other_digit(&file.wallet))),
+        ("global_id", Box::new(|file| file.global_id += 1)),
+        ("namespace", Box::new(|file| file.namespace = other_digit(&file.namespace))),
+        ("wallet_id", Box::new(|file| file.wallet_id += 1)),
+        ("generation", Box::new(|file| file.generation = "later".to_owned())),
+        ("public_key", Box::new(|file| file.public_key = other_digit(&file.public_key))),
+    ];
+    for (field, change) in &sealed_fields {
+        let mut changed = file.clone();
+        change(&mut changed);
+        assert_ne!(changed.binding(), file.binding(), "{field}");
+        pair.write("changed.key", &changed);
+        let error = pair.refused("changed.key", PASSPHRASE).await;
+        assert_eq!(error, daily_key::FIELDS_CHANGED, "{field}");
+    }
+    // The role and the form of the file are refused before a passphrase is asked for.
+    let never_asked = |_: &str| -> anyhow::Result<Zeroizing<Vec<u8>>> { panic!("asked") };
+    let other_roles = [
+        (vault::role_tag(Role::Rescue), "names the rescue key"),
+        (vault::role_tag(Role::Primary), "public key of the transfer file has a wrong length"),
+        ("ed25519", "unknown key role"),
+    ];
+    for (role, reason) in other_roles {
+        let mut changed = file.clone();
+        changed.role = role.to_owned();
+        assert_ne!(changed.binding(), file.binding(), "{role}");
+        pair.write("changed.key", &changed);
+        let cmd = pair.import_cmd("changed.key");
+        let error = import_daily_key(&cmd, &pair.signing, never_asked).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{error:#}");
+        assert!(error.to_string().contains("nothing was written"), "{error:#}");
+    }
+    type Form = (&'static str, Box<dyn Fn(&mut daily_key::TransferFile)>, &'static str);
+    let forms: Vec<Form> = vec![
+        ("schema", Box::new(|file| file.schema.push('2')), "unsupported format"),
+        ("kdf", Box::new(|file| file.kdf = "argon2id-v19-m8-t1-p1".to_owned()), "key derivation"),
+        ("generation", Box::new(|file| file.generation = "second".to_owned()), "key generation"),
+        ("salt", Box::new(|file| file.salt.truncate(30)), "salt"),
+        ("sealed", Box::new(|file| file.sealed.truncate(182)), "wrong length"),
+        ("sealed", Box::new(|file| file.sealed.push_str("00")), "wrong length"),
+        ("sealed", Box::new(|file| file.sealed.replace_range(..1, "x")), "malformed"),
+    ];
+    for (field, change, reason) in &forms {
+        let mut changed = file.clone();
+        change(&mut changed);
+        pair.write("changed.key", &changed);
+        let cmd = pair.import_cmd("changed.key");
+        let error = import_daily_key(&cmd, &pair.signing, never_asked).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{field}: {error:#}");
+    }
+    // Another salt gives another key, and no byte of the sealed part may differ: the
+    // nonce, the hash of the fields, the seed, and the tag.
+    let mut changed = file.clone();
+    changed.salt = other_digit(&file.salt);
+    pair.write("changed.key", &changed);
+    assert_eq!(pair.refused("changed.key", PASSPHRASE).await, daily_key::NOT_OPENED);
+    for at in [0, 23, 24, 87, 88, 151, 152, 183] {
+        let mut changed = file.clone();
+        let digit = if &file.sealed[at..=at] == "0" { "1" } else { "0" };
+        changed.sealed.replace_range(at..=at, digit);
+        pair.write("changed.key", &changed);
+        let error = pair.refused("changed.key", PASSPHRASE).await;
+        assert_eq!(error, daily_key::NOT_OPENED, "sealed digit {at}");
+    }
+    // A file that was cut short, an empty one, one with a field too many, and none.
+    let text = std::fs::read(pair.path("true.key")).unwrap();
+    let mut more: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    more["words"] = "secret".into();
+    for bytes in [text[..text.len() / 2].to_vec(), Vec::new(), serde_json::to_vec(&more).unwrap()] {
+        std::fs::write(pair.path("changed.key"), bytes).unwrap();
+        let cmd = pair.import_cmd("changed.key");
+        let error = import_daily_key(&cmd, &pair.signing, never_asked).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("unexpected content at line") && !error.contains("secret"));
+    }
+    let cmd = pair.import_cmd("absent.key");
+    assert!(import_daily_key(&cmd, &pair.signing, never_asked).await.is_err());
+    assert_eq!(names_in(&pair.path("signing")), ["identity.json"]);
+
+    // After all of that the true file still stores the key.
+    pair.import("true.key").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_of_another_wallet_network_or_authority_is_not_taken() {
+    let pair = Handover::new(Profile::MlDsa87).await;
+    pair.export("true.key", false).await;
+    // Files that open with the passphrase and describe something else than the identity
+    // file of this machine.
+    pair.sealed_as("network.key", |file| file.global_id += 1).await;
+    let error = pair.refused("network.key", PASSPHRASE).await;
+    assert!(error.contains("for another network than the identity file"), "{error}");
+    pair.sealed_as("network.key", |file| file.namespace = other_digit(&file.namespace)).await;
+    let error = pair.refused("network.key", PASSPHRASE).await;
+    assert!(error.contains("for another network than the identity file"), "{error}");
+    pair.sealed_as("wallet.key", |file| file.wallet = other_digit(&file.wallet)).await;
+    let error = pair.refused("wallet.key", PASSPHRASE).await;
+    assert!(error.contains("for another wallet than the identity file"), "{error}");
+    pair.sealed_as("wallet.key", |file| file.wallet_id += 1).await;
+    let error = pair.refused("wallet.key", PASSPHRASE).await;
+    assert!(error.contains("for another wallet than the identity file"), "{error}");
+    pair.sealed_as("generation.key", |file| file.generation = "later".to_owned()).await;
+    let error = pair.refused("generation.key", PASSPHRASE).await;
+    assert!(error.contains("another key generation"), "{error}");
+    pair.sealed_as("key.key", |file| file.public_key = other_digit(&file.public_key)).await;
+    let error = pair.refused("key.key", PASSPHRASE).await;
+    assert!(error.contains("another daily key than the identity file names"), "{error}");
+    // A whole wallet of another network, exported by its own machine.
+    let elsewhere = Handover::beside(Profile::MlDsa87, [0x43; 32]).await;
+    elsewhere.export("foreign.key", false).await;
+    std::fs::copy(elsewhere.path("foreign.key"), pair.path("foreign.key")).unwrap();
+    let error = pair.refused("foreign.key", PASSPHRASE).await;
+    assert!(error.contains("for another network than the identity file"), "{error}");
+    // A wallet of the same network with a daily key of another algorithm, and a file
+    // that names this wallet with such a key.
+    let older = Handover::beside(Profile::MlDsa44, NAMESPACE).await;
+    older.export("older.key", false).await;
+    std::fs::copy(older.path("older.key"), pair.path("older.key")).unwrap();
+    let error = pair.refused("older.key", PASSPHRASE).await;
+    assert!(error.contains("for another wallet than the identity file"), "{error}");
+    let older_key = hex::encode(&older.birth.primary_key);
+    pair.sealed_as("algorithm.key", |file| {
+        file.role = vault::role_tag(Role::Primary).to_owned();
+        file.public_key = older_key;
+    })
+    .await;
+    let error = pair.refused("algorithm.key", PASSPHRASE).await;
+    assert!(error.contains("a key of another algorithm than this wallet's daily key"), "{error}");
+
+    // New keys of this wallet, in the vault of the machine that made the first ones.
+    let made = pair.path("made/identity.json");
+    let new_keys = pair.path("new-keys.json");
+    let new = successor_fixture(&pair.made, &made, &new_keys, [0x61; 32]).await.unwrap();
+    let new_daily = hex::decode(&new.primary_key).unwrap();
+    let new_id = key_id(&pair.address, pair.role(), &new_daily, &pair.birth.primary_key);
+    let cmd = ExportDailyKeyCmd {
+        successor: Some(new_keys.clone()),
+        ..pair.export_cmd("new.key", false)
+    };
+    let exported = export_daily_key(&cmd, &pair.made, typed(PASSPHRASE)).await.unwrap();
+    assert_eq!(exported.named, daily_key::NamedAs::Successor);
+    assert_eq!(exported.fingerprint, key_fingerprint(&new_daily));
+    assert!(export_lines(&exported).iter().any(|line| line.contains("no proof has shown")));
+    assert_eq!(pair.file("new.key").generation, "later");
+    // The identity file of the signing machine does not name that key.
+    let error = pair.refused("new.key", PASSPHRASE).await;
+    assert!(error.contains("another daily key than the identity file names"), "{error}");
+    // An identity file that names the new keys as the current ones takes the new daily
+    // key, and not the first one.
+    let identity = pair.path("signing/identity.json");
+    let first: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&identity).unwrap()).unwrap();
+    let authority = serde_json::json!({
+        "primary_key": new.primary_key, "rescue_key": new.rescue_key, "policy": 1,
+    });
+    let mut migrated = first.clone();
+    migrated["current"] = authority.clone();
+    std::fs::write(&identity, serde_json::to_vec(&migrated).unwrap()).unwrap();
+    let error = pair.refused("true.key", PASSPHRASE).await;
+    assert!(error.contains("does not obey the first key any more"), "{error}");
+    let imported = pair.import("new.key").await.unwrap();
+    assert_eq!(imported.named, daily_key::NamedAs::Current);
+    assert_eq!(Handover::records(&pair.signing).await, [new_id.to_string()]);
+
+    // A change that is only recorded, on a machine of its own.
+    std::fs::create_dir(pair.path("third")).unwrap();
+    let mut recorded = first.clone();
+    recorded["candidate"] = serde_json::json!({
+        "operation": "migrate-1", "request_hash": "00".repeat(32), "epoch": 1,
+        "authority": authority,
+    });
+    std::fs::write(pair.path("third/identity.json"), serde_json::to_vec(&recorded).unwrap())
+        .unwrap();
+    let third = format!(
+        "file://{}?master_key={}",
+        pair.path("third/vault.json").display(),
+        "ef".repeat(32)
+    );
+    let cmd = ImportDailyKeyCmd {
+        quantum_identity: pair.path("third/identity.json"),
+        ..pair.import_cmd("new.key")
+    };
+    let imported = import_daily_key(&cmd, &third, typed(PASSPHRASE)).await.unwrap();
+    assert_eq!(imported.named, daily_key::NamedAs::Candidate);
+    // While the first key is the current one it is taken there as well, beside the new.
+    let cmd = ImportDailyKeyCmd { transfer_file: pair.path("true.key"), ..cmd };
+    let imported = import_daily_key(&cmd, &third, typed(PASSPHRASE)).await.unwrap();
+    assert_eq!(imported.named, daily_key::NamedAs::Current);
+    let mut both = vec![new_id.to_string(), pair.daily_id().to_string()];
+    both.sort();
+    assert_eq!(Handover::records(&third).await, both);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_existing_record_is_never_replaced_and_a_rescue_key_never_moves() {
+    let pair = Handover::new(Profile::MlDsa87).await;
+    pair.export("true.key", false).await;
+
+    // A vault that holds the wallet's rescue key takes no daily key: here, the vault of
+    // the machine that made the keys.
+    let cmd = pair.import_cmd("true.key");
+    let before = Handover::records(&pair.made).await;
+    let error = import_daily_key(&cmd, &pair.made, typed(PASSPHRASE)).await.unwrap_err();
+    assert!(error.to_string().contains("holds a rescue key of this wallet"), "{error:#}");
+    assert_eq!(Handover::records(&pair.made).await, before);
+
+    // The record name of the daily key is taken by the seed of another key.
+    let key = pair.birth.primary_key.clone();
+    let mut other_seed = [0x29; 32];
+    let other_key = wallet_pq_signer::Signer::import_and_wipe(pair.role(), &mut [0x29; 32])
+        .unwrap()
+        .public_key()
+        .to_vec();
+    {
+        let store = SecretVaultBuilder::from_url(&pair.signing).await.unwrap();
+        let id = pair.daily_id();
+        vault::import_daily_seed_and_wipe(&store, &id, pair.role(), &mut other_seed, &other_key)
+            .await
+            .unwrap();
+    }
+    let error = pair.import("true.key").await.unwrap_err().to_string();
+    assert!(error.contains("another record under the name of this daily key"), "{error}");
+    assert!(error.contains("It is not replaced"), "{error}");
+    {
+        let store = SecretVaultBuilder::from_url(&pair.signing).await.unwrap();
+        let id = pair.daily_id();
+        vault::load_bound(&store, &id, pair.role(), &other_key).await.unwrap();
+        assert!(vault::load_bound(&store, &id, pair.role(), &key).await.is_err());
+    }
+    assert_eq!(Handover::records(&pair.signing).await, [pair.daily_id().to_string()]);
+
+    // No path writes the rescue key into a transfer file.
+    let seed = pair.seed().await;
+    let description = pair.file("true.key");
+    let sealed = daily_key::seal(description.clone(), Role::Rescue, &seed, b"a passphrase").await;
+    assert_eq!(sealed.unwrap_err().to_string(), daily_key::RESCUE_NEVER);
+    {
+        let store = SecretVaultBuilder::from_url(&pair.made).await.unwrap();
+        let rescue = pair.birth.rescue_key;
+        let id = pair.rescue_id();
+        vault::load_bound(&store, &id, Role::Rescue, &rescue).await.unwrap();
+        assert!(vault::export_daily_seed(&store, &id, Role::Rescue, &rescue).await.is_err());
+        assert!(vault::export_daily_seed(&store, &id, pair.role(), &key).await.is_err());
+    }
+    // A seed that is not the seed of the key the file names.
+    let wrong = ProtectedMemory::from_slice(&[0x29; 32]).await.unwrap();
+    let file =
+        daily_key::seal(description, pair.role(), &wrong, PASSPHRASE.as_bytes()).await.unwrap();
+    pair.write("wrong.key", &file);
+    std::fs::create_dir(pair.path("fourth")).unwrap();
+    std::fs::copy(pair.path("made/identity.json"), pair.path("fourth/identity.json")).unwrap();
+    let fourth = format!(
+        "file://{}?master_key={}",
+        pair.path("fourth/vault.json").display(),
+        "ef".repeat(32)
+    );
+    let cmd = ImportDailyKeyCmd {
+        quantum_identity: pair.path("fourth/identity.json"),
+        ..pair.import_cmd("wrong.key")
+    };
+    let error = import_daily_key(&cmd, &fourth, typed(PASSPHRASE)).await.unwrap_err();
+    assert!(error.to_string().contains("is not the key that the transfer file names"), "{error:#}");
+    assert_eq!(names_in(&pair.path("fourth")), ["identity.json"]);
+
+    // The commands have no option that names a role or takes the words.
+    use clap::Parser;
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        owner: OwnerCmd,
+    }
+    let export = "owner export-daily-key --quantum-identity i --output o";
+    let import = "owner import-daily-key --quantum-identity i --transfer-file f";
+    let parses = |text: String| Cli::try_parse_from(text.split_whitespace()).is_ok();
+    assert!(parses(export.to_owned()) && parses(import.to_owned()));
+    assert!(parses(format!("{export} --successor k --remove-from-vault")));
+    assert!(parses(format!("{import} --successor k")));
+    for more in ["--only rescue", "--role rescue", "--rescue", "--mnemonic-backup-file w"] {
+        assert!(!parses(format!("{export} {more}")), "{more}");
+        assert!(!parses(format!("{import} {more}")), "{more}");
+    }
+    for more in ["--remove-from-vault", "--output o", "--passphrase p", "--passphrase-file p"] {
+        assert!(!parses(format!("{import} {more}")), "{more}");
+    }
+    assert!(!parses(format!("{export} --passphrase p")));
+    // Both commands refuse a vault on the network before they read a file.
+    for action in [
+        OwnerAction::ExportDailyKey(pair.export_cmd("remote.key", true)),
+        OwnerAction::ImportDailyKey(pair.import_cmd("true.key")),
+    ] {
+        let url = Zeroizing::new("hashicorp://127.0.0.1:1?api_token=secret".to_owned());
+        let result = OwnerCmd { action }.run_with("/nonexistent", Some(url)).await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("a vault in a local file") && !error.contains("secret"), "{error}");
+    }
+    assert!(!pair.path("remote.key").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_daily_key_is_handed_over_and_leaves_the_vault_after_the_migration_is_signed() {
+    let setup = Setup::new(Profile::MlDsa87).await;
+    setup.deploy().await;
+    let (_, keys) = setup.make_keys("keys-2").await;
+    let new: Successor = read_json(&keys).unwrap();
+    let new_daily = hex::decode(&new.primary_key).unwrap();
+    let new_rescue = hex::decode(&new.rescue_key).unwrap();
+    let address = setup.wallet.to_string();
+    let trusted = Trusted::load(&setup.files("online"), setup.clock()).unwrap();
+    let birth = trusted.wallet.birth();
+    let daily_id = key_id(&address, Role::Primary87, &new_daily, &birth.primary_key);
+    let rescue_id = key_id(&address, Role::Rescue, &new_rescue, &birth.rescue_key);
+    let export = |output: &str, remove_from_vault: bool| ExportDailyKeyCmd {
+        quantum_identity: setup.path("offline-identity.json"),
+        successor: Some(keys.clone()),
+        output: setup.path(output),
+        remove_from_vault,
+    };
+    let held = |id: SecretId| {
+        let url = setup.vault_url.clone();
+        async move { SecretVaultBuilder::from_url(&url).await.unwrap().exists(&id).await.unwrap() }
+    };
+
+    // `sign` proves both new keys from this vault, so the new daily key stays here until
+    // the migration is signed.
+    let cmd = export("early.key", true);
+    let error = export_daily_key(&cmd, &setup.vault_url, typed(PASSPHRASE)).await.unwrap_err();
+    assert!(error.to_string().contains("does not name the new daily key yet"), "{error:#}");
+    assert!(error.to_string().contains("nothing was written"), "{error:#}");
+    assert!(!setup.path("early.key").exists());
+    assert!(held(daily_id.clone()).await);
+    let cmd = export("new.key", false);
+    let exported = export_daily_key(&cmd, &setup.vault_url, typed(PASSPHRASE)).await.unwrap();
+    assert_eq!(exported.named, daily_key::NamedAs::Successor);
+    assert!(held(daily_id.clone()).await);
+
+    // The signing machine takes it with the public file of the new keys, and with its
+    // identity file once that names them.
+    let daily = setup.machine("daily", "offline");
+    let import = |successor: Option<PathBuf>| ImportDailyKeyCmd {
+        quantum_identity: daily.0.quantum_identity.clone(),
+        transfer_file: setup.path("new.key"),
+        successor,
+    };
+    let error = import_daily_key(&import(None), &daily.1, typed(PASSPHRASE)).await.unwrap_err();
+    assert!(error.to_string().contains("another daily key than the identity file"), "{error:#}");
+    assert!(!setup.path("daily-vault.json").exists());
+    let imported =
+        import_daily_key(&import(Some(keys.clone())), &daily.1, typed(PASSPHRASE)).await.unwrap();
+    assert_eq!(imported.named, daily_key::NamedAs::Successor);
+    assert_eq!(Handover::records(&daily.1).await, [daily_id.to_string()]);
+
+    setup.world().advance(60);
+    setup.prepare("migrate-1", migrate(&keys, 1)).await.unwrap();
+    setup.sign("migrate-1").await.unwrap();
+    // The change is recorded on the machine that signed it: now the key can leave it.
+    let cmd = export("signed.key", true);
+    let exported = export_daily_key(&cmd, &setup.vault_url, typed(PASSPHRASE)).await.unwrap();
+    assert_eq!(exported.named, daily_key::NamedAs::Candidate);
+    assert!(exported.removed);
+    assert!(!held(daily_id.clone()).await);
+    assert!(held(rescue_id).await && held(role_id(&address, Role::Rescue)).await);
+    assert_eq!(setup.submit("migrate-1").await.result, OrderResult::Confirmed);
+
+    // With the identity file that names the new keys, the signing machine signs with the
+    // key it was handed, and the machine that made it cannot.
+    std::fs::copy(setup.path("online-identity.json"), &daily.0.quantum_identity).unwrap();
+    let imported = import_daily_key(&import(None), &daily.1, typed(PASSPHRASE)).await.unwrap();
+    assert_eq!(imported.named, daily_key::NamedAs::Current);
+    assert!(imported.already);
+    setup.world().advance(60);
+    setup.prepare("withdraw-1", withdraw(30)).await.unwrap();
+    let error = setup.refused("withdraw-1").await;
+    assert!(error.contains("does not hold the wallet's current daily key"), "{error}");
+    setup.sign_on(&daily, "withdraw-1").await.unwrap();
+    let outcome = setup.submit("withdraw-1").await;
+    assert_result(&outcome, OrderResult::Confirmed, "the pool paid 30.000000000 TOS");
+}

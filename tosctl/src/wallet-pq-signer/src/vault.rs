@@ -126,15 +126,85 @@ pub fn restore_derived_and_wipe<'a>(
             crate::kdf::derive_seed_and_wipe(master.0, context, material, &mut locked)?;
         }
         drop(master);
-        let derived_key = {
-            let mut copy = seed.clone().await.map_err(|_| Rejected)?;
-            let mut locked = copy.lock_mut().await.map_err(|_| Rejected)?;
-            Signer::import_and_wipe(role, &mut locked)?.public_key().to_vec()
-        };
-        if derived_key != expected_key {
+        persist_bound(vault, id, role, seed, expected_key).await
+    }
+}
+
+/// Store a seed in a new record, after it has given the expected public key.
+async fn persist_bound(
+    vault: &SecretVault,
+    id: &SecretId,
+    role: Role,
+    seed: ProtectedMemory,
+    expected_key: &[u8],
+) -> Result<Signer, Rejected> {
+    if !seed_gives_key(&seed, role, expected_key).await? {
+        return Err(Rejected);
+    }
+    persist_new(vault, id, role, seed, expected_key).await
+}
+
+/// Whether `seed` is the seed of `expected_key` in this role. The seed is left as it is.
+async fn seed_gives_key(
+    seed: &ProtectedMemory,
+    role: Role,
+    expected_key: &[u8],
+) -> Result<bool, Rejected> {
+    let mut copy = seed.clone().await.map_err(|_| Rejected)?;
+    let mut locked = copy.lock_mut().await.map_err(|_| Rejected)?;
+    Ok(Signer::import_and_wipe(role, &mut locked)?.public_key() == expected_key)
+}
+
+/// The bytes of a daily seed. The rescue role has no transfer between vaults.
+fn daily_seed_bytes(role: Role) -> Result<usize, Rejected> {
+    match role {
+        Role::Primary | Role::Primary87 | Role::Primary65 => Ok(32),
+        Role::Rescue => Err(Rejected),
+    }
+}
+
+/// Take the seed of a daily key out of its record, for a transfer to the vault of
+/// another machine. The record must be the bound record that `load_bound` accepts, and
+/// the rescue role is refused: a rescue key leaves its vault by no path of this adapter.
+/// The record stays in the vault. The caller owns the returned seed and must keep it out
+/// of logs, output and unprotected storage.
+pub async fn export_daily_seed(
+    vault: &SecretVault,
+    id: &SecretId,
+    role: Role,
+    expected_key: &[u8],
+) -> Result<ProtectedMemory, Rejected> {
+    let size = daily_seed_bytes(role)?;
+    let seed = bound_seed(vault, id, role, expected_key).await?;
+    if seed.len().await != size || !seed_gives_key(&seed, role, expected_key).await? {
+        return Err(Rejected);
+    }
+    Ok(seed)
+}
+
+/// Store the seed of a daily key that was taken out of another vault, in a new record.
+/// The expected public key must come from independently authenticated enrollment, not
+/// from the transfer being checked. The rescue role is refused. An existing record is
+/// never replaced, and storage uncertainty follows `create_new`.
+///
+/// The wipe guard is constructed before returning the future: even dropping an unpolled
+/// operation clears the borrowed seed.
+pub fn import_daily_seed_and_wipe<'a>(
+    vault: &'a SecretVault,
+    id: &'a SecretId,
+    role: Role,
+    seed: &'a mut [u8],
+    expected_key: &'a [u8],
+) -> impl std::future::Future<Output = Result<Signer, Rejected>> + 'a {
+    let seed = crate::WipeSeed(seed);
+    async move {
+        if seed.0.len() != daily_seed_bytes(role)? || expected_key.len() != role.public_key_bytes()
+        {
             return Err(Rejected);
         }
-        persist_new(vault, id, role, seed, expected_key).await
+        let protected = ProtectedMemory::from_slice(seed.0).await.map_err(|_| Rejected)?;
+        drop(seed);
+        persist_bound(vault, id, role, protected, expected_key).await
     }
 }
 
@@ -168,6 +238,23 @@ pub async fn load_bound(
     role: Role,
     expected_key: &[u8],
 ) -> Result<Signer, Rejected> {
+    let mut seed = bound_seed(vault, id, role, expected_key).await?;
+    let mut locked = seed.lock_mut().await.map_err(|_| Rejected)?;
+    let signer = Signer::import_and_wipe(role, &mut locked)?;
+    if signer.public_key() != expected_key {
+        return Err(Rejected);
+    }
+    Ok(signer)
+}
+
+/// The seed of a record whose name, profile, role and expiration are those of a bound
+/// record of `role`. Whether the seed gives `expected_key` is for the caller to check.
+async fn bound_seed(
+    vault: &SecretVault,
+    id: &SecretId,
+    role: Role,
+    expected_key: &[u8],
+) -> Result<ProtectedMemory, Rejected> {
     if expected_key.len() != role.public_key_bytes() {
         return Err(Rejected);
     }
@@ -188,13 +275,7 @@ pub async fn load_bound(
     if metadata.is_expired() {
         return Err(Rejected);
     }
-    let mut seed = blob.data().await.map_err(|_| Rejected)?;
-    let mut locked = seed.lock_mut().await.map_err(|_| Rejected)?;
-    let signer = Signer::import_and_wipe(role, &mut locked)?;
-    if signer.public_key() != expected_key {
-        return Err(Rejected);
-    }
-    Ok(signer)
+    blob.data().await.map_err(|_| Rejected)
 }
 
 #[cfg(test)]
@@ -471,6 +552,67 @@ mod creation_tests {
                 .await
                 .expect("uncertain record preserved");
         }
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::creation_tests::{Failure, open};
+    use super::*;
+
+    #[tokio::test]
+    async fn a_daily_seed_moves_to_another_vault_and_a_rescue_seed_never_does() {
+        for role in [Role::Primary, Role::Primary65, Role::Primary87] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = open(&dir.path().join("source.json"), Failure::None).await;
+            let target = open(&dir.path().join("target.json"), Failure::None).await;
+            let id = SecretId::new("pq.daily");
+            let key = create_new(&source, &id, role).await.unwrap().public_key().to_vec();
+            let mut wrong = key.clone();
+            wrong[0] ^= 1;
+            assert!(export_daily_seed(&source, &id, role, &wrong).await.is_err());
+            assert!(export_daily_seed(&source, &id, Role::Rescue, &key).await.is_err());
+
+            let exported = export_daily_seed(&source, &id, role, &key).await.unwrap();
+            let mut seed = exported.lock().await.unwrap().to_vec();
+            // The record stays where it was.
+            load_bound(&source, &id, role, &key).await.unwrap();
+            // A seed of another key, and a seed of another size, store nothing.
+            for mut other in [vec![0x31; 32], vec![0x31; 48], Vec::new()] {
+                let result = import_daily_seed_and_wipe(&target, &id, role, &mut other, &key).await;
+                assert!(result.is_err());
+                assert!(other.iter().all(|byte| *byte == 0), "refused seed not wiped");
+                assert!(!target.exists(&id).await.unwrap());
+            }
+            let mut signer =
+                import_daily_seed_and_wipe(&target, &id, role, &mut seed, &key).await.unwrap();
+            assert!(seed.iter().all(|byte| *byte == 0), "stored seed not wiped");
+            assert_eq!(signer.public_key(), key);
+            // The one purpose that every daily role signs under.
+            let purpose = crate::Purpose::SelfPay;
+            assert_eq!(
+                signer.sign_bound(role, &key, purpose, &[9; 32]).unwrap().len(),
+                role.signature_bytes()
+            );
+            // An existing record is never replaced, by the same seed or by another.
+            let mut again = exported.lock().await.unwrap().to_vec();
+            assert!(
+                import_daily_seed_and_wipe(&target, &id, role, &mut again, &key).await.is_err()
+            );
+            load_bound(&target, &id, role, &key).await.unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = open(&dir.path().join("source.json"), Failure::None).await;
+        let target = open(&dir.path().join("target.json"), Failure::None).await;
+        let id = SecretId::new("pq.rescue");
+        let key = create_new(&source, &id, Role::Rescue).await.unwrap().public_key().to_vec();
+        assert!(export_daily_seed(&source, &id, Role::Rescue, &key).await.is_err());
+        let mut seed = [0x31; 48];
+        let stored = import_daily_seed_and_wipe(&target, &id, Role::Rescue, &mut seed, &key).await;
+        assert!(stored.is_err());
+        assert_eq!(seed, [0; 48]);
+        assert!(!target.exists(&id).await.unwrap());
     }
 }
 
