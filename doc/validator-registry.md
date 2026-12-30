@@ -707,7 +707,8 @@ which ends with an exit code other than 0 when the node refuses the command or d
 ### 1. Upgrade the nodes, one at a time
 
 1. Stop one validator, put the new `validator-engine`, `validator-engine-console` and `tosctl` in place of
-   the old ones, and start it with the same database and the same options. Do not give it
+   the old ones, and start it with the same database and the same options, with
+   `--json-rpc-address 127.0.0.1:<port>` for step 2 if it is not among them. Do not give it
    `--validator-isolation` yet.
 2. Wait until it is in step with the chain and has made a block. Only then begin with the next one. The network
    needs more than two thirds of the weight of the validators: count those that are already down.
@@ -757,18 +758,20 @@ tosctl vote offer create --param 46 --value-boc-file registry.param46.boc \
     --assume-all-validators-upgraded --wallet <wallet>
 ```
 
-**Check, before each vote.** Each validator runs the script itself, and lets its own `tosctl` say what the
-hash of the right proposal is. Without `--wallet` that command sends nothing:
+**Check, before each vote.** Each validator lets its own `tosctl` look at the proposal, and votes only if
+the command succeeds:
 
 ```
-fift -s new-validator-registry.fif 0 registry
-tosctl vote offer create --param 46 --value-boc-file registry.param46.boc \
-    --assume-all-validators-upgraded --format json
-tosctl vote offer ls --format json
+tosctl vote offer check --hash <hash> --global-id <network> --format json
 ```
 
-`proposal_hash` of the first has to be a `hash` in the second. Vote for that one and for no other: a
-proposal for another address has another hash.
+It computes the address itself and checks the proposal, the contract there and its balance, as described
+[above](#address-and-deployment). For a proposal with another address, or in another network, it says `do not vote`
+and names the failed checks. If only the node does not have the proposal yet, repeat the command. Keep the
+report.
+
+The endpoint in `chain_rpc` and the control server have to be those of the validator's own node. For the
+first, start the node with `--json-rpc-address 127.0.0.1:<port>`; the restart of step 1 is the time to add it.
 
 **Vote.** The node signs with its consensus key, and any wallet of the operator on the masterchain sends that to the
 configuration contract. Use another wallet than the one that stakes, or wait until the stake is accepted:

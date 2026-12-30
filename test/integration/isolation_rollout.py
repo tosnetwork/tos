@@ -16,6 +16,7 @@ It is driven like isolation_rehearsal.py, which says what the results mean, and 
 import asyncio
 import base64
 import json
+import os
 import re
 import subprocess
 import time
@@ -47,6 +48,7 @@ from isolation_rehearsal import (
     ANSWERS,
     BACK_IN_STEP,
     IN_STEP,
+    RPC_PORT,
     TAKEN_OVER,
     IsolationRehearsal,
     block_all_but,
@@ -54,7 +56,7 @@ from isolation_rehearsal import (
 )
 from pq_mixed_election_rehearsal import CONFIG, eventually, read_parameter
 from pytosiq_core import Cell
-from registry_rehearsal import VECTORS
+from registry_rehearsal import GLOBAL_ID, VECTORS
 from tosapi import tos_api
 from tostester.install import Install
 from tostester.network import StartOptions
@@ -73,6 +75,8 @@ BALANCE = 60
 VOTERS = 5
 # A round has to be over before the set changes, so none begins later than this before it.
 ROUND = 90
+# How long a voter repeats the check if its node does not have the proposal yet. Taken from ROUND.
+REPEATS = 20
 # Longer than one command of the registry takes.
 BEFORE_AN_ELECTION = 30
 # The options that the old release does not know. They have to go before a node goes back.
@@ -208,6 +212,9 @@ class Rollout(IsolationRehearsal):
             and not (a == NEW_OPTIONS[1] and name in self.old)
         ]
         env = dict(given.env)
+        if name in self.seats:
+            # For the check before a vote. Both releases know the option.
+            args += ["--json-rpc-address", f"127.0.0.1:{RPC_PORT}"]
         if name in self.seats and name not in self.old:
             env[ANSWERS] = str(self.answers_of(name))
         return StartOptions(threads=given.threads, verbosity=given.verbosity, args=args, env=env)
@@ -783,15 +790,6 @@ class Rollout(IsolationRehearsal):
         )
         return output if fails is not None else str(document_in(output)["proposal_hash"]).lower()
 
-    async def proposals(self) -> dict[str, dict[str, Any]]:
-        output = await self.command("vote", "offer", "ls", "--format", "json")
-        try:
-            offers = document_in(output)
-        except ValueError:
-            # It says in words that there are none.
-            return {}
-        return {str(offer["hash"]).lower(): offer for offer in offers}
-
     async def r3_not_all_upgraded(self):
         """The command cannot know versions. So each node is asked, and the operators say yes."""
         row, begun = self.row("R3"), time.time()
@@ -851,25 +849,70 @@ class Rollout(IsolationRehearsal):
             good,
         )
 
-    async def check_before_voting(self, row: Row, when: str, digest: str, wrong: str | None):
-        """Each voter makes the value itself and compares the hash of the proposal with the one on
-        the chain. `wrong` names another registry: nobody may find that one good."""
-        _, value, _ = await self.the_contract()
-        own = await self.create(value, "--assume-all-validators-upgraded")
-        there = await self.proposals()
-        row.check(
-            f"{when}, the hash that a voter computes is on the chain",
-            own[:16],
-            digest[:16],
-            own == digest and digest in there,
+    def voters_tosctl(self, name: str) -> tuple[Path, Path]:
+        """`tosctl` beside the node of a voter, with a configuration that knows only this node."""
+        config = self.private / f"tosctl-{name}.json"
+        if not config.exists():
+            document = json.loads(self.config.read_text())
+            node = f"node-{self.seats.index(name) + 1}"
+            document["nodes"] = {node: document["nodes"][node]}
+            urls = [f"http://127.0.0.1:{RPC_PORT}/jsonRPC"]
+            document["chain_rpc"] = {"urls": urls, "api_key": None}
+            with open(os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+                json.dump(document, file)
+        return self.beside(name, self.plain_tosctl), config
+
+    async def offer_check(
+        self, name: str, digest: str, network: int = GLOBAL_ID
+    ) -> tuple[bool, str]:
+        """`tosctl vote offer check` of a voter. Whether it may vote, and what was printed."""
+        tosctl, config = self.voters_tosctl(name)
+        status, output = await self.run_program(
+            *(tosctl, "vote", "offer", "check", "--hash", digest, "--global-id", network),
+            *("--format", "json", "-c", config),
         )
-        if wrong is not None:
-            caught = wrong in there and wrong != own
-            row.red(f"{when}, a proposal with another address", wrong[:16], caught)
-            untouched = there.get(wrong, {}).get("voters") == 0
-            row.check(
-                f"{when}, votes for that one", there.get(wrong, {}).get("voters"), "0", untouched
-            )
+        self.log.write(f"$ tosctl beside {name}: vote offer check\n{output}exit {status}\n")
+        self.log.flush()
+        return status == 0, output
+
+    async def look_at(
+        self, when: str, name: str, digest: str, network: int = GLOBAL_ID
+    ) -> tuple[bool, list[str] | None]:
+        """Whether the voter may vote, and the checks that failed; None if there was no report. The
+        report is kept. Only a node that does not have the proposal yet is asked again."""
+        end = time.time() + REPEATS
+        while True:
+            good, output = await self.offer_check(name, digest, network)
+            try:
+                report = document_in(output)
+                failed = [check["name"] for check in report["checks"] if not check["ok"]]
+            except (ValueError, KeyError, TypeError):
+                report, failed = {"output": output}, None
+            kept = self.out / "offer-checks.jsonl"
+            with kept.open("a") as file:
+                said = {"when": when, "voter": name, "network": network, "may_vote": good}
+                file.write(json.dumps(said | {"report": report}) + "\n")
+            if good or "proposal" not in (failed or []) or time.time() >= end:
+                return good, failed
+            await asyncio.sleep(1)
+
+    async def bad_offers(self, row: Row, when: str, digest: str, other: str):
+        """The controls of the check: another address, and another network."""
+        for what, proposal, network, wanted in (
+            ("a proposal with another address", other, GLOBAL_ID, ["address"]),
+            ("another --global-id", digest, GLOBAL_ID - 1, ["global_id"]),
+        ):
+            good, failed = await self.look_at(f"{when}, {what}", FIRST, proposal, network)
+            shown = "voted for" if good else f"refused for {failed}"
+            row.red(f"{when}, {what}", shown, None if failed is None else failed == wanted)
+
+    async def vote_of(self, when: str, seat: int, digest: str) -> str:
+        """A voter checks, and votes only if the command succeeds. What it did."""
+        good, failed = await self.look_at(when, self.seats[seat], digest)
+        if not good or failed != []:
+            return f"no vote, failed: {failed}"
+        await self.cast(seat, digest)
+        return "voted"
 
     async def cast(self, seat: int, digest: str):
         """The node signs, and a wallet of the operator sends it to the configuration contract."""
@@ -882,13 +925,14 @@ class Rollout(IsolationRehearsal):
                 f"operator-{seat + 1}", to, 1, "--body-boc", self.as_text(vote), "--bounce"
             )
 
-    async def wins_of(self, digest: str) -> int | None:
-        """By `tosctl vote offer diff`. None if the proposal is not there any more."""
+    async def votes_for(self, digest: str) -> tuple[int, int] | None:
+        """The voters of this round and the rounds won, by `tosctl vote offer diff`. None if the
+        proposal is not there any more."""
         plain = re.sub(
             r"\x1b\[[\d;]*m", "", await self.command("vote", "offer", "diff", "--hash", digest)
         )
-        found = re.search(r"W=(\d+)", plain)
-        return int(found[1]) if found else None
+        voters, wins = re.search(r"Voters:\s+(\d+)", plain), re.search(r"W=(\d+)", plain)
+        return (int(voters[1]), int(wins[1])) if voters and wins else None
 
     async def vote_in(self, row: Row, wrong: bool) -> tuple[str, float]:
         """The proposal and both rounds. When parameter 46 was seen."""
@@ -905,15 +949,34 @@ class Rollout(IsolationRehearsal):
             )
         for turn in range(1, self.wins + 1):
             since = await self.time_for_a_round()
-            await self.check_before_voting(row, f"round {turn}", digest, other)
+            when = f"round {turn}"
+            if other is not None:
+                await self.bad_offers(row, when, digest, other)
             asked = time.time()
-            _ = await asyncio.gather(*(self.cast(seat, digest) for seat in range(VOTERS)))
+            did = await asyncio.gather(*(self.vote_of(when, s, digest) for s in range(VOTERS)))
+            row.check(
+                f"{when}, each voter after its own `vote offer check`",
+                dict(zip(self.seats, did, strict=False)),
+                "voted",
+                set(did) == {"voted"},
+            )
+            if set(did) != {"voted"}:
+                raise Stopped(f"{when}: not every voter could vote")
             if turn < self.wins:
 
                 async def won(turn: int = turn) -> bool | None:
-                    return True if await self.wins_of(digest) == turn else None
+                    found = await self.votes_for(digest)
+                    return True if found is not None and found[1] == turn else None
 
                 _ = await eventually(f"round {turn} is won", won, 60)
+                if other is not None:
+                    votes = await self.votes_for(other)
+                    row.check(
+                        f"votes and rounds of the other proposal after round {turn}",
+                        votes,
+                        "(0, 0)",
+                        votes == (0, 0),
+                    )
                 absent = await read_parameter(self.client, 46) is None
                 row.check(
                     f"parameter 46 after round {turn}",
@@ -922,7 +985,7 @@ class Rollout(IsolationRehearsal):
                     absent,
                 )
                 row.tell(
-                    f"round {turn}, from the first vote until it is won",
+                    f"round {turn}, from the first check until it is won",
                     f"{time.time() - asked:.0f} s",
                 )
                 _ = await self.another_set(since)
@@ -933,6 +996,7 @@ class Rollout(IsolationRehearsal):
             return True if cell is not None and cell.hash == wanted.hash else None
 
         _ = await eventually("parameter 46", there, 60)
+        row.tell("the reports of the voters", "offer-checks.jsonl")
         seen = time.time()
         self.note("parameter 46 is in force")
         return digest, seen

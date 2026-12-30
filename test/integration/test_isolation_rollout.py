@@ -207,6 +207,8 @@ class Town(rollout.Rollout):
     # Each such time: who, and whom it reached.
     cuts: list[tuple[str, list[str]]] = []
     owed: float = 0
+    # How often each voter looked at a proposal.
+    offers_checked: dict[str, int] = {}
     # The commands of the operators, by their names and options.
     used: set[str] = set()
 
@@ -235,6 +237,7 @@ class Town(rollout.Rollout):
         self.install = cast(Any, mock.Mock(validator_engine_exe=Path("new")))
         self.operators = cast(Any, [None] * 6)
         self.registered, self.relays_there, self.offers = set(), set(), {}
+        self.offers_checked = {}
         self.value = self.voted_at = None
         self.hosts = {n: Host(self, n) for n in names}
         self.machines = cast(Any, self.hosts)
@@ -472,14 +475,12 @@ class Town(rollout.Rollout):
         self.used |= {f"tosctl {name}", *(word for word in words if word.startswith("--"))}
         if words[:3] == ["vote", "offer", "create"]:
             output = self.new_offer(words)
-        elif words[:3] == ["vote", "offer", "ls"]:
-            shown = [
-                {"hash": h.upper(), "voters": len(o["voters"])} for h, o in self.offers.items()
-            ]
-            output = "a warning [with a bracket]\n" + json.dumps(shown, indent=2)
         elif words[:3] == ["vote", "offer", "diff"]:
             offer = self.offers.get(words[4])
-            output = f"\x1b[1mWins / Losses:\x1b[0m W={offer['wins']} / L=0" if offer else ""
+            output = "Proposal not found."
+            if offer:
+                output = f"  \x1b[1mVoters:\x1b[0m   {len(offer['voters'])}\n"
+                output += f"  \x1b[1mWins / Losses:\x1b[0m   W={offer['wins']} / L=0"
         elif words[:2] == ["wallet", "send"]:
             self.hand_in(base64.b64decode(words[words.index("--body-boc") + 1]).decode())
             output = "OK Transfer sent"
@@ -488,6 +489,30 @@ class Town(rollout.Rollout):
         refused = output.startswith("error")
         assert refused == (fails is not None) and (fails or "") in output, output
         return output
+
+    @override
+    async def offer_check(
+        self, name: str, digest: str, network: int = rollout.GLOBAL_ID
+    ) -> tuple[bool, str]:
+        await self.go(1)
+        self.used |= {"tosctl vote offer check", "--hash", "--global-id"}
+        self.offers_checked[name] = self.offers_checked.get(name, 0) + 1
+        if "speechless" in self.wrong and name == "v4":
+            return False, "error: cannot connect"
+        offer, names = self.offers.get(digest), ["block", "proposal", "address", "global_id"]
+        absent = offer is None or "slow" in self.wrong and self.offers_checked[name] % 3
+        failed = {"proposal", "address"} if absent else set[str]()
+        if offer and offer["value"] != (self.out / "0.param46.boc").read_bytes():
+            failed |= set() if "gullible" in self.wrong else {"address"}
+        if network != rollout.GLOBAL_ID and "any-network" not in self.wrong:
+            failed.add("global_id")
+        if "poor" in self.wrong and name == "v2":
+            failed.add("block")
+        checks = [{"name": one, "ok": one not in failed, "detail": ""} for one in names]
+        output = json.dumps({"ok": not failed, "checks": checks}, indent=2)
+        if failed:
+            output += f"\nerror: do not vote: failed checks: {', '.join(sorted(failed))}"
+        return not failed, output
 
     def new_offer(self, words: list[str]) -> str:
         if "--assume-all-validators-upgraded" not in words and "willing" not in self.wrong:
@@ -662,8 +687,10 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             # The vote.
             "lagging-late": ("R3", "not in step after the upgrade of another node: ['v3 after v6'"),
             "willing": ("R3", "proposal_hash"),
-            "swapped": ("R4", "the hash that a voter computes is on the chain"),
-            "misled": ("R4", "votes for that one"),
+            "swapped": ("R4", "'v1': \"no vote, failed: ['proposal', 'address']\""),
+            "poor": ("R4", "'v2': \"no vote, failed: ['block']\", 'v3': 'voted'"),
+            "speechless": ("R4", "'v4': 'no vote, failed: None'"),
+            "misled": ("R4", "votes and rounds of the other proposal after round 1"),
             "one-round": ("R4", "parameter 46 after round 1"),
             "halt": ("R4", "also while 46 came into force"),
             "unread": ("R4", "all read the registry"),
@@ -696,6 +723,41 @@ class Rows(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.verdicts("r-rollout", fault))["R1"], "NOT DECIDED")
                 self.assertIn(words, self.failed())
 
+    async def test_the_check_before_a_vote(self):
+        """A check that lets a bad proposal through is found, and one that comes too early waits."""
+        for fault, words in {
+            "gullible": "round 1, a proposal with another address: voted for",
+            "any-network": "round 1, another --global-id: voted for",
+        }.items():
+            with self.subTest(fault=fault):
+                self.assertNotEqual((await self.verdicts("r-rollout", fault))["R4"], "PASS")
+                self.assertIn(words, self.failed())
+        (self.out / "offer-checks.jsonl").unlink()
+        self.assertEqual((await self.verdicts("r-rollout", "slow"))["R4"], "PASS", self.failed())
+        kept = [json.loads(x) for x in (self.out / "offer-checks.jsonl").read_text().splitlines()]
+        # Two rounds with five voters, and what was refused.
+        voted = [one["voter"] for one in kept if one["may_vote"]]
+        self.assertEqual(sorted(voted), sorted(["v1", "v2", "v3", "v4", "v5"] * 2))
+        self.assertGreater(len(kept), 20)
+        self.assertEqual(
+            {one["network"] for one in kept}, {rollout.GLOBAL_ID, rollout.GLOBAL_ID - 1}
+        )
+
+    async def test_a_voter_asks_only_its_own_node(self):
+        town = self.town("r-rollout")
+        town.config, town.plain_tosctl = self.out / "all.json", Path("/bin/tosctl")
+        nodes = {f"node-{i}": {"server_address": f"10.0.0.{i}:1"} for i in range(1, 7)}
+        _ = town.config.write_text(json.dumps({"nodes": nodes, "chain_rpc": {}, "other": 1}))
+        with mock.patch.object(Town, "beside", lambda *a: Path(f"{a[2]}-{a[1]}")):
+            tosctl, config = town.voters_tosctl("v3")
+            self.assertEqual(town.voters_tosctl("v3"), (tosctl, config))
+        self.assertEqual(tosctl, Path("/bin/tosctl-v3"))
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        document = json.loads(config.read_text())
+        self.assertEqual(document["nodes"], {"node-3": nodes["node-3"]})
+        url = f"http://127.0.0.1:{rehearsal.RPC_PORT}/jsonRPC"
+        self.assertEqual(document["chain_rpc"]["urls"], [url])
+
     async def test_the_one_that_was_forgotten(self):
         cases = {
             "careless": "masterchain blocks of v6, which is not",
@@ -711,15 +773,17 @@ class Rows(unittest.IsolatedAsyncioTestCase):
         town = self.town("r-rollout")
         given = rehearsal.StartOptions(args=["--validator-isolation", "--registry-allow-private"])
         self.assertEqual(town.old, {*town.seats, *town.relays, "p2"})
+        rpc = ["--json-rpc-address", f"127.0.0.1:{rehearsal.RPC_PORT}"]
         with mock.patch.object(rehearsal.IsolationRehearsal, "options", lambda *_: given):
-            self.assertEqual(list(town.options("v1").args), [])
+            self.assertEqual(list(town.options("v1").args), rpc)
             self.assertNotIn(rollout.ANSWERS, town.options("v1").env)
             town.run_with(False, "v1")
             self.assertEqual(town.space.engines["v1"], Path("new"))
-            self.assertEqual(list(town.options("v1").args), ["--registry-allow-private"])
+            self.assertEqual(list(town.options("v1").args), ["--registry-allow-private", *rpc])
             self.assertIn(rollout.ANSWERS, town.options("v1").env)
             town.with_option.add("v1")
-            self.assertEqual(list(town.options("v1").args), list(given.args))
+            self.assertEqual(list(town.options("v1").args), [*given.args, *rpc])
+            self.assertEqual(list(town.options("r1").args), [])
         self.assertEqual(self.town("r-left-behind").old, {"v6", "p2"})
 
     async def test_the_stakes(self):
