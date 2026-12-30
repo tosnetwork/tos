@@ -111,6 +111,10 @@
 #include "block-parse.h"
 #include "git.h"
 
+#ifdef TOS_SHORT_WAITS
+#include "validator/test-waits.h"
+#endif
+
 #if TOS_USE_JEMALLOC
 #include TOS_JEMALLOC_HEADER
 #endif
@@ -7426,6 +7430,12 @@ int main(int argc, char *argv[]) {
     LOG(ERROR) << "--log-rotate-mb and --log-keep-files need -l/--logname";
     std::_Exit(2);
   }
+#ifdef TOS_SHORT_WAITS
+  if (auto waits = tos::check_test_waits(); waits.is_error()) {
+    LOG(ERROR) << waits;
+    std::_Exit(2);
+  }
+#endif
   if (validator_consensus_cleanup_flags.enable && validator_consensus_cleanup_flags.disable) {
     LOG(ERROR) << "--enable-validator-consensus-cleanup and --disable-validator-consensus-cleanup are mutually "
                   "exclusive";

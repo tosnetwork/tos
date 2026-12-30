@@ -3,11 +3,16 @@
  *
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
+#include <cstdlib>
 #include <functional>
 
 #include "td/utils/Random.h"
+#include "td/utils/ScopeGuard.h"
 #include "td/utils/tests.h"
 #include "validator/isolation-policy.h"
+#ifdef TOS_SHORT_WAITS
+#include "validator/test-waits.h"
+#endif
 
 using namespace tos;
 using namespace tos::validator;
@@ -456,6 +461,69 @@ TEST(IsolationPolicy, HoldsAfterALagSeenLater) {
   net.table.dial_only = false;
   ASSERT_EQ(6 * 3600.0, net.run(7 * 3600));
 }
+
+// The variable shortens the waits in a test build, and does nothing in any other.
+TEST(IsolationPolicy, WaitsThatATestShortens) {
+#ifdef TOS_SHORT_WAITS
+  constexpr double kSettle = 60, kHold = 300, kReturn = 120;
+#else
+  constexpr double kSettle = 600, kHold = 6 * 3600, kReturn = 600;
+#endif
+  ::setenv("TOS_TEST_ISOLATION_WAITS", "settle=60,before_end=120,hold=300,record=3600", 1);
+  SCOPE_EXIT {
+    ::unsetenv("TOS_TEST_ISOLATION_WAITS");
+  };
+  Net net;
+  ASSERT_EQ(kSettle - 1, net.run(kSettle - 1));
+  ASSERT_TRUE(net.last() == Action::none);
+  net.isolate();
+  net.chain_stops = net.now;
+  ASSERT_EQ(60.0, net.run(100));
+  net.chain_stops = {};
+  ASSERT_EQ(kHold, net.run(7 * 3600));
+
+  Net ends;
+  ends.set_next({1, 2, 3, 4, 5});
+  ends.isolate();
+  ends.in.current_set_until = ends.chain_time({}) + 1000;
+  ASSERT_EQ(1000 - kReturn, ends.run(2000));
+  ASSERT_TRUE(ends.last() == Action::open);
+}
+
+#ifdef TOS_SHORT_WAITS
+TEST(IsolationPolicy, OnlyGoodWaitsAreTaken) {
+  auto good = parse_test_waits("record=60,settle=600,hold=1,before_end=2").move_as_ok();
+  ASSERT_EQ(4u, good.size());
+  ASSERT_EQ(600.0, good.at("settle"));
+  ASSERT_EQ(2.0, good.at("before_end"));
+  ASSERT_EQ(1.0, good.at("hold"));
+  ASSERT_EQ(60.0, good.at("record"));
+  // Each is wrong in one thing only.
+  const std::string rest = ",before_end=60,hold=180,record=300";
+  parse_test_waits("settle=60" + rest).ensure();
+  for (std::string bad : {"", "settle", "settle=", "settle=0", "settle=-1", "settle=601", "settle=6e1", "settle= 60",
+                          "settle=60s", "settle=60,", ",settle=60", "settle=60,settle=60", "settle=60;", "Settle=60",
+                          "settle=60,fresh=60", "settle=99999999999"}) {
+    LOG_CHECK(parse_test_waits(bad + rest).is_error()) << bad;
+  }
+  for (std::string bad :
+       {"", "settle=60", "settle=60,before_end=60,hold=180", "settle=60,before_end=601,hold=180,record=300",
+        "settle=60,before_end=60,hold=21601,record=300", "settle=60,before_end=60,hold=180,record=59",
+        "settle=60,before_end=60,hold=180,record=3601"}) {
+    LOG_CHECK(parse_test_waits(bad).is_error()) << bad;
+  }
+
+  ::setenv("TOS_TEST_ISOLATION_WAITS", "settle=0", 1);
+  SCOPE_EXIT {
+    ::unsetenv("TOS_TEST_ISOLATION_WAITS");
+  };
+  ASSERT_TRUE(check_test_waits().is_error());
+  ::setenv("TOS_TEST_ISOLATION_WAITS", "settle=1,before_end=1,hold=1,record=60", 1);
+  ASSERT_TRUE(check_test_waits().is_ok());
+  ::unsetenv("TOS_TEST_ISOLATION_WAITS");
+  ASSERT_TRUE(check_test_waits().is_ok());
+}
+#endif
 
 TEST(IsolationPolicy, AnInterruptionStartsTheWaitAgain) {
   Net net;
