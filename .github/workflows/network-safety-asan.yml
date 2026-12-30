@@ -54,6 +54,7 @@ on:
       - 'test/test-overlay-broadcast-capacity.cpp'
       - 'test/test-overlay-simple-broadcast-entry.cpp'
       - 'test/test-overlay-instances.cpp'
+      - 'test/test-overlay-peer-cleanup.cpp'
       - 'test/test-overlay-returning-peers.cpp'
       - 'test/test-relay-externals.cpp'
       - 'test/test-registry-snapshot.cpp'
@@ -178,6 +179,7 @@ jobs:
           test-overlay-broadcast-capacity \
           test-overlay-simple-broadcast-entry \
           test-overlay-instances \
+          test-overlay-peer-cleanup \
           test-overlay-returning-peers \
           test-relay-externals \
           test-registry-snapshot \
@@ -237,6 +239,7 @@ jobs:
             "test-overlay-broadcast-capacity",
             "test-overlay-simple-broadcast-entry",
             "test-overlay-instances",
+            "test-overlay-peer-cleanup",
             "test-overlay-returning-peers",
             "test-relay-externals",
             "test-registry-snapshot",

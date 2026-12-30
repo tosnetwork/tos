@@ -2841,6 +2841,7 @@ set_tests_properties(
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
   test-overlay-instances
+  test-overlay-peer-cleanup
   test-overlay-returning-peers
   test-relay-externals
   test-http-server-limits
