@@ -2142,7 +2142,8 @@ class IsolationRehearsal(Rehearsal):
 
     @property
     def base_install(self) -> Install:
-        """What the network is made with, and the program of the DHT."""
+        """What makes the zero state, and the program of the DHT. The driver itself asks the nodes
+        with the library of `install`: that of an older release refuses questions that it lacks."""
         return self.install
 
     def choose_programs(self):
@@ -5452,8 +5453,9 @@ class IsolationRehearsal(Rehearsal):
             self.space.create()
             self.space.prove_separation()
             async with Network(
-                self.base_install,
+                self.install,
                 self.out / "network",
+                genesis_install=self.base_install,
                 base_port=23_500,
                 process_backend=self.space,
                 direct_node_logs=True,

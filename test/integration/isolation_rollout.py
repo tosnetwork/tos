@@ -193,6 +193,7 @@ class Rollout(IsolationRehearsal):
     def choose_programs(self):
         begin_old = (LAST, READER) if self.group and "R5" in self.group.rows else ()
         self.run_with(True, *(begin_old or (*self.seats, *self.relays, READER)))
+        self.space.engines |= dict.fromkeys(self.dhts, self.base_install.dht_server_exe)
 
     def run_with(self, old: bool, *names: str):
         """What they are started with from now on."""
@@ -257,6 +258,9 @@ class Rollout(IsolationRehearsal):
     @override
     async def first_order(self):
         """Nobody has the option for the isolation yet."""
+        # Whoever watches the nodes passes over an error. Here it ends the run, and says why.
+        for name in self.seats:
+            _ = await self.read_progress(name)
         self.watchers.append(asyncio.create_task(self.keep_electing()))
 
     @override

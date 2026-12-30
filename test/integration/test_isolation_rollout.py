@@ -233,7 +233,9 @@ class Town(rollout.Rollout):
         late = "v6" if "lagging-late" in wrong else "none"
         self.trouble_after = "v2" if {"lagging", "hidden"} & set(wrong) else late
         self.test_engine = Path("new")
-        self._before = cast(Any, mock.Mock(validator_engine_exe=Path("old")))
+        self._before = cast(
+            Any, mock.Mock(validator_engine_exe=Path("old"), dht_server_exe=Path("old-dht"))
+        )
         self.install = cast(Any, mock.Mock(validator_engine_exe=Path("new")))
         self.operators = cast(Any, [None] * 6)
         self.registered, self.relays_there, self.offers = set(), set(), {}
@@ -776,6 +778,42 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             with self.subTest(fault=fault):
                 self.assertEqual(await self.verdicts("r-left-behind", fault), {"R5": "FAIL"})
                 self.assertIn(words, self.failed())
+
+    async def test_the_driver_asks_with_the_new_library(self):
+        """The library of the old release refuses the question for the height of a node. The rest of
+        the network is made with the old one."""
+        town = self.town("r-rollout")
+        with (
+            mock.patch.object(town, "space"),
+            mock.patch.object(town, "note"),
+            mock.patch.object(town, "log", create=True),
+            mock.patch.object(town, "report", lambda cause: cause),
+            mock.patch.object(rehearsal, "neighbour_table", lambda: {"table_fulls": 0}),
+            mock.patch.object(town, "table_was_full", lambda: None),
+            mock.patch.object(town, "ended", {}, create=True),
+            mock.patch.object(town, "most_neighbours", 0, create=True),
+            mock.patch.object(rehearsal, "Network", side_effect=Stopped("made")) as made,
+        ):
+            self.assertEqual(str(await town.rehearse()), "made")
+        self.assertIs(made.call_args.args[0], town.install)
+        self.assertIs(made.call_args.kwargs["genesis_install"], town.base_install)
+        self.assertEqual(town.space.engines["d1"], Path("old-dht"))
+
+    async def test_a_node_that_cannot_be_asked_ends_the_run(self):
+        town = self.town("r-rollout")
+        asked: list[str] = []
+
+        async def refuse(name: str):
+            asked.append(name)
+            if name == "v3":
+                raise ValueError("not a question for the console")
+
+        with (
+            mock.patch.object(town, "read_progress", refuse),
+            self.assertRaisesRegex(ValueError, "not a question"),
+        ):
+            await town.first_order()
+        self.assertEqual((asked, town.watchers), (["v1", "v2", "v3"], []))
 
     async def test_each_release_is_started_with_what_it_knows(self):
         town = self.town("r-rollout")
