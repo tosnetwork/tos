@@ -63,11 +63,15 @@ pub fn registry_address(salt: u32) -> anyhow::Result<MsgAddressInt> {
     MsgAddressInt::with_params(MASTERCHAIN, id)
 }
 
+/// Every deployment this release knows, with its salt, the newest last.
+pub fn known_deployments() -> anyhow::Result<Vec<(u32, MsgAddressInt)>> {
+    KNOWN_SALTS.iter().map(|salt| Ok((*salt, registry_address(*salt)?))).collect()
+}
+
 /// The deployment that configuration parameter 46 names, when this release knows it. The
 /// caller sends only to the address returned, never to the one it was told.
 pub fn known_registry(named: &[u8; 32]) -> anyhow::Result<MsgAddressInt> {
-    for salt in KNOWN_SALTS {
-        let address = registry_address(salt)?;
+    for (_, address) in known_deployments()? {
         if address.address().get_bytestring(0) == named {
             return Ok(address);
         }
@@ -94,16 +98,21 @@ pub struct RegistryRow {
     pub operator: [u8; 32],
 }
 
-/// The two tables in the registry's data: the rows of the validators, and the relays.
-fn tables(data: Cell) -> anyhow::Result<(HashmapE, HashmapE)> {
+/// The salt in the registry's data, which has to be of the version this release knows.
+pub fn registry_salt(data: Cell) -> anyhow::Result<u32> {
+    Ok(tables(data)?.0)
+}
+
+/// The registry's data: the salt, the rows of the validators, and the relays.
+fn tables(data: Cell) -> anyhow::Result<(u32, HashmapE, HashmapE)> {
     let mut data = SliceData::load_cell(data)?;
     ensure!(data.get_next_byte()? == DATA_TAG, "unknown version of the validator registry");
-    let _salt = data.get_next_u32()?;
+    let salt = data.get_next_u32()?;
     let _count = data.get_next_u16()?;
     let rows = HashmapE::with_hashmap(256, data.get_next_dictionary()?);
     let relays = HashmapE::with_hashmap(256, data.get_next_dictionary()?);
     ensure!(data.is_empty_cell(), "unexpected data after the validator registry");
-    Ok((rows, relays))
+    Ok((salt, rows, relays))
 }
 
 fn next_address(slice: &mut SliceData) -> anyhow::Result<Option<SocketAddrV4>> {
@@ -130,7 +139,7 @@ pub fn registry_row(
     data: Cell,
     validator_id: &MsgAddressInt,
 ) -> anyhow::Result<Option<RegistryRow>> {
-    let (rows, _) = tables(data)?;
+    let (_, rows, _) = tables(data)?;
     let Some(mut row) = rows.get(validator_id.address().clone())? else {
         return Ok(None);
     };
@@ -173,7 +182,7 @@ pub struct RelayRow {
 
 /// The list of relays in the registry's data, by ADNL id.
 pub fn relay_rows(data: Cell) -> anyhow::Result<BTreeMap<[u8; 32], RelayRow>> {
-    let (_, relays) = tables(data)?;
+    let (_, _, relays) = tables(data)?;
     let mut rows = BTreeMap::new();
     relays.iterate_slices(|mut key, mut row| {
         let address = next_address(&mut row)?;
