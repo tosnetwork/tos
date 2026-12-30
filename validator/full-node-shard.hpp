@@ -93,29 +93,11 @@ class FullNodeShardImpl : public FullNodeShard {
                             td::BufferSlice data) override;
   void send_block_finality_broadcast(BlockFinalityBroadcast finality) override;
 
-  void download_next_blocks(BlockHandle handle, td::Promise<BlockHandle> promise) override;
-  void download_block(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
-                      td::Promise<ReceivedBlock> promise) override;
-  void download_zero_state(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
-                           td::Promise<DownloadedPersistentState> promise) override;
-  void download_persistent_state(BlockIdExt id, BlockIdExt masterchain_block_id, PersistentStateType type,
-                                 td::uint32 priority, td::Timestamp timeout,
-                                 td::Promise<DownloadedPersistentState> promise) override;
-
-  void download_block_proof(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
-                            td::Promise<td::BufferSlice> promise) override;
-  void download_block_proof_link(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
-                                 td::Promise<td::BufferSlice> promise) override;
-  void get_next_key_blocks(BlockIdExt block_id, td::Timestamp timeout,
-                           td::Promise<std::vector<BlockIdExt>> promise) override;
-  void download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, ArchiveDownloadDir tmp_dir,
-                        td::Timestamp timeout, td::uint32 window, bool speculative,
-                        td::Promise<std::string> promise) override;
+  void with_route(td::Promise<DownloadRoute *> promise) override {
+    promise.set_value(&route_);
+  }
   void probe_next_masterchain_block(BlockIdExt prev, td::Timestamp deadline, td::uint32 probe_budget,
                                     td::Promise<startup_catchup::RoundResult> promise) override;
-  void download_out_msg_queue_proof(ShardIdFull dst_shard, std::vector<BlockIdExt> blocks,
-                                    block::ImportedMsgQueueLimits limits, td::Timestamp timeout,
-                                    td::Promise<std::vector<td::Ref<OutMsgQueueProof>>> promise) override;
 
   void get_build_record_neighbours(td::Promise<BuildRecordNeighbours> promise) override;
   void send_build_record(td::uint64 overlay_generation, PublicKeyHash send_as, td::BufferSlice record) override;

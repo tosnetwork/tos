@@ -722,6 +722,11 @@ class ArchiveShard : public FullNodeShardImpl {
                           {}, {}, false, false) {
   }
 
+  void download_archive(BlockSeqno seqno, ShardIdFull shard, ArchiveDownloadDir dir, td::Timestamp timeout,
+                        td::uint32 window, bool speculative, td::Promise<std::string> promise) {
+    download_route().download_archive(seqno, shard, std::move(dir), timeout, window, speculative, std::move(promise));
+  }
+
   void start_up() override {
     const auto alternate = node_id(0x33);
     download_route().got_neighbours({k_server, alternate});
@@ -774,8 +779,8 @@ void parallel_archive(Harness &h, bool all_missing, bool failed_primary, bool di
   auto start = td::Timestamp::now();
   h.run([&] {
     shard = td::actor::create_actor<ColdArchiveShard>("parallel-archive", overlays, h.manager());
-    td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100, ShardIdFull{masterchainId},
-                            h.root(), td::Timestamp::in(10), 4u, true, outcome->promise(outcome));
+    td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 100, ShardIdFull{masterchainId}, h.root(),
+                            td::Timestamp::in(10), 4u, true, outcome->promise(outcome));
   });
   if (all_missing) {
     require_refusal_is_retryable(h, outcome, start, 10, "both archive peers missing");
@@ -819,7 +824,7 @@ void retry_archive_provider(Harness &h, bool unreadable, bool predicted = false)
     second->next_window();
     auto result = std::make_shared<Outcome<std::string>>();
     h.run([&] {
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100,
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 100,
                               predicted ? ShardIdFull{basechainId, shardIdAll} : ShardIdFull{masterchainId}, h.root(),
                               td::Timestamp::in(10), 4u, predicted, result->promise(result));
     });
@@ -852,7 +857,7 @@ void live_archive_shutdown(Harness &h) {
   td::actor::ActorOwn<ColdArchiveShard> shard;
   h.run([&] {
     shard = td::actor::create_actor<ColdArchiveShard>("live-archive", overlays, h.manager());
-    td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 200, ShardIdFull{masterchainId},
+    td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 200, ShardIdFull{masterchainId},
                             ArchiveDownloadDir{path, owner}, td::Timestamp::in(10), 4u, true, result->promise(result));
   });
   h.wait_until([&] { return server->held() == 1; }, "did not hold second archive read");
@@ -897,7 +902,7 @@ void exhausted_archive_probes(Harness &h, bool base, bool primary_responds = fal
     }
     auto result = std::make_shared<Outcome<std::string>>();
     h.run([&] {
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, height,
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, height,
                               base ? ShardIdFull{basechainId, shardIdAll} : ShardIdFull{masterchainId}, h.root(),
                               td::Timestamp::in(10), 4u, speculative, result->promise(result));
     });
@@ -948,9 +953,8 @@ void promoted_archive_provider(Harness &h, bool late) {
     }
     auto result = std::make_shared<Outcome<std::string>>();
     h.run([&] {
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100,
-                              ShardIdFull{basechainId, shardIdAll}, h.root(), td::Timestamp::in(10), 4u, false,
-                              result->promise(result));
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 100, ShardIdFull{basechainId, shardIdAll},
+                              h.root(), td::Timestamp::in(10), 4u, false, result->promise(result));
     });
     return result;
   };
@@ -999,7 +1003,7 @@ void four_split_archives(Harness &h) {
     auto result = results.emplace_back(std::make_shared<Outcome<std::string>>());
     h.run([&] {
       auto prefix = ShardIdFull{basechainId, (2ULL * i + 1) << 61};
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100, prefix, h.root(),
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 100, prefix, h.root(),
                               td::Timestamp::in(10), 4u, false, result->promise(result));
     });
     h.wait_until([&] { return server->held() > i || result->done(); }, "missing split probe");
@@ -1033,7 +1037,7 @@ void cold_archive_history(Harness &h) {
     second->next_window();
     auto result = std::make_shared<Outcome<std::string>>();
     h.run([&] {
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, seqno, prefix, h.root(),
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, seqno, prefix, h.root(),
                               td::Timestamp::in(10), 4u, false, result->promise(result));
     });
     h.wait_until([&] { return result->done(); }, "cold archive request stalled");
@@ -1061,8 +1065,8 @@ void archive_retry_round_trip(Harness &h) {
     auto outcome = std::make_shared<Outcome<std::string>>();
     auto start = td::Timestamp::now();
     h.run([&] {
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100, ShardIdFull{masterchainId},
-                              h.root(), td::Timestamp::in(10), 0u, false, outcome->promise(outcome));
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 100, ShardIdFull{masterchainId}, h.root(),
+                              td::Timestamp::in(10), 0u, false, outcome->promise(outcome));
     });
     require_refusal_is_retryable(h, outcome, start, 10, "archive round trip");
   };
@@ -1210,8 +1214,9 @@ void next_blocks_from_external_master(Harness &h) {
     shard = FullNodeShard::create(ShardIdFull{masterchainId, shardIdAll}, PublicKeyHash::zero(), k_local, fill(0),
                                   FullNodeOptions{}, {}, {}, {}, {}, overlays, h.manager(), client, {}, true, false);
     auto impl = td::actor::actor_dynamic_cast<FullNodeShardImpl>(shard.get());
-    td::actor::send_closure(impl, &FullNodeShardImpl::download_next_blocks, create_empty_block_handle(prev),
-                            downloaded->promise(downloaded));
+    td::actor::send_closure(impl, &FullNodeShardImpl::with_route, [=](td::Result<DownloadRoute *> route) {
+      route.move_as_ok()->download_next_blocks(create_empty_block_handle(prev), downloaded->promise(downloaded));
+    });
   });
   h.wait_until([&] { return downloaded->done(); }, "external master download did not finish");
   auto sent = server->sent();

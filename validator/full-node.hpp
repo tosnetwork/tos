@@ -47,6 +47,13 @@ namespace validator {
 
 namespace fullnode {
 
+// Where a download can go. A side that the node does not have is empty.
+struct DownloadSides {
+  td::actor::ActorId<FullNodeFastSyncOverlay> own;
+  bool own_first = false;
+  td::actor::ActorId<FullNodeShard> shard;
+};
+
 class FullNodeImpl : public FullNode {
   friend struct FastSyncSelectionTest;
 
@@ -239,17 +246,12 @@ class FullNodeImpl : public FullNode {
   void finish_leaving();
   bool has_validator_registry_ = false;
 
-  // Each download takes one way for all of its time, chosen anew for every
-  // download: through the public overlay, or, if the shard asked for has none,
-  // through an own one. An empty answer is the public one.
-  // A relay that is no validator asks for small things, that is for blocks,
-  // proofs and key blocks, in its own overlay also beside a public one, and
-  // takes the public one after it in the same download. So neither network can
-  // hold it up. States and archives stay public: they are what costs the
-  // validators most, and a relay follows the chain without them.
-  td::actor::ActorId<FullNodeShard> get_public_shard(ShardIdFull shard, bool historical = false);
-  td::actor::ActorId<FullNodeFastSyncOverlay> choose_own_overlay(ShardIdFull shard, bool no_public_overlay);
-  td::actor::ActorId<FullNodeFastSyncOverlay> choose_own_overlay_for_small(ShardIdFull shard, bool no_public_overlay);
+  // One rule for every download and every node: first inside while enough
+  // validators answer there, and first in public otherwise. If that brings
+  // nothing, the other side follows in the same download, so that neither
+  // network can hold a node up. An isolated node has no public side.
+  // Everything goes to the external master if there is one.
+  DownloadSides get_download_sides(ShardIdFull shard, bool historical = false);
   std::set<adnl::AdnlNodeIdShort> local_adnl_ids() const;
   int wc_monitor_min_split_ = 0;
 

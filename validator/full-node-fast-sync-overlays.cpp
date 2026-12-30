@@ -687,12 +687,6 @@ bool FullNodeFastSyncOverlays::is_validator(PublicKeyHash key) const {
                             adnl::AdnlNodeIdShort{key});
 }
 
-bool FullNodeFastSyncOverlays::is_only_relay() const {
-  return !id_to_overlays_.empty() && std::ranges::all_of(id_to_overlays_, [&](const auto &entry) {
-    return !entry.second.is_validator_ && relays_.contains(entry.first);
-  });
-}
-
 void FullNodeFastSyncOverlays::set_relays(std::set<adnl::AdnlNodeIdShort> relays, BlockSeqno mc_seqno) {
   std::vector<adnl::AdnlNodeIdShort> added, removed;
   std::set_difference(relays.begin(), relays.end(), relays_.begin(), relays_.end(), std::back_inserter(added));
@@ -710,18 +704,30 @@ void FullNodeFastSyncOverlays::set_relays(std::set<adnl::AdnlNodeIdShort> relays
   }
 }
 
-td::actor::ActorId<FullNodeFastSyncOverlay> FullNodeFastSyncOverlays::choose_download_overlay(ShardIdFull shard) {
+std::pair<td::actor::ActorId<FullNodeFastSyncOverlay>, bool> FullNodeFastSyncOverlays::choose_download_overlay(
+    ShardIdFull shard) {
+  // Below this number an overlay is still asked, only after the public one: a network with a handful of validators
+  // would lose its own overlay for downloads as soon as a few of them are away.
+  const size_t few = std::min<size_t>(current_validators_adnl_.size() / 2, 20);
+  td::actor::ActorId<FullNodeFastSyncOverlay> with_few;
   for (auto &[_, overlays] : id_to_overlays_) {
     ShardIdFull cur_shard = shard;
     while (!overlays.overlays_.contains(cur_shard) && cur_shard.pfx_len() != 0) {
       cur_shard = shard_parent(cur_shard);
     }
     auto count = overlays.source_counts_.find(cur_shard);
-    if (count != overlays.source_counts_.end() && count->second->load(std::memory_order_relaxed) > 0) {
-      return overlays.overlays_.at(cur_shard).get();
+    if (count == overlays.source_counts_.end()) {
+      continue;
+    }
+    const size_t alive = count->second->load(std::memory_order_relaxed);
+    if (alive > few) {
+      return {overlays.overlays_.at(cur_shard).get(), true};
+    }
+    if (alive > 0 && with_few.empty()) {
+      with_few = overlays.overlays_.at(cur_shard).get();
     }
   }
-  return {};
+  return {with_few, false};
 }
 
 namespace {

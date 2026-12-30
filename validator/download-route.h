@@ -188,6 +188,14 @@ class DownloadRoute {
 
   void download_next_blocks(BlockHandle handle, td::Promise<BlockHandle> promise);
   void download_block(BlockIdExt id, td::uint32 priority, td::Timestamp timeout, td::Promise<ReceivedBlock> promise);
+  // Persistent state downloads return DownloadedPersistentState. Small
+  // states ride the in-memory branch (BudgetedBufferSlice) and keep the
+  // existing fast path; larger states ride the on-disk branch
+  // (BudgetedStateFile) where the downloader streams chunks into a
+  // tempfile via pwrite. The download budget reservation is RAII-tied
+  // to the wrapping handle so it is only released when the last
+  // shared_ptr ref drops (i.e., when the downstream consumer is done
+  // with either the BufferSlice or the tempfile).
   void download_zero_state(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
                            td::Promise<DownloadedPersistentState> promise);
   void download_persistent_state(BlockIdExt id, BlockIdExt masterchain_block_id, PersistentStateType type,
