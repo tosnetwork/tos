@@ -1433,7 +1433,7 @@ void QuicSender::on_stream_complete(QuicConnectionId cid, QuicStreamID stream_id
   }
 
   auto data = r_data.move_as_ok();
-  if (data.empty()) {
+  if (data.empty() && connection->is_outbound) {
     return;  // currently message will trigger empty response
   }
 
@@ -1461,6 +1461,9 @@ void QuicSender::on_stream_complete(QuicConnectionId cid, QuicStreamID stream_id
   LOG(ERROR) << "malformed message from CID:" << cid << " SID:" << stream_id << " size:" << data.size()
              << " tl_id:" << td::format::as_hex(get_magic(data))
              << " head:" << td::format::as_hex_dump<4>(data.as_slice().truncate(32));
+  if (!connection->is_outbound) {
+    td::actor::send_closure(connection->server, &QuicServer::shutdown_stream, cid, stream_id);
+  }
 }
 
 void QuicSender::on_stream_closed(QuicConnectionId cid, QuicStreamID stream_id) {
@@ -1473,7 +1476,8 @@ void QuicSender::on_stream_closed(QuicConnectionId cid, QuicStreamID stream_id) 
   if (resp_it == connection->responses.end()) {
     return;
   }
-  resp_it->second.set_error(td::Status::Error("stream closed"));
+  // The peer refused the query or could not answer it. Unlike a timeout this is no sign of a silent peer.
+  resp_it->second.set_error(td::Status::Error(ErrorCode::failure, "stream closed"));
   connection->responses.erase(resp_it);
 }
 
@@ -1540,9 +1544,17 @@ td::actor::Task<> QuicSender::on_inbound_query(std::shared_ptr<Connection> conne
   // input FIN), not under the shorter deadline RLDP gives it. The RLDP bound
   // on live refusal answers does not cover answers sent here.
   auto answer = co_await td::actor::ask(adnl_, &adnl::AdnlPeerTable::deliver_query, connection->path.second,
-                                        connection->path.first, std::move(query));
+                                        connection->path.first, std::move(query))
+                    .wrap();
   charge.reset();
-  td::BufferSlice wire_data = create_serialize_tl_object<tos_api::quic_answer>(std::move(answer));
+  // The answer finishes the stream, or the reset here when the query was refused or failed, so that
+  // the peer learns it at once instead of waiting for its own deadline.
+  if (answer.is_error()) {
+    LOG(DEBUG) << "inbound query cid=" << connection->cid << " sid=" << stream_id << ": " << answer.error();
+    td::actor::send_closure(connection->server, &QuicServer::shutdown_stream, connection->cid, stream_id);
+    co_return td::Unit{};
+  }
+  td::BufferSlice wire_data = create_serialize_tl_object<tos_api::quic_answer>(answer.move_as_ok());
   td::actor::send_closure(connection->server, &QuicServer::send_stream, connection->cid, stream_id,
                           std::move(wire_data), true);
   co_return td::Unit{};

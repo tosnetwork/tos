@@ -30,10 +30,10 @@
 // version is unknown and falls back to single blocks for that peer.
 //
 // One persistent-state download runs over two real QUIC nodes instead of the
-// stand-in transport, with the production limits: the peer leaves the slice
-// past its heavy window unanswered, and the download must ask for that slice
+// stand-in transport, with the production limits: the peer refuses the slice
+// past its heavy window three times, and the download must ask for that slice
 // again and finish with the bytes it already had. Only the transport decides
-// what error an unanswered query ends with, so a stand-in cannot show this.
+// what error a refused query ends with, so a stand-in cannot show this.
 
 #include <atomic>
 #include <cstdio>
@@ -1851,7 +1851,10 @@ class StateServerCallback : public adnl::Adnl::Callback {
     auto function = server_->admission.admit_or_answer(src, std::move(data), answer, td::Timestamp::at(server_->clock));
     if (!function) {
       server_->refused.push_back(offset);
-      server_->clock += 2.0 * k_default_ratelimit_window_size;
+      // The window stays full for more retries than a download allows a silent peer.
+      if (server_->refused.size() == 3) {
+        server_->clock += 2.0 * k_default_ratelimit_window_size;
+      }
       return;
     }
     promise = adnl::drop_answer_metadata(std::move(answer));
@@ -2005,11 +2008,11 @@ void resumed_state_over_quic(Harness &h) {
         .release();
   });
   h.wait_until([&] { return outcome->done(); }, "state download over QUIC did not end", 125.0);
-  require_ok(*outcome->result, "state download over QUIC after an unanswered slice");
+  require_ok(*outcome->result, "state download over QUIC after a refused slice");
   {
     std::unique_lock lock(server->mutex);
-    require(server->refused == std::vector<td::int64>{k_window_slices * k_slice},
-            "the slice past the window was not refused exactly once");
+    require(server->refused == std::vector<td::int64>(3, k_window_slices * k_slice),
+            "the slice past the window was not refused exactly three times");
     std::vector<td::int64> once;
     for (td::int64 i = 0; i < k_slices; i++) {
       once.push_back(i * k_slice);
@@ -2030,7 +2033,7 @@ void resumed_state_over_quic(Harness &h) {
     }
   });
   h.settle(0.2);
-  std::printf("  ok: a state download over QUIC resumes after an unanswered slice\n");
+  std::printf("  ok: a state download over QUIC resumes after a refused slice\n");
 }
 
 }  // namespace

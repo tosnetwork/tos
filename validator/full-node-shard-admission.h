@@ -126,7 +126,7 @@ inline std::shared_ptr<FullNodeRateLimiter> make_full_node_rate_limiter(const Fu
 // which every requester of that type takes as "not ready, ask again". Only
 // types with a served handler and such an empty reply are listed. Raw block
 // and proof downloads have no empty reply and prepareBlocks has no handler,
-// so they and every other type keep the silent refusal. The reply is fixed
+// so they and every other type keep the refusal itself. The reply is fixed
 // and built here without any lookup.
 inline std::optional<td::BufferSlice> capacity_refusal_answer(td::int32 function_id) {
   switch (function_id) {
@@ -217,7 +217,7 @@ inline RefusalAnswerLimits default_refusal_answer_limits() {
 
 // The budget for answering capacity refusals, shared by every shard actor
 // that shares the node's limiter. Each answer is charged once to the global
-// bucket and once to its source's; past either, the refusal stays silent.
+// bucket and once to its source's; past either, the refusal itself is passed on.
 // Sources are kept in order of their latest charge and dropped once their
 // bucket is full again, when they are indistinguishable from a new source.
 // Only aggregate counts are kept; with a sink, they are also added to it,
@@ -416,8 +416,9 @@ class ShardQueryAdmission {
   }
 
   // The reply to a query refused for capacity: its type's empty answer while
-  // the refusal-answer budget lasts, otherwise the refusal error, which leaves
-  // the requester to its own timeout as before. An answer may stay in the
+  // the refusal-answer budget lasts, otherwise the refusal error, which QUIC
+  // passes on by resetting the stream; over the other transports the requester
+  // is left to its own timeout. An answer may stay in the
   // transport for k_refusal_answer_lifetime from `now`, an absolute deadline
   // set here once and never restarted on the way to the transport.
   td::Result<adnl::AdnlQueryAnswer> answer_capacity_refusal(adnl::AdnlNodeIdShort src,

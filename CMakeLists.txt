@@ -2758,6 +2758,8 @@ add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
   -p 9000 -d tmp-dir-test-quic-response-timeouts -f ResponseTimeout)
 add_test(NAME quic-sender-response-size-limit COMMAND test-quic-sender
   -p 17000 -d tmp-dir-test-quic-response-size-limit -f ResponseSizeLimitIsNotATimeout)
+add_test(NAME quic-sender-refused-query COMMAND test-quic-sender
+  -p 19000 -d tmp-dir-test-quic-refused-query -f QuicRefusedQuery)
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
 add_test(NAME quic-sender-known-peer-address COMMAND test-quic-sender
@@ -2807,6 +2809,7 @@ set_tests_properties(
   quic-sender-tls-key-mismatch
   quic-sender-response-timeouts
   quic-sender-response-size-limit
+  quic-sender-refused-query
   quic-sender-restart
   quic-sender-dial-backoff
   quic-sender-dialed-addresses

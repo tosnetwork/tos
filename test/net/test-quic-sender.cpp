@@ -1852,6 +1852,62 @@ TEST(QuicSender, ManyStreams) {
   });
 }
 
+// Polls `predicate` on the test actor until it holds or `timeout` passes.
+template <class Predicate>
+td::actor::Task<td::Unit> poll_until(Predicate&& predicate, double timeout, const char* what) {
+  auto deadline = td::Timestamp::in(timeout);
+  while (!predicate()) {
+    LOG_CHECK(!deadline.is_in_past()) << "timed out waiting: " << what;
+    co_await td::actor::coro_sleep(td::Timestamp::in(0.02));
+  }
+  co_return td::Unit{};
+}
+
+// A query its handler refuses ends at once for the asker, with an error that is not a timeout, and
+// holds no stream afterwards. The connection goes on.
+TEST(QuicRefusedQuery, EndsAtOnceForTheAsker) {
+  run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
+    auto budget = global_stream_budget(64, 1 << 20);
+    auto options = quic_test_options();
+    options.inbound_stream_budget = budget;
+    auto a = co_await t.create_node("refused-a", next_port());
+    auto b = co_await t.create_node("refused-b", next_port(), std::nullopt, "127.0.0.1", options);
+    t.add_peer(a, b);
+    t.add_peer(b, a);
+    td::actor::send_closure(b.adnl, &tos::adnl::Adnl::subscribe, b.id, "L", std::make_unique<LimitedEchoCallback>(8));
+    ASSERT_EQ((co_await t.send_query(a, b, "ready")).as_slice(), td::Slice("Qready"));
+
+    for (int i = 0; i < 100; i++) {
+      auto started = td::Time::now();
+      // One query over the handler's limit, and one with a prefix that nobody serves.
+      auto refused = co_await t.send_prefixed_query_ex(a, b, i % 2 ? "L" : "?", "a long question", 20.0, 1024).wrap();
+      ASSERT_TRUE(refused.is_error());
+      ASSERT_TRUE(refused.error().code() != tos::ErrorCode::timeout);
+      ASSERT_TRUE(td::Time::now() < started + 10.0);
+    }
+    ASSERT_EQ((co_await t.send_prefixed_query_ex(a, b, "L", "short", 20.0, 1024)).as_slice(), td::Slice("Lshort"));
+    co_await poll_until([&] { return budget->streams() == 0; }, 10.0, "the streams of the refused queries");
+    co_return td::Unit{};
+  });
+}
+
+// The same for a stream whose content is no request.
+TEST(QuicRefusedQuery, MalformedRequestIsReset) {
+  run_raw_quic_test([](RawQuicTestRunner& t) -> td::actor::Task<td::Unit> {
+    constexpr int kQuicPortOffset = 1000;  // QuicSender::NODE_PORT_OFFSET
+    auto budget = global_stream_budget(8, 1 << 20);
+    auto options = quic_test_options();
+    options.inbound_stream_budget = budget;
+    auto receiver = co_await t.create_sender_node("malformed", next_port(), options);
+    auto client = co_await t.create_endpoint(quic_test_options());
+    auto cid = co_await t.connect_raw_to(client, receiver.port + kQuicPortOffset);
+    auto sid = co_await t.send_and_fin_stream(client, cid, 'x');
+    co_await t.wait_for_stream_close(client, sid);
+    co_await poll_until([&] { return budget->streams() == 0; }, 10.0, "the stream of the malformed request");
+    co_return td::Unit{};
+  });
+}
+
 TEST(QuicSender, MoreThan1024SequentialQueries) {
   run_test([](TestRunner& t) -> td::actor::Task<td::Unit> {
     constexpr size_t query_count = 1280;
@@ -3322,17 +3378,6 @@ TEST(QuicRateLimiter, CapacityOneDoesNotAllowExtraBurst) {
   expect_take(false);
 }
 
-// Polls `predicate` on the test actor until it holds or `timeout` passes.
-template <class Predicate>
-td::actor::Task<td::Unit> poll_until(Predicate&& predicate, double timeout, const char* what) {
-  auto deadline = td::Timestamp::in(timeout);
-  while (!predicate()) {
-    LOG_CHECK(!deadline.is_in_past()) << "timed out waiting: " << what;
-    co_await td::actor::coro_sleep(td::Timestamp::in(0.02));
-  }
-  co_return td::Unit{};
-}
-
 // Peer-initiated streams are admitted against a budget shared by every
 // connection before any state is created for them; a stream past it is reset,
 // the streams already open are untouched, and every slot comes back when its
@@ -3921,14 +3966,21 @@ TEST(QuicInboundStreamTimeout, InputFinCannotDiscardTheLifetimeOfAHeldSlot) {
     options.inbound_stream_lifetime = 5.0;
     options.inbound_stream_budget = budget;
     auto receiver = co_await t.create_sender_node("fin-lifetime", next_port(), options);
+    auto held = std::make_shared<HeldQueries>();
+    td::actor::send_closure(receiver.adnl, &tos::adnl::Adnl::subscribe, receiver.id, "H",
+                            std::make_unique<HoldingCallback>(held));
     auto client = co_await t.create_endpoint(quic_test_options());
     auto cid = co_await t.connect_raw_to(client, receiver.port + 1000);
-    auto sid = co_await t.send_partial_stream(client, cid, 'x');
+    auto wire = tos::serialize_tl_object(tos::create_tl_object<tos::tos_api::quic_query>(td::BufferSlice("H")), true);
+    auto sid = co_await t.open_stream_with_retry(client, cid);
+    co_await td::actor::ask(client.server, &tos::quic::QuicServer::send_stream, cid, sid,
+                            td::BufferSlice(wire.as_slice().substr(0, 1)), false);
     co_await poll_until([&] { return budget->bytes() == 1; }, 3.0, "partial stream admitted before FIN");
-    co_await t.finish_stream(client, cid, sid);
-    // One byte is not a protocol message: the input is consumed, but the
-    // transport has not received an answer/FIN and still holds the slot.
-    co_await poll_until([&] { return budget->bytes() == 0; }, 1.0, "completed input consumed");
+    co_await td::actor::ask(client.server, &tos::quic::QuicServer::send_stream, cid, sid,
+                            td::BufferSlice(wire.as_slice().substr(1)), true);
+    // The input is complete, but the handler has not answered and the
+    // transport still holds the slot.
+    co_await poll_until([&] { return held->count() == 1; }, 1.0, "the query reached its handler");
     ASSERT_EQ(budget->streams(), 1u);
     jump_time_by(5.5);
     co_await poll_until([&] { return client.state->has_closed_stream(sid) && budget->streams() == 0; }, 0.5,
