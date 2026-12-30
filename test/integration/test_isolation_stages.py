@@ -5,6 +5,7 @@ The driver is the real one, with made-up nodes. Needs the bindings, but no node 
 
 import asyncio
 import base64
+import json
 import math
 import sys
 import tempfile
@@ -494,13 +495,15 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         came: int | None = 7,
         grew: tuple[int, int] = (3, 3),
         public: bool = True,
+        announced: tuple[str, ...] = ("new", "new"),
     ) -> tuple[str, evidence.Row, list[str]]:
         """Row A13 or A14 with two validators. `packets` says what one of them sent to the relay,
         before and after the change of the registry. v2 goes back `back` seconds after the start,
         and both limit their transport again `new_list` seconds after the change. In A14, how long a
         message took that only r1 was given, before and after the change, how many packets came from
         it afterwards, and how many messages of relays each validator got. `public` says whether the
-        public nodes kept up with one relay."""
+        public nodes kept up with one relay, and `announced` which addresses the DHT has of the one
+        that has moved."""
         clock = SharedClock()
         begun = clock.now
         changed = math.inf
@@ -595,7 +598,8 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 standing=standing,
                 steady=steady,
                 relayed_to_all=mock.AsyncMock(side_effect=lambda *_: next(counts)),
-                ip=str,
+                ip=lambda who: "new" if name == "A13" else who,
+                announced=mock.AsyncMock(return_value=list(announced)),
             ),
             mock.patch.object(
                 rehearsal, "block_all_but", lambda name, who: done.append(f"{name} has only {who}")
@@ -618,6 +622,9 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("no readings", {"packets": lambda *_: None}, "NOT DECIDED"),
             ("one returns", {"packets": only_after, "back": 200}, "FAIL"),
             ("the public stands", {"packets": only_after, "public": False}, "FAIL"),
+            ("the old address", {"packets": only_after, "announced": ("old", "old")}, "FAIL"),
+            ("both of them", {"packets": only_after, "announced": ("new", "old")}, "FAIL"),
+            ("no address", {"packets": only_after, "announced": ()}, "NOT DECIDED"),
         ]
         for name, case, wanted in cases:
             with self.subTest(name):
@@ -725,13 +732,19 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ("not seen for 40 s", "p", 999, 999, False, "PASS"),
             ("not seen for 70 s", "p", 999, 999, False, "NOT DECIDED"),
             ("never seen", "p", 999, 999, False, "NOT DECIDED"),
+            ("only downloads", "p", 999, 999, False, "FAIL"),
+            ("no period", "p", 999, 999, False, "NOT DECIDED"),
             ("one stands", "p2", 5, 999, False, "FAIL"),
             ("the relay itself", "r2", 5, 999, False, "FAIL"),
             ("it recovers too late", "p", 5, 80, False, "FAIL"),
             ("it recovers in time", "p", 5, 60, False, "PASS"),
             ("and the run ends", "p", 5, 999, True, "FAIL"),
         ]
+        enough = {"shard(-1)": 5000, "shard(0)": 5000}
         for name, who, stands, goes_on, stopped, wanted in cases:
+            few = {"only downloads": {**enough, "shard(0)": 4999}, "no period": None}.get(
+                name, enough
+            )
             driver: Any = self.driver("a", {})
             clock = Clock()
             begun = clock.now
@@ -744,7 +757,8 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 for second in range(-10, 150):
                     still = node == who and stands < second < goes_on
                     looks.append((begun + second + 0.5, 100 + int(stands if still else second)))
-                driver.machines[node] = mock.Mock(looks=looks)
+                least = few if node == "p2" else {"shard(-1)": 12000, "shard(0)": 12000}
+                driver.machines[node] = mock.Mock(looks=looks, least_traffic=lambda *_, n=least: n)
             silent = {"not seen for 40 s": 80, "not seen for 70 s": 110, "never seen": 999}
             if until := silent.get(name):
                 since = -99 if until == 999 else 40
@@ -761,6 +775,44 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 row.finished = True
                 row.red("see A14", "", True)
                 self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
+
+    def test_packets_of_the_public_overlays(self):
+        line = (
+            "\x1b[1;33m[ 2][t 1][2026-12-30 10:0{}:00.250000000][overlay.cpp:397][!overlay.x][&W]\t"
+            "Overlay_traffic overlay_name={}(0,8000000000000000) overlay_id=9D07 "
+            "duration_sec=50.000000 out_bytes=1 in_bytes=2 out_pckts=3 in_pckts={}\x1b[0m\n"
+        )
+        path = self.out / "log"
+        periods = [(1, "shard", 9), (2, "shard", 700), (2, "fast-sync", 5), (3, "shard", 600)]
+        _ = path.write_text("".join(line.format(*period) for period in periods))
+        node: Any = mock.Mock(log_path=path, session_log_path=self.out / "session")
+        machine = rehearsal.Machine("p", node)
+        self.addCleanup(machine.log.close)
+        first = machine.written(b"2026-12-30 10:01:00.250000")
+        name = "shard(0,8000000000000000)"
+        self.assertEqual(machine.least_traffic(first, first + 300), {name: 600})
+        self.assertEqual(machine.least_traffic(first, first + 60), {name: 700})
+        # None of them is whole within that time.
+        self.assertIsNone(machine.least_traffic(first + 20, first + 110))
+
+    async def test_a_node_moves(self):
+        """The start writes the file of a node that is no validator anew, as the framework does."""
+        driver: Any = self.driver("a", {})
+        driver.moved, driver.space = set(), mock.Mock(ip=lambda _: "10.77.0.10")
+        document = {"addrs": [{"ip": int(rehearsal.IPv4Address("10.77.0.10"))}]}
+        path = self.out / "config.json"
+        _ = path.write_text(json.dumps(document))
+        kept = mock.Mock(addrs=[rehearsal.tos_api.Engine_addr(ip=document["addrs"][0]["ip"])])
+        driver.machines["r2"] = mock.Mock(node=mock.Mock(directory=self.out, _local_config=kept))
+        driver.check_config("r2")
+        with mock.patch.object(rehearsal, "sh"):
+            driver.move("r2")
+        driver.check_config("r2")
+        _ = path.write_text(json.dumps({"addrs": [{"ip": kept.addrs[0].ip}]}))
+        driver.check_config("r2")
+        _ = path.write_text(json.dumps(document))
+        with self.assertRaisesRegex(Stopped, "started with 10.77.0.10"):
+            driver.check_config("r2")
 
     async def test_a_relay_comes_and_goes(self):
         for name, times, whole, wanted in (

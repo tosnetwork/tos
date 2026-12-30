@@ -219,6 +219,10 @@ LAST_PACKETS = 10
 # validators than this. In two trials the furthest was 11 s, and 149 s where they stood.
 ALONE_AFTER = 30
 KEEPS_UP = 60
+# So many packets in 50 s come to a public node in each public overlay as long as it gets the blocks by
+# broadcast. With one relay it was more than 12000, and less than 1200 when it had to download them all.
+TRAFFIC_WINDOW = 50
+BY_BROADCAST = 5000
 # Until the last validator is back in the public network after no relay is left: the time to take over
 # the change, and the time for which a relay counts as seen.
 NOBODY_LEFT = TAKEN_OVER + FRESH
@@ -499,6 +503,8 @@ class Machine:
         # Lines about one of the two that could not be read.
         self.unread: list[str] = []
         self.told: bool = False
+        # Of the public overlays: when a period was over, how long it was, and the packets that came.
+        self.traffic: dict[str, list[tuple[float, float, int]]] = {}
         self.collated: list[tuple[float, int, int, int, bytes]] = []
         self.states: list[tuple[float, str, str, frozenset[str]]] = []
         self.watch: Watch = Watch()
@@ -534,6 +540,10 @@ class Machine:
         rb": received (?:query|message) %b (%b)(?=\s|\x1b|$)" % (REFUSAL, KEY.encode())
     )
 
+    TRAFFIC: re.Pattern[bytes] = re.compile(
+        rb"Overlay_traffic overlay_name=(shard\(\S+\)) .*duration_sec=([\d.]+) .*in_pckts=(\d+)"
+    )
+
     def read_logs(self):
         for line in self.log.lines():
             if match := self.LINE.search(line):
@@ -541,9 +551,13 @@ class Machine:
                     (self.written(match[1]), match[2].decode(errors="replace").strip())
                 )
                 continue
+            stamp = self.STAMP.search(line)
+            if stamp and (match := self.TRAFFIC.search(line)):
+                period = (self.written(stamp[1]), float(match[2]), int(match[3]))
+                self.traffic.setdefault(match[1].decode(), []).append(period)
+                continue
             if self.CHANGE not in line and self.REFUSAL not in line:
                 continue
-            stamp = self.STAMP.search(line)
             change, refusal = self.RELAYS.search(line), self.REFUSED.search(line)
             if stamp and change:
                 added, removed = (
@@ -593,6 +607,22 @@ class Machine:
         self.read_logs()
         count = sum(since <= at < until for at in self.refusals.get(relay, ()))
         return count or (0 if self.relays_known else None)
+
+    def least_traffic(self, start: float, end: float) -> dict[str, int] | None:
+        """How many packets came in each public overlay in 50 s, at least, of the periods that are
+        whole within that time. None if there is no such period for one of them."""
+        self.read_logs()
+        least: dict[str, int] = {}
+        for overlay, periods in self.traffic.items():
+            came = [
+                n / long * TRAFFIC_WINDOW
+                for at, long, n in periods
+                if start <= at - long < at <= end
+            ]
+            if not came:
+                return None
+            least[overlay] = int(min(came))
+        return least or None
 
     def at(self, what: str, since: float) -> tuple[float, str] | None:
         """The first line of the log since then that says so."""
@@ -825,10 +855,19 @@ class IsolationRehearsal(Rehearsal):
                 return True
 
             await eventually(f"the console of {name}", answers, 120)
+            self.check_config(name)
             self.machines[name].running = True
             self.machines[name].watch.is_back(time.time())
         self.note(f"started {', '.join(names)}")
         return begun
+
+    def check_config(self, name: str):
+        """A start may write the configuration anew. With an old address in it the node announces
+        that one, and the others answer to where nobody is."""
+        path = self.machines[name].node.directory / "config.json"
+        value = json.loads(path.read_text())["addrs"][0]["ip"]
+        if (used := str(IPv4Address(value % 2**32))) != self.ip(name):
+            raise Stopped(f"{name} is at {self.ip(name)}, and was started with {used}")
 
     async def halt(self, *names: str) -> float:
         """Stops nodes and says when the last one was gone."""
@@ -1380,30 +1419,45 @@ class IsolationRehearsal(Rehearsal):
         sockets = sh(*inside(name, "ss", "-lunH")).splitlines()
         return {int(line.split()[3].rsplit(":", 1)[1]) for line in sockets}
 
+    async def lookup(self, identity: bytes, server: int, *more: str) -> bool:
+        """Whether one of the DHT servers has an address of this identity."""
+        config = self.machines["p"].node.directory / "config.global.json"
+        port = next(self.lookup_ports)
+        process = await asyncio.create_subprocess_exec(
+            *inside("p", self.install.build_dir / "dht/dht-resolve", "-C", config),
+            *("-s", str(server), "-p", str(port), "-k", identity.hex()),
+            *("-n", "address", "-t", "8", *more),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        return await asyncio.wait_for(process.wait(), 30) == 0
+
+    async def announced(self, name: str) -> list[str]:
+        """The addresses that a relay or a public node has in the DHT, from each server."""
+        found: list[str] = []
+        for server in (0, 1):
+            path = self.out / f"address-{name}-{server}.json"
+            path.unlink(missing_ok=True)
+            identity = self.machines[name].node._fullnode_key.id
+            if await self.lookup(identity, server, "-j", str(path)):
+                addresses = json.loads(path.read_text())["addrs"]
+                found += [str(IPv4Address(address["ip"] % 2**32)) for address in addresses]
+        return found
+
     async def in_dht(self, names: Iterable[str]) -> dict[str, bool | None]:
         """Whether the address of a node can be looked up. None if even the address of the
         public node cannot be, so that nothing follows from an empty answer."""
-        config = self.machines["p"].node.directory / "config.global.json"
-
-        async def lookup(identity: bytes, server: int) -> bool:
-            port = next(self.lookup_ports)
-            process = await asyncio.create_subprocess_exec(
-                *inside("p", self.install.build_dir / "dht/dht-resolve", "-C", config),
-                *("-s", str(server), "-p", str(port), "-k", identity.hex()),
-                *("-n", "address", "-t", "8"),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            return await asyncio.wait_for(process.wait(), 30) == 0
 
         def identities(name: str) -> list[bytes]:
             node = self.machines[name].node
             return [node.adnl_identity, node._fullnode_key.id]
 
-        control = await asyncio.gather(*(lookup(identities("p")[1], server) for server in (0, 1)))
+        control = await asyncio.gather(
+            *(self.lookup(identities("p")[1], server) for server in (0, 1))
+        )
 
         async def one(name: str) -> bool | None:
-            questions = [lookup(key, server) for server in (0, 1) for key in identities(name)]
+            questions = [self.lookup(key, server) for server in (0, 1) for key in identities(name)]
             if any(await asyncio.gather(*questions)):
                 return True
             return False if all(control) else None
@@ -2010,8 +2064,14 @@ class IsolationRehearsal(Rehearsal):
         path = node.directory / "config.json"
         document = json.loads(path.read_text())
         value = int(IPv4Address(self.ip(name)))
-        document["addrs"][0]["ip"] = value - 2**32 if value >= 2**31 else value
+        value = value - 2**32 if value >= 2**31 else value
+        document["addrs"][0]["ip"] = value
         path.write_text(json.dumps(document))
+        # The file of a node that is no validator is written from this at each start.
+        kept = node._local_config.addrs[0]
+        if not isinstance(kept, tos_api.Engine_addr):
+            raise Stopped(f"the address of {name} is not a plain one")
+        kept.ip = value
         for address in (node._addr, node._liteserver_addr, node._engine_console_addr):
             address.ip = IPv4Address(self.ip(name))
         if name not in self.seats:
@@ -2070,7 +2130,14 @@ class IsolationRehearsal(Rehearsal):
         begun = await self.halt(RELAY_MOVER)
         _ = self.meanwhile(row, names, begun)
         self.move(RELAY_MOVER)
-        await self.start(RELAY_MOVER)
+        started = await self.start(RELAY_MOVER)
+
+        async def announces(name: str) -> bool | None:
+            found = await self.announced(name)
+            return set(found) == {self.ip(name)} if found else None
+
+        what = "until it has only its new address in the DHT"
+        _ = await self.wait_for(row, what, [RELAY_MOVER], announces, started, SEEN_AGAIN)
         if self.with_red:
             waited = await self.counted(*names)
             await self.until(waited + 60)
@@ -2114,6 +2181,20 @@ class IsolationRehearsal(Rehearsal):
                 {name: seconds(late) for name, late in took.items()},
                 f"at most {KEEPS_UP} s for each",
                 all_there(in_time(late, KEEPS_UP) for late in took.values()),
+            )
+            if more:
+                # The other one gives them blocks as well.
+                return
+            # A node that has to download every block keeps up too, but gets no message to the relay.
+            came = {name: self.machines[name].least_traffic(start, end) for name in ("p", "p2")}
+            row.check(
+                "packets in 50 s, at least, that the public nodes got in each public overlay",
+                came,
+                f"at least {BY_BROADCAST} for each",
+                all_there(
+                    None if least is None else min(least.values()) >= BY_BROADCAST
+                    for least in came.values()
+                ),
             )
 
         with self.if_stopped(row, judge):
