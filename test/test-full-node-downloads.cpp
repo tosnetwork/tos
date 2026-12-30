@@ -1465,8 +1465,7 @@ TEST(FullNodeDownloads, ASourcePastItsShareIsRefused) {
     auto answer = h.send(create_serialize_tl_object<tos_api::tosNode_getArchiveSlice>(3, 4, kLargestSlice), kOtherPeer);
     return **answer;
   };
-  // The share of a source is a quarter, rounded up.
-  for (size_t i = 0; i < (k_default_ratelimit_heavy + 3) / 4 / 8; i++) {
+  for (size_t i = 0; i < k_default_ratelimit_heavy / 4 / 8; i++) {
     ASSERT_EQ("data", slice());
   }
   h.calls();

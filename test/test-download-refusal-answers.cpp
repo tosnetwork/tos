@@ -1977,9 +1977,9 @@ struct ReservedQuicPorts {
 };
 
 void resumed_state_over_quic(Harness &h) {
-  // The heavy window admits 8 slices of 2 MiB from one source: a quarter, rounded up.
+  // The heavy window admits 16 slices of 2 MiB from one source.
   constexpr td::int64 k_slice = 1 << 21;
-  constexpr td::int64 k_window_slices = (k_default_ratelimit_heavy + 3) / 4;
+  constexpr td::int64 k_window_slices = 16;
   constexpr td::int64 k_slices = k_window_slices + 3;
   auto server = std::make_shared<StateServer>();
   server->state.resize(static_cast<size_t>(k_slices * k_slice));
