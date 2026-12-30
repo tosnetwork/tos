@@ -551,7 +551,8 @@ class Net {
   // The newest block of the shard is an old one. The node knows, but has not looked at its conditions since.
   void stop_shard() {
     shard = false;
-    shard_time_ = time() - 100;
+    // The node compares it with the clock of the system, which no jump of the test moves.
+    shard_time_ = static_cast<UnixTime>(td::Clocks::system()) - 100;
     scheduler_->run_in_context([&] {
       manager_.get_actor_unsafe().silent = true;
       auto state = make_state(table.mc_time, shard_time_, {});
@@ -1109,7 +1110,8 @@ TEST(IsolationMode, ReturnsWhenParameter46IsRemoved) {
   net.remove_registry();
   net.run(2);
   ASSERT_EQ("public", net.state());
-  ASSERT_EQ("registry waiting", net.unmet());
+  // The relays are gone with the registry.
+  ASSERT_EQ("registry relay waiting", net.unmet());
   ASSERT_EQ(overlays, net.overlays());
   ASSERT_EQ(2u, net.transport.size());
   ASSERT_TRUE(!net.transport[1].only);
@@ -1230,6 +1232,27 @@ TEST(IsolationMode, TheSnapshotIsOfAnotherBlock) {
   ASSERT_TRUE(net.changes(kMasterchain).empty());
 }
 
+// What a relay showed before its removal is forgotten, also if it is added again a moment later.
+TEST(IsolationMode, ARelayThatIsAddedAgainHasToShowItself) {
+  Net net;
+  net.enable();
+  net.start();
+  net.run(3);
+  ASSERT_EQ("waiting", net.unmet());
+  net.relay = false;
+  net.run(2);
+  ASSERT_EQ("waiting", net.unmet());
+  const auto relays = std::exchange(net.table.relays, {});
+  net.run(2);
+  ASSERT_EQ("relay waiting", net.unmet());
+  net.table.relays = relays;
+  net.run(2);
+  ASSERT_EQ("relay waiting", net.unmet());
+  net.relay = true;
+  net.run(2);
+  ASSERT_EQ("waiting", net.unmet());
+}
+
 // The internal overlays are created once, with the list, and other
 // members come and go in place. Only when the node itself stops being a validator, or becomes one, are they
 // created again.
@@ -1260,12 +1283,13 @@ TEST(InternalOverlays, MembersChangeInPlace) {
   // Listed itself, the node stays when it is no validator any more, but has to send in another way.
   net.listed->insert(net.own_id());
   expect({"relays +1 -0"});
+  // It is created for the new set, and again at once for what the node now asks the others to send.
   net.members = others;
   net.key_block++;
-  expect({"created with 4 and 3"});
+  expect({"created with 4 and 3", "created with 4 and 3"});
   net.members = with_own;
   net.key_block++;
-  expect({"created with 5 and 3"});
+  expect({"created with 5 and 3", "created with 5 and 3"});
 }
 
 // The registry cannot be read: there are no relays until it can, and the new validators do not wait for that.

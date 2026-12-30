@@ -286,7 +286,15 @@ class Fixture {
 
   ~Fixture() {
     // What still waits for an answer gets it before it goes: the checks that a
-    // test holds are dropped first.
+    // test holds are dropped first, while there is a manager that can end them.
+    scheduler_.run_in_context([&] {
+      for (auto &checker : checkers_) {
+        if (!checker.empty()) {
+          checker.get_actor_unsafe().held.clear();
+        }
+      }
+    });
+    settle();
     scheduler_.run_in_context([&] { checkers_.clear(); });
     drain_scheduler(scheduler_);
     scheduler_.run_in_context([&] {
@@ -1078,9 +1086,11 @@ TEST(Relays, OnlyListedMembersAreSeen) {
 TEST(Relays, TheListAdmits) {
   Fixture f{Fixture::relay_defaults(), kMaxUserMessage, {kRelay}};
   int round = 0;
-  // The nodes hear of the change, but the relays do not, and go on.
+  // Everybody hears of the change but a relay that is not in the list any more. It goes on.
   auto expect = [&](std::set<std::size_t> relays) {
-    f.list(relays, {kValidator, kOtherValidator});
+    std::vector<std::size_t> informed{kValidator, kOtherValidator};
+    informed.insert(informed.end(), relays.begin(), relays.end());
+    f.list(relays, informed);
     for (auto relay : {kRelay, kSecondRelay}) {
       const bool listed = relays.contains(relay);
       const auto refused = f.not_admitted(kValidator);
@@ -1139,8 +1149,8 @@ TEST(Relays, AValidatorInTheListStaysWithoutIt) {
 TEST(RemovedRelay, ItsChecksAreFinished) {
   const std::vector<std::size_t> validators{kValidator, kOtherValidator};
   for (std::size_t size : {100, 20000}) {
-    // The parts of a larger message are forgotten after a minute, and what the check says later changes nothing.
-    // A small one is kept until its check is done.
+    // A check may take long. In a network the parts of a larger message are forgotten after a minute, but by the
+    // clock of the system, which no jump of the test moves.
     for (bool late : {false, true}) {
       Fixture f{Fixture::relay_defaults(), kMaxUserMessage, {kRelay}};
       f.hold_back(kRelay, kOtherValidator);
@@ -1161,12 +1171,7 @@ TEST(RemovedRelay, ItsChecksAreFinished) {
       ASSERT_EQ(1u, f.checking(kValidator));
       f.answer_held(kValidator, true);
       ASSERT_EQ(0u, f.checking(kValidator));
-      if (late && size > 4096) {
-        f.run_for(0.3);
-        ASSERT_EQ(0u, f.times_checked(kOtherValidator, sent));
-      } else {
-        ASSERT_TRUE(f.wait([&] { return f.times_checked(kOtherValidator, sent) == 1; }));
-      }
+      ASSERT_TRUE(f.wait([&] { return f.times_checked(kOtherValidator, sent) == 1; }));
       ASSERT_EQ(1u, f.times_checked(kValidator, sent));
     }
   }
