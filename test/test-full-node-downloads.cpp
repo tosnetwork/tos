@@ -2645,7 +2645,8 @@ TEST(InternalDownloads, AnArchiveGoesOnAtTheSecondSide) {
                               });
       });
       LOG_CHECK(status.is_ok()) << status;
-      ASSERT_EQ(has_a_part ? 5u : 3u, asked.size());
+      // The second part is asked for twice more before the first side is given up.
+      ASSERT_EQ(has_a_part ? 7u : 3u, asked.size());
       ASSERT_TRUE(asked.front().internal == inside_first && asked.back().internal != inside_first);
       // Half of the time would be two seconds, and a first question to a source has three.
       ASSERT_TRUE(asked[0].time > 2.5);
