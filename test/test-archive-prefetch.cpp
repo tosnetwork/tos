@@ -472,3 +472,22 @@ TEST(ArchivePrefetch, RetryOrderBoundedUnderChurn) {
   ASSERT_TRUE(order.rank(4095) == Order::capacity);
   ASSERT_TRUE(order.rank(4096) == Order::capacity - 1);
 }
+
+// The oldest one goes when there is one more than the history holds.
+TEST(ArchivePrefetch, RetryOrderForgetsTheOldestAtItsCapacity) {
+  using Order = tos::validator::fullnode::ArchiveRetryOrder<unsigned>;
+  static_assert(Order::capacity == 1024);
+  Order order;
+  for (unsigned n = 1; n <= Order::capacity; ++n) {
+    order.record(n);
+    // The newest one comes last, so its rank is the size.
+    ASSERT_TRUE(order.rank(n) == n);
+  }
+  ASSERT_TRUE(order.rank(1) == 1);
+  for (unsigned n = Order::capacity + 1; n <= 3 * Order::capacity; ++n) {
+    order.record(n);
+    ASSERT_TRUE(order.rank(n) == Order::capacity);
+    ASSERT_TRUE(order.rank(n - Order::capacity) == 0);
+    ASSERT_TRUE(order.rank(n - Order::capacity + 1) == 1);
+  }
+}

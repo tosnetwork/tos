@@ -23,6 +23,7 @@
 
 #include "auto/tl/tos_api.h"
 #include "common/delay.h"
+#include "crypto/pq/pq-launch-limits.h"
 #include "impl/out-msg-queue-proof.hpp"
 #include "net/download-archive-slice.hpp"
 #include "net/download-block-new.hpp"
@@ -38,6 +39,7 @@
 
 #include "download-route.h"
 #include "full-node-query-handler.h"
+#include "registry-snapshot.h"
 
 namespace tos {
 
@@ -311,6 +313,7 @@ void DownloadRoute::download_parallel_archive(BlockSeqno masterchain_seqno, Shar
     bool miss, hit;
     unsigned load;
     double penalty;
+    size_t tried = 0;
   };
   std::vector<Candidate> choices;
   auto add = [&](Id id, double penalty) {
@@ -340,16 +343,26 @@ void DownloadRoute::download_parallel_archive(BlockSeqno masterchain_seqno, Shar
   // The importer can request the same height again after a failed read or
   // rejection of a delivered file. Prefer untried providers, then rotate
   // least recently tried first. Explicit missing-history hints still win.
-  static_assert(ArchiveRetryOrder<Id>::capacity >= max_neighbours());
+  // The history holds every candidate there can be. They are either public
+  // neighbours or members of an internal overlay: the validators of the
+  // previous, the current and the next set. Relays are members too and are
+  // counted here, although none of them is a source.
+  static_assert(max_neighbours() + kRegistrySets * pq::launch_limits::max_total_validators + kMaxRelays <=
+                ArchiveRetryOrder<Id>::capacity);
   auto &attempt = shard_prefix.is_masterchain() ? mc_attempt_ : base_attempt_;
   // Only whole-basechain predictions share a lane with demand. A failed
   // import can reissue that prediction at the same height. Masterchain
   // lookahead spans several heights and must not displace demand history.
   const bool track = !speculative || !shard_prefix.is_masterchain();
   const bool retry = track && attempt && attempt->height == masterchain_seqno;
+  if (retry) {
+    for (auto &choice : choices) {
+      choice.tried = attempt->tried.rank(choice.id);
+    }
+  }
   std::sort(choices.begin(), choices.end(), [&](const auto &a, const auto &b) {
     if (retry) {
-      auto order = [&](const auto &c) { return std::make_tuple(c.miss, attempt->tried.rank(c.id), c.id); };
+      auto order = [](const auto &c) { return std::make_tuple(c.miss, c.tried, c.id); };
       return order(a) < order(b);
     }
     auto rank = [](const auto &c) { return std::make_tuple(c.miss, c.load, !c.hit, c.penalty, c.id); };

@@ -1074,15 +1074,16 @@ class NodeHarness {
       return true;
     });
   }
-  // The sources of an identity in the masterchain's own overlay, with the time of
+  // The sources of an identity in the own overlay of a shard, with the time of
   // the last answer.
-  std::map<adnl::AdnlNodeIdShort, double> last_answers(adnl::AdnlNodeIdShort local) {
+  std::map<adnl::AdnlNodeIdShort, double> last_answers(adnl::AdnlNodeIdShort local,
+                                                       ShardIdFull shard = ShardIdFull{masterchainId}) {
     std::atomic<bool> done{false};
     std::map<adnl::AdnlNodeIdShort, double> answers;
     on(node_, [&](FullNodeImpl &node) {
       node.get_internal_sources(local, [&](td::Result<std::map<ShardIdFull, std::vector<InternalSource>>> R) {
         auto by_shard = R.move_as_ok();
-        for (auto &source : by_shard[ShardIdFull{masterchainId}]) {
+        for (auto &source : by_shard[shard]) {
           answers[source.id] = source.last_answer.at();
         }
         done = true;
@@ -2102,6 +2103,50 @@ TEST(InternalDownloads, ALateAnswerIsOld) {
   h.release_pong(true);
   ASSERT_TRUE(h.last_answers(kLocal).at(member(1)) >= newer);
   h.finish();
+}
+
+// However many members there are, each gets its turn to give an archive that the others do not have.
+TEST(InternalDownloads, EveryMemberIsAskedForAnArchive) {
+  constexpr td::uint8 kMembers = 20;
+  std::vector<adnl::AdnlNodeIdShort> members;
+  for (td::uint8 i = 1; i <= kMembers; i++) {
+    members.push_back(member(i));
+  }
+  for (auto shard : {ShardIdFull{masterchainId}, ShardIdFull{basechainId}}) {
+    auto &h = NodeHarness::create(3600.0, {kPublicPeer});
+    h.set_answering(members);
+    auto validators = members;
+    validators.push_back(kLocal);
+    h.new_state(1, validators);
+    h.leave_public_overlays();
+    h.run_until([&] { return h.last_answers(kLocal, shard).size() == kMembers; });
+    auto asked = std::make_shared<std::set<adnl::AdnlNodeIdShort>>();
+    h.set_answer([asked](const Overlays::Query &query) -> td::Result<td::BufferSlice> {
+      const bool info =
+          query.type == tos_api::tosNode_getArchiveInfo::ID || query.type == tos_api::tosNode_getShardArchiveInfo::ID;
+      // The node also looks for the next blocks by itself.
+      if (!info && query.type != tos_api::tosNode_getArchiveSlice::ID) {
+        return td::Status::Error(ErrorCode::notready, "no block");
+      }
+      asked->insert(query.to);
+      // The last one is the only one that has it.
+      if (asked->size() < kMembers) {
+        return td::Status::Error(ErrorCode::notready, "no archive");
+      }
+      return info ? create_serialize_tl_object<tos_api::tosNode_archiveInfo>(1) : td::BufferSlice{"all of it"};
+    });
+    const auto directory = td::mkdtemp(td::get_temporary_dir(), "archive").move_as_ok();
+    td::Status status = td::Status::Error("not asked");
+    for (int i = 0; i < kMembers && status.is_error(); i++) {
+      status = h.download_all([&](FullNodeImpl &node, auto done) {
+                  node.download_archive(31, shard, ArchiveDownloadDir{directory}, td::Timestamp::in(kFullTime), 3,
+                                        false, report<std::string>(done));
+                }).second;
+    }
+    LOG_CHECK(status.is_ok()) << status << " after " << asked->size() << " members";
+    td::rmrf(directory).ignore();
+    h.finish();
+  }
 }
 
 // Every kind of download, and which side it asks first: the own overlay while more than half of the six validators
