@@ -108,6 +108,12 @@ fn elected(voters: &[Voter]) -> (UInt256, ValidatorSet) {
     (set.write_to_new_cell().unwrap().into_cell().unwrap().repr_hash(), set)
 }
 
+/// A validator set of these accounts.
+pub(super) fn set_of(ids: &[u8]) -> (UInt256, ValidatorSet) {
+    let voters: Vec<_> = ids.iter().map(|id| voter(*id, MLDSA44_ALGORITHM_ID, 10)).collect();
+    elected(&voters)
+}
+
 fn four() -> Vec<Voter> {
     vec![
         voter(1, MLDSA44_ALGORITHM_ID, 10),
@@ -312,6 +318,29 @@ fn positions(chain: &FakeChain) -> Vec<u16> {
         })
         .unwrap();
     positions
+}
+
+/// The command stops where the contract would refuse, and only there.
+#[tokio::test]
+async fn a_first_row_is_sent_when_the_contract_takes_it() {
+    for (elected, outcome) in [(WALLET, None), (OTHER, Some(113))] {
+        let chain = network(&[voter(elected, MLDSA44_ALGORITHM_ID, 10)]);
+        let body = registration_body(1, &masterchain(WALLET), &masterchain(WALLET), None);
+        let payment = Payment {
+            destination: registry_address(0).unwrap(),
+            value: TOS,
+            body: body.unwrap(),
+            seqno: 0,
+            valid_until: 0,
+        };
+        // Tried on a contract of its own: the command starts from an empty table.
+        let trial = network(&[voter(elected, MLDSA44_ALGORITHM_ID, 10)]);
+        let refused = execute(trial.0.lock().unwrap().contract.as_mut().unwrap(), &payment, NOW);
+        assert_eq!(refused, outcome);
+        let result = Desk::new().run(&chain, &direct(), Some(NEW)).await;
+        assert_eq!(result.ok(), outcome.is_none().then_some(Outcome::Done));
+        assert_eq!(chain.sent(), usize::from(outcome.is_none()));
+    }
 }
 
 #[tokio::test]

@@ -62,6 +62,9 @@ struct State {
     /// The validators, and those that follow them once the node has signed.
     validators: (UInt256, ValidatorSet),
     next_validators: Option<(UInt256, ValidatorSet)>,
+    /// Parameter 36, and whether an answer about it comes.
+    next_set: Option<ValidatorSet>,
+    next_set_unreadable: bool,
     /// The validator of the node, and how often it has signed.
     voter: Option<relays::Voter>,
     votes: usize,
@@ -117,6 +120,8 @@ impl FakeChain {
             contract: None,
             validators: Default::default(),
             next_validators: None,
+            next_set: None,
+            next_set_unreadable: false,
             voter: None,
             votes: 0,
             message_limit: 65_535,
@@ -446,13 +451,69 @@ async fn only_the_named_operator_writes_the_row_of_a_pool() {
 
 #[tokio::test]
 async fn a_wallet_that_stakes_itself_opens_its_own_row() {
-    let chain = FakeChain::new(None);
+    let chain = FakeChain::new(None).with(|state| state.validators = relays::set_of(&[WALLET]));
     assert_eq!(Desk::new().run(&chain, &direct(), Some(NEW)).await.unwrap(), Outcome::Done);
     // A new row can need a sweep of the table.
     assert_eq!(chain.signed()[0].value, 300_600_000);
     // It also takes its row back from an operator it had named, even for the same address.
     let chain = FakeChain::new(row(OTHER, Some(OLD)));
     assert_eq!(Desk::new().run(&chain, &direct(), Some(OLD)).await.unwrap(), Outcome::Done);
+}
+
+#[tokio::test]
+async fn a_first_row_needs_a_place_in_the_current_or_the_next_set() {
+    let present = relays::set_of(&[POOL, OTHER]);
+    let chain = FakeChain::new(None).with(|state| state.validators = present.clone());
+    let others = relays::set_of(&[OTHER]).1;
+    for next in [None, Some(others.clone())] {
+        chain.change(|state| state.next_set = next);
+        let mut desk = Desk::new();
+        let error = desk.run(&chain, &direct(), Some(NEW)).await.unwrap_err().to_string();
+        assert!(error.contains("parameters 34 and 36"), "{error}");
+        assert!(error.contains("once an election has chosen it"), "{error}");
+        assert!(desk.ui.asked.is_empty() && chain.signed().is_empty());
+    }
+    // An answer that does not come is not an absent set.
+    chain.change(|state| state.next_set_unreadable = true);
+    let mut desk = Desk::new();
+    let error = desk.run(&chain, &direct(), Some(NEW)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("cannot read the validator sets"), "{error:#}");
+    assert!(desk.ui.asked.is_empty() && chain.signed().is_empty());
+    // Elected for the next round, it has its place already.
+    chain.change(|state| {
+        state.next_set_unreadable = false;
+        state.next_set = Some(relays::set_of(&[OTHER, WALLET]).1);
+    });
+    assert_eq!(Desk::new().run(&chain, &direct(), Some(NEW)).await.unwrap(), Outcome::Done);
+    // A row that is there can be changed also by an account that is in neither set.
+    let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.validators = present);
+    assert_eq!(Desk::new().run(&chain, &direct(), Some(NEW)).await.unwrap(), Outcome::Done);
+}
+
+#[tokio::test]
+async fn a_new_operator_is_shown_before_the_question() {
+    let of_operator = |desk: &Desk| {
+        desk.ui.lines.iter().filter(|line| line.starts_with("operator:")).cloned().collect()
+    };
+    let hexadecimal = |byte: u8| hex::encode(id(byte));
+    let expected = format!("operator: -1:{} -> -1:{}", hexadecimal(OTHER), hexadecimal(WALLET));
+    for to in [OLD, NEW] {
+        let chain = FakeChain::new(row(OTHER, Some(OLD)));
+        let mut desk = Desk::new();
+        desk.ui.refuse = true;
+        assert_eq!(desk.run(&chain, &direct(), Some(to)).await.unwrap(), Outcome::Cancelled);
+        let shown: Vec<String> = of_operator(&desk);
+        assert_eq!((shown, desk.ui.asked.len()), (vec![expected.clone()], 1));
+    }
+    // The operator stays, or there was none.
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let first = FakeChain::new(None).with(|state| state.validators = relays::set_of(&[WALLET]));
+    for chain in [chain, first] {
+        let mut desk = Desk::new();
+        desk.run(&chain, &direct(), Some(NEW)).await.unwrap();
+        let shown: Vec<String> = of_operator(&desk);
+        assert!(shown.is_empty(), "{shown:?}");
+    }
 }
 
 #[tokio::test]
