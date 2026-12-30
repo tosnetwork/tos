@@ -102,6 +102,7 @@ from isolation_evidence import (
     answers_until_now,
     archive_problems,
     arrivals,
+    asked_after,
     behind,
     block_ids,
     compare,
@@ -267,8 +268,9 @@ HEAVY_ALLOWANCE = 64
 PERIOD = 1200
 PAIRS = 3
 OTHER_THREE = ("v2", "v3", "v4")
-# What each of the four asks for in a second. A quarter of the allowance is 16 slices, and 24 of
-# all kinds; so some of each kind have to be refused.
+# What each of the four asks for in a second. The members have one allowance together, of 64 slices
+# and of 96 requests of all kinds, and no share of it is kept for any of them. Four times this is 72
+# slices and 40 blocks, so some of each kind have to be refused.
 ASKED = {"masterchain": 5, "shard": 13, "blocks": 5}
 ARCHIVE = 100
 ARCHIVES = 10
@@ -281,7 +283,8 @@ MISSED = 30
 FAULTS = ("refused", "missing", "wrong", "late")
 # It asks for a thing again a tenth of a second after a failure, until it returns after a minute.
 MOST_REQUESTS = 650
-# An attempt ends after ten seconds, and an answer that is late belongs to the one before.
+# A refusal ends an attempt at once. One that brings nothing ends by itself, and the next one may
+# begin before the member has noticed.
 MOST_AT_ONCE = 2
 MOST_MEMORY = GIB
 
@@ -3418,7 +3421,7 @@ class IsolationRehearsal(Rehearsal):
         sent: float, counts: Mapping[str, int] | None, start: float, end: float
     ) -> list[tuple[str, str, str, bool | None]]:
         """Whether the load was one. If not, nothing follows from the rest."""
-        # A refused slice is not answered. More than the allowance was asked for, so some were.
+        # A refused slice only fails. More than the allowance was asked for, so some were refused.
         heavy = medium = False
         if counts is not None:
             most = HEAVY_ALLOWANCE * (end - start)
@@ -3871,7 +3874,8 @@ class IsolationRehearsal(Rehearsal):
         row.check(f"{what}: most requests for one item", requests, f"at most {MOST_REQUESTS}", good)
         once = max((i.at_once for i in found), default=0) if found is not None else None
         good = None if once is None else once <= MOST_AT_ONCE
-        row.check(f"{what}: most of them at once", once, f"at most {MOST_AT_ONCE}", good)
+        most = f"at most {MOST_AT_ONCE}, without answers that the rehearsal held back"
+        row.check(f"{what}: most of them at once", once, most, good)
         row.tell(
             f"{what}: requests in all, items, most at once",
             None if answers is None else (len(answers), len(found or ()), most_at_once(answers)),
@@ -4060,10 +4064,11 @@ class IsolationRehearsal(Rehearsal):
                 before: int = before,
             ):
                 if back is not None:
-                    late = [a for a in answers or () if a.asked > back[0] + 5]
-                    good = None if answers is None else not late
-                    shown = None if answers is None else len(late)
-                    row.check(f"{what}: requests to members after it", shown, "0", good)
+                    # All the others answer pings, and that is more than a few. So they are asked
+                    # first even now, and the public network when they bring nothing. That it was
+                    # asked is seen in what the validator applied.
+                    asked, good = asked_after(answers, back[0], time.time())
+                    row.check(f"{what}: requests to members after it", asked, "above 0", good)
                 self.check_cost(row, what, answers, self.most_memory(one) - before)
 
             begun = time.time()
@@ -4089,7 +4094,8 @@ class IsolationRehearsal(Rehearsal):
                     row.within(f"{what}: from the pause to the return", took, FRESH - 5, FRESH + 10)
                     good = back[1].startswith("in-step")
                     row.check(f"{what}: reason", back[1], "in-step", good)
-                # What the members do stays as it is: the rest has to come from the public network.
+                # What the members do stays as it is: the rest has to come from the public network,
+                # which is asked for each block after the members have failed.
                 since = back[0] if back else resumed
                 _ = await self.after_the_return(row, what, one, since, (chain,))
                 await self.until(since + 20)

@@ -1116,6 +1116,23 @@ class AnswersOfMembers(unittest.TestCase):
         self.assertEqual(evidence.most_at_once(refused), 3)
         self.assertEqual(evidence.most_at_once([]), 0)
 
+    def test_what_was_held_back_is_not_counted_at_once(self):
+        held = [self.answer(a, a + 12, "served", applied="late") for a in (0, 5, 10)]
+        (item,) = evidence.items(held)
+        self.assertEqual((item.requests, item.at_once), (3, 0))
+        # Only ordered: these the member gave at once, and they are counted.
+        slow = [self.answer(a, a + 12, "served", ordered="late") for a in (0, 5, 10)]
+        self.assertEqual(evidence.items([*held, *slow])[0].at_once, 3)
+
+    def test_members_are_asked_after_the_return(self):
+        before = self.answer(104, 105, "refused")
+        after = self.answer(106, 107, "refused")
+        self.assertEqual(evidence.asked_after([before, after], 100, 130), (1, True))
+        self.assertEqual(evidence.asked_after([before], 100, 130), (0, False))
+        # The run ended before it could have asked.
+        self.assertEqual(evidence.asked_after([before], 100, 110), (0, None))
+        self.assertEqual(evidence.asked_after(None, 100, 130), (None, None))
+
     @staticmethod
     def download(block: str = SHARD, route: str = "internal", at: float = 4) -> evidence.Download:
         return evidence.Download(block, route, at, at + 1)

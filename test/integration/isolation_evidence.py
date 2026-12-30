@@ -1505,6 +1505,7 @@ class Item:
 
     chain: str
     requests: int
+    # Without answers that the rehearsal held back: those it had given up long before they ended.
     at_once: int
     # Before it was served, by the limits of the member and not by the rehearsal.
     refused: int
@@ -1530,6 +1531,17 @@ def answers_until_now(member: str, text: str, first: str) -> list[Answer]:
     return read_answers(member, "\n".join([*map(json.dumps, records), now, ""]), first, "now") or []
 
 
+def asked_after(
+    answers: Iterable[Answer] | None, back: float, now: float
+) -> tuple[int | None, bool | None]:
+    """How often a validator asked the members from five seconds after its return on, and whether it
+    did. Nobody knows if a run ended too soon after the return for a request to have ended."""
+    if answers is None:
+        return None, None
+    asked = sum(answer.asked > back + 5 for answer in answers)
+    return asked, True if asked else None if now < back + 20 else False
+
+
 def items(answers: Iterable[Answer], downloads: Sequence[Download] = ()) -> list[Item]:
     by_item: dict[tuple[str, int], list[Answer]] = defaultdict(list)
     for answer in answers:
@@ -1550,7 +1562,7 @@ def items(answers: Iterable[Answer], downloads: Sequence[Download] = ()) -> list
             Item(
                 found[0].chain,
                 len(found),
-                most_at_once(found),
+                most_at_once(a for a in found if a.applied != "late"),
                 refused,
                 None if served is None else served - first,
                 None if applied is None else applied - first,
