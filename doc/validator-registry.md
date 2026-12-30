@@ -132,7 +132,9 @@ next change after that forgets it. It never goes earlier to make room.
 validators. That does not change `changed_at`, so he cannot get in the way of a removal.
 
 **Limits.** 16 relays, and 32 rows with the removed ones. A relay that is in the list can
-always be removed, because that takes no other row.
+always be removed, because that takes no other row. `tosctl` counts in the same way before it
+writes, signs or sends a change. When all rows are taken it says when the oldest removed relay is
+forgotten.
 
 **What is signed** has the same domain as a vote for a configuration proposal. The two are
 kept apart by the first byte of the cell: a proposal starts with `f3`, a relay change with
@@ -589,7 +591,8 @@ A change of the list concerns four roles. One person can have several of them.
   configuration (`--config`), and nothing else from the issue.
 - With the block that has the change, every validator admits the relay, can dial it a second or so later,
   and signs the certificates with which it may publish in the
-  [public overlays](../overlay/README.md#optional-public-relay). Nobody restarts anything.
+  [public overlays](../overlay/README.md#optional-public-relay). Nobody restarts anything. A validator that
+  is catching up with the chain signs for no relay of the registry until it has caught up.
 
 **Before you answer `y`** compare what `sign` shows on your own machine. What the issue says does not count.
 

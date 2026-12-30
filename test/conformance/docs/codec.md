@@ -94,7 +94,7 @@ fills tl families with a blob threshold above the line limit, so they stay inlin
 | `fee` | `gas-purchase` | 6,602 | `test/executor-parity/gas_purchase.py` |
 | `fee` | `storage-fee-vectors` | 21 | `crypto/block/storage-fee-vectors.tsv` |
 | `fee` | `fee-edges` | 100 | authored: storage boundaries, forward fees (with prices that leave a remainder at every rounding step), 128-bit balances |
-| `tl` | `tl-cli-fixtures` | 100 | `test/tl-cli/fixtures.tsv` |
+| `tl` | `tl-cli-fixtures` | 102 | `test/tl-cli/fixtures.tsv` |
 | `tl` | `tl-proven-reads` | 18 | `test/tl-cli/binary-fixtures.json` |
 | `tl` | `tl-negative` | 58 | authored mutations of the tl-cli fixtures |
 

@@ -220,6 +220,16 @@ std::map<adnl::AdnlNodeIdShort, td::IPAddress> RegistrySnapshot::addresses() con
   return result;
 }
 
+std::set<adnl::AdnlNodeIdShort> certificate_targets(std::set<adnl::AdnlNodeIdShort> configured,
+                                                    const RegistrySnapshot &snapshot) {
+  if (!snapshot.dial_only) {
+    for (const auto &relay : snapshot.relays) {
+      configured.insert(relay.adnl_id);
+    }
+  }
+  return configured;
+}
+
 const char *registry_status_name(RegistryTable::Status status) {
   switch (status) {
     case RegistryTable::Status::unset:

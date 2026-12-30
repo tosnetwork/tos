@@ -14,8 +14,8 @@ use chain_block::{
 };
 use common::time_format::format_ts;
 use contracts::validator_registry::{
-    MAX_RELAYS, RELAY_CHANGE_LIFETIME, RelayChange, RelayRow, RelaySignature, relay_rows,
-    relay_submission_body,
+    MAX_RELAY_ROWS, MAX_RELAYS, RELAY_CHANGE_LIFETIME, RelayChange, RelayRow, RelaySignature,
+    relay_rows, relay_submission_body,
 };
 use std::{
     collections::BTreeMap,
@@ -284,13 +284,39 @@ async fn examine(
             row.is_none_or(|row| row.changed_at < change.created_at),
             "a change of this relay that is as new or newer has already been carried out"
         );
-        let in_use = rows.values().filter(|row| row.operator.is_some()).count();
-        ensure!(
-            change.operator.is_none() || present.is_some() || in_use < MAX_RELAYS,
-            "the list already has {MAX_RELAYS} relays; one has to be removed first"
-        );
+        check_limits(rows, change, now)?;
     }
     Ok((lines, row))
+}
+
+/// As the registry does it: the change takes its place in the list, removed relays whose time is
+/// over are forgotten, and the rest is counted.
+fn check_limits(
+    mut rows: BTreeMap<[u8; 32], RelayRow>,
+    change: &RelayChange,
+    now: u64,
+) -> anyhow::Result<()> {
+    rows.insert(change.adnl_id, row_after(change));
+    rows.retain(|_, row| row.operator.is_some() || now < end(row.changed_at));
+    let in_use = rows.values().filter(|row| row.operator.is_some()).count();
+    ensure!(
+        in_use <= MAX_RELAYS,
+        "the list already has {MAX_RELAYS} relays; one has to be removed first"
+    );
+    if rows.len() > MAX_RELAY_ROWS {
+        let next = rows
+            .iter()
+            .filter(|(id, row)| **id != change.adnl_id && row.operator.is_none())
+            .map(|(_, row)| end(row.changed_at))
+            .min()
+            .context("the list has too many rows and no removed relay")?;
+        anyhow::bail!(
+            "the list already has {MAX_RELAY_ROWS} rows, with those of removed relays. The oldest \
+             removed one is forgotten at {}, and then there is room",
+            format_ts(next)
+        );
+    }
+    Ok(())
 }
 
 fn row_after(change: &RelayChange) -> RelayRow {

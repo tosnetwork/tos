@@ -122,7 +122,7 @@ void FullNodeShardImpl::create_overlay() {
   if (opts_.public_rebroadcast_enabled_) {
     opts.is_original_sender_ = true;
     opts.plumtree_fec_options_.original_sender_eager_limit_ = opts_.public_rebroadcast_fanout_;
-    opts.plumtree_fec_options_.active_neighbours_ = opts_.public_rebroadcast_fanout_;
+    opts.plumtree_fec_options_.ihave_fanout_ = opts_.public_rebroadcast_fanout_;
     opts.max_peers_ = std::max(opts.max_peers_, opts_.public_rebroadcast_fanout_);
   }
 
