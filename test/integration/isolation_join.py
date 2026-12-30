@@ -49,6 +49,8 @@ def main():
             )
         results[name] = result
     joined = Joined(args.suite, results, commit_of(Path(__file__).parent))
+    if several:
+        joined.lines += [f"started: wave {line}" for line in Campaign.started(args.campaign)]
     with args.out.open("x") as out:
         _ = out.write(joined.text() + "\n")
     print(joined.text())

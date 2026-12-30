@@ -170,6 +170,8 @@ WAVES = 2
 WAVE_LIST = "wave.json"
 # And all of a suite with several waves belong to one campaign, laid down here before the first.
 CAMPAIGN = "campaign.json"
+# Beside it, a line for each wave that was started: its number, when, and the campaign.
+STARTED = "started.txt"
 # Of the order, drawn before there were any data: of the waves, and of the two short looks.
 WAVE_SEED = 20261230
 LOWERED_SEED = 20270100
@@ -290,12 +292,21 @@ class Campaign:
     def groups(self, wave: int) -> list[str]:
         return [name for name, place in self.directories.items() if place == f"{wave}/{name}"]
 
+    @staticmethod
+    def started(root: Path) -> list[str]:
+        path = root / STARTED
+        return path.read_text().splitlines() if path.exists() else []
+
     def begun(self, root: Path) -> list[int]:
-        """The waves that have begun, whether they came to an end or not. None of them runs again."""
+        """The waves that have begun, whether they came to an end or not, and also if nothing of them
+        is there any more. None of them runs again."""
+        started = {line.split()[0] for line in self.started(root)}
         found: list[int] = []
         for wave in self.waves:
             path = root / str(wave) / WAVE_LIST
             if not path.exists():
+                if str(wave) in started:
+                    found.append(wave)
                 continue
             if (whose := json.loads(path.read_text()).get("campaign")) != self.id:
                 raise NoCampaign(f"{path} is of the campaign {whose}, not of {self.id}")
@@ -307,6 +318,10 @@ class Campaign:
         left = [other for other in self.waves if other not in self.begun(root)]
         if not left or wave != left[0]:
             raise NoCampaign(f"wave {wave} is not the next one, of those that are left: {left}")
+        with (root / STARTED).open("a") as file:
+            _ = file.write(f"{wave} {time.strftime('%FT%TZ', time.gmtime())} {self.id}\n")
+            file.flush()
+            os.fsync(file.fileno())
         directory = root / str(wave)
         directory.mkdir(exist_ok=True)
         names = self.groups(wave)

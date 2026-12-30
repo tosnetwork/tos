@@ -1783,6 +1783,25 @@ class ManyNetworks(unittest.TestCase):
             for row in ("C1L", "C4"):
                 self.assertRegex(said, f"NOT DECIDED +{row} ")
 
+    def test_a_wave_whose_directory_was_deleted(self):
+        """It is not run again under the same campaign. Its rows are not decided, and its start is
+        said."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            campaign = evidence.Campaign.begin("cd", root, self.DRIVER)
+            self.wave(campaign, root, 1)
+            shutil.rmtree(root / "1")
+            self.assertEqual(campaign.begun(root), [1])
+            with self.assertRaises(evidence.NoCampaign):
+                _ = campaign.begin_wave(root, 1)
+            self.wave(campaign, root, 2)
+            code, said, written = self.join(root)
+            self.assertEqual((code, written), (1, True))
+            for row in ("C1", "C1L", "C4"):
+                self.assertRegex(said, f"NOT DECIDED +{row} ")
+            for wave in (1, 2):
+                self.assertRegex(said, f"started: wave {wave} [0-9T:-]+Z {campaign.id}")
+
     def test_waves_of_two_campaigns_are_not_joined(self):
         """Neither a whole wave of another one, nor a result, nor one of another driver."""
         with tempfile.TemporaryDirectory() as directory:
