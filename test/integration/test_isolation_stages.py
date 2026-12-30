@@ -401,10 +401,10 @@ class World(Clock):
             v.isolated
             and "late-return" in self.faults
             and v.name == "v3"
-            and not v.turned
+            and self.now - v.lefts[-1] > 30
             and 3 <= self.since_the_last() < 15
         ):
-            v.isolated, v.turned = False, True
+            v.isolated = False
             v.backs.append((self.now, "in-step: for a moment"))
         elif v.isolated and "turns" in self.faults and not v.turned:
             v.isolated, v.turned = False, True
