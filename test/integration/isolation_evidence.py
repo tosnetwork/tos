@@ -330,8 +330,10 @@ class Joined:
         # The groups that a row has its red controls from.
         self.controls: dict[str, set[str]] = defaultdict(set)
         self.failed: bool = False
+        # Whether every group came to its end by itself, with its red controls and a good result.
+        self.passed: bool = results.keys() >= GROUPS.keys()
         same = {
-            (json.dumps(r["waits"], sort_keys=True), json.dumps(r["engines"], sort_keys=True))
+            (json.dumps(r["waits"], sort_keys=True), json.dumps(r["programs"], sort_keys=True))
             for r in results.values()
         }
         self.comparable: bool = len(same) == 1
@@ -349,6 +351,12 @@ class Joined:
                     _ = self.rows.setdefault(name, Row(name, f"see {group}"))
                 continue
             self.failed |= result["result"] == "FAIL"
+            if result["result"] != "PASS":
+                self.lines.append(f"{group} for itself is {result['result']}")
+            if not result["programs_kept"]:
+                self.lines.append(f"the programs of {group} were changed while it was going on")
+            good = result["result"] == "PASS" and result["programs_kept"]
+            self.passed &= good and result["red_controls"] and not result["stopped"]
             if result["stopped"]:
                 self.lines.append(f"{group} stopped: {result['stopped']}")
             if not result["red_controls"]:
@@ -375,7 +383,7 @@ class Joined:
         verdicts = [row.verdict(with_red=True) for row in self.rows.values()]
         if self.failed or "FAIL" in verdicts:
             return "FAIL"
-        good = self.comparable and set(verdicts) == {"PASS"}
+        good = self.comparable and self.passed and set(verdicts) == {"PASS"}
         return "PASS" if good else "NOT DECIDED"
 
     def text(self) -> str:

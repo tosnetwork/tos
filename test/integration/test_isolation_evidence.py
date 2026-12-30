@@ -1428,8 +1428,9 @@ class Groups(unittest.TestCase):
                     {"row": row, "title": row, "planned": True, "finished": True}
                     | {"no_evidence": False, "checks": checks}
                 )
-            results[name] = {"waits": {"settle": 60}, "engines": {"for tests": "1"}, "rows": rows}
+            results[name] = {"waits": {"settle": 60}, "programs": {"engine": "1"}, "rows": rows}
             results[name] |= {"result": "PASS", "stopped": "", "red_controls": True}
+            results[name]["programs_kept"] = True
         return results
 
     @staticmethod
@@ -1464,6 +1465,31 @@ class Groups(unittest.TestCase):
         results = self.results()
         results["a-halts"] |= {"result": "FAIL", "stopped": "why"}
         self.assertEqual(self.verdicts(results), ("FAIL", set()))
+
+    def test_a_group_that_is_not_good_for_itself(self):
+        """Although all its rows came to their end and are good, and have their controls."""
+        done = {"result": "NOT DECIDED", "stopped": "NoRoom: less than 50 GiB free"}
+        for what in (
+            done,
+            {"result": "NOT DECIDED"},
+            {"stopped": "why"},
+            {"red_controls": False},
+            {"programs_kept": False},
+        ):
+            results = self.results()
+            if "red_controls" in what:
+                # They have them from elsewhere.
+                rows = results["b-everywhere"]["rows"]
+                controls = [c for row in rows for c in row["checks"] if c["red"]]
+                self.row(results, "b-everywhere", "B5")["checks"].pop()
+                found = {"row": "B5", "title": "", "planned": False, "finished": False}
+                found |= {"no_evidence": False, "checks": controls}
+                results["b-inside"]["rows"].append(found)
+            results["b-everywhere"] |= what
+            with self.subTest(what=what):
+                self.assertEqual(self.verdicts(results), ("NOT DECIDED", set()))
+                self.row(results, "a-halts", "A9")["checks"][0]["good"] = False
+                self.assertEqual(self.verdicts(results), ("FAIL", {"A9"}))
 
     def test_a_row_without_a_red_control(self):
         results = self.results()
@@ -1500,10 +1526,12 @@ class Groups(unittest.TestCase):
             with self.subTest(name=name, good=good):
                 self.assertEqual(self.verdicts(results)[0], wanted)
 
-    def test_groups_that_ran_with_other_waits(self):
-        results = self.results()
-        results["a-halts"]["waits"] = {"settle": 600}
-        self.assertEqual(self.verdicts(results), ("NOT DECIDED", set()))
+    def test_groups_that_ran_with_something_else(self):
+        for what, value in (("waits", {"settle": 600}), ("programs", {"engine": "2"})):
+            results = self.results()
+            results["a-halts"][what] = value
+            with self.subTest(what=what):
+                self.assertEqual(self.verdicts(results), ("NOT DECIDED", set()))
 
     def test_a_row_in_its_own_group(self):
         """Nobody misses a control there that is in another one, but one that is not caught counts."""

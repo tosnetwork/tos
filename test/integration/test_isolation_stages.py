@@ -6,6 +6,7 @@ The driver is the real one, with made-up nodes. Needs the bindings, but no node 
 import ast
 import asyncio
 import base64
+import hashlib
 import inspect
 import json
 import math
@@ -195,7 +196,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         new.machines = cast(Any, nodes)
         new.rows_by_name, new.so_far, new.watchers = {}, [], []
         new.name, new.for_others = kind, {}
-        new.engines_used = dict  # pyright: ignore[reportAttributeAccessIssue]
+        new.space = rehearsal.Namespaces([])
         new.stopped = asyncio.get_running_loop().create_future()
         new.chain = evidence.Chain()
         new.note = lambda _: None  # pyright: ignore[reportAttributeAccessIssue]
@@ -1413,6 +1414,41 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 await driver.check_addresses(row, "found", ["v1", "v2"], begun, limit)
                 self.assertEqual([check.good for check in row.checks], [wanted])
                 self.assertLessEqual(clock.now, begun + limit + rehearsal.SINGLE + 20)
+
+    async def test_nodes_run_copies_of_the_programs(self):
+        """A program that is built anew meanwhile is not run, and a copy that changes is noticed."""
+        built = self.out / "engine"
+        _ = built.write_text("first")
+        driver = self.driver("a", {})
+        space = driver.space = rehearsal.Namespaces(["v1"])
+        space.keep({"engine-for-tests": built}, self.out / "programs")
+        space.engines["v1"] = built
+        _ = built.write_text("second")
+        seen: list[str] = []
+
+        async def spawn(_: object, __: str, *command: Any, **___: object):
+            seen.extend(Path(part).read_text() for part in command[1] if "engine" in str(part))
+
+        with (
+            mock.patch.object(rehearsal.LocalProcessBackend, "spawn", spawn),
+            mock.patch.object(space, "name", lambda _: "v1"),
+        ):
+            for _ in range(2):
+                await space.spawn("node2", "ordinary", [], self.out, {})
+        self.assertEqual(seen, ["first", "first"])
+
+        row = driver.rows_by_name["A2"] = evidence.Row("A2", "")
+        row.tell("x", "y")
+        row.finished = driver.with_red = True
+        for changed, wanted in ((False, "PASS"), (True, "NOT DECIDED")):
+            if changed:
+                _ = (self.out / "programs/engine-for-tests").write_text("third")
+            with self.subTest(changed=changed):
+                self.assertIs(driver.report(None), not changed)
+                result = json.loads((self.out / "result.json").read_text())
+                self.assertEqual((result["result"], result["programs_kept"]), (wanted, not changed))
+                was = hashlib.sha256(b"first").hexdigest()
+                self.assertEqual(result["programs"], {"engine-for-tests": was})
 
     async def test_the_groups_have_every_row(self):
         whole: set[str] = set()

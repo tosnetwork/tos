@@ -42,6 +42,7 @@ import re
 import resource
 import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -390,6 +391,22 @@ class Namespaces(LocalProcessBackend):
     def __init__(self, names: Sequence[str]):
         self.names: list[str] = list(names)
         self.engines: dict[str, Path] = {}
+        # Of each program that nodes run: the copy that they really run, and its SHA-256.
+        self.copies: dict[Path, tuple[Path, str]] = {}
+
+    def keep(self, programs: Mapping[str, Path], directory: Path):
+        """Copies programs before the first node starts. Whatever is built meanwhile, a node starts
+        again with the same one."""
+        directory.mkdir()
+        for name, program in programs.items():
+            copy = directory / name
+            _ = shutil.copy2(program, copy)
+            self.copies[program] = copy, digest(copy)
+
+    @property
+    def unchanged(self) -> bool:
+        """Whether the copies are still what they were when they were made."""
+        return all(copy.exists() and digest(copy) == was for copy, was in self.copies.values())
 
     def delay(self, name: str, *more: object):
         sh(*inside(name, "tc", "qdisc", "add", "dev", "eth0", "root", "netem", *DELAY, *more))
@@ -452,10 +469,17 @@ class Namespaces(LocalProcessBackend):
         stderr: int = asyncio.subprocess.PIPE,
     ) -> asyncio.subprocess.Process:
         name = self.name(node_name)
-        command = inside(name, self.engines.get(name, executable), *args)
+        program = Path(self.engines.get(name, executable))
+        program, _ = self.copies.get(program, (program, ""))
+        command = inside(name, program, *args)
         return await super().spawn(
             node_name, command[0], command[1:], cwd, env, capture_stdout, stderr=stderr
         )
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def count_packets(name: str, members: Iterable[str], removed: str):
@@ -4429,6 +4453,7 @@ class IsolationRehearsal(Rehearsal):
             self.rows_by_name |= {name: Row(name, title) for name, title in rows.items()}
         cause: Exception | None = None
         try:
+            self.space.keep(self.programs(), self.out / "programs")
             self.space.create()
             self.space.prove_separation()
             async with Network(
@@ -4502,6 +4527,10 @@ class IsolationRehearsal(Rehearsal):
         if why:
             lines.append(f"the run stopped: {why}")
         result = outcome([*verdicts.values(), *others.values()], cause)
+        kept = self.space.unchanged
+        if not kept:
+            lines.append("the programs were changed while the run was going on")
+            result = "NOT DECIDED" if result == "PASS" else result
         passed = result == "PASS"
         if passed and self.with_red and self.group:
             lines.append("ISOLATION_GROUP_OK, and the joined result of all groups decides")
@@ -4520,7 +4549,8 @@ class IsolationRehearsal(Rehearsal):
         document = {
             "run": self.name,
             "waits": self.waits.named,
-            "engines": self.engines_used(),
+            "programs": {copy.name: was for copy, was in self.space.copies.values()},
+            "programs_kept": kept,
             "red_controls": self.with_red,
             "stopped": why,
             "result": result,
@@ -4541,15 +4571,14 @@ class IsolationRehearsal(Rehearsal):
         self.note(text)
         return passed and self.with_red
 
-    def engines_used(self) -> dict[str, str]:
-        """The SHA-256 of each engine that a node may have run."""
-        ordinary = self.install.build_dir / "validator-engine/validator-engine"
-        paths = {"ordinary": ordinary, "for tests": self.test_engine}
-        return {
-            what: hashlib.sha256(path.read_bytes()).hexdigest()
-            for what, path in paths.items()
-            if path is not None
-        }
+    def programs(self) -> dict[str, Path]:
+        """Those that the nodes run. With other waits than usual that is only the engine for tests."""
+        found = {"dht-server": self.install.dht_server_exe}
+        if self.waits == USUAL:
+            found["validator-engine"] = self.install.validator_engine_exe
+        if self.test_engine is not None:
+            found["validator-engine-for-tests"] = self.test_engine
+        return found
 
 
 # Its own small world.
