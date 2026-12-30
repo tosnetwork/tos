@@ -663,7 +663,7 @@ class Rehearsal:
         await self.everywhere("an empty registry", lambda answer: answer.reason == "no_row")
         await self.ready_to_pay()
         await self.check_no_row()
-        await self.set_address(0, self.address(0), fails="has to name")
+        await self.set_address(0, self.address(0), fails="must name")
         for seat in range(4):
             await self.owner_registers(seat, self.operators[seat])
         await self.everywhere("operators named", lambda answer: answer.reason == "no_address")
