@@ -1135,7 +1135,7 @@ jobs:
         shell: bash
         run: |
           df -h "$GITHUB_WORKSPACE"
-          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | head -40
+          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | awk 'NR <= 40'
 
       - name: Build the Quantum wallet CLI
         env:
@@ -1216,7 +1216,7 @@ jobs:
         shell: bash
         run: |
           df -h "$GITHUB_WORKSPACE"
-          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | head -40
+          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | awk 'NR <= 40'
 
       - name: Collect disposable node failure logs
         if: failure()
