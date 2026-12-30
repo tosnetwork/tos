@@ -19,29 +19,41 @@ from concurrent.futures import ThreadPoolExecutor
 BROADCAST = re.compile(r"^ *\d+ +\d+ +(\d+)/(\d+) ", re.MULTILINE)
 
 
-def run(command: list[str], seed: int) -> tuple[int, int]:
+# How the simulator ends when nodes missed deliveries and nothing else was wrong.
+MISSED = 3
+
+
+def run(command: list[str], due_per_run: int, seed: int) -> int:
     done = subprocess.run(
         [*command, "--seed", str(seed)], capture_output=True, text=True, timeout=120, check=False
     )
     broadcasts = [(int(got), int(due)) for got, due in BROADCAST.findall(done.stdout)]
-    # 1 says that something was missed. Anything else, or no broadcast at all, is a fault of the simulator.
-    if done.returncode not in (0, 1) or not broadcasts:
-        raise SystemExit(f"seed {seed}: exit code {done.returncode}\n{done.stdout}{done.stderr}")
-    return sum(due - got for got, due in broadcasts), sum(due for _, due in broadcasts)
+    due = sum(due for _, due in broadcasts)
+    missed = due - sum(got for got, _ in broadcasts)
+    if due != due_per_run or done.returncode != (MISSED if missed else 0):
+        raise SystemExit(
+            f"seed {seed}: exit code {done.returncode}, {missed} of {due} deliveries missed, "
+            f"{due_per_run} expected\n{done.stdout}{done.stderr}"
+        )
+    return missed
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seeds", type=int, required=True)
+    parser.add_argument("--due-per-run", type=int, required=True, help="broadcasts times nodes")
     parser.add_argument("--max-missed-percent", type=float, required=True)
     parser.add_argument("command", nargs=argparse.REMAINDER, help="the simulator and its options")
     args = parser.parse_args()
-    if args.seeds < 1 or not args.command:
-        parser.error("needs at least one seed and a command")
+    if args.seeds < 1 or args.due_per_run < 1 or not args.command:
+        parser.error("needs at least one seed, one delivery and a command")
     with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
-        results = list(pool.map(lambda seed: run(args.command, seed), range(1, args.seeds + 1)))
-    missed = sum(result[0] for result in results)
-    due = sum(result[1] for result in results)
+        missed = sum(
+            pool.map(
+                lambda seed: run(args.command, args.due_per_run, seed), range(1, args.seeds + 1)
+            )
+        )
+    due = args.due_per_run * args.seeds
     percent = 100 * missed / due
     print(f"{missed} of {due} deliveries missed in {args.seeds} runs: {percent:.3f} percent")
     if percent > args.max_missed_percent:

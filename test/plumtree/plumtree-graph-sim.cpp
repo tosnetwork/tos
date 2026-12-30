@@ -509,6 +509,7 @@ int main(int argc, char **argv) {
 
   double sim_time_s = 0.0;
   bool all_expected_delivered = true;
+  bool all_diverse = true;
   std::cout << "Plumtree graph simulation: mode=" << broadcast_mode_name(settings.broadcast_mode)
             << ", all-validators-send, nodes=" << graph.nodes.size() << ", validators=" << validators.size()
             << ", senders=" << validators.size() << ", tree_slots=" << opts.plumtree_fec_options_.tree_slots_
@@ -650,12 +651,13 @@ int main(int argc, char **argv) {
       std::cout << "     divergent simple: full_node_payload_hashes=" << diversity.full_node_hashes
                 << ", full_node_sources=" << diversity.full_node_sources << "\n";
       if (diversity.full_node_hashes < 2 || diversity.full_node_sources < 2) {
-        all_expected_delivered = false;
+        all_diverse = false;
       }
     }
     std::cout.flush();
   }
 
   td::rmrf(db_root).ignore();
-  std::_Exit(all_expected_delivered ? 0 : 1);
+  // Missed deliveries alone have a code of their own: with lost messages some are expected, and the caller counts them.
+  std::_Exit(!all_diverse ? 1 : all_expected_delivered ? 0 : 3);
 }
