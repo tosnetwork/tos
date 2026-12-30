@@ -167,6 +167,7 @@ void OverlayImpl::add_peer(OverlayNode node, bool verified, bool checked_signatu
     V->update(std::move(node));
   } else if (verified) {
     OverlayPeer peer(std::move(node));
+    peer.answers_seen = peer_list_.answers_;
     if (overlay_type_ == OverlayType::Public) {
       if (!admission_ipv4) {
         return;
@@ -328,7 +329,9 @@ void OverlayImpl::on_ping_result(adnl::AdnlNodeIdShort peer, bool success, doubl
     return;
   }
   if (OverlayPeer *p = peer_list_.peers_.get(peer)) {
-    p->on_ping_result(success);
+    // This node may be a member in its own list, and reaches itself always.
+    peer_list_.answers_ += success && peer != local_id_;
+    p->on_ping_result(success, peer_list_.answers_);
     if (store_ping_time >= 0.0 && success) {
       p->last_ping_at = td::Timestamp::now();
       p->last_ping_time = store_ping_time;
@@ -337,8 +340,10 @@ void OverlayImpl::on_ping_result(adnl::AdnlNodeIdShort peer, bool success, doubl
       return;
     }
     // A dead member that is named in the member list stays, and is asked as often as the others until it answers. Any
-    // other peer leaves, with all that is kept of it, and comes back through a new probe when it is heard of again.
-    if (p->is_permanent_member()) {
+    // other peer leaves, with all that is kept of it, and comes back through a new probe when it is heard of again. But
+    // it stays too as long as nobody else answers: then this node may be the one that is cut off, and without its peers
+    // it would have nobody to ask when it is back.
+    if (p->is_permanent_member() || !p->is_gone()) {
       del_from_neighbour_list(p);
     } else {
       del_peer(peer);

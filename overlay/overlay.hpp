@@ -103,20 +103,28 @@ class OverlayPeer {
   td::int32 get_version() const {
     return node_.version();
   }
-  void on_ping_result(bool success) {
+  // `answers` is how many answers this node has got from all peers of the overlay, with this one.
+  void on_ping_result(bool success, td::uint64 answers) {
     if (success) {
       missed_pings_ = 0;
+      missed_while_others_answer_ = 0;
       last_receive_at_ = td::Timestamp::now();
       is_alive_ = true;
     } else {
       ++missed_pings_;
+      missed_while_others_answer_ += answers != answers_seen;
       if (missed_pings_ >= 3 && last_receive_at_.is_in_past(td::Timestamp::in(-15.0))) {
         is_alive_ = false;
       }
     }
+    answers_seen = answers;
   }
   bool is_alive() const {
     return is_alive_;
+  }
+  // Dead, and not only because this node reaches nobody: others answered before each of three queries that it missed.
+  bool is_gone() const {
+    return !is_alive_ && missed_while_others_answer_ >= 3;
   }
 
   bool is_permanent_member() const {
@@ -142,6 +150,8 @@ class OverlayPeer {
 
   td::string ip_addr_str = "undefined";
   std::optional<td::uint32> admission_ipv4;
+  // How many answers there were from all peers when this one last answered or missed a query.
+  td::uint64 answers_seen = 0;
 
   td::Timestamp last_ping_at = td::Timestamp::never();
   double last_ping_time = -1.0;
@@ -152,6 +162,7 @@ class OverlayPeer {
 
   bool is_neighbour_ = false;
   size_t missed_pings_ = 0;
+  size_t missed_while_others_answer_ = 0;
   bool is_alive_ = true;
   bool is_permanent_member_ = false;
   td::Timestamp last_receive_at_ = td::Timestamp::now();
@@ -481,7 +492,10 @@ class OverlayImpl : public Overlay {
     if (!next_dht_store_query_) {
       next_dht_store_query_ = td::Timestamp::in(td::Random::fast(60.0, 100.0));
     }
-    if (frequent_dht_lookup_ && peer_list_.peers_.size() == 0) {
+    bool has_living_peer = false;
+    peer_list_.peers_.iterate(
+        [&](const adnl::AdnlNodeIdShort &, const OverlayPeer &peer) { has_living_peer |= peer.is_alive(); });
+    if (frequent_dht_lookup_ && !has_living_peer) {
       next_dht_query_ = td::Timestamp::in(td::Random::fast(6.0, 10.0));
     } else {
       next_dht_query_ = next_dht_store_query_;
@@ -570,6 +584,8 @@ class OverlayImpl : public Overlay {
     static constexpr size_t max_peers_per_ipv4 = 10;
     std::map<td::uint32, size_t> admitted_per_ipv4_;
     size_t persistent_node_count_ = 0;
+    // Answers of all others to the queries that tell whether they are alive.
+    td::uint64 answers_ = 0;
     std::vector<adnl::AdnlNodeIdShort> neighbours_;
     td::DecTree<adnl::AdnlNodeIdShort, OverlayNode> pending_peers_;
 
