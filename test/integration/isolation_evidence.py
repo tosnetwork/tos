@@ -120,6 +120,14 @@ GROUPS = {
 }
 
 
+# What goes wrong at the hands of an operator, and a network without its directory of addresses. A set
+# of its own, with a joined result of its own: a whole run has none of these rows.
+MORE = {
+    "a-wrong": Group("a", ("A1", "W1", "W2", "W3", "W4")),
+    "a-wrong-relay": Group("a", ("A1", "A0", "W5")),
+    "a-no-dht": Group("a", ("A1", "A0", "N1", "N2", "N3")),
+}
+
 # Not a part of the whole: the program of the operators, with the usual waits.
 ALONE = {"usual": Group("a", ("A1", "A0", "A19", "A10"), waits=USUAL)}
 
@@ -321,7 +329,14 @@ class Joined:
     """The rows of all groups, from the results that each of them wrote. A row that has parts in
     several groups is good only if all of them are, and one red control is enough for it."""
 
-    def __init__(self, results: Mapping[str, Mapping[str, Any]]):
+    def __init__(
+        self,
+        results: Mapping[str, Mapping[str, Any]],
+        groups: Mapping[str, Group] = GROUPS,
+    ):
+        whole = groups is GROUPS
+        self.title: str = "runs a and b" if whole else f"the rows of {', '.join(groups)}"
+        self.mark: str = "ISOLATION_REHEARSAL" if whole else "ISOLATION_MORE_ROWS"
         self.lines: list[str] = []
         self.rows: dict[str, Row] = {}
         # Of each row, for every group that has it: whether it came to its end, and if not,
@@ -331,7 +346,7 @@ class Joined:
         self.controls: dict[str, set[str]] = defaultdict(set)
         self.failed: bool = False
         # Whether every group came to its end by itself, with its red controls and a good result.
-        self.passed: bool = results.keys() >= GROUPS.keys()
+        self.passed: bool = results.keys() >= groups.keys()
         same = {
             (json.dumps(r["waits"], sort_keys=True), json.dumps(r["programs"], sort_keys=True))
             for r in results.values()
@@ -342,7 +357,7 @@ class Joined:
         for name, result in results.items():
             waits = " ".join(f"{what}={value}" for what, value in result["waits"].items())
             self.lines.append(f"{name} ran with the waits {waits}")
-        for group, plan in GROUPS.items():
+        for group, plan in groups.items():
             result = results.get(group)
             if result is None:
                 self.lines.append(f"{group} has no result")
@@ -387,7 +402,7 @@ class Joined:
         return "PASS" if good else "NOT DECIDED"
 
     def text(self) -> str:
-        lines = ["runs a and b, joined from their groups", *self.lines]
+        lines = [f"{self.title}, joined from their groups", *self.lines]
         for name in sorted(self.rows, key=lambda name: (name[0], int(name[1:]))):
             row = self.rows[name]
             lines.append(f"{row.verdict(with_red=True):<12} {name:<4} {row.title}")
@@ -401,9 +416,7 @@ class Joined:
                 )
             lines += describe(row)
         verdict = self.verdict()
-        lines.append(
-            f"ISOLATION_REHEARSAL_{'OK' if verdict == 'PASS' else verdict.replace(' ', '_')}"
-        )
+        lines.append(f"{self.mark}_{'OK' if verdict == 'PASS' else verdict.replace(' ', '_')}")
         return "\n".join(lines)
 
 

@@ -1415,11 +1415,11 @@ class Groups(unittest.TestCase):
     ) -> dict[str, Any]:
         return {"what": what, "measured": "m", "limit": "l", "good": good, "red": red, "see": see}
 
-    def results(self) -> dict[str, Any]:
+    def results(self, groups: Any = evidence.GROUPS) -> dict[str, Any]:
         """Every row has a good check in its groups, and a red control in one of them."""
         done: set[str] = set()
         results: dict[str, Any] = {}
-        for name, group in evidence.GROUPS.items():
+        for name, group in groups.items():
             rows: list[dict[str, Any]] = []
             for row in group.rows:
                 checks = [self.check(), *([] if row in done else [self.check(red=True)])]
@@ -1451,6 +1451,21 @@ class Groups(unittest.TestCase):
         results = self.results()
         del results["b-inside"]
         self.assertEqual(self.verdicts(results), ("NOT DECIDED", {"B0", "B4"}))
+
+    def test_the_further_rows_have_a_result_of_their_own(self):
+        results = self.results(evidence.MORE)
+        joined = evidence.Joined(results, evidence.MORE)
+        self.assertEqual(joined.verdict(), "PASS")
+        self.assertEqual({"W1", "W5", "N1", "N3"} - joined.rows.keys(), set())
+        self.assertIn("ISOLATION_MORE_ROWS_OK", joined.text())
+        self.assertNotIn("ISOLATION_REHEARSAL", joined.text())
+        # They say nothing about a whole run, and a whole run nothing about them.
+        self.assertEqual(evidence.Joined(results).verdict(), "NOT DECIDED")
+        self.assertEqual(evidence.Joined(self.results(), evidence.MORE).verdict(), "NOT DECIDED")
+        self.row(results, "a-wrong-relay", "W5")["checks"][0]["good"] = False
+        self.assertEqual(evidence.Joined(results, evidence.MORE).verdict(), "FAIL")
+        del results["a-wrong-relay"]
+        self.assertEqual(evidence.Joined(results, evidence.MORE).verdict(), "NOT DECIDED")
 
     def test_a_group_that_stopped(self):
         """Its last row did not end. Whether that is a failure says the reason."""
