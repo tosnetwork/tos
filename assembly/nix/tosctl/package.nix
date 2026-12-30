@@ -79,6 +79,15 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::native_registry_cmd::tests::agent_guarantor_sign_and_verify_run_through_the_commands"
     "commands::nodectl::native_registry_cmd::tests::action_authority_sign_and_verify_run_through_the_commands"
     "commands::nodectl::native_registry_cmd::tests::custody_authorization_sign_and_verify_run_through_the_commands"
+    # `wallet import` saves the configuration it changed, and the sandbox's root directory is
+    # owned by neither root nor the build user, so the persistence check refuses every
+    # directory under it. These cases run in the contract sandboxes job of the repository's CI,
+    # which requires the number of them that ran.
+    "commands::nodectl::wallet_cmd::wallet_import_store_tests::a_configuration_that_cannot_be_saved_names_the_stored_key"
+    "commands::nodectl::wallet_cmd::wallet_import_store_tests::an_address_that_cannot_be_made_stores_nothing"
+    "commands::nodectl::wallet_cmd::wallet_import_store_tests::an_imported_key_is_stored_and_configured"
+    "commands::nodectl::wallet_cmd::wallet_import_store_tests::import_never_replaces_a_stored_key"
+    "commands::nodectl::wallet_cmd::wallet_import_store_tests::import_never_replaces_another_kind_of_secret"
   ] ++ lib.optionals shielded [
     # The shield store persists state, pointers, locks and the journal under the same
     # private-directory rule, so every test that opens an instance on disk is refused in the
