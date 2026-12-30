@@ -65,8 +65,19 @@ td::Timestamp first_part_of(td::Timestamp timeout) {
   return timeout && left > 0 ? td::Timestamp::in(left / 2) : timeout;
 }
 
+// An answer that is no error and still says that the peer has nothing. The empty answers for blocks and proofs are
+// errors already when they arrive here.
+template <class T>
+bool brings_nothing(const T &) {
+  return false;
+}
+bool brings_nothing(const std::vector<BlockIdExt> &next_key_blocks) {
+  return next_key_blocks.empty();
+}
+
 // A small download. With both networks at hand the own overlay is asked first, and the public one in the same
-// request if that brings nothing. With one of them it has all of the time.
+// request if that brings nothing. With one of them it has all of the time. If a member has nothing and the public side
+// fails, the answer of the member stands, so that a dead public side does not turn it into a failure.
 template <class T, class F>
 void download_small(td::actor::ActorId<FullNodeFastSyncOverlay> own, td::actor::ActorId<FullNodeShard> shard,
                     td::Timestamp timeout, td::Promise<T> promise, F in_own,
@@ -83,10 +94,14 @@ void download_small(td::actor::ActorId<FullNodeFastSyncOverlay> own, td::actor::
   if (!shard.empty()) {
     timeout = first_part_of(timeout);
     promise = [shard, in_public = std::move(in_public), promise = std::move(promise)](td::Result<T> R) mutable {
-      if (R.is_ok()) {
-        promise.set_result(std::move(R));
-      } else {
+      if (R.is_error()) {
         in_public(shard, std::move(promise));
+      } else if (brings_nothing(R.ok())) {
+        in_public(shard, [nothing = R.move_as_ok(), promise = std::move(promise)](td::Result<T> R) mutable {
+          promise.set_result(R.is_ok() ? std::move(R) : td::Result<T>{std::move(nothing)});
+        });
+      } else {
+        promise.set_result(std::move(R));
       }
     };
   }

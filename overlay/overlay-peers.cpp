@@ -25,6 +25,7 @@
 #include "auto/tl/tos_api.h"
 #include "overlay/overlay-node-version.h"
 #include "td/actor/coro_utils.h"
+#include "td/utils/Random.h"
 #include "td/utils/Status.h"
 #include "td/utils/Time.h"
 #include "td/utils/port/IPAddress.h"
@@ -533,8 +534,17 @@ std::vector<adnl::AdnlNodeIdShort> OverlayImpl::get_random_alive_peers(td::uint3
   bool removed_peer = false;
   auto now = td::Clocks::system();
   auto max_iterations = static_cast<size_t>(max_size) + peer_sampling_extra_attempts;
+  // Among a few peers independent draws miss one now and then although there is room for it, and nobody else may
+  // offer it the part. So these are all looked at, in random order.
+  std::vector<adnl::AdnlNodeIdShort> all;
+  if (peer_list_.peers_.size() <= max_iterations) {
+    peer_list_.peers_.iterate([&](const adnl::AdnlNodeIdShort &id, const OverlayPeer &) { all.push_back(id); });
+    td::Random::Fast random;
+    td::random_shuffle(td::MutableSpan<adnl::AdnlNodeIdShort>(all), random);
+    max_iterations = all.size();
+  }
   for (size_t i = 0; i < max_iterations && result.size() < max_size; ++i) {
-    auto *peer = peer_list_.peers_.get_random();
+    auto *peer = all.empty() ? peer_list_.peers_.get_random() : peer_list_.peers_.get(all[i]);
     if (!peer) {
       break;
     }
