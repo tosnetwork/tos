@@ -88,14 +88,21 @@ only the internal ones are left.
 Heavy requests can take up to `N * 16.8 / window` Mbit/s: about 1,070 Mbit/s with the defaults.
 On a slower line, lower `N` first. The smallest `N` that the node accepts is 29, about
 490 Mbit/s; with less, one peer could not load the largest piece that it needs, and the node
-refuses to start and says so. To go below that, make the window longer: `N = 29` with a window
+refuses to start and says so (a window of 0 turns all of these limits off). To go below that, make the window longer: `N = 29` with a window
 of 4 seconds is about 120 Mbit/s on average. The slices of a window may still leave in one
 burst, and a longer window slows down blocks and proofs in the same way.
 
-For example, for a line of 1 Gbit/s that should keep half of it free:
+For example, for a line of 1 Gbit/s that should keep half of it free of history. This is right for
+a validator that serves on one side only, as while it is isolated:
 
 ```
 --fullnode-ratelimit-heavy 29
+```
+
+If it serves the public network and the internal ones, both together need half of that each:
+
+```
+--fullnode-ratelimit-heavy 29 --fullnode-ratelimit-window-size 2
 ```
 
 Measured in December 2026 on local networks of four validators whose lines were limited to
