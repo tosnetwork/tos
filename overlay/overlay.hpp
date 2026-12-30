@@ -100,12 +100,6 @@ class OverlayPeer {
   void set_neighbour(bool value) {
     is_neighbour_ = value;
   }
-  bool is_plumtree_neighbour() const {
-    return is_plumtree_neighbour_;
-  }
-  void set_plumtree_neighbour(bool value) {
-    is_plumtree_neighbour_ = value;
-  }
   td::int32 get_version() const {
     return node_.version();
   }
@@ -157,7 +151,6 @@ class OverlayPeer {
   adnl::AdnlNodeIdShort id_;
 
   bool is_neighbour_ = false;
-  bool is_plumtree_neighbour_ = false;
   size_t missed_pings_ = 0;
   bool is_alive_ = true;
   bool is_permanent_member_ = false;
@@ -299,7 +292,7 @@ class OverlayImpl : public Overlay {
 
   void update_peer_err_ctr(adnl::AdnlNodeIdShort peer_id, bool is_fec);
   std::vector<adnl::AdnlNodeIdShort> get_neighbours(td::uint32 max_size = 0) const;
-  std::vector<adnl::AdnlNodeIdShort> get_plumtree_neighbours(td::uint32 max_size = 0) const;
+  std::vector<adnl::AdnlNodeIdShort> get_random_alive_peers(td::uint32 max_size);
   bool peer_receives_broadcasts(adnl::AdnlNodeIdShort peer_id);
   bool peer_receives_plumtree_broadcasts(adnl::AdnlNodeIdShort peer_id);
   void set_plumtree_eager_mtu_peers(std::vector<adnl::AdnlNodeIdShort> peers);
@@ -334,7 +327,6 @@ class OverlayImpl : public Overlay {
   void update_root_member_list(std::vector<adnl::AdnlNodeIdShort> ids, OverlayPrivacyRules rules) override;
   void update_semiprivate_authorized_nodes(std::vector<adnl::AdnlNodeIdShort> add,
                                            std::vector<adnl::AdnlNodeIdShort> remove) override;
-  void set_test_plumtree_neighbours(std::vector<adnl::AdnlNodeIdShort> neighbours) override;
   void get_plumtree_stats_records(
       td::Promise<std::vector<tl_object_ptr<tos_api::overlay_plumtreeStatsRecord>>> promise) override;
 
@@ -359,10 +351,6 @@ class OverlayImpl : public Overlay {
 
   td::uint32 max_neighbours() const {
     return opts_.max_neighbours_;
-  }
-
-  td::uint32 max_plumtree_neighbours() const {
-    return opts_.enable_plumtree_broadcast_ ? opts_.plumtree_fec_options_.active_neighbours_ : 0;
   }
 
   size_t max_peers() const {
@@ -483,20 +471,17 @@ class OverlayImpl : public Overlay {
   void del_peer(const adnl::AdnlNodeIdShort &id);
   void del_from_neighbour_list(OverlayPeer *P);
   void del_from_neighbour_list(const adnl::AdnlNodeIdShort &id);
-  void del_from_plumtree_neighbour_list(OverlayPeer *P);
-  void del_from_all_neighbour_lists(OverlayPeer *P);
+  bool should_remove_peer(const OverlayPeer &peer, double now) const;
   OverlayPeer *get_random_peer(bool only_alive = false);
   OverlayPeer *get_random_neighbour_peer();
-  bool has_good_peers() const;
   size_t neighbours_cnt() const;
-  size_t plumtree_neighbours_cnt() const;
   void update_peers_mtu();
 
   void finish_dht_query() {
     if (!next_dht_store_query_) {
       next_dht_store_query_ = td::Timestamp::in(td::Random::fast(60.0, 100.0));
     }
-    if (frequent_dht_lookup_ && !has_good_peers()) {
+    if (frequent_dht_lookup_ && peer_list_.peers_.size() == 0) {
       next_dht_query_ = td::Timestamp::in(td::Random::fast(6.0, 10.0));
     } else {
       next_dht_query_ = next_dht_store_query_;
@@ -579,8 +564,6 @@ class OverlayImpl : public Overlay {
   std::map<PublicKeyHash, std::unique_ptr<CachedEncryptor>> encryptor_map_;
 
   struct PeerList {
-    std::set<adnl::AdnlNodeIdShort> bad_peers_;
-    adnl::AdnlNodeIdShort next_bad_peer_ = adnl::AdnlNodeIdShort::zero();
     td::DecTree<adnl::AdnlNodeIdShort, OverlayPeer> peers_;
     // Peers of a public overlay by the address their connection had when they were admitted. An address holds at
     // most max_peers_per_ipv4 of them, so that one host cannot fill the peer list with identities.
@@ -588,7 +571,6 @@ class OverlayImpl : public Overlay {
     std::map<td::uint32, size_t> admitted_per_ipv4_;
     size_t persistent_node_count_ = 0;
     std::vector<adnl::AdnlNodeIdShort> neighbours_;
-    std::vector<adnl::AdnlNodeIdShort> plumtree_neighbours_;
     td::DecTree<adnl::AdnlNodeIdShort, OverlayNode> pending_peers_;
 
     td::uint32 local_member_flags_{0};

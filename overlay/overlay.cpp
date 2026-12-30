@@ -553,34 +553,6 @@ void OverlayImpl::set_plumtree_eager_mtu_peers(std::vector<adnl::AdnlNodeIdShort
   plumtree_eager_mtu_guard_ = adnl::PeersMtuGuard{quic_, local_id_, std::move(peers), plumtree_payload_mtu()};
 }
 
-void OverlayImpl::set_test_plumtree_neighbours(std::vector<adnl::AdnlNodeIdShort> neighbours) {
-  for (const auto &peer_id : peer_list_.plumtree_neighbours_) {
-    if (auto *peer = peer_list_.peers_.get(peer_id)) {
-      peer->set_plumtree_neighbour(false);
-    }
-  }
-  peer_list_.plumtree_neighbours_.clear();
-
-  std::set<adnl::AdnlNodeIdShort> used;
-  for (const auto &peer_id : neighbours) {
-    if (peer_id == local_id_ || !used.insert(peer_id).second) {
-      continue;
-    }
-    auto *peer = peer_list_.peers_.get(peer_id);
-    if (!peer) {
-      VLOG(OVERLAY_WARNING) << this << ": test Plumtree neighbour " << peer_id << " is not in peer list";
-      continue;
-    }
-    peer_list_.plumtree_neighbours_.push_back(peer_id);
-    peer->set_plumtree_neighbour(true);
-  }
-
-  // Keep the simulator's pinned topology stable. The Plumtree broadcast object
-  // already has its own copied options, so reads still request the configured
-  // neighbour count while overlay maintenance no longer rotates this list.
-  opts_.plumtree_fec_options_.active_neighbours_ = 0;
-}
-
 void OverlayImpl::receive_dht_nodes(dht::DhtValue v) {
   CHECK(overlay_type_ == OverlayType::Public);
   auto R = fetch_tl_object<tos_api::overlay_nodes>(v.value().clone(), true);
@@ -1018,8 +990,6 @@ void OverlayImpl::get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_
   res->total_traffic_responses_ = total_traffic_responses.tl();
   res->stats_.push_back(
       create_tl_object<tos_api::engine_validator_oneStat>("neighbours_cnt", PSTRING() << neighbours_cnt()));
-  res->stats_.push_back(create_tl_object<tos_api::engine_validator_oneStat>("plumtree_neighbours_cnt",
-                                                                            PSTRING() << plumtree_neighbours_cnt()));
 
   double now = td::Clocks::system();
   for (const PublicKeyHash &key : rules_.get_authorized_keys()) {

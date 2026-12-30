@@ -77,7 +77,7 @@ feed may run
 `tos-validator-engine --public-rebroadcast --public-rebroadcast-fanout 4`
 alongside the usual node arguments. The role is off by default. Fanout accepts
 1 through 50 and defaults to 50 when enabled. It controls the public eager
-limit and active neighbour sample. Available neighbours and receive policies
+limit and the number of peers that are offered each part. Available neighbours and receive policies
 still limit delivery. Relays advertise the original sender flag, so ensure
 they have a working source feed before enabling this role.
 

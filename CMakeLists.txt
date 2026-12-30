@@ -769,6 +769,10 @@ add_executable(test-overlay-plumtree-repair test/test-td-main.cpp test/test-over
   test/plumtree/scheduler.cpp test/plumtree/transport.cpp)
 target_link_libraries(test-overlay-plumtree-repair PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
 
+add_executable(test-overlay-returning-peers test/test-td-main.cpp test/test-overlay-returning-peers.cpp
+  test/plumtree/scheduler.cpp test/plumtree/transport.cpp)
+target_link_libraries(test-overlay-returning-peers PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
+
 add_executable(test-overlay-plumtree-policy test/test-td-main.cpp test/test-overlay-plumtree-policy.cpp
   test/plumtree/transport.cpp test/plumtree/scheduler.cpp)
 target_link_libraries(test-overlay-plumtree-policy PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
@@ -2001,6 +2005,7 @@ tos_test(test-overlay-plumtree-policy)
 tos_test(test-overlay-twostep-relays)
 tos_test(test-current-validator-adnl-ids)
 tos_test(test-overlay-plumtree-repair)
+tos_test(test-overlay-returning-peers)
 tos_test(test-overlay-broadcast-capacity)
 tos_test(test-overlay-simple-broadcast-entry)
 tos_test(test-overlay-instances)
