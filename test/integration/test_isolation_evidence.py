@@ -1406,5 +1406,121 @@ class HowLong(unittest.TestCase):
                 self.assertIs(evidence.all_there(found), wanted)
 
 
+class Groups(unittest.TestCase):
+    """What the results of the groups say together."""
+
+    @staticmethod
+    def check(
+        good: bool | None = True, red: bool = False, see: Any = None, what: str = "x"
+    ) -> dict[str, Any]:
+        return {"what": what, "measured": "m", "limit": "l", "good": good, "red": red, "see": see}
+
+    def results(self) -> dict[str, Any]:
+        """Every row has a good check in its groups, and a red control in one of them."""
+        done: set[str] = set()
+        results: dict[str, Any] = {}
+        for name, group in evidence.GROUPS.items():
+            rows: list[dict[str, Any]] = []
+            for row in group.rows:
+                checks = [self.check(), *([] if row in done else [self.check(red=True)])]
+                done.add(row)
+                rows.append(
+                    {"row": row, "title": row, "planned": True, "finished": True}
+                    | {"no_evidence": False, "checks": checks}
+                )
+            results[name] = {"waits": {"settle": 60}, "engines": {"for tests": "1"}, "rows": rows}
+            results[name] |= {"result": "PASS", "stopped": "", "red_controls": True}
+        return results
+
+    @staticmethod
+    def row(results: dict[str, Any], group: str, name: str) -> dict[str, Any]:
+        return next(row for row in results[group]["rows"] if row["row"] == name)
+
+    def verdicts(self, results: dict[str, Any]) -> tuple[str, set[str]]:
+        """Of the whole, and which rows are not good."""
+        joined = evidence.Joined(results)
+        bad = {n for n, row in joined.rows.items() if row.verdict(with_red=True) != "PASS"}
+        self.assertEqual("ISOLATION_REHEARSAL_OK" in joined.text(), joined.verdict() == "PASS")
+        return joined.verdict(), bad
+
+    def test_all_good(self):
+        self.assertEqual(self.verdicts(self.results()), ("PASS", set()))
+
+    def test_a_group_that_is_missing(self):
+        results = self.results()
+        del results["b-inside"]
+        self.assertEqual(self.verdicts(results), ("NOT DECIDED", {"B0", "B4"}))
+
+    def test_a_group_that_stopped(self):
+        """Its last row did not end. Whether that is a failure says the reason."""
+        for nothing, wanted in ((True, "NOT DECIDED"), (False, "FAIL")):
+            results = self.results()
+            self.row(results, "a-halts", "A10").update(finished=False, no_evidence=nothing)
+            results["a-halts"] |= {"result": wanted, "stopped": "why"}
+            with self.subTest(nothing=nothing):
+                self.assertEqual(self.verdicts(results), (wanted, {"A10"}))
+
+    def test_a_group_that_failed_although_its_rows_are_good(self):
+        results = self.results()
+        results["a-halts"] |= {"result": "FAIL", "stopped": "why"}
+        self.assertEqual(self.verdicts(results), ("FAIL", set()))
+
+    def test_a_row_without_a_red_control(self):
+        results = self.results()
+        self.row(results, "a-stretch", "A7")["checks"].pop()
+        self.assertEqual(self.verdicts(results), ("NOT DECIDED", {"A7"}))
+        # Another group finds one for it, and the text says which.
+        found: dict[str, Any] = {"row": "A7", "title": "", "planned": False, "finished": False}
+        found |= {"no_evidence": False, "checks": [self.check(red=True)]}
+        results["a-halts"]["rows"].append(found)
+        self.assertEqual(self.verdicts(results), ("PASS", set()))
+        self.assertIn("its red controls are from a-halts", evidence.Joined(results).text())
+        found["checks"][0]["good"] = False
+        self.assertEqual(self.verdicts(results), ("FAIL", {"A7"}))
+
+    def test_a_row_that_is_good_in_only_one_of_its_groups(self):
+        for good, wanted in ((None, "NOT DECIDED"), (False, "FAIL")):
+            results = self.results()
+            self.row(results, "b-sets", "B6")["checks"][0]["good"] = good
+            with self.subTest(good=good):
+                self.assertEqual(self.verdicts(results), (wanted, {"B6"}))
+
+    def test_a_control_that_another_row_decides(self):
+        """As it is with one relay left: that is in another group."""
+        for name, good, wanted in (
+            ("returns", True, "PASS"),
+            ("returns", False, "FAIL"),
+            ("returns", None, "NOT DECIDED"),
+            ("other", True, "NOT DECIDED"),
+        ):
+            results = self.results()
+            see = self.check(None, red=True, see=["A7", "returns"])
+            self.row(results, "a-halts", "A8")["checks"].append(see)
+            self.row(results, "a-stretch", "A7")["checks"].append(self.check(good, what=name))
+            with self.subTest(name=name, good=good):
+                self.assertEqual(self.verdicts(results)[0], wanted)
+
+    def test_groups_that_ran_with_other_waits(self):
+        results = self.results()
+        results["a-halts"]["waits"] = {"settle": 600}
+        self.assertEqual(self.verdicts(results), ("NOT DECIDED", set()))
+
+    def test_a_row_in_its_own_group(self):
+        """Nobody misses a control there that is in another one, but one that is not caught counts."""
+        for checks, finished, wanted in (
+            ([self.check()], True, "PASS"),
+            ([self.check(), self.check(None, red=True, see=("A7", "x"))], True, "PASS"),
+            ([self.check(), self.check(False, red=True)], True, "FAIL"),
+            ([self.check(None)], True, "NOT DECIDED"),
+            ([self.check()], False, "FAIL"),
+            ([], True, "NOT DECIDED"),
+        ):
+            row = evidence.Row("A8", "")
+            row.checks = [evidence.Check(**check) for check in checks]
+            row.finished = finished
+            with self.subTest(checks=checks, finished=finished):
+                self.assertEqual(row.part_verdict(), wanted)
+
+
 if __name__ == "__main__":
     unittest.main()

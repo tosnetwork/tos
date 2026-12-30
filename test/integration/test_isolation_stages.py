@@ -13,7 +13,7 @@ import time
 import unittest
 from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast, override
@@ -191,6 +191,8 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         new.seats = new.genesis_seats = list(nodes)
         new.machines = cast(Any, nodes)
         new.rows_by_name, new.so_far, new.watchers = {}, [], []
+        new.name, new.for_others = kind, {}
+        new.engines_used = dict  # pyright: ignore[reportAttributeAccessIssue]
         new.stopped = asyncio.get_running_loop().create_future()
         new.chain = evidence.Chain()
         new.note = lambda _: None  # pyright: ignore[reportAttributeAccessIssue]
@@ -722,6 +724,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             ):
                 await asyncio.wait_for(driver.a15_last_relay_removed(), 20)
                 row.finished = True
+                evidence.look_up(driver.rows_by_name)
                 self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
                 # In the end there is one again.
                 self.assertEqual(changes, [("r2", None), ("r2", "there")])
@@ -1407,6 +1410,92 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 await driver.check_addresses(row, "found", ["v1", "v2"], begun, limit)
                 self.assertEqual([check.good for check in row.checks], [wanted])
                 self.assertLessEqual(clock.now, begun + limit + rehearsal.SINGLE + 20)
+
+    async def test_the_groups_have_every_row(self):
+        whole: set[str] = set()
+        for kind in ("a", "b"):
+            driver = self.driver(kind, {})
+            whole |= {name for _, rows in driver.whole_plan() for name in rows}
+        parts: set[str] = set()
+        for name, group in (evidence.GROUPS | evidence.ALONE).items():
+            with self.subTest(group=name):
+                driver = self.driver(group.kind, {})
+                driver.group = group
+                plan = driver.plan()
+                self.assertEqual([row for _, rows in plan for row in rows], list(group.rows))
+                signs = any(stage == driver.b10_first_signatures for stage, _ in plan)
+                self.assertIs(signs, "B10" in group.rows)
+                if name in evidence.GROUPS:
+                    parts |= set(group.rows)
+        self.assertEqual(parts, whole | {"A0"})
+
+    async def test_a_node_that_waits_otherwise(self):
+        """The line of each start has to be there, and the last one has to have the waits."""
+
+        async def once(_: str, look: Callable[[], Awaitable[bool | None]], __: float):
+            self.assertTrue(await look())
+
+        short = str(evidence.SHORT)
+        self.assertEqual(short, "before_end=60 hold=180 record=300 settle=60")
+        for told, starts, wanted in (
+            ([short], 1, None),
+            ([str(evidence.USUAL), short], 2, None),
+            ([str(evidence.USUAL)], 1, Stopped),
+            ([short, str(evidence.USUAL)], 2, Stopped),
+            ([short], 2, AssertionError),
+        ):
+            line = "[2] [2026-12-30 07:00:00.000000000] Waits of this test build, in seconds: "
+            found = [rehearsal.Machine.WAITS.search((line + t + "\x1b[0m").encode()) for t in told]
+            node: Any = Node()
+            node.waits = [match[1].decode() if match else "" for match in found]
+            node.starts, node.read_logs = starts, lambda: None
+            driver = self.driver("a", {"v1": node})
+            driver.waits = evidence.SHORT
+            with (
+                self.subTest(told=told, starts=starts),
+                mock.patch.object(rehearsal, "eventually", once),
+                self.assertRaises(wanted) if wanted else nullcontext(),
+            ):
+                await driver.check_waits("v1")
+
+    async def test_the_rest_of_the_long_wait(self):
+        """From the return on. If no more than the usual wait is left of it, it does not show."""
+        for ago, left, wanted in (
+            (20, "161 s", True),
+            (20, "60 s", False),
+            (20, None, False),
+            (130, "60 s", None),
+        ):
+            clock = Clock()
+            driver = self.driver("a", {"v1": Node()})
+            driver.waits = evidence.SHORT
+            unmet = [mock.Mock(condition="waiting", detail=left)] if left else []
+            says = mock.AsyncMock(return_value=mock.Mock(unmet=unmet))
+            row = evidence.Row("A9", "")
+            with (
+                self.subTest(ago=ago, left=left),
+                mock.patch.object(rehearsal, "time", clock),
+                mock.patch.object(driver, "isolation", says),
+            ):
+                await driver.check_hold(row, {"v1": (clock.now - ago, "in-step")})
+            self.assertIs(row.checks[0].good, wanted)
+
+    async def test_how_far_behind_a_validator_is(self):
+        """The chain has block 100 since 300 s ago, and one more every ten seconds."""
+        for own, wanted in ((100, True), (124, False), (None, None)):
+            clock = Clock()
+            driver = self.driver("b", {})
+            chain = driver.chain
+            chain.tops[-1] = list(range(100, 131))
+            chain.grew[-1] = [clock.now - 300 + 10 * i for i in range(31)]
+            chain.best[-1] = 130
+            row = evidence.Row("B4", "")
+            with self.subTest(own=own), mock.patch.object(rehearsal, "time", clock):
+                progress = evidence.Progress(clock.now, own, own) if own else None
+                driver.check_missed(row, progress)
+            self.assertIs(row.checks[0].good, wanted, row.checks)
+            if own == 100:
+                self.assertIn("290.0 s, 30 masterchain blocks", row.checks[0].measured)
 
     async def test_that_nobody_came_back_says_only_a_whole_log(self):
         for whole, wanted in ((True, False), (False, None)):

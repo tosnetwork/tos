@@ -18,11 +18,11 @@ from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from statistics import fmean, stdev
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, override
 
 # Of the rehearsal, in seconds: the longest time without a new block, and the longest time in
 # which a counter or a state may go unread.
@@ -48,8 +48,79 @@ NO_RED = {
     "C0": "it only prepares the load",
     "D0": "it only prepares the load",
     "E0": "it only prepares the load",
+    "A0": "it only prepares the rows after it",
+    "A19": "its checks have their controls in the groups",
     "B9": "it needs a node that forgets its relays when the set changes, and is run once on one",
 }
+
+
+@dataclass(frozen=True)
+class Waits:
+    """How long a node waits, in seconds: until it goes into the isolation, before the end of a set
+    of which it is no member any more, after it was too far behind; and how long the DHT keeps the
+    address that it announced."""
+
+    settle: int = 600
+    before_end: int = 600
+    hold: int = 6 * 3600
+    record: int = 3600
+
+    @property
+    def named(self) -> dict[str, int]:
+        """As an engine for tests names them, where it is told them and where it tells them."""
+        return dict(sorted(asdict(self).items()))
+
+    @override
+    def __str__(self) -> str:
+        return " ".join(f"{name}={value}" for name, value in self.named.items())
+
+
+USUAL = Waits()
+SHORT = Waits(settle=60, before_end=60, hold=180, record=300)
+
+
+@dataclass(frozen=True)
+class Elections:
+    """When the first set of validators ends after the genesis, how long each later one lasts, and
+    how long before the end of a set an election opens and closes."""
+
+    first: int = 5 * 3600
+    later: int = 2700
+    opens: int = 1380
+    closes: int = 780
+
+    @property
+    def staking(self) -> float:
+        """So long before the end of an election the stakes have to be on their way."""
+        return 0.4 * (self.opens - self.closes)
+
+
+@dataclass(frozen=True)
+class Group:
+    """Some rows of run A or B on a network of their own, with short waits."""
+
+    kind: str
+    rows: tuple[str, ...]
+    elections: Elections = Elections()
+    waits: Waits = SHORT
+
+
+GROUPS = {
+    "a-stretch": Group("a", ("A1", "A2", "A3", "A4", "A5", "A6", "A7")),
+    "a-sources": Group("a", ("A1", "A0", "A18", "A12")),
+    "a-halts": Group("a", ("A1", "A0", "A8", "A9", "A17", "A10")),
+    "a-moves": Group("a", ("A1", "A0", "A13", "A11", "A16", "A14", "A15")),
+    "b-pauses": Group("b", ("B0", "B1", "B2", "B3")),
+    "b-inside": Group("b", ("B0", "B4")),
+    "b-everywhere": Group("b", ("B0", "B5")),
+    # A set lasts long enough for all that comes after the change.
+    "b-relay": Group("b", ("B0", "B6", "B9", "B11", "B10"), Elections(660, 1800, 300, 120)),
+    "b-sets": Group("b", ("B0", "B6", "B9", "B11", "B7", "B8"), Elections(660, 420, 300, 120)),
+}
+
+
+# Not a part of the whole: the program of the operators, with the usual waits.
+ALONE = {"usual": Group("a", ("A1", "A0", "A19", "A10"), waits=USUAL)}
 
 
 class Stopped(Exception):
@@ -86,6 +157,8 @@ class Check:
     # None: it could not be measured.
     good: bool | None
     red: bool
+    # If it is decided by checks of another row: its name, and how their names begin.
+    see: tuple[str, str] | None = None
 
 
 def seconds(time: float | None) -> str:
@@ -178,6 +251,11 @@ class Row:
         limit = "the check has to fail"
         self.checks.append(Check(what, str(measured), limit, caught, red=True))
 
+    def red_in(self, what: str, row: str, checks: str):
+        """A red control that is caught if these checks of another row are good."""
+        limit = "the check has to fail"
+        self.checks.append(Check(what, f"see {row}", limit, None, red=True, see=(row, checks)))
+
     def tell(self, what: str, measured: object):
         """Something to know that decides nothing."""
         self.check(what, measured, "reported, without a limit", True)
@@ -192,6 +270,16 @@ class Row:
         good = None if measured is None else low <= measured <= high
         self.check(what, shown, f"{low} to {high} s", good)
 
+    def part_good(self) -> bool | None:
+        """Whether all that is known here is good. What another group decides does not count."""
+        return all_there(check.good for check in self.checks if not check.see or check.good)
+
+    def part_verdict(self) -> str:
+        """Of a row in one group. Its red control may be in another one, so nobody misses it here."""
+        if not self.finished and self.part_good() is not False:
+            return "NOT DECIDED" if self.no_evidence else "FAIL"
+        return {True: "PASS", False: "FAIL", None: "NOT DECIDED"}[self.part_good()]
+
     def verdict(self, with_red: bool) -> str:
         if any(check.good is False for check in self.checks):
             return "FAIL"
@@ -205,6 +293,106 @@ class Row:
         ):
             return "NOT DECIDED"
         return "PASS"
+
+
+def look_up(rows: Mapping[str, Row]):
+    """Decides the checks that other rows decide, as far as those are there."""
+    for row in rows.values():
+        for check in row.checks:
+            if check.see is None or check.see[0] not in rows:
+                continue
+            name, begins = check.see
+            seen = [c.good for c in rows[name].checks if c.what.startswith(begins)]
+            check.good = all_there(seen)
+
+
+def describe(row: Row) -> list[str]:
+    """Its checks, a line for each."""
+    lines: list[str] = []
+    for check in row.checks:
+        mark = {True: "ok", False: "FAILED", None: "not decided"}[check.good]
+        kind = "red control, " if check.red else ""
+        lines.append(f"               {mark}: {kind}{check.what}: {check.measured} ({check.limit})")
+    return lines
+
+
+class Joined:
+    """The rows of all groups, from the results that each of them wrote. A row that has parts in
+    several groups is good only if all of them are, and one red control is enough for it."""
+
+    def __init__(self, results: Mapping[str, Mapping[str, Any]]):
+        self.lines: list[str] = []
+        self.rows: dict[str, Row] = {}
+        # Of each row, for every group that has it: whether it came to its end, and if not,
+        # whether that says nothing.
+        ends: dict[str, list[tuple[bool, bool]]] = defaultdict(list)
+        # The groups that a row has its red controls from.
+        self.controls: dict[str, set[str]] = defaultdict(set)
+        self.failed: bool = False
+        same = {
+            (json.dumps(r["waits"], sort_keys=True), json.dumps(r["engines"], sort_keys=True))
+            for r in results.values()
+        }
+        self.comparable: bool = len(same) == 1
+        if not self.comparable:
+            self.lines.append("the groups did not run with the same waits and the same programs")
+        for group, plan in GROUPS.items():
+            result = results.get(group)
+            if result is None:
+                self.lines.append(f"{group} has no result")
+                for name in plan.rows:
+                    ends[name].append((False, True))
+                    _ = self.rows.setdefault(name, Row(name, f"see {group}"))
+                continue
+            self.failed |= result["result"] == "FAIL"
+            if result["stopped"]:
+                self.lines.append(f"{group} stopped: {result['stopped']}")
+            if not result["red_controls"]:
+                self.lines.append(f"{group} ran without the red controls")
+            for part in result["rows"]:
+                name = str(part["row"])
+                row = self.rows.setdefault(name, Row(name, str(part["title"])))
+                row.title = str(part["title"]) or row.title
+                if part["planned"]:
+                    ends[name].append((bool(part["finished"]), bool(part["no_evidence"])))
+                for check in part["checks"]:
+                    known: dict[str, Any] = dict(check)
+                    known["see"] = known["see"] and tuple(known["see"])
+                    row.checks.append(Check(**known))
+                    row.checks[-1].measured += f" [{group}]"
+                    if check["red"]:
+                        self.controls[name].add(group)
+        look_up(self.rows)
+        for name, row in self.rows.items():
+            row.finished = bool(ends[name]) and all(end for end, _ in ends[name])
+            row.no_evidence = all(end or nothing for end, nothing in ends[name])
+
+    def verdict(self) -> str:
+        verdicts = [row.verdict(with_red=True) for row in self.rows.values()]
+        if self.failed or "FAIL" in verdicts:
+            return "FAIL"
+        good = self.comparable and set(verdicts) == {"PASS"}
+        return "PASS" if good else "NOT DECIDED"
+
+    def text(self) -> str:
+        lines = ["runs a and b, joined from their groups", *self.lines]
+        for name in sorted(self.rows, key=lambda name: (name[0], int(name[1:]))):
+            row = self.rows[name]
+            lines.append(f"{row.verdict(with_red=True):<12} {name:<4} {row.title}")
+            if not row.finished:
+                lines.append("               did not run to its end in every group")
+            if row.no_red:
+                lines.append(f"               no red control: {row.no_red}")
+            if caught := self.controls.get(name):
+                lines.append(
+                    f"               its red controls are from {', '.join(sorted(caught))}"
+                )
+            lines += describe(row)
+        verdict = self.verdict()
+        lines.append(
+            f"ISOLATION_REHEARSAL_{'OK' if verdict == 'PASS' else verdict.replace(' ', '_')}"
+        )
+        return "\n".join(lines)
 
 
 def keep_failures(row: Row, judge: Callable[[Row], object]):

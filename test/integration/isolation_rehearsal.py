@@ -9,6 +9,12 @@ same in many short periods, and counts in how many final certificates its signat
 Run E lets isolated validators miss blocks, while the others are overloaded or answer nothing but
 pings.
 
+Runs A and B can also be run in groups of rows, each on a network of its own and all at the same
+time (`--run a-moves` and so on). Their nodes are of the engine for tests and wait shorter, which
+the limits follow. No row is left out, but it may have its red control in another group: only
+isolation_join.py says what the results of all groups mean. `--run usual` lets the ordinary engine
+enter with the usual waits, stay for ten minutes and leave.
+
 Every node has a network namespace. Nothing leads out of them, and nothing outside is touched:
 all of it, the processes included, is gone when the driver ends or is killed. Only the run
 directory stays.
@@ -63,6 +69,8 @@ from typing import Any, TextIO, override
 
 from contract import WalletV1, WalletV1Blueprint
 from isolation_evidence import (
+    ALONE,
+    GROUPS,
     INTERVAL,
     LONGEST_GAP,
     ORDER_SEED,
@@ -71,12 +79,15 @@ from isolation_evidence import (
     SIGNATURE_LIMIT,
     SIGNATURE_PERIOD,
     SIGNATURE_SETTLE,
+    USUAL,
     WAY_IN,
     Answer,
     Chain,
     Consensus,
     Counters,
     Download,
+    Elections,
+    Group,
     Growing,
     Item,
     Lacking,
@@ -94,6 +105,7 @@ from isolation_evidence import (
     Stopped,
     Tail,
     Tally,
+    Waits,
     Watch,
     all_arrived,
     all_sent,
@@ -106,6 +118,7 @@ from isolation_evidence import (
     behind,
     block_ids,
     compare,
+    describe,
     end_by_signals_again,
     grown,
     how_long,
@@ -118,6 +131,7 @@ from isolation_evidence import (
     judge_window,
     keep_failures,
     level_with,
+    look_up,
     most_at_once,
     namespaces,
     none_arrived,
@@ -172,8 +186,20 @@ PARENT = "TOS_ISOLATION_REHEARSAL_PARENT"
 SOURCES = "TOS_TEST_INTERNAL_SOURCES"
 LOAD = "TOS_TEST_ARCHIVE_LOAD"
 ANSWERS = "TOS_TEST_INTERNAL_ANSWERS"
-# What the engine for tests has to understand.
-SWITCHES = {"a": (SOURCES,), "b": (), "c": (LOAD,), "d": (LOAD,), "e": (LOAD, ANSWERS)}
+WAITS = "TOS_TEST_ISOLATION_WAITS"
+# An option of every engine. A database reserves a little more than this on the disk for each of its
+# logs, and with the usual 64 MiB the many small ones of a network take 13 GB when it begins.
+MEMTABLE = "TOS_ROCKSDB_WRITE_BUFFER_SIZE"
+# What the engine for tests has to understand. A group is a part of run A or B with short waits.
+SWITCHES = {
+    "a": (SOURCES,),
+    "b": (),
+    "c": (LOAD,),
+    "d": (LOAD,),
+    "e": (LOAD, ANSWERS),
+    **{name: (WAITS, SOURCES) if g.kind == "a" else (WAITS,) for name, g in GROUPS.items()},
+    **dict.fromkeys(ALONE, ()),
+}
 SUBNET = "10.77.0"
 DRIVER = f"{SUBNET}.254"
 MOVER = "v3"
@@ -194,22 +220,21 @@ GROWTH = 8 * GIB / 3600
 FREE_TO_START = {
     **dict.fromkeys("abce", 70 * GIB),
     "d": space_needed(FREE_TO_GO_ON, 1800 + PAIRS_PER_LOOK * PAIR_SECONDS, GROWTH),
+    **dict.fromkeys((*GROUPS, *ALONE), FREE_TO_GO_ON + 16 * GIB),
 }
 
-# Of the node.
-SETTLE = 600
+# Of the node. What can be shorter in a run is in its `waits`.
 FRESH = 60
 # Of the rehearsal, in seconds.
-# So long the DHT keeps the address of a validator that it announced before it was isolated.
-RECORD_LIFETIME = 3600
 HALT = 300
 # So long a relay is away that it takes whole archives when it is back.
 AWAY = 600
 # In run B the first election opens 102 minutes after the genesis. The rows before it take about 90.
-FIRST_SET = {"a": 5 * 3600, "b": 7500, "c": 5 * 3600, "d": 20 * 3600, "e": 5 * 3600}
-LATER_SETS = 2700
-ELECTION_OPENS = 1380
-ELECTION_CLOSES = 780
+ELECTIONS = {
+    **dict.fromkeys("ace", Elections()),
+    "b": Elections(first=7500),
+    "d": Elections(first=20 * 3600),
+}
 # How long a message that is sent once may take.
 SINGLE = 60
 # The longest single question, to the public node or to the chain.
@@ -534,6 +559,8 @@ class Machine:
         self.looks: list[tuple[float, int]] = []
         self.progress: Progress | None = None
         self.starts: int = 0
+        # How long it waits, as an engine for tests tells at each start.
+        self.waits: list[str] = []
         # Of the last search for a block of its own: until when there was certainly none, and
         # whether there is one of which the chain could not be asked.
         self.none_until: float | None = None
@@ -562,8 +589,15 @@ class Machine:
         rb"Overlay_traffic overlay_name=(shard\(\S+\)) .*duration_sec=([\d.]+) .*in_pckts=(\d+)"
     )
 
+    WAITS: re.Pattern[bytes] = re.compile(
+        rb"Waits of this test build, in seconds: (\w+=\d+(?: \w+=\d+)*)"
+    )
+
     def read_logs(self):
         for line in self.log.lines():
+            if match := self.WAITS.search(line):
+                self.waits.append(match[1].decode())
+                continue
             if match := self.LINE.search(line):
                 self.events.append(
                     (self.written(match[1]), match[2].decode(errors="replace").strip())
@@ -721,6 +755,10 @@ async def ended(*tasks: asyncio.Task[Any]):
 
 
 class IsolationRehearsal(Rehearsal):
+    group: Group | None = None
+    waits: Waits = USUAL
+    elections: Elections = Elections()
+
     def __init__(
         self,
         run: str,
@@ -732,7 +770,14 @@ class IsolationRehearsal(Rehearsal):
         with_red: bool,
     ):
         super().__init__(build, tosctl, order_tool, out)
+        self.name: str = run
+        self.group = (GROUPS | ALONE).get(run)
+        if self.group:
+            run, self.waits = self.group.kind, self.group.waits
+        self.elections = self.group.elections if self.group else ELECTIONS[run]
         self.kind: str = run
+        # Rows of other groups for which this one finds something.
+        self.for_others: dict[str, Row] = {}
         self.with_red: bool = with_red
         self.test_engine: Path | None = test_engine
         self.seats: list[str] = [
@@ -780,7 +825,6 @@ class IsolationRehearsal(Rehearsal):
         self.watchers: list[asyncio.Task[None]] = []
         self.last_unmet: dict[str, list[str]] = {}
         self.entered: dict[str, float] = {}
-        self.nobody_returned: bool | None = None
         # Of the stage that is going on: each finds what has already broken a limit.
         self.so_far: list[Callable[[], None]] = []
         # Of run E: what the members do to the answers, the last mark that was ordered, and the one
@@ -830,6 +874,8 @@ class IsolationRehearsal(Rehearsal):
         super().note(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {text}")
 
     def row(self, name: str) -> Row:
+        if self.group and name not in self.rows_by_name:
+            return self.for_others.setdefault(name, Row(name, ""))
         return self.rows_by_name[name]
 
     def ip(self, name: str) -> str:
@@ -857,13 +903,16 @@ class IsolationRehearsal(Rehearsal):
     def options(self, name: str) -> StartOptions:
         args = ["--registry-allow-private"]
         env: dict[str, str] = {}
+        if self.waits != USUAL:
+            env[WAITS] = ",".join(str(self.waits).split())
+            env[MEMTABLE] = str(8 * 2**20)
         if name in self.seats:
             args += [
                 "--validator-isolation",
                 "--exporter-address",
                 f"{self.ip(name)}:{METRICS_PORT}",
             ]
-            if name == "v4" and self.kind == "a":
+            if name == "v4" and self.kind == "a" and self.test_engine is not None:
                 env[SOURCES] = str(self.sources_file)
         elif name in self.relays:
             args += ["--public-rebroadcast", "--public-rebroadcast-fanout", "4"]
@@ -911,6 +960,8 @@ class IsolationRehearsal(Rehearsal):
 
             await eventually(f"the console of {name}", answers, 120)
             self.check_config(name)
+            if self.waits != USUAL:
+                await self.check_waits(name)
             self.machines[name].running = True
             self.machines[name].watch.is_back(time.time())
         self.note(f"started {', '.join(names)}")
@@ -923,6 +974,18 @@ class IsolationRehearsal(Rehearsal):
         value = json.loads(path.read_text())["addrs"][0]["ip"]
         if (used := str(IPv4Address(value % 2**32))) != self.ip(name):
             raise Stopped(f"{name} is at {self.ip(name)}, and was started with {used}")
+
+    async def check_waits(self, name: str):
+        """All limits of the rows come from the same waits, so the node has to run with them."""
+        machine = self.machines[name]
+
+        async def told() -> bool | None:
+            machine.read_logs()
+            return True if len(machine.waits) == machine.starts else None
+
+        await eventually(f"{name} tells how long it waits", told, 10)
+        if machine.waits[-1] != str(self.waits):
+            raise Stopped(f"{name} waits {machine.waits[-1]}, and not {self.waits}")
 
     async def halt(self, *names: str) -> float:
         """Stops nodes and says when the last one was gone."""
@@ -1803,10 +1866,10 @@ class IsolationRehearsal(Rehearsal):
         config.validator_economics_profile = True
         config.validator_election_stage_a_profile = True
         config.validator_election_stage_a_pq_genesis_count = len(self.genesis_seats)
-        config.validator_election_stage_a_elected_for = LATER_SETS
-        config.validator_election_stage_a_start_before = ELECTION_OPENS
-        config.validator_election_stage_a_end_before = ELECTION_CLOSES
-        config.bootstrap_validator_set_valid_for = FIRST_SET[self.kind]
+        config.validator_election_stage_a_elected_for = self.elections.later
+        config.validator_election_stage_a_start_before = self.elections.opens
+        config.validator_election_stage_a_end_before = self.elections.closes
+        config.bootstrap_validator_set_valid_for = self.elections.first
         config.validator_election_experiment_faucet_balance_nanotos = 800_000 * TOS
 
         wallet_code = self.code("wallet3")
@@ -1843,6 +1906,8 @@ class IsolationRehearsal(Rehearsal):
         if self.kind == "a" and self.test_engine is not None:
             self.space.engines["v4"] = self.test_engine
             self.write_sources(*self.seats)
+        if self.waits != USUAL and self.test_engine is not None:
+            self.space.engines |= dict.fromkeys(self.machines, self.test_engine)
         if self.under_load and self.test_engine is not None:
             for name in (*(self.seats if self.kind == "e" else self.loaders), *self.clients):
                 self.space.engines[name] = self.test_engine
@@ -1884,7 +1949,10 @@ class IsolationRehearsal(Rehearsal):
         for blueprint in [WalletV1Blueprint(0) for _ in range(6 if self.kind == "b" else 24)]:
             await self.fund(blueprint, (100 if self.under_load else 5) * TOS)
             self.users.append(blueprint.materialize(self.client))
-        for blueprint in [WalletV1Blueprint(0) for _ in range(0 if self.under_load else STREAMERS)]:
+        rows = self.group.rows if self.group else ()
+        # In a group only these have a relay that sends all the time.
+        idle = self.under_load or (self.group and not {"A16", "B11"} & set(rows))
+        for blueprint in [WalletV1Blueprint(0) for _ in range(0 if idle else STREAMERS)]:
             await self.fund(blueprint, 5 * TOS)
             self.streamers.append(blueprint.materialize(self.client))
 
@@ -2040,16 +2108,16 @@ class IsolationRehearsal(Rehearsal):
         start = time.time()
         _ = self.meanwhile(row, self.genesis_seats, start)
         allowed: dict[str, float] = {}
-        entry = (start, allowed, "{}, from auto to leaving", SETTLE - 1, SETTLE + 5)
+        settle = self.waits.settle
+        entry = (start, allowed, "{}, from auto to leaving", settle - 1, settle + 5)
         with self.if_stopped(row, lambda trial: self.judge_entries(trial, *entry)):
             for i, name in enumerate(self.others("v6")):
-                await self.until(start + 120 * i)
+                await self.until(start + settle / 5 * i)
                 allowed[name] = await self.set_isolation(True, name)
-            await self.until(start + 900)
+            await self.until(start + 1.5 * settle)
             state = self.machines["v6"].state()
-            row.red(
-                "v6 is still off after 15 min", state, None if state is None else state == "public"
-            )
+            what = f"v6 is still off after {1.5 * settle:.0f} s"
+            row.red(what, state, None if state is None else state == "public")
             allowed["v6"] = await self.set_isolation(True, "v6")
         times = await self.entered_in_time(row, *entry, 900)
         gone = self.leavers(self.genesis_seats, start)
@@ -2058,8 +2126,36 @@ class IsolationRehearsal(Rehearsal):
         row.at_most("longest time without a new block", interval, INTERVAL)
         self.entered = {name: last for name, (_, last) in times.items()}
 
+    async def enter_together(self, row: Row, names: Sequence[str]):
+        since, settle = await self.set_isolation(True, *names), self.waits.settle
+        _ = await self.entered_in_time(
+            *(row, since, dict.fromkeys(self.genesis_seats, since), "{}, from auto to leaving"),
+            *(settle - 5, settle + 5, settle + 300),
+        )
+
+    async def a0_enter(self):
+        await self.enter_together(self.row("A0"), self.genesis_seats)
+
+    async def a19_stay(self):
+        """Ten minutes in which all goes on as before."""
+        row, names, begun = self.row("A19"), self.genesis_seats, time.time()
+        _ = self.meanwhile(row, names, begun)
+        since = dict.fromkeys(names, await self.counted(*names))
+        self.nothing_outside(row, since)
+        await self.check_messages(row, 1)
+        for name in names:
+            await self.first_block(row, f"until {name} makes a block", name, begun, 300, 300)
+        await self.until(begun + 600)
+        gone = self.leavers(names, begun)
+        row.check("returns", gone, "none", gone.none)
+        packets = await self.sent("outside", since)
+        good = none_sent(packets.values())
+        row.check("packets to outside", packets, "0 for each", good)
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+
     async def a4_to_a7_stretch(self):
-        """More than an hour without a return, so that every old record is gone."""
+        """So long without a return that every old record in the DHT is gone."""
         a4, a5, a6, a7 = (self.row(name) for name in ("A4", "A5", "A6", "A7"))
         start = max(self.entered.values())
         since = {n: self.entered[n] + 1 for n in self.genesis_seats}
@@ -2069,7 +2165,7 @@ class IsolationRehearsal(Rehearsal):
         await self.check_messages(a6, 4)
         await self.check_public_reader(a6)
 
-        await self.until(start + 600)
+        await self.until(start + 300)
 
         async def makers(begun: float, when: str):
             made: list[bool | None] = []
@@ -2094,12 +2190,12 @@ class IsolationRehearsal(Rehearsal):
         a7.check("returns with one relay left", gone, "none", gone.none)
         self.so_far.remove(one_relay)
         await self.start("r1")
-        await self.a18_far_behind()
 
-        await self.until(start + RECORD_LIFETIME + 90)
+        await self.until(start + self.waits.record + 90)
         end = time.time()
+        minutes = f"{(end - start) / 60:.0f} min"
         gone = self.leavers(self.genesis_seats, start)
-        a4.check("returns in 61 min", gone, "none", gone.none)
+        a4.check(f"returns in {minutes}", gone, "none", gone.none)
         interval = self.chain.interval(start, end)
         a4.at_most("longest time without a new block", interval, INTERVAL)
         await makers(end - 300, "last")
@@ -2116,7 +2212,7 @@ class IsolationRehearsal(Rehearsal):
         found = await self.in_dht(self.genesis_seats)
         unknown = None in found.values()
         good = False if any(found.values()) else None if unknown else True
-        a5.check("addresses in the DHT 61 min after the last entry", found, "none", good)
+        a5.check(f"addresses in the DHT {minutes} after the last entry", found, "none", good)
 
     async def a18_far_behind(self):
         """A relay was away for ten minutes, and the only public node it reaches was away as long.
@@ -2244,7 +2340,7 @@ class IsolationRehearsal(Rehearsal):
         dialled = await self.sent("moved", dict.fromkeys(others, written))
         good = all_sent(dialled.values())
         row.check("packets to its new address", dialled, "above 0 for each", good)
-        times = await self.isolated(row, [MOVER], written, SETTLE + 300)
+        times = await self.isolated(row, [MOVER], written, self.waits.settle + 300)
         self.entered[MOVER] = times[MOVER][1]
         self.nothing_outside(row, {MOVER: times[MOVER][1] + 1})
         await self.until(times[MOVER][1] + 120)
@@ -2551,8 +2647,7 @@ class IsolationRehearsal(Rehearsal):
             await submitting
         finally:
             await ended(submitting)
-        before = [c.good for c in self.row("A14").checks if c.what.startswith("returns with")]
-        row.red("with the other relay left nobody returned", "see A14", all_there(before))
+        row.red_in("with the other relay left nobody returned", "A14", "returns with")
         await self.check_the_list(row, "then until the list of all is empty", time.time())
         since = {name: back[0] for name, back in backs.items() if back}
         key = self.relay_id(REMOVED)
@@ -2572,7 +2667,7 @@ class IsolationRehearsal(Rehearsal):
         unblock(REMOVED)
         added = time.time()
         await self.sign_and_submit(last, address)
-        await self.isolated(row, names, added, SETTLE + 300)
+        await self.isolated(row, names, added, self.waits.settle + 300)
 
     async def a12_sources(self):
         row, others = self.row("A12"), self.others("v4")
@@ -2603,7 +2698,7 @@ class IsolationRehearsal(Rehearsal):
         row.check("returns of the others", gone, "none", gone.none)
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
-        await self.isolated(row, ["v4"], emptied + 1, SETTLE + 300)
+        await self.isolated(row, ["v4"], emptied + 1, self.waits.settle + 300)
 
     async def through(
         self, node: PublicNode, name: str, wallets: Sequence[WalletV1], every: float = EVERY
@@ -2721,8 +2816,7 @@ class IsolationRehearsal(Rehearsal):
             raise
         reasons = {name: back[1] if back else "none" for name, back in backs.items()}
         a7.red("without the second relay nobody stays", reasons, self.returned_all(backs))
-        before = [c.good for c in a7.checks if c.what == "returns with one relay left"]
-        a8.red("with one relay left nobody returned", "see A7", all_there(before))
+        a8.red_in("with one relay left nobody returned", "A7", "returns with one relay left")
         last = max((back[0] for back in backs.values() if back), default=time.time())
         # At the same time: the way in may take longer than the two minutes for the addresses.
         what = "addresses in the DHT within 2 min"
@@ -2735,7 +2829,7 @@ class IsolationRehearsal(Rehearsal):
         interval = self.chain.interval(begun, time.time())
         a8.at_most("longest time without a new block", interval, INTERVAL)
         started = await self.start(*self.relays)
-        await self.isolated(a8, self.genesis_seats, started, SETTLE + 300)
+        await self.isolated(a8, self.genesis_seats, started, self.waits.settle + 300)
 
     async def a9_halt(self):
         a4, row = self.row("A4"), self.row("A9")
@@ -2760,7 +2854,7 @@ class IsolationRehearsal(Rehearsal):
             await self.halt(*away)
         self.halt_limit = 3 * HALT
         halted = time.time()
-        _ = await self.returns_in_time(
+        backs = await self.returns_in_time(
             *(row, rest, halted, lambda: 120, "{}, from the last block to its return"),
             *(lambda: self.chain.grew[-1][-1], FRESH - 2, FRESH + 4),
             *(lambda reason: reason.startswith("in-step"), "in-step"),
@@ -2789,25 +2883,30 @@ class IsolationRehearsal(Rehearsal):
         self.halt_limit = HALT
         # The last one stays down for now.
         await self.start("v5")
-        states = [
-            u.detail
-            for name in rest
-            for u in (await self.isolation(name)).unmet
-            if u.condition == "waiting"
-        ]
-        row.check(
-            "the wait after it",
-            states,
-            "six hours",
-            len(states) == len(rest) and all(int(text.split()[0]) > 5 * 3600 for text in states),
-        )
+        await self.check_hold(row, backs)
         await self.a17_one_down("v6")
+
+    async def check_hold(self, row: Row, backs: Mapping[str, tuple[float, str] | None]):
+        """Whoever was too far behind waits longer than usual, from its return on. In a run with
+        short waits the rest of it may be no longer than the usual one, and then it says nothing."""
+        states: dict[str, str] = {}
+        good: list[bool | None] = []
+        for name, back in backs.items():
+            unmet = {u.condition: u.detail for u in (await self.isolation(name)).unmet}
+            states[name] = unmet.get("waiting", "none")
+            rest = back and back[0] + self.waits.hold - time.time() - 5
+            if rest is None or rest <= self.waits.settle + 1:
+                good.append(None)
+            else:
+                good.append(states[name] != "none" and int(states[name].split()[0]) >= rest)
+        limit = f"the rest of {self.waits.hold} s from its return"
+        row.check("the wait after it", states, limit, all_there(good))
 
     async def a17_one_down(self, down: str):
         """One that is down keeps nobody else public, and when it is back it goes in as well."""
         row, others = self.row("A17"), self.others(down)
         allowed = await self.set_isolation(True, *others)
-        await self.isolated(row, others, allowed, SETTLE + 400)
+        await self.isolated(row, others, allowed, self.waits.settle + 400)
         row.check(
             f"{down} was down meanwhile",
             not self.machines[down].running,
@@ -2818,7 +2917,7 @@ class IsolationRehearsal(Rehearsal):
         _ = self.meanwhile(row, others, begun)
         await self.start(down)
         back = await self.set_isolation(True, down)
-        await self.isolated(row, [down], back, SETTLE + 400)
+        await self.isolated(row, [down], back, self.waits.settle + 400)
         gone = self.leavers(others, begun)
         row.check("returns of the others", gone, "none", gone.none)
 
@@ -2889,12 +2988,7 @@ class IsolationRehearsal(Rehearsal):
 
     async def b0_enter(self):
         await self.a1_all_off("B0")
-        row = self.row("B0")
-        since = await self.set_isolation(True, *self.seats)
-        _ = await self.entered_in_time(
-            *(row, since, dict.fromkeys(self.genesis_seats, since), "{}, from auto to leaving"),
-            *(SETTLE - 5, SETTLE + 5, SETTLE + 300),
-        )
+        await self.enter_together(self.row("B0"), self.seats)
 
     async def b1_restart(self):
         row, rest = self.row("B1"), self.others("v2")
@@ -2918,7 +3012,7 @@ class IsolationRehearsal(Rehearsal):
         await self.first_block(row, "from its start to its first block", "v2", started, 60, 180)
         _ = await self.entered_in_time(
             *(row, started, {"v2": started}, "{}, from its start to leaving"),
-            *(SETTLE, SETTLE + 60, SETTLE + 300),
+            *(self.waits.settle, self.waits.settle + 60, self.waits.settle + 300),
         )
         gone = self.leavers(rest, begun)
         row.check("returns of the others", gone, "none", gone.none)
@@ -3001,23 +3095,22 @@ class IsolationRehearsal(Rehearsal):
         reason = back[1] if back else "none"
         b2.red("a pause of 90 s", reason, self.returned_all(backs))
         b3.red("a pause of 30 s", gone, gone.none)
-        waiting = [u.detail for u in (await self.isolation("v4")).unmet if u.condition == "waiting"]
-        good = bool(waiting) and int(waiting[0].split()[0]) > 5 * 3600
-        b3.check("the wait after it", waiting, "six hours", good)
+        await self.check_hold(b3, backs)
         await self.set_isolation(True, "v4")
         waiting = [u.detail for u in (await self.isolation("v4")).unmet if u.condition == "waiting"]
-        good = bool(waiting) and int(waiting[0].split()[0]) <= SETTLE + 1
-        b3.check("the wait after auto", waiting, "at most 10 min", good)
+        good = bool(waiting) and int(waiting[0].split()[0]) <= self.waits.settle + 1
+        b3.check("the wait after auto", waiting, f"at most {self.waits.settle + 1} s", good)
         gone = self.leavers(rest, begun)
         b3.check("returns of the others", gone, "none", gone.none)
 
     async def catch_up(self, row: Row, name: str, allowed: Sequence[str] | None):
-        """Stops a validator for 15 minutes and lets it catch up, from `allowed` or from all."""
+        """Stops a validator for 15 minutes and lets it catch up, from `allowed` or from all. For
+        the control it is up in the last two and a half of them, and reaches nobody."""
         begun, rest = time.time(), self.others(name)
         others_stay = self.meanwhile(row, rest, begun)
         stopped = await self.halt(name)
-        await self.until(stopped + 900)
         machine = self.machines[name]
+        await self.until(stopped + 900 - 150 * self.with_red)
         if self.with_red:
             block_all_but(name, ())
             since = await self.start(name)
@@ -3029,6 +3122,7 @@ class IsolationRehearsal(Rehearsal):
             if low is not None and high is not None:
                 still = (low.masterchain, low.shards) == (high.masterchain, high.shards)
             row.red("with everybody blocked nothing more is applied", (low, high), still)
+            self.check_missed(row, high)
         if allowed is not None:
             block_all_but(name, allowed)
         elif self.with_red:
@@ -3067,13 +3161,26 @@ class IsolationRehearsal(Rehearsal):
         self.so_far.remove(others_stay)
         return answers
 
-    async def b4_b5_catch_up(self):
-        b4, b5 = self.row("B4"), self.row("B5")
+    def check_missed(self, row: Row, own: Progress | None):
+        """How far it is behind when it may reach the others again: enough to have to catch up."""
+        late = missed = None
+        if own is not None:
+            heights = zip(self.chain.grew[-1], self.chain.tops[-1], strict=True)
+            passed = next((at for at, top in heights if top > own.masterchain), time.time())
+            late, missed = time.time() - passed, self.chain.best[-1] - own.masterchain
+        shown = f"{seconds(late)}, {missed} masterchain blocks"
+        good = None if late is None else late > FRESH
+        row.check("behind the others when it may reach them again", shown, f"above {FRESH} s", good)
+
+    async def b4_catch_up(self):
+        b4 = self.row("B4")
         members = [self.space.ip(name) for name in self.others("v5")]
         answers = await self.catch_up(b4, "v5", members)
         good = None if answers is None else answers == 0
         b4.check("packets from outside", answers, "0", good)
-        self.so_far.clear()
+
+    async def b5_catch_up(self):
+        b5 = self.row("B5")
         answers = await self.catch_up(b5, "v6", None)
         good = None if answers is None else answers > 0
         b5.check("packets from outside", answers, "above 0", good)
@@ -3085,8 +3192,8 @@ class IsolationRehearsal(Rehearsal):
     async def change_the_set(self, seats: Sequence[int]) -> tuple[int, int]:
         """Votes a set in. Its beginning, and the end of the one before."""
         ends = (await self.active_set())["until"]
-        opens = ends - ELECTION_OPENS
-        if time.time() > ends - ELECTION_CLOSES - 240:
+        opens = ends - self.elections.opens
+        if time.time() > ends - self.elections.closes - self.elections.staking:
             raise Stopped("the election is over: the rows before it took too long")
         await self.until(opens)
         election = await eventually("an open election", self.new_election, 120)
@@ -3105,7 +3212,7 @@ class IsolationRehearsal(Rehearsal):
 
         # Made before, so that nothing but the sending comes between the new set and them.
         ready = [(wallet, *await self.small_message(wallet)) for wallet in self.users]
-        deadline = time.time() + ELECTION_OPENS
+        deadline = time.time() + self.elections.opens
         while not await elected():
             if time.time() > deadline:
                 raise Stopped(f"{name} did not get into the next set")
@@ -3175,14 +3282,14 @@ class IsolationRehearsal(Rehearsal):
     async def b6_new_member(self):
         row, stay = self.row("B6"), self.others("v1")
         await self.isolated(row, self.genesis_seats, 0, 900)
-        begun = time.time()
+        begun, lead = time.time(), self.waits.before_end
         _ = self.meanwhile(row, stay, begun)
         ends = (await self.active_set())["until"]
 
         def judge(row: Row, back: tuple[float, str] | None):
-            took = self.by_the_log("v1", back and back[0], ends, 10 - SETTLE)
+            took = self.by_the_log("v1", back and back[0], ends, 10 - lead)
             early = None if took is None else -took
-            row.within("v1 returns before the end of its set", early, SETTLE - 10, SETTLE + 5)
+            row.within("v1 returns before the end of its set", early, lead - 10, lead + 5)
             self.check_reasons(
                 *(row, "reason", {"v1": back}, "member"),
                 lambda reason: reason.startswith("member"),
@@ -3190,7 +3297,7 @@ class IsolationRehearsal(Rehearsal):
 
         def known(row: Row):
             back = self.machines["v1"].returned(begun)
-            if back or self.by_the_log("v1", None, ends, 10 - SETTLE) is not None:
+            if back or self.by_the_log("v1", None, ends, 10 - lead) is not None:
                 judge(row, back)
 
         with self.if_stopped(row, known):
@@ -3220,11 +3327,10 @@ class IsolationRehearsal(Rehearsal):
         await self.first_block(row, what, "v7", ends, 300, 300)
         _ = await self.entered_in_time(
             *(row, begun, {"v7": ends}, "from the new set to {} leaving"),
-            *(SETTLE - 10, SETTLE + 90, SETTLE + 400),
+            *(self.waits.settle - 10, self.waits.settle + 90, self.waits.settle + 400),
         )
         gone = self.leavers(stay, begun)
         row.check("returns of v2 to v6", gone, "none", gone.none)
-        self.nobody_returned = gone.none
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
         steady.at_most("longest time without a new block", interval, INTERVAL)
@@ -3344,13 +3450,13 @@ class IsolationRehearsal(Rehearsal):
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
         self.row("B6").red("a new member without an address", reasons, self.returned_all(backs))
-        row.red("a new member with an address", "see B6", self.nobody_returned)
+        row.red_in("a new member with an address", "B6", "returns of v2 to v6")
         assert (await self.active_set())["since"] == election
 
     async def b8_off(self):
         written = time.time()
         await self.set_address(0, self.address(0))
-        await self.isolated(self.row("B8"), self.seats, written, SETTLE + 400)
+        await self.isolated(self.row("B8"), self.seats, written, self.waits.settle + 400)
         await self.all_off(self.row("B8"), [n for n in self.seats if n != "v2"], "v2")
 
     # Runs C and D.
@@ -3377,7 +3483,7 @@ class IsolationRehearsal(Rehearsal):
             # Judged before anything else may end the run.
             _ = await self.entered_in_time(
                 *(row, since, dict.fromkeys(self.seats, since), "{}, from auto to leaving"),
-                *(SETTLE - 5, SETTLE + 60, SETTLE + 300),
+                *(self.waits.settle - 5, self.waits.settle + 60, self.waits.settle + 300),
             )
             await filling
         finally:
@@ -3798,7 +3904,7 @@ class IsolationRehearsal(Rehearsal):
         # The stop may have cut the last line of its session log.
         self.machines["v1"].read_logs()
         self.consensus.unread = 0
-        await self.isolated(self.row("C1"), ["v1"], started, SETTLE + 300)
+        await self.isolated(self.row("C1"), ["v1"], started, self.waits.settle + 300)
         self.begin_load(factor)
         try:
             await self.until(time.time() + 60)
@@ -4077,7 +4183,7 @@ class IsolationRehearsal(Rehearsal):
         for i, fault in enumerate(FAULTS, turn):
             one = self.seats[i % len(self.seats)]
             rest = self.others(one)
-            _ = await self.isolated(row, [one], self.let_in.get(one, 0), SETTLE + 300)
+            _ = await self.isolated(row, [one], self.let_in.get(one, 0), self.waits.settle + 300)
             others_stay = self.meanwhile(row, rest, time.time(), interval=False)
             what = f"{one}, {fault}"
             await self.order_answers(one, {member: {chain: fault} for member in rest})
@@ -4152,7 +4258,7 @@ class IsolationRehearsal(Rehearsal):
 
     async def e5_off(self):
         row, one = self.row("E5"), "v1"
-        _ = await self.isolated(row, [one], self.let_in.get(one, 0), SETTLE + 300)
+        _ = await self.isolated(row, [one], self.let_in.get(one, 0), self.waits.settle + 300)
         nothing = {"masterchain": "refused", "shard": "refused"}
         await self.order_answers(one, {member: nothing for member in self.others(one)})
         begun, resumed = await self.paused(one, MISSED)
@@ -4182,6 +4288,27 @@ class IsolationRehearsal(Rehearsal):
     # The run.
 
     def plan(self) -> list[tuple[Callable[[], Awaitable[None]], dict[str, str]]]:
+        """The stages of the whole run, or of a group, in the order in which that one has its rows."""
+        if self.group is None:
+            return self.whole_plan()
+        chosen: list[tuple[Callable[[], Awaitable[None]], dict[str, str]]] = []
+        done: set[str] = set()
+        more = [
+            (self.a0_enter, {"A0": "all isolated, for the rows after it"}),
+            (self.a19_stay, {"A19": "ten minutes isolated"}),
+        ]
+        for name in self.group.rows:
+            if name in done:
+                continue
+            if name == "B6" and "B10" in self.group.rows:
+                chosen.append((self.b10_first_signatures, {}))
+            stage, rows = next(s for s in (*self.whole_plan(), *more) if name in s[1])
+            chosen.append((stage, rows))
+            done |= rows.keys()
+        assert done == set(self.group.rows), done ^ set(self.group.rows)
+        return chosen
+
+    def whole_plan(self) -> list[tuple[Callable[[], Awaitable[None]], dict[str, str]]]:
         if self.kind == "a":
             return [
                 (self.a1_all_off, {"A1": "ready but off"}),
@@ -4190,13 +4317,13 @@ class IsolationRehearsal(Rehearsal):
                 (
                     self.a4_to_a7_stretch,
                     {
-                        "A4": "61 minutes isolated",
+                        "A4": "isolated for longer than the DHT keeps an address",
                         "A5": "nothing leads outside",
                         "A6": "user messages",
                         "A7": "one relay away",
-                        "A18": "a relay far behind loads from inside",
                     },
                 ),
+                (self.a18_far_behind, {"A18": "a relay far behind loads from inside"}),
                 (self.a13_relay_moves, {"A13": "a relay moves while all are isolated"}),
                 (self.a11_move, {"A11": "a validator moves while the others are isolated"}),
                 (self.a12_sources, {"A12": "no download source while consensus goes on"}),
@@ -4251,10 +4378,8 @@ class IsolationRehearsal(Rehearsal):
             (self.b0_enter, {"B0": "entering together"}),
             (self.b1_restart, {"B1": "a restart"}),
             (self.b2_b3_pause, {"B2": "30 seconds behind", "B3": "90 seconds behind"}),
-            (
-                self.b4_b5_catch_up,
-                {"B4": "catching up from inside", "B5": "catching up from everywhere"},
-            ),
+            (self.b4_catch_up, {"B4": "catching up from inside"}),
+            (self.b5_catch_up, {"B5": "catching up from everywhere"}),
             (self.b10_first_signatures, {}),
             (
                 self.b6_new_member,
@@ -4350,8 +4475,17 @@ class IsolationRehearsal(Rehearsal):
         rows = list(self.rows_by_name.values())
         for row in rows:
             row.no_evidence = isinstance(cause, NoEvidence)
-        verdicts = {row.name: row.verdict(self.with_red) for row in rows}
-        lines = [f"run {self.kind}, red controls {'on' if self.with_red else 'OFF'}"]
+        look_up(self.rows_by_name)
+        verdicts = {
+            row.name: row.part_verdict() if self.group else row.verdict(self.with_red)
+            for row in rows
+        }
+        others = {
+            name: {True: "PASS", False: "FAIL", None: "NOT DECIDED"}[row.part_good()]
+            for name, row in self.for_others.items()
+        }
+        lines = [f"run {self.name}, red controls {'on' if self.with_red else 'OFF'}"]
+        lines.append(f"the nodes wait, in seconds: {self.waits}")
         for row in rows:
             lines.append(f"{verdicts[row.name]:<12} {row.name:<4} {row.title}")
             if not row.finished:
@@ -4362,17 +4496,16 @@ class IsolationRehearsal(Rehearsal):
                 )
             if row.no_red:
                 lines.append(f"               no red control: {row.no_red}")
-            for check in row.checks:
-                mark = {True: "ok", False: "FAILED", None: "not decided"}[check.good]
-                kind = "red control, " if check.red else ""
-                lines.append(
-                    f"               {mark}: {kind}{check.what}: {check.measured} ({check.limit})"
-                )
+            lines += describe(row)
+        for name, row in self.for_others.items():
+            lines += [f"{others[name]:<12} {name:<4} for the row of another group", *describe(row)]
         if why:
             lines.append(f"the run stopped: {why}")
-        result = outcome(verdicts.values(), cause)
+        result = outcome([*verdicts.values(), *others.values()], cause)
         passed = result == "PASS"
-        if passed and self.with_red:
+        if passed and self.with_red and self.group:
+            lines.append("ISOLATION_GROUP_OK, and the joined result of all groups decides")
+        elif passed and self.with_red:
             lines.append("ISOLATION_REHEARSAL_OK")
         elif passed:
             lines.append("not an acceptance: the red controls were not run")
@@ -4385,7 +4518,9 @@ class IsolationRehearsal(Rehearsal):
         text = "\n".join(lines)
         (self.out / "result.txt").write_text(text + "\n")
         document = {
-            "run": self.kind,
+            "run": self.name,
+            "waits": self.waits.named,
+            "engines": self.engines_used(),
             "red_controls": self.with_red,
             "stopped": why,
             "result": result,
@@ -4393,15 +4528,28 @@ class IsolationRehearsal(Rehearsal):
                 {
                     "row": r.name,
                     "title": r.title,
-                    "verdict": verdicts[r.name],
+                    "verdict": (verdicts | others)[r.name],
+                    "planned": r.name in verdicts,
+                    "finished": r.finished,
+                    "no_evidence": r.no_evidence,
                     "checks": [asdict(c) for c in r.checks],
                 }
-                for r in rows
+                for r in (*rows, *self.for_others.values())
             ],
         }
         (self.out / "result.json").write_text(json.dumps(document, indent=1) + "\n")
         self.note(text)
         return passed and self.with_red
+
+    def engines_used(self) -> dict[str, str]:
+        """The SHA-256 of each engine that a node may have run."""
+        ordinary = self.install.build_dir / "validator-engine/validator-engine"
+        paths = {"ordinary": ordinary, "for tests": self.test_engine}
+        return {
+            what: hashlib.sha256(path.read_bytes()).hexdigest()
+            for what, path in paths.items()
+            if path is not None
+        }
 
 
 # Its own small world.
@@ -4455,8 +4603,9 @@ def main():
         "--test-engine",
         type=Path,
         help="the validator engine built with TOS_INTERNAL_SOURCE_FAULT_INJECTION, for v4 of run a, "
-        "with TOS_ARCHIVE_LOAD_CLIENT, for the nodes that make the load of runs c, d and e, and "
-        "with TOS_INTERNAL_ANSWER_FAULT_INJECTION, for the validators of run e",
+        "with TOS_ARCHIVE_LOAD_CLIENT, for the nodes that make the load of runs c, d and e, "
+        "with TOS_INTERNAL_ANSWER_FAULT_INJECTION, for the validators of run e, and with "
+        "TOS_SHORT_WAITS, for all nodes of a group",
     )
     parser.add_argument("--out", type=Path, required=True, help="a new directory")
     parser.add_argument("--red-controls", action="store_true", help="run the red controls too")
@@ -4464,19 +4613,21 @@ def main():
     build = args.build.resolve()
     engine = build / "validator-engine/validator-engine"
     test_engine = args.test_engine and args.test_engine.resolve()
-    if (args.run != "b") != (test_engine is not None):
-        parser.error("every run but b needs --test-engine, and run b must not have it")
+    if bool(wanted := SWITCHES[args.run]) != (test_engine is not None):
+        parser.error(
+            "a run needs --test-engine, but the whole b and the usual one must not have it"
+        )
     enter_namespaces()
 
-    wanted = SWITCHES[args.run]
     if test_engine is not None and not all(contains(test_engine, s.encode()) for s in wanted):
         parser.error("the test engine was built without a switch for this run")
-    if any(contains(engine, s.encode()) for s in (SOURCES, LOAD, ANSWERS)):
+    if any(contains(engine, s.encode()) for s in (SOURCES, LOAD, ANSWERS, WAITS)):
         parser.error("the ordinary engine contains a switch for tests")
     out = args.out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    # Runs a and b may go on beside each other. The others measure under load and want to be alone.
-    beside = args.run in ("a", "b")
+    # Runs a and b and their groups may go on beside each other. The others measure under load and
+    # want to be alone.
+    beside = args.run in ("a", "b", *GROUPS, *ALONE)
     lock = (out.parent / "isolation-rehearsal.lock").open("w")
     own = (out.parent / f"isolation-rehearsal-{args.run}.lock").open("w")
     try:
