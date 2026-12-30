@@ -388,6 +388,14 @@ def inside(name: str, *command: object) -> list[str]:
     return ["nsenter", f"--net=/run/netns/{name}", "--", *map(str, command)]
 
 
+def neighbour_table() -> dict[str, int]:
+    """The kernel has one table of IPv4 neighbours for all network namespaces of the machine. While
+    it is full, packets are lost without a word, even on the loopback."""
+    tables = json.loads(sh("ip", "-s", "-j", "ntable", "show", "name", "arp_cache"))
+    whole = next(table for table in tables if "dev" not in table)
+    return {what: int(whole[what]) for what in ("entries", "thresh3", "table_fulls")}
+
+
 class Namespaces(LocalProcessBackend):
     """Runs each node in the namespace of its name. The names are in the order of creation."""
 
@@ -424,19 +432,59 @@ class Namespaces(LocalProcessBackend):
     def ip(self, name: str) -> str:
         return f"{SUBNET}.{self.names.index(name) + 1}"
 
+    def mac(self, name: str | None) -> str:
+        """Of a node, or of the driver."""
+        return f"02:00:00:00:00:{0 if name is None else self.names.index(name) + 1:02x}"
+
+    def fix_neighbours(self):
+        """Each one knows from the start who has which address. Fixed entries do not count for the
+        limit of the table, and many networks at once would need more than it holds."""
+        addresses = {None: DRIVER, **{name: self.ip(name) for name in self.names}}
+        for own in addresses:
+            device = "bridge" if own is None else "eth0"
+            lines = [
+                f"neigh add {address} lladdr {self.mac(name)} nud permanent dev {device}\n"
+                for name, address in addresses.items()
+                if name != own
+            ]
+            command = ["ip", "-batch", "-"]
+            sh(*(command if own is None else inside(own, *command)), text="".join(lines))
+
+    def move(self, name: str, old: str, new: str):
+        """The others find the new address as usual, and nobody has the old one any more. The node
+        that moves keeps its fixed entries."""
+        for other in (None, *self.names):
+            if other != name:
+                device = "bridge" if other is None else "eth0"
+                command = ["ip", "neigh", "del", old, "dev", device]
+                sh(*(command if other is None else inside(other, *command)))
+        sh(*inside(name, "ip", "addr", "add", f"{new}/24", "dev", "eth0"))
+        sh(*inside(name, "ip", "addr", "del", f"{old}/24", "dev", "eth0"))
+
     def create(self):
         sh("ip", "link", "set", "lo", "up")
-        sh("ip", "link", "add", "bridge", "type", "bridge")
+        sh("ip", "link", "add", "bridge", "address", self.mac(None), "type", "bridge")
         sh("ip", "addr", "add", f"{DRIVER}/24", "dev", "bridge")
         sh("ip", "link", "set", "bridge", "up")
         for name in self.names:
             sh("ip", "netns", "add", name)
-            peer = ("type", "veth", "peer", "name", "eth0", "netns", name)
+            peer = (
+                "type",
+                "veth",
+                "peer",
+                "name",
+                "eth0",
+                "address",
+                self.mac(name),
+                "netns",
+                name,
+            )
             sh("ip", "link", "add", f"to-{name}", *peer)
             sh("ip", "link", "set", f"to-{name}", "master", "bridge", "up")
             sh(*inside(name, "ip", "link", "set", "lo", "up"))
             sh(*inside(name, "ip", "addr", "add", f"{self.ip(name)}/24", "dev", "eth0"))
             sh(*inside(name, "ip", "link", "set", "eth0", "up"))
+        self.fix_neighbours()
 
     def prove_separation(self):
         """There is one route, the one to the other nodes, and no way to anything else."""
@@ -833,6 +881,9 @@ class IsolationRehearsal(Rehearsal):
         self.dhts: dict[str, DHTNode] = {}
         self.chain: Chain = Chain()
         self.halt_limit: float = HALT
+        # How often the machine's table of neighbours had been full before, and its most entries.
+        self.table_fulls: int = 0
+        self.most_neighbours: int = 0
         self.watching_since: float = math.inf
         self.rows_by_name: dict[str, Row] = {}
         self.sources_file: Path = out / "sources-v4"
@@ -1200,11 +1251,27 @@ class IsolationRehearsal(Rehearsal):
                     self.stop_with(Stopped(f"chain {chain} stands for {now - last:.0f} s"))
             self.loads.append((now, os.getloadavg()[0]))
             self.load_log.write(f"{now:.0f} {self.loads[-1][1]:.0f}\n")
+            # The other watches go on if this cannot be read. The end of the run looks again.
+            with suppress(Exception):
+                if full := self.table_was_full():
+                    self.stop_with(full)
             # The last one, because the first reason counts.
             if free_space(self.out) < FREE_TO_GO_ON:
                 self.stop_with(
                     NoRoom("no room on the disk: less than 50 GiB free. The data are kept")
                 )
+
+    def table_was_full(self) -> NoEvidence | None:
+        """Whoever filled the table of neighbours: packets of this network may be lost since."""
+        now = neighbour_table()
+        self.most_neighbours = max(self.most_neighbours, now["entries"])
+        lost = now["table_fulls"] - self.table_fulls
+        if not lost:
+            return None
+        return NoEvidence(
+            f"the machine's table of neighbours was full {lost} times ({now['entries']} entries "
+            f"now, at most {now['thresh3']} that are not fixed), so packets may be lost"
+        )
 
     def stop_with(self, reason: Stopped):
         if not self.stopped.done():
@@ -2334,8 +2401,7 @@ class IsolationRehearsal(Rehearsal):
         """Gives the namespace and the configuration of a stopped node another address."""
         old, node = self.ip(name), self.machines[name].node
         self.moved.add(name)
-        sh(*inside(name, "ip", "addr", "add", f"{self.ip(name)}/24", "dev", "eth0"))
-        sh(*inside(name, "ip", "addr", "del", f"{old}/24", "dev", "eth0"))
+        self.space.move(name, old, self.ip(name))
         path = node.directory / "config.json"
         document = json.loads(path.read_text())
         value = int(IPv4Address(self.ip(name)))
@@ -4509,6 +4575,9 @@ class IsolationRehearsal(Rehearsal):
         cause: Exception | None = None
         try:
             self.space.keep(self.programs(), self.out / "programs")
+            table = neighbour_table()
+            self.table_fulls = table["table_fulls"]
+            self.note(f"the machine's table of neighbours before the start: {table}")
             self.space.create()
             self.space.prove_separation()
             async with Network(
@@ -4542,7 +4611,18 @@ class IsolationRehearsal(Rehearsal):
         except Exception as error:
             cause = cause or error
             self.log.write(traceback.format_exc())
-        return self.report(cause)
+        return self.report(self.unless_full(cause))
+
+    def unless_full(self, cause: Exception | None) -> Exception | None:
+        """Why the run ended. Nothing else is a reason once packets may have been lost."""
+        try:
+            full = self.table_was_full()
+        except Exception as error:
+            full = NoEvidence(f"the machine's table of neighbours cannot be read: {error}")
+        self.note(f"at most {self.most_neighbours} entries in the machine's table of neighbours")
+        if full is None or isinstance(cause, NoEvidence):
+            return cause
+        return NoEvidence(f"{full}; the run ended with: {cause or 'nothing else'}")
 
     def load_of(self, row: Row) -> str:
         """The machine is shared. Whether a gap comes from that, a person decides."""
