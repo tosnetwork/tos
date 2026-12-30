@@ -7,7 +7,8 @@ use chain_block::{
     StateInit, ValidatorDescr, derive_consensus_key_id, pq_bytes::pack_pq_bytes, pq_elector,
     read_single_root_boc,
 };
-use contracts::validator_registry::{RelayChange, RelayRow, RelaySignature};
+use common::time_format::format_ts;
+use contracts::validator_registry::{RelayChange, RelayRow, RelaySignature, relay_submission_body};
 use fips204::traits::{KeyGen, SerDes, Signer};
 use std::sync::Arc;
 use tos_sandbox::{Blockchain, MessageBuilder};
@@ -192,6 +193,25 @@ pub(super) fn price(contract: &Blockchain, getter: &str, arguments: &[i64]) -> u
 fn rows(chain: &FakeChain) -> std::collections::BTreeMap<[u8; 32], RelayRow> {
     let state = chain.0.lock().unwrap();
     relay_rows(read_single_root_boc(&data(state.contract.as_ref().unwrap())).unwrap()).unwrap()
+}
+
+const TOO_MANY_RELAYS: i32 = 117;
+
+/// What the contract says to a change that these commands do not send.
+fn answer(chain: &FakeChain, change: &RelayChange, voter: &Voter) -> Option<i32> {
+    let mut state = chain.0.lock().unwrap();
+    let (set, validators) = state.validators.clone();
+    let (validator, vote) = voter.vote(&set, &validators, &change.hash().unwrap()).unwrap();
+    let signature = RelaySignature::from_vote(&vote, validator, set).unwrap();
+    let payment = Payment {
+        destination: registry_address(0).unwrap(),
+        value: TOS,
+        body: relay_submission_body(1, change, &[(0, signature)].into()).unwrap(),
+        seqno: 0,
+        valid_until: 0,
+    };
+    let time = state.time;
+    execute(state.contract.as_mut().unwrap(), &payment, time)
 }
 
 fn an_hour_later(chain: &FakeChain) {
@@ -413,6 +433,9 @@ async fn a_seventeenth_relay_waits_for_a_removal() {
     }
     let error = sign(&chain, &extra, &mut Script::default()).await.unwrap_err().to_string();
     assert!(error.contains("already has 16"), "{error}");
+    let error = desk.submit(&chain, &extra, &[]).await.unwrap_err().to_string();
+    assert!(error.contains("already has 16"), "{error}");
+    assert_eq!(answer(&chain, &extra, &voters[0]), Some(TOO_MANY_RELAYS));
     an_hour_later(&chain);
     // One that is in the list can be replaced, and any can be removed.
     addition(&chain, 16).await;
@@ -420,6 +443,70 @@ async fn a_seventeenth_relay_waits_for_a_removal() {
     let signatures = desk.signed_by(&chain, &change, &voters).await;
     assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
     assert!(sign(&chain, &extra, &mut Script::default()).await.unwrap().is_some());
+}
+
+/// Removed relays keep their rows for a week. The removal of one that is not in the list, which
+/// makes older files for it worthless, takes a row as well.
+#[tokio::test]
+async fn a_thirty_third_row_waits_until_the_oldest_is_forgotten() {
+    let voters = [voter(1, MLDSA44_ALGORITHM_ID, 1)];
+    let chain = network(&voters);
+    let mut desk = Desk::new();
+    for relay in 1..=32 {
+        // One in use among them. The first is the oldest, by an hour.
+        let change = match relay {
+            32 => addition(&chain, relay).await,
+            _ => removal(&chain, relay).await,
+        };
+        let signatures = desk.signed_by(&chain, &change, &voters).await;
+        assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
+        if relay == 1 {
+            an_hour_later(&chain);
+        }
+    }
+    assert_eq!(rows(&chain).len(), 32);
+    an_hour_later(&chain);
+    // Every relay that has a row can be changed: it takes no other one.
+    let back = addition(&chain, 2).await;
+    let signatures = desk.signed_by(&chain, &back, &voters).await;
+    assert_eq!(desk.submit(&chain, &back, &signatures).await.unwrap(), Outcome::Done);
+    let gone = removal(&chain, 32).await;
+    let signatures = desk.signed_by(&chain, &gone, &voters).await;
+    assert_eq!(desk.submit(&chain, &gone, &signatures).await.unwrap(), Outcome::Done);
+    assert_eq!(rows(&chain).len(), 32);
+
+    // Until the last second before the first row is forgotten there is no room for a new one.
+    let forgotten = NOW + 7 * 86400;
+    for time in [NOW + 3 * 3600, forgotten - 1] {
+        chain.change(|state| state.time = time);
+        for operator in [Some(id(WALLET)), None] {
+            let to = operator.map(|_| address(OLD));
+            let change = RelayChange {
+                created_at: time as u32,
+                adnl_id: id(33),
+                operator,
+                address: to,
+                ..back
+            };
+            let refusals = [
+                propose(&chain, id(33), operator, to, &mut desk.ui).await.unwrap_err(),
+                sign(&chain, &change, &mut desk.ui).await.unwrap_err(),
+                desk.submit(&chain, &change, &[]).await.unwrap_err(),
+            ];
+            for error in refusals.map(|error| error.to_string()) {
+                assert!(error.contains("already has 32 rows"), "{error}");
+                assert!(error.contains(&format_ts(forgotten)), "{error}");
+            }
+            assert_eq!(answer(&chain, &change, &voters[0]), Some(TOO_MANY_RELAYS));
+        }
+    }
+    chain.change(|state| state.time = forgotten);
+    let change = addition(&chain, 33).await;
+    let signatures = desk.signed_by(&chain, &change, &voters).await;
+    assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
+    let rows = rows(&chain);
+    assert_eq!(rows.len(), 32);
+    assert!(rows.contains_key(&id(33)) && !rows.contains_key(&id(1)));
 }
 
 #[tokio::test]

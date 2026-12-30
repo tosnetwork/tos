@@ -132,7 +132,9 @@ next change after that forgets it. It never goes earlier to make room.
 validators. That does not change `changed_at`, so he cannot get in the way of a removal.
 
 **Limits.** 16 relays, and 32 rows with the removed ones. A relay that is in the list can
-always be removed, because that takes no other row.
+always be removed, because that takes no other row. `tosctl` counts in the same way before it
+writes, signs or sends a change. When all rows are taken it says when the oldest removed relay is
+forgotten.
 
 **What is signed** has the same domain as a vote for a configuration proposal. The two are
 kept apart by the first byte of the cell: a proposal starts with `f3`, a relay change with
