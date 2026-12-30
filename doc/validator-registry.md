@@ -591,7 +591,8 @@ A change of the list concerns four roles. One person can have several of them.
   configuration (`--config`), and nothing else from the issue.
 - With the block that has the change, every validator admits the relay, can dial it a second or so later,
   and signs the certificates with which it may publish in the
-  [public overlays](../overlay/README.md#optional-public-relay). Nobody restarts anything.
+  [public overlays](../overlay/README.md#optional-public-relay). Nobody restarts anything. A validator that
+  is catching up with the chain signs for no relay of the registry until it has caught up.
 
 **Before you answer `y`** compare what `sign` shows on your own machine. What the issue says does not count.
 
