@@ -118,6 +118,10 @@ struct QuicSenderTest : QuicSender {
     co_return td::Unit{};
   }
 
+  static size_t path_proofs(const QuicSender& sender) {
+    return sender.path_proofs_.size();
+  }
+
   static AdnlPath dial_path(int seed) {
     td::Bits256 local = td::Bits256::zero();
     td::Bits256 peer = td::Bits256::zero();
@@ -8096,6 +8100,15 @@ td::actor::Task<PathRecord> path_record(TestNode& node, tos::adnl::AdnlNodeIdSho
   co_return std::move(records[0]);
 }
 
+// How many pairs of identities `node` keeps proofs of.
+td::actor::Task<size_t> path_proofs(TestNode& node) {
+  size_t result = 0;
+  td::actor::send_lambda(node.quic_sender,
+                         [&] { result = tos::quic::QuicSenderTest::path_proofs(node.quic_sender.get_actor_unsafe()); });
+  co_await sender_barrier(node);
+  co_return result;
+}
+
 td::actor::Task<std::string> outbound_address(TestNode& from, TestNode& to) {
   std::string result;
   td::actor::send_lambda(from.quic_sender, [&] {
@@ -8463,6 +8476,51 @@ TEST(QuicPathRecord, IdentitiesAreNotMixed) {
     ASSERT_EQ(of_second.current_version, of_second.out->version);
     co_return td::Unit{};
   });
+}
+
+// A node takes new identities again and again, and the peer stays the same. The proofs of the old ones are
+// dropped once they are too old to count.
+TEST(QuicPathRecord, OldIdentitiesAreForgotten) {
+  run_test(
+      [](TestRunner& t) -> td::actor::Task<td::Unit> {
+        auto a = co_await t.create_node("old-a", next_free_port());
+        auto b = co_await t.create_node("old-b", next_free_port());
+        co_await set_endpoints(b, EndpointSource::registry, 1, {{a.id, quic_address(a)}});
+        // Again while the identity is not registered yet, or its connection has ended in a jump of the clock.
+        auto asks = [&](tos::adnl::AdnlNodeIdShort local) -> td::actor::Task<td::Unit> {
+          auto deadline = td::Timestamp::in(10.0);
+          while (true) {
+            auto [future, promise] = td::actor::StartedTask<td::BufferSlice>::make_bridge();
+            td::actor::send_closure(b.quic_sender, &tos::quic::QuicSender::send_query, local, a.id, std::string("Q"),
+                                    std::move(promise), td::Timestamp::in(5.0), td::BufferSlice("Qasks"));
+            if ((co_await std::move(future).wrap()).is_ok()) {
+              co_return td::Unit{};
+            }
+            ASSERT_TRUE(!deadline.is_in_past());
+            co_await td::actor::coro_sleep(td::Timestamp::in(0.02));
+          }
+        };
+        for (int i = 0; i < 4; i++) {
+          co_await asks((co_await add_second_id(b)).id);
+        }
+        co_await asks(b.id);
+        ASSERT_EQ(5u, co_await path_proofs(b));
+        // Only one identity stays in use.
+        jump_time_by(40.0);
+        co_await asks(b.id);
+        ASSERT_EQ(5u, co_await path_proofs(b));
+        jump_time_by(40.0);
+        auto deadline = td::Timestamp::in(5.0);
+        auto kept = co_await path_proofs(b);
+        while (kept != 1 && !deadline.is_in_past()) {
+          co_await td::actor::coro_sleep(td::Timestamp::in(0.02));
+          kept = co_await path_proofs(b);
+        }
+        ASSERT_EQ(1u, kept);
+        ASSERT_TRUE((co_await path_record(b, b.id, a.id)).out.has_value());
+        co_return td::Unit{};
+      },
+      300.0);
 }
 
 // At start a node often reaches its peers before it knows the stated addresses. A connection from then
