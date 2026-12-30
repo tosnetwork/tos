@@ -52,6 +52,8 @@ struct State {
     advertised: Option<SocketAddrV4>,
     next: Next,
     unreadable: bool,
+    /// An endpoint that lags.
+    late: Late,
     /// The node has thrown the old transactions away.
     history_gone: bool,
     signed: Vec<Payment>,
@@ -69,6 +71,14 @@ struct State {
     voter: Option<relays::Voter>,
     votes: usize,
     message_limit: usize,
+}
+
+/// Answers of an endpoint that is behind: after `current` reads of the account, the next `old`
+/// ones show it as it was.
+#[derive(Default)]
+struct Late {
+    registry: Option<(usize, usize, Vec<u8>, Position)>,
+    wallet: Option<(usize, WalletView)>,
 }
 
 /// A network with one registry, one wallet and nobody else.
@@ -113,6 +123,7 @@ impl FakeChain {
             advertised: None,
             next: Next::Executes,
             unreadable: false,
+            late: Late::default(),
             history_gone: false,
             signed: Vec::new(),
             sent: 0,
@@ -135,6 +146,18 @@ impl FakeChain {
 
     fn change(&self, change: impl FnOnce(&mut State)) {
         change(&mut self.0.lock().unwrap());
+    }
+
+    /// The registry as it is now, for a later [`Late`].
+    fn registry_now(&self) -> (Vec<u8>, Position) {
+        let state = self.0.lock().unwrap();
+        (state.table_now(), state.registry_steps.last().unwrap().position.clone())
+    }
+
+    /// After `current` reads the next `old` ones of the registry show `then`.
+    fn show_later(&self, current: usize, old: usize, then: &(Vec<u8>, Position)) {
+        let late = Some((current, old, then.0.clone(), then.1.clone()));
+        self.change(|state| state.late.registry = late);
     }
 
     fn signed(&self) -> Vec<Payment> {
@@ -171,6 +194,28 @@ impl FakeChain {
 }
 
 impl State {
+    fn table_now(&self) -> Vec<u8> {
+        match &self.contract {
+            Some(contract) => relays::data(contract),
+            None => FakeChain::table(self.row),
+        }
+    }
+
+    /// The old registry, when this read is one of the late ones.
+    fn late_registry(&mut self) -> Option<(Vec<u8>, Position)> {
+        match &mut self.late.registry {
+            Some((0, 0, ..)) | None => None,
+            Some((0, old, data, position)) => {
+                *old -= 1;
+                Some((data.clone(), position.clone()))
+            }
+            Some((current, ..)) => {
+                *current -= 1;
+                None
+            }
+        }
+    }
+
     /// Runs the last signed message as a validator would.
     fn run(&mut self) {
         let payment = self.signed.last().unwrap().clone();
@@ -179,7 +224,9 @@ impl State {
         if self.next != Next::Expires && self.next != Next::IsNeverSeen {
             self.seqno += 1;
         }
-        let lt = 1000 + u64::from(self.seqno);
+        // Later than all that has happened, as the chain counts.
+        let newest = |steps: &[Step]| steps.last().unwrap().position.lt;
+        let lt = newest(&self.wallet_steps).max(newest(&self.registry_steps)).max(1000) + 1;
         match self.next {
             Next::Expires => self.time = u64::from(payment.valid_until) + 1,
             Next::IsNeverSeen => {}
@@ -229,10 +276,13 @@ impl RegistryChain for FakeChain {
         Ok(self.0.lock().unwrap().named)
     }
     async fn account(&self, address: &MsgAddressInt) -> anyhow::Result<AccountView> {
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
         ensure!(!state.unreadable, "no answer");
         let registry = *address == registry_address(0).unwrap();
+        let late = if registry { state.late_registry() } else { None };
         let steps = if registry { &state.registry_steps } else { &state.wallet_steps };
+        let (data, last) =
+            late.unwrap_or_else(|| (state.table_now(), steps.last().unwrap().position.clone()));
         Ok(AccountView {
             active: true,
             // The compiled contract; its hash is compared with the one of the build.
@@ -240,18 +290,21 @@ impl RegistryChain for FakeChain {
                 "../fixtures/validator_registry_code.b64"
             ))
             .unwrap(),
-            data: match &state.contract {
-                Some(contract) => relays::data(contract),
-                None => Self::table(state.row),
-            },
+            data,
             time: state.time,
-            last: steps.last().unwrap().position.clone(),
+            last,
         })
     }
     async fn wallet(&self, address: &MsgAddressInt) -> anyhow::Result<WalletView> {
         assert_eq!(*address, masterchain(WALLET));
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
         ensure!(!state.unreadable, "no answer");
+        if let Some((old, view)) = &mut state.late.wallet
+            && *old > 0
+        {
+            *old -= 1;
+            return Ok(*view);
+        }
         Ok(WalletView {
             seqno: state.seqno,
             balance: state.balance,
@@ -593,6 +646,67 @@ async fn an_earlier_message_that_has_executed_does_not_stop_the_next_one() {
     assert_eq!(chain.sent(), 2);
 }
 
+/// The endpoints take turns, and one of them can be behind the state that has settled a message.
+#[tokio::test]
+async fn an_endpoint_that_lags_does_not_make_it_pay_again() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = Next::IsNeverSeen);
+    let mut desk = Desk::new();
+    desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    let before = chain.registry_now();
+    chain.change(|state| {
+        state.next = Next::Executes;
+        state.run();
+    });
+    // One read finds the transaction, and every later one shows the old row.
+    chain.show_later(1, usize::MAX, &before);
+    let error = desk.run(&chain, &pooled(), Some(NEW)).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("older state") && error.contains("nothing is sent"), "{error}");
+    assert_eq!((chain.signed().len(), chain.sent()), (1, 1));
+    // Its position is kept, also when the message has been settled and the endpoint still lags.
+    chain.show_later(0, 1, &before);
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::NothingToDo);
+    // And also after a message that has changed nothing.
+    chain.change(|state| state.next = Next::Expires);
+    let outcome = desk.run(&chain, &pooled(), None).await.unwrap();
+    assert!(matches!(outcome, Outcome::NotSent(_)), "{outcome:?}");
+    chain.show_later(0, 1, &before);
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::NothingToDo);
+    assert_eq!(chain.sent(), 2);
+}
+
+#[tokio::test]
+async fn an_older_state_is_no_success() {
+    // An endpoint still shows the address from before the owner took it away.
+    let chain = FakeChain::new(row(WALLET, Some(NEW)));
+    let before = chain.registry_now();
+    chain.change(|state| {
+        state.row = row(WALLET, Some(OLD));
+        append(&mut state.registry_steps, 95, id(3), vec![], None);
+        state.next = Next::IsUndone;
+    });
+    // Read for the decision, for the transaction, and then for the result.
+    chain.show_later(2, 1, &before);
+    let outcome = Desk::new().run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    assert!(matches!(&outcome, Outcome::Unknown(why) if why.contains(OLD)), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn an_older_state_of_the_wallet_makes_no_message() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let mut desk = Desk::new();
+    let before = chain.wallet(&masterchain(WALLET)).await.unwrap();
+    assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+    chain.change(|state| state.late.wallet = Some((usize::MAX, before)));
+    let error = desk.run(&chain, &pooled(), Some(OLD)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("older state"), "{error:#}");
+    assert_eq!(chain.signed().len(), 1);
+    chain.change(|state| state.late.wallet = Some((1, before)));
+    assert_eq!(desk.run(&chain, &pooled(), Some(OLD)).await.unwrap(), Outcome::Done);
+    let numbers = chain.signed().iter().map(|payment| payment.seqno).collect::<Vec<_>>();
+    assert_eq!(numbers, [7, 8]);
+}
+
 #[tokio::test]
 async fn a_message_between_the_wallet_and_the_registry_is_waited_for() {
     let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = Next::IsOnTheWay);
@@ -734,8 +848,8 @@ async fn an_older_state_decides_nothing() {
     let mut desk = Desk::new();
     desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
     chain.change(|state| state.seqno -= 1);
-    let attempt = desk.attempt().unwrap();
-    let error = fate(&chain, &attempt).await.unwrap_err().to_string();
+    let mut attempt = desk.attempt().unwrap();
+    let error = fate(&chain, &mut attempt).await.unwrap_err().to_string();
     assert!(error.contains("old state"), "{error}");
 }
 
@@ -745,7 +859,7 @@ async fn an_incomplete_history_decides_nothing() {
     let mut desk = Desk::new();
     desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
     let mut attempt = desk.attempt().unwrap();
-    assert_eq!(fate(&chain, &attempt).await.unwrap(), Fate::Executed);
+    assert_eq!(fate(&chain, &mut attempt).await.unwrap(), Fate::Executed);
     chain.change(|state| {
         // Two later transactions, and the one between them and ours is left out.
         append(&mut state.wallet_steps, 2000, id(3), vec![], None);
@@ -753,7 +867,7 @@ async fn an_incomplete_history_decides_nothing() {
         state.wallet_steps.remove(2);
     });
     attempt.message_hash = hex::encode(id(5));
-    let error = fate(&chain, &attempt).await.unwrap_err().to_string();
+    let error = fate(&chain, &mut attempt).await.unwrap_err().to_string();
     assert!(error.contains("history"), "{error}");
 }
 

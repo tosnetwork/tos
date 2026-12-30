@@ -758,6 +758,32 @@ async fn an_unknown_submission_holds_back_every_message_for_that_relay() {
 }
 
 #[tokio::test]
+async fn a_change_is_not_submitted_again_when_an_endpoint_lags() {
+    let voters = four();
+    let chain = network(&voters);
+    let mut desk = Desk::new();
+    let change = addition(&chain, RELAY).await;
+    let signatures = desk.signed_by(&chain, &change, &voters).await;
+    let before = chain.registry_now();
+    chain.change(|state| state.next = Next::IsNeverSeen);
+    desk.submit(&chain, &change, &signatures).await.unwrap();
+    chain.change(|state| {
+        state.next = Next::Executes;
+        state.run();
+    });
+    chain.show_later(1, usize::MAX, &before);
+    let error = desk.submit(&chain, &change, &signatures).await.unwrap_err();
+    assert!(format!("{error:#}").contains("older state"), "{error:#}");
+    chain.show_later(0, 1, &before);
+    let outcome = desk.submit(&chain, &change, &signatures).await.unwrap();
+    assert_eq!((outcome, chain.signed().len()), (Outcome::NothingToDo, 1));
+    // The operator's change of the address goes by the same record: the relay is there.
+    chain.show_later(0, 1, &before);
+    assert_eq!(desk.move_relay(&chain, RELAY, Some(NEW)).await.unwrap(), Outcome::Done);
+    assert_eq!(chain.sent(), 2);
+}
+
+#[tokio::test]
 async fn only_its_operator_moves_a_relay() {
     let voters = four();
     let chain = network(&voters);

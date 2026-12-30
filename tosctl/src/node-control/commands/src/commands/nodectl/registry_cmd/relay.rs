@@ -6,7 +6,8 @@
 //! other people, so nothing in them is trusted: they are read with limits, and each signature is
 //! checked against the present validator set.
 use super::{
-    Entry, Journal, Outcome, RegistryChain, Ui, find_registry, live, read_registry, shown,
+    Entry, Journal, NOTHING_SENT, OLDER_ANSWERS, Outcome, RegistryChain, Ui, find_registry, live,
+    read_registry, shown,
 };
 use anyhow::{Context, ensure};
 use chain_block::{
@@ -209,8 +210,8 @@ fn end(created_at: u32) -> u64 {
 
 pub(super) async fn list(chain: &dyn RegistryChain, ui: &mut dyn Ui) -> anyhow::Result<()> {
     let registry = find_registry(chain).await?;
-    let (data, now) = read_registry(chain, &registry).await?;
-    let rows = relay_rows(data)?;
+    let view = read_registry(chain, &registry, 0, 0).await?;
+    let (now, rows) = (view.time, relay_rows(view.data)?);
     let in_use = rows.values().filter(|row| row.operator.is_some()).count();
     ui.show(&format!("registry: {registry}"));
     ui.show(&format!("relays:   {in_use} of at most {MAX_RELAYS}"));
@@ -231,19 +232,24 @@ pub(super) async fn list(chain: &dyn RegistryChain, ui: &mut dyn Ui) -> anyhow::
 }
 
 /// Refuses a change that the registry would refuse, and describes the others: what the change
-/// says, beside what the list says now.
+/// says, beside what the list says now. `known` is a state that the list may not be older than,
+/// and becomes the one it was read at.
 async fn examine(
     chain: &dyn RegistryChain,
     registry: &MsgAddressInt,
     change: &RelayChange,
     ahead: u64,
+    known: &mut u64,
 ) -> anyhow::Result<(Vec<String>, Option<RelayRow>)> {
     ensure!(
         registry.address().get_bytestring(0)[..] == change.registry[..],
         "the change is for the registry -1:{}, and the one of this network is {registry}",
         hex::encode(change.registry)
     );
-    let (data, now) = read_registry(chain, registry).await?;
+    let view = read_registry(chain, registry, *known, OLDER_ANSWERS).await;
+    let view = view.context(NOTHING_SENT)?;
+    *known = view.last_lt;
+    let now = view.time;
     let (written, end) = (u64::from(change.created_at), end(change.created_at));
     ensure!(now < end, "the change has expired: it was good until {}", format_ts(end));
     ensure!(
@@ -252,7 +258,7 @@ async fn examine(
         format_ts(written),
         format_ts(now)
     );
-    let rows = relay_rows(data)?;
+    let rows = relay_rows(view.data)?;
     let row = rows.get(&change.adnl_id).copied();
     let present = row.filter(|row| row.operator.is_some());
     let what = match (change.operator, present) {
@@ -332,15 +338,16 @@ pub(super) async fn propose(
 ) -> anyhow::Result<RelayChange> {
     let registry = find_registry(chain).await?;
     // The time of the chain: a wrong clock of this machine must not spoil the signatures.
-    let (_, now) = read_registry(chain, &registry).await?;
+    let view = read_registry(chain, &registry, 0, 0).await?;
+    let mut known = view.last_lt;
     let change = RelayChange {
         registry: registry.address().get_bytestring(0).as_slice().try_into()?,
-        created_at: u32::try_from(now).context("the time of the chain does not fit")?,
+        created_at: u32::try_from(view.time).context("the time of the chain does not fit")?,
         adnl_id,
         operator,
         address,
     };
-    let (lines, row) = examine(chain, &registry, &change, 0).await?;
+    let (lines, row) = examine(chain, &registry, &change, 0, &mut known).await?;
     ensure!(row != Some(row_after(&change)), "this change has just been carried out");
     lines.iter().for_each(|line| ui.show(line));
     Ok(change)
@@ -353,7 +360,7 @@ pub(super) async fn sign(
     ui: &mut dyn Ui,
 ) -> anyhow::Result<Option<RelaySignature>> {
     let registry = find_registry(chain).await?;
-    let (lines, row) = examine(chain, &registry, change, MAX_AHEAD).await?;
+    let (lines, row) = examine(chain, &registry, change, MAX_AHEAD, &mut 0).await?;
     ensure!(row != Some(row_after(change)), "this change has already been carried out");
     let network = chain.network_id().await?;
     ui.show(&format!("network:  {network}"));
@@ -559,11 +566,13 @@ pub(super) async fn submit(
     // Of the relay: also its operator's own change of the address waits for this one.
     let journal = Journal::open(config, &change.adnl_id)?;
     let forget = submission.forget_earlier;
-    if !super::settle_earlier(chain, &submission.wallet, forget, &journal, ui).await? {
+    let wallet = &submission.wallet;
+    let earlier = super::settle_earlier(chain, &registry, wallet, forget, &journal, ui).await?;
+    let Some(mut seen) = earlier else {
         return Ok(Outcome::Cancelled);
-    }
+    };
     // The registry accepts no change from the future at all.
-    let (mut lines, row) = examine(chain, &registry, change, 0).await?;
+    let (mut lines, row) = examine(chain, &registry, change, 0, &mut seen.registry).await?;
     if row == Some(row_after(change)) {
         return Ok(Outcome::NothingToDo);
     }
@@ -573,7 +582,8 @@ pub(super) async fn submit(
     }
     let entry = Entry {
         registry: &registry,
-        wallet: &submission.wallet,
+        wallet,
+        seen,
         name: format!("relay change {}", hex::encode(change.hash()?)),
         price: chain
             .price(&registry, "get_min_relay_change_value", &[chosen.narrow, chosen.wide])

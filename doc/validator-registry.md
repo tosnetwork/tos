@@ -252,6 +252,12 @@ arrives late would undo the new address. A second run for the same account that 
 meanwhile stops at once. Both hold only for runs with the same configuration file, so use one
 file per staking account.
 
+**An endpoint that lags.** The endpoints of the configuration take turns, and one of them can be
+behind. The command notes the newest state of the registry and of the wallet that it has seen,
+and neither pays nor reports success by an older one. It asks again for about half a minute, and
+then stops with `nothing is sent` and `older state`: repeat it later, or take the endpoint that
+lags out of the configuration.
+
 **An earlier message whose result stays unknown.** That a message has expired does not settle
 it: the wallet may have taken it before, and what the wallet has sent on does not expire. The
 command goes on only when the chain shows one of these:
