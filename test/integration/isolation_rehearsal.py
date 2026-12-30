@@ -54,10 +54,9 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from ipaddress import IPv4Address
-from itertools import pairwise
 from pathlib import Path
 from statistics import median
 from typing import Any, TextIO, override
@@ -208,9 +207,6 @@ AWAY = 600
 # In run B the first election opens 102 minutes after the genesis. The rows before it take about 90.
 FIRST_SET = {"a": 5 * 3600, "b": 7500, "c": 5 * 3600, "d": 20 * 3600, "e": 5 * 3600}
 LATER_SETS = 2700
-# The machine is shared. A gap between two blocks while its load was above this, up to a minute before
-# or after, says nothing about the validators.
-BUSY = 150
 ELECTION_OPENS = 1380
 ELECTION_CLOSES = 780
 # How long a message that is sent once may take.
@@ -232,8 +228,8 @@ KEEPS_UP = 60
 TRAFFIC_WINDOW = 50
 BY_BROADCAST = 5000
 PUBLIC_OVERLAYS = ("shard(-1,8000000000000000)", "shard(0,8000000000000000)")
-# So much later than after 50 s the next one of these lines may come.
-LATE_LINE = 5
+# So much later than after 50 s the next one of these lines may come. It was 0.2 s.
+LATE_LINE = 2
 # Until the last validator is back in the public network after no relay is left: the time to take over
 # the change, and the time for which a relay counts as seen.
 NOBODY_LEFT = TAKEN_OVER + FRESH
@@ -625,24 +621,28 @@ class Machine:
 
     def least_traffic(self, start: float, end: float) -> dict[str, int] | None:
         """How many packets came in each public overlay in 50 s, at least, of the periods that are
-        whole within that time. None if one of the overlays is missing, or if its periods do not
-        follow each other from the beginning of that time to its end."""
+        whole within that time. None if the log is cut, if one of the overlays is missing, or if its
+        periods do not follow each other from the one that was going on at the beginning to the last
+        one that was over at the end."""
         self.read_logs()
+        if not self.log_complete:
+            return None
         least: dict[str, int] = {}
         for overlay in PUBLIC_OVERLAYS:
-            whole = sorted(
+            periods = sorted(
                 (at - long, at, n / long * TRAFFIC_WINDOW)
                 for at, long, n in self.traffic.get(overlay, ())
-                if start <= at - long < at <= end
+                if start < at <= end
             )
-            if not whole:
+            whole = [came for begun, _, came in periods if begun >= start]
+            if not whole or periods[0][0] > start:
                 return None
-            # At both ends a period may be cut, so there up to a whole one may be missing.
-            holes = [b[0] - a[1] for a, b in pairwise(whole)]
-            edges = [whole[0][0] - start, end - whole[-1][1]]
-            if max(holes, default=0) > LATE_LINE or max(edges) > TRAFFIC_WINDOW + LATE_LINE:
+            due = [*(begun for begun, _, _ in periods[1:]), end - TRAFFIC_WINDOW]
+            if any(
+                late - over > LATE_LINE for late, (_, over, _) in zip(due, periods, strict=True)
+            ):
                 return None
-            least[overlay] = int(min(came for _, _, came in whole))
+            least[overlay] = int(min(whole))
         return least
 
     def at(self, what: str, since: float) -> tuple[float, str] | None:
@@ -803,6 +803,7 @@ class IsolationRehearsal(Rehearsal):
         self.heights: TextIO = (out / "heights.log").open("w", buffering=1)
         self.state_log: TextIO = (out / "states.log").open("w", buffering=1)
         self.packet_log: TextIO = (out / "packets.log").open("w", buffering=1)
+        self.load_log: TextIO = (out / "load.log").open("w", buffering=1)
         # The wrapper: the commands run beside the public node, whose JSON-RPC is on its loopback.
         self.wrapper: Path = self.beside("p", tosctl)
         self.plain_tosctl: Path = tosctl
@@ -1097,6 +1098,7 @@ class IsolationRehearsal(Rehearsal):
                 if now - last > self.halt_limit:
                     self.stop_with(Stopped(f"chain {chain} stands for {now - last:.0f} s"))
             self.loads.append((now, os.getloadavg()[0]))
+            self.load_log.write(f"{now:.0f} {self.loads[-1][1]:.0f}\n")
             # The last one, because the first reason counts.
             if free_space(self.out) < FREE_TO_GO_ON:
                 self.stop_with(
@@ -4297,33 +4299,15 @@ class IsolationRehearsal(Rehearsal):
             self.log.write(traceback.format_exc())
         return self.report(cause)
 
-    def excuse_the_machine(self, row: Row):
-        """If the chain had a longer gap, and the machine was too busy at each of those, the row has
-        to be repeated and has not failed."""
-        if row.name not in self.spans:
-            return
-        gaps = self.chain.gaps(*self.spans[row.name])
-        most = [
-            max((load for at, load in self.loads if a - 60 <= at <= b + 60), default=0)
-            for a, b in gaps
-        ]
-        if gaps and min(most) > BUSY:
-            row.checks = [
-                replace(
-                    check,
-                    good=None,
-                    limit=f"{check.limit}; the load of the machine was {min(most):.0f} or more",
-                )
-                if check.what.startswith(GAP_ROW) and check.good is False and not check.red
-                else check
-                for check in row.checks
-            ]
+    def load_of(self, row: Row) -> str:
+        """The machine is shared. Whether a gap comes from that, a person decides."""
+        start, end = self.spans.get(row.name, (math.inf, math.inf))
+        loads = [load for at, load in self.loads if start <= at <= end]
+        return f"{min(loads):.0f} to {max(loads):.0f}, see load.log" if loads else "not known"
 
     def report(self, cause: Exception | None) -> bool:
         why = f"{type(cause).__name__}: {cause}" if cause else ""
         rows = list(self.rows_by_name.values())
-        for row in rows:
-            self.excuse_the_machine(row)
         for row in rows:
             row.no_evidence = isinstance(cause, NoEvidence)
         verdicts = {row.name: row.verdict(self.with_red) for row in rows}
@@ -4332,6 +4316,10 @@ class IsolationRehearsal(Rehearsal):
             lines.append(f"{verdicts[row.name]:<12} {row.name:<4} {row.title}")
             if not row.finished:
                 lines.append("               did not run to its end")
+            if any(c.good is False and c.what.startswith(GAP_ROW) for c in row.checks):
+                lines.append(
+                    f"               the load of the machine meanwhile: {self.load_of(row)}"
+                )
             if row.no_red:
                 lines.append(f"               no red control: {row.no_red}")
             for check in row.checks:

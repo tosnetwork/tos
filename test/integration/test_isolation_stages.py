@@ -776,28 +776,20 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 row.red("see A14", "", True)
                 self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
 
-    async def test_a_gap_on_a_busy_machine(self):
-        what = "longest time without a new block"
-        cases = [
-            ("busy", 151, 8, what, "NOT DECIDED"),
-            ("not busy", 150, 8, what, "FAIL"),
-            ("busy, but later", 151, 100, what, "FAIL"),
-            ("another check", 151, 8, "messages", "FAIL"),
-        ]
-        for name, load, when, checked, wanted in cases:
-            with self.subTest(name):
-                driver: Any = self.driver("a", {})
-                row = driver.rows_by_name["A4"] = evidence.Row("A4", "")
-                row.at_most(checked, 6, 5)
-                row.red("a control", "", True)
-                row.finished = True
-                driver.spans = {"A4": (1000, 1300)}
-                blocks = [float(at) for at in range(1001, 1300) if not 1006 < at < 1013]
-                driver.chain.grew = {-1: blocks, 0: blocks}
-                driver.chain.asked = blocks
-                driver.loads = [(1000 + when, load), (1200, 20)]
-                driver.excuse_the_machine(row)
-                self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
+    async def test_the_load_beside_a_gap(self):
+        """It is said, and changes nothing."""
+        driver: Any = self.driver("a", {})
+        row = evidence.Row("A4", "")
+        driver.rows_by_name = {"A4": row}
+        row.at_most("longest time without a new block", 6, 5)
+        row.red("a control", "", True)
+        row.finished = True
+        driver.spans = {"A4": (1000, 1300)}
+        driver.loads = [(999, 400), (1010, 20), (1200, 160), (1301, 300)]
+        self.assertFalse(driver.report(None))
+        self.assertEqual(row.verdict(with_red=True), "FAIL")
+        said = (self.out / "result.txt").read_text()
+        self.assertIn("the load of the machine meanwhile: 20 to 160", said)
 
     def test_blocks_from_archives(self):
         def attempt(start: int, top: int, error: str = "none") -> str:
@@ -830,6 +822,11 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         cases = [
             ("whole", whole, 0, 200, both),
             ("cut at both ends", whole, -40, 240, both),
+            ("the first whole one is missing", whole[2:], -40, 240, None),
+            ("the one before it is missing", whole[2:], -1, 200, None),
+            ("the last whole one is missing", whole[:-2], -40, 240, None),
+            ("the last one is just late", whole[:-2], 0, 201.5, both),
+            ("and not there", whole[:-2], 0, 202.5, None),
             ("without the masterchain", [p for p in whole if p[1] != "shard(-1"], 0, 200, None),
             (
                 "only the internal ones",
@@ -852,6 +849,8 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 machine = rehearsal.Machine("p", node)
                 zero = machine.written(b"2026-12-30 10:00:00.250000")
                 self.assertEqual(machine.least_traffic(zero + start, zero + end), wanted)
+                machine.log_lost = True
+                self.assertIsNone(machine.least_traffic(zero + start, zero + end))
                 machine.log.close()
 
     async def test_a_node_moves(self):
