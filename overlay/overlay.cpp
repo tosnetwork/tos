@@ -459,7 +459,11 @@ void OverlayImpl::alarm() {
     }
     if (update_db_at_.is_in_past() && overlay_type_ == OverlayType::Public) {
       std::vector<OverlayNode> vec;
-      for (td::uint32 i = 0; i < 20; i++) {
+      for (const auto &id : get_random_alive_peers(20)) {
+        vec.push_back(peer_list_.peers_.get(id)->get_node()->clone());
+      }
+      // While this node is cut off, the dead ones are all that it knows.
+      while (vec.size() < 20) {
         auto P = get_random_peer();
         if (!P) {
           break;
