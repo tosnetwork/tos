@@ -1488,6 +1488,17 @@ class ManyNetworks(unittest.TestCase):
         self.assertIsNone(evidence.loss_of_networks([*pairs, []]))
         self.assertIsNone(evidence.loss_of_networks([*pairs, [None, pairs[0][0]]]))
         self.assertIsNone(evidence.judge_networks(pairs))
+        # Only whole waves of whole networks, or one could stop where it looks best.
+        good = [
+            [(Tally(counted=800, late=200), Tally(counted=800 - i, late=200 + i))] * 2
+            for i in range(4)
+        ]
+        wave = (good * evidence.NETWORKS)[: evidence.NETWORKS]
+        self.assertIs(evidence.judge_networks(wave), True)
+        self.assertIs(evidence.judge_networks(wave * 3), True)
+        self.assertIsNone(evidence.judge_networks([pairs[:1] for pairs in wave]))
+        self.assertIsNone(evidence.judge_networks(wave[1:]))
+        self.assertIsNone(evidence.judge_networks(wave * 4))
 
     def test_all_good(self):
         for waves in (1, 2, 3):
