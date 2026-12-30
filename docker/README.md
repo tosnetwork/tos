@@ -260,6 +260,8 @@ The import script (`docker/import-snapshot.sh`) then:
   any RocksDB `LOCK` file under the database is held (RocksDB takes the same
   kind of lock on every database it opens). `flock` is a different lock that
   the node neither takes nor sees; holding the files with it excludes nothing.
+  After taking the lock the script checks in `/proc` that it holds it; this
+  needs Linux 4.1 or newer and a readable `/proc`, else the import is refused.
   In the container the import runs before the entrypoint initializes or starts
   the node, once, so the lock is a second line of defence there;
 - imports only into a new database: before downloading, and again immediately

@@ -1349,7 +1349,7 @@ add_executable(test-download-refusal-answers test/test-download-refusal-answers.
 target_include_directories(test-download-refusal-answers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                            ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
 target_link_libraries(test-download-refusal-answers PRIVATE validator full-node tos_block tos_crypto tos_mldsa44
-                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common)
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common quic)
 target_compile_definitions(test-download-refusal-answers PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
 # How long an RLDP answer with its own delivery deadline is kept: over RLDP
@@ -2648,6 +2648,8 @@ add_test(NAME quic-sender-tls-key-mismatch COMMAND test-quic-sender
   -p 7000 -d tmp-dir-test-quic-tls-mismatch -f TlsKeyMismatchDoesNotPoisonOutboundPath)
 add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
   -p 9000 -d tmp-dir-test-quic-response-timeouts -f ResponseTimeout)
+add_test(NAME quic-sender-response-size-limit COMMAND test-quic-sender
+  -p 17000 -d tmp-dir-test-quic-response-size-limit -f ResponseSizeLimitIsNotATimeout)
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
 add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
@@ -2676,6 +2678,7 @@ set_tests_properties(
   quic-sender-default-mtu
   quic-sender-tls-key-mismatch
   quic-sender-response-timeouts
+  quic-sender-response-size-limit
   quic-sender-restart
   quic-sender-dial-backoff
   test-adnl-peer-pair-cap

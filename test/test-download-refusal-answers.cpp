@@ -28,6 +28,12 @@
 // batch query, as a peer that does not know a query never answers it, to check
 // that the requester's neighbour policy asks for batches while a neighbour's
 // version is unknown and falls back to single blocks for that peer.
+//
+// One persistent-state download runs over two real QUIC nodes instead of the
+// stand-in transport, with the production limits: the peer leaves the slice
+// past its heavy window unanswered, and the download must ask for that slice
+// again and finish with the bytes it already had. Only the transport decides
+// what error an unanswered query ends with, so a stand-in cannot show this.
 
 #include <atomic>
 #include <cstdio>
@@ -37,14 +43,19 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <netinet/in.h>
 #include <optional>
 #include <set>
 #include <string>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
 
 #include "adnl/adnl-ext-client.h"
+#include "adnl/adnl-network-manager.h"
+#include "adnl/adnl.h"
 #include "auto/tl/tos_api.hpp"
+#include "keyring/keyring.h"
 #include "overlay/overlays.h"
 #include "quic/quic-sender.h"
 #include "td/actor/actor.h"
@@ -1756,6 +1767,271 @@ void deadline_rule() {
   std::printf("  ok: query deadline rule\n");
 }
 
+// A node with a real ADNL and QUIC stack on loopback.
+struct QuicNode {
+  PrivateKey key;
+  adnl::AdnlNodeIdShort id;
+  adnl::AdnlAddressList addresses;
+  td::actor::ActorOwn<keyring::Keyring> keyring;
+  td::actor::ActorOwn<adnl::AdnlNetworkManager> network;
+  td::actor::ActorOwn<adnl::Adnl> adnl;
+  td::actor::ActorOwn<quic::QuicSender> quic;
+
+  QuicNode(const std::string &db, unsigned char seed, int port) : key(privkeys::Ed25519{fill(seed)}) {
+    id = adnl::AdnlNodeIdShort{key.compute_public_key().compute_short_id()};
+    require(td::mkpath(db + "/").is_ok(), "cannot create a node directory");
+    td::IPAddress address;
+    require(address.init_host_port("127.0.0.1", port).is_ok(), "loopback address");
+    require(addresses.add_udp_adnl_address(address).is_ok(), "node address");
+    addresses.set_version(static_cast<td::int32>(td::Clocks::system()));
+    addresses.set_reinit_date(adnl::Adnl::adnl_start_time());
+
+    keyring = keyring::Keyring::create(db);
+    network = adnl::AdnlNetworkManager::create(static_cast<td::uint16>(port));
+    adnl = adnl::Adnl::create(db, keyring.get());
+    td::actor::send_closure(adnl, &adnl::Adnl::register_network_manager, network.get());
+    adnl::AdnlCategoryMask categories;
+    categories[0] = true;
+    td::actor::send_closure(network, &adnl::AdnlNetworkManager::add_self_addr, address, std::move(categories), 0);
+    td::actor::send_closure(keyring, &keyring::Keyring::add_key, key, true, td::Promise<td::Unit>([](auto) {}));
+    td::actor::send_closure(adnl, &adnl::Adnl::add_id, adnl::AdnlNodeIdFull{key.compute_public_key()}, addresses,
+                            td::uint8(0));
+    quic = td::actor::create_actor<quic::QuicSender>("quic",
+                                                     td::actor::actor_dynamic_cast<adnl::AdnlPeerTable>(adnl.get()),
+                                                     keyring.get(), quic::QuicServer::Options{});
+    td::actor::send_closure(quic, &quic::QuicSender::add_id, id);
+  }
+
+  void add_peer(const QuicNode &peer) {
+    td::actor::send_closure(adnl, &adnl::Adnl::add_peer, id, adnl::AdnlNodeIdFull{peer.key.compute_public_key()},
+                            peer.addresses);
+  }
+};
+
+// Marks the test's queries for the serving node's ADNL subscription.
+constexpr char k_quic_prefix = 'D';
+
+// Serves one persistent state through the production admission. Its clock
+// stands still until a slice is refused, so that slice is the one past the
+// window on a host of any speed, and then moves into the next window.
+struct StateServer {
+  std::string state;
+  ShardQueryAdmission admission{
+      make_full_node_rate_limiter(full_node_rate_limits(k_default_ratelimit_window_size, k_default_ratelimit_global,
+                                                        k_default_ratelimit_heavy, k_default_ratelimit_medium)),
+      ShardIdFull{basechainId, shardIdAll}, std::make_shared<RefusalAnswerBudget>()};
+  std::mutex mutex;
+  double clock = td::Time::now();
+  std::vector<td::int64> served;
+  std::vector<td::int64> refused;
+};
+
+class StateServerCallback : public adnl::Adnl::Callback {
+ public:
+  explicit StateServerCallback(std::shared_ptr<StateServer> server) : server_(std::move(server)) {
+  }
+  void receive_message(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, td::BufferSlice) override {
+  }
+  void receive_query(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort, td::BufferSlice data,
+                     td::Promise<td::BufferSlice> promise) override {
+    std::unique_lock lock(server_->mutex);
+    data.confirm_read(1);
+    if (data.empty()) {
+      promise.set_value(td::BufferSlice("ready"));
+      return;
+    }
+    auto parsed = fetch_tl_object<tos_api::Function>(data.clone(), true);
+    require_ok(parsed, "state query");
+    td::int64 offset = -1;
+    if (parsed.ok()->get_id() == tos_api::tosNode_downloadPersistentStateSliceV2::ID) {
+      offset = static_cast<const tos_api::tosNode_downloadPersistentStateSliceV2 &>(*parsed.ok()).offset_;
+    }
+    auto answer = adnl::ignore_answer_metadata(std::move(promise));
+    auto function = server_->admission.admit_or_answer(src, std::move(data), answer, td::Timestamp::at(server_->clock));
+    if (!function) {
+      server_->refused.push_back(offset);
+      server_->clock += 2.0 * k_default_ratelimit_window_size;
+      return;
+    }
+    promise = adnl::drop_answer_metadata(std::move(answer));
+    switch (function->get_id()) {
+      case tos_api::tosNode_preparePersistentState::ID:
+        promise.set_value(create_serialize_tl_object<tos_api::tosNode_preparedState>());
+        return;
+      case tos_api::tosNode_getPersistentStateSizeV2::ID:
+        promise.set_value(create_serialize_tl_object<tos_api::tosNode_persistentStateSize>(
+            static_cast<td::int64>(server_->state.size())));
+        return;
+      case tos_api::tosNode_downloadPersistentStateSliceV2::ID: {
+        const auto &slice = static_cast<const tos_api::tosNode_downloadPersistentStateSliceV2 &>(*function);
+        server_->served.push_back(offset);
+        promise.set_value(td::BufferSlice(
+            server_->state.substr(static_cast<size_t>(slice.offset_), static_cast<size_t>(slice.max_size_))));
+        return;
+      }
+      default:
+        fail("unexpected query to the state server");
+    }
+  }
+
+ private:
+  std::shared_ptr<StateServer> server_;
+};
+
+// Hands overlay queries to the node's QUIC sender, as the overlay manager does.
+class QuicOverlays : public FakeOverlays {
+ public:
+  explicit QuicOverlays(td::actor::ActorId<quic::QuicSender> quic) : FakeOverlays({}), quic_(std::move(quic)) {
+  }
+  void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, overlay::OverlayIdShort, std::string name,
+                  td::Promise<td::BufferSlice> promise, td::Timestamp timeout, td::BufferSlice query,
+                  td::uint64 max_answer_size) override {
+    td::actor::send_closure(quic_, &quic::QuicSender::send_query_ex, src, dst, std::move(name), std::move(promise),
+                            timeout, td::BufferSlice(k_quic_prefix + query.as_slice().str()), max_answer_size);
+  }
+
+ private:
+  td::actor::ActorId<quic::QuicSender> quic_;
+};
+
+// The ports of two nodes. Each ADNL port and its QUIC port, 1000 above, is
+// held against other test processes by a bound TCP socket on the same number,
+// as the QUIC tests do. A port whose UDP side is in use is skipped.
+constexpr int k_quic_port_offset = 1000;
+
+bool udp_port_is_free(td::uint16 port) {
+  int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  require(fd >= 0, "cannot open a socket to probe a port");
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_ANY);
+  address.sin_port = htons(port);
+  bool free = ::bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0;
+  ::close(fd);
+  return free;
+}
+
+struct ReservedQuicPorts {
+  int first = 0;
+  std::vector<int> held;
+
+  ReservedQuicPorts() {
+    for (int port = 19000; port < 19900 && first == 0; port += 2) {
+      for (int p : {port, port + 1, port + k_quic_port_offset, port + 1 + k_quic_port_offset}) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        require(fd >= 0, "cannot open a socket to reserve a port");
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons(static_cast<td::uint16>(p));
+        if (::bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0 ||
+            !udp_port_is_free(static_cast<td::uint16>(p))) {
+          ::close(fd);
+          break;
+        }
+        held.push_back(fd);
+      }
+      if (held.size() == 4) {
+        first = port;
+      } else {
+        release();
+      }
+    }
+    require(first != 0, "no free ports for two QUIC nodes");
+  }
+  ~ReservedQuicPorts() {
+    release();
+  }
+  void release() {
+    for (int fd : held) {
+      ::close(fd);
+    }
+    held.clear();
+  }
+};
+
+void resumed_state_over_quic(Harness &h) {
+  // The heavy window admits 16 slices of 2 MiB from one source.
+  constexpr td::int64 k_slice = 1 << 21;
+  constexpr td::int64 k_window_slices = 16;
+  constexpr td::int64 k_slices = k_window_slices + 3;
+  auto server = std::make_shared<StateServer>();
+  server->state.resize(static_cast<size_t>(k_slices * k_slice));
+  for (size_t i = 0; i < server->state.size(); i++) {
+    server->state[i] = static_cast<char>((i * 31) ^ (i >> 21) ^ (i >> 9));
+  }
+
+  ReservedQuicPorts ports;
+  std::unique_ptr<QuicNode> requester, provider;
+  td::actor::ActorOwn<QuicOverlays> overlays;
+  h.run([&] {
+    requester = std::make_unique<QuicNode>(h.root() + "/quic-requester", 0x71, ports.first);
+    provider = std::make_unique<QuicNode>(h.root() + "/quic-provider", 0x72, ports.first + 1);
+    requester->add_peer(*provider);
+    provider->add_peer(*requester);
+    server->admission.start();
+    td::actor::send_closure(provider->adnl, &adnl::Adnl::subscribe, provider->id, std::string(1, k_quic_prefix),
+                            std::make_unique<StateServerCallback>(server));
+    overlays = td::actor::create_actor<QuicOverlays>("quic overlays", requester->quic.get());
+  });
+
+  // Nodes register their keys and ports asynchronously. Start once a query
+  // has crossed.
+  auto deadline = td::Timestamp::in(30.0);
+  while (true) {
+    auto ready = std::make_shared<Outcome<td::BufferSlice>>();
+    h.run([&] {
+      td::actor::send_closure(requester->quic, &quic::QuicSender::send_query_ex, requester->id, provider->id, "ready",
+                              ready->promise(ready), td::Timestamp::in(5.0),
+                              td::BufferSlice(std::string(1, k_quic_prefix)), 1024);
+    });
+    h.wait_until([&] { return ready->done(); }, "a readiness query did not end");
+    if (ready->result->is_ok()) {
+      break;
+    }
+    require(!deadline.is_in_past(), "the QUIC nodes did not connect: " + ready->result->error().to_string());
+    h.settle(0.1);
+  }
+
+  BlockIdExt id{basechainId, shardIdAll, 30, fill(0x56), fill(0x57)};
+  BlockIdExt masterchain_id{masterchainId, shardIdAll, 40, fill(0x58), fill(0x59)};
+  auto outcome = std::make_shared<Outcome<DownloadedPersistentState>>();
+  h.run([&] {
+    td::actor::create_actor<DownloadState>("state", id, masterchain_id, UnsplitStateType{}, requester->id, k_overlay,
+                                           provider->id, 1, td::Timestamp::in(120.0), h.manager(), overlays.get(),
+                                           td::actor::ActorId<adnl::Adnl>{}, td::actor::ActorId<adnl::AdnlExtClient>{},
+                                           outcome->promise(outcome))
+        .release();
+  });
+  h.wait_until([&] { return outcome->done(); }, "state download over QUIC did not end", 125.0);
+  require_ok(*outcome->result, "state download over QUIC after an unanswered slice");
+  {
+    std::unique_lock lock(server->mutex);
+    require(server->refused == std::vector<td::int64>{k_window_slices * k_slice},
+            "the slice past the window was not refused exactly once");
+    std::vector<td::int64> once;
+    for (td::int64 i = 0; i < k_slices; i++) {
+      once.push_back(i * k_slice);
+    }
+    require(server->served == once, "the download did not resume at the refused slice");
+  }
+  auto state = outcome->result->move_as_ok();
+  require(state.is_memory() && state.memory().data.as_slice() == td::Slice(server->state),
+          "the resumed download has different bytes");
+
+  h.run([&] {
+    overlays.reset();
+    for (auto *node : {requester.get(), provider.get()}) {
+      node->quic.reset();
+      node->adnl.reset();
+      node->network.reset();
+      node->keyring.reset();
+    }
+  });
+  h.settle(0.2);
+  std::printf("  ok: a state download over QUIC resumes after an unanswered slice\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1765,6 +2041,7 @@ int main() {
   next_blocks_request_size();
   late_capabilities_reply();
   Harness harness;
+  resumed_state_over_quic(harness);
   archive_retry_round_trip(harness);
   exhausted_archive_probes(harness, true, true);
   exhausted_archive_probes(harness, false, true);

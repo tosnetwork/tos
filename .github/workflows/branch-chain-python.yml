@@ -32,6 +32,11 @@ env:
   TOS_AUTH_NETWORK_TAG: "4343434343434343434343434343434343434343434343434343434343434343"
   REGISTRY: ghcr.io
   CCACHE_DIR: /root/.ccache
+  # A run starts without an earlier target directory, and line tables are enough
+  # for backtraces. Incremental state and full debug information would mostly
+  # fill the runner's disk, which the later node networks need.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   python-and-pq-chain:
@@ -69,6 +74,9 @@ jobs:
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git rev-parse HEAD
+
+      - name: Report the runner's free disk
+        run: df -h "$GITHUB_WORKSPACE"
 
       - name: Confirm user and network namespaces are available
         # Fails in seconds instead of after the build when the container cannot
@@ -539,6 +547,11 @@ jobs:
             build/retained-nominator-pool/*/report.json
           if-no-files-found: error
           retention-days: 14
+
+      # A failed step stops the job before these removals, so a failing network
+      # always stays for the log collector.
+      - name: Remove the finished pool network
+        run: rm -rf build/retained-nominator-pool
 
       - name: Exercise local bench signing and delivery on four validators
         timeout-minutes: 12
@@ -1076,6 +1089,19 @@ jobs:
             build/retained-stage-a/*/artifacts/pq-round-*-validator-*-elector-input-transaction.boc
             build/retained-stage-a/*/artifacts/pq-round-*-validator-*-pool-order.boc
 
+      - name: Remove the finished networks
+        run: |
+          rm -rf build/simplex2-release build/bench-mixed-v17 build/retained-stage-a \
+            build/explorer-rpc-*-v16 build/json-rpc-without-wallet-index \
+            build/node-sync-init-block build/node-store-native-reopen \
+            test/integration/.network test/integration/.*-e2e test/integration/.pq-*-ci
+
+      - name: Report disk use before the wallet networks
+        shell: bash
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | head -40
+
       - name: Build the Quantum wallet CLI
         env:
           CARGO_BUILD_JOBS: 4
@@ -1150,6 +1176,12 @@ jobs:
             build/quantum-self-pay-cli-v3-rescue-ci/*-material/
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Report disk use at the end
+        shell: bash
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | head -40
 
       - name: Collect disposable node failure logs
         if: failure()

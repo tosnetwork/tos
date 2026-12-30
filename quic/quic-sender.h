@@ -91,6 +91,8 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
     bool init_started = false;
     bool is_ready = false;
     bool is_outbound = false;
+    // The connection ended because the peer went silent.
+    bool idle_expired = false;
     adnl::AdnlNodeIdShort local_id;
     QuicConnectionId cid{};
     AdnlPath path{};
@@ -165,7 +167,7 @@ class QuicSender : public adnl::AdnlSenderEx, public virtual metrics::AsyncColle
   void on_stream_complete(QuicConnectionId cid, QuicStreamID stream_id, td::Result<td::BufferSlice> data,
                           td::MemoryTrackerToken memory_token, QuicInboundByteCharge charge);
   void on_stream_closed(QuicConnectionId cid, QuicStreamID stream_id);
-  void on_closed(QuicConnectionId cid);
+  void on_closed(QuicConnectionId cid, bool idle);
 
   void on_request(std::shared_ptr<Connection> connection, QuicStreamID stream_id, tos_api::quic_query& query,
                   QuicInboundByteCharge& charge);
