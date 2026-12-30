@@ -216,9 +216,12 @@ endif()
 
 # A controlled transient ResolveState failure inside the production Consensus actor.
 add_executable(test-notarize-after-transient-resolve test-notarize-after-transient-resolve.cpp)
+# The two libraries need each other, and a linker that reads each archive once misses a part.
 target_link_libraries(test-notarize-after-transient-resolve PRIVATE
+    -Wl,--start-group
     validator
     tos_validator
+    -Wl,--end-group
     tos_block
     adnl
     overlay
@@ -233,9 +236,10 @@ target_link_libraries(test-notarize-after-transient-resolve PRIVATE
     tdutils
 )
 foreach(mode control genesis-notready genesis-timeout ancestor-notready permanent cancelled skip-before-recovery
-             conflict-during-retry conflicting-cert-during-retry exhausted-notready)
+             conflict-during-retry conflicting-cert-during-retry exhausted-notready refused-peers)
     add_test(NAME c05-notarize-${mode} COMMAND test-notarize-after-transient-resolve ${mode})
 endforeach()
+set_tests_properties(c05-notarize-refused-peers PROPERTIES LABELS "network-safety")
 
 # A skip timeout that expires while finality is behind, inside the production Consensus and
 # Pool actors: the backlog is toggled on the bus and every vote is observed by identity at

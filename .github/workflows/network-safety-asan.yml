@@ -86,6 +86,9 @@ on:
       - 'validator/full-node-shard-admission.h'
       - 'validator/rate-limiter.h'
       - 'validator/key-block-discovery.h'
+      - 'validator/consensus/simplex/candidate-resolver.cpp'
+      - 'test/validator/consensus/test-notarize-after-transient-resolve.cpp'
+      - 'test/validator/consensus/CMakeLists.txt'
       - 'validator/net/**'
       - 'validator/downloaders/**'
       - 'validator/full-node.*'
@@ -189,7 +192,8 @@ jobs:
           test-custom-overlay-addresses \
           test-full-node-downloads \
           test-full-node-shard-admission \
-          test-download-refusal-answers
+          test-download-refusal-answers \
+          test-notarize-after-transient-resolve
 
     - name: Verify the expected network-safety tests are registered
       working-directory: build-asan
@@ -246,6 +250,7 @@ jobs:
             "test-full-node-downloads",
             "test-full-node-shard-admission",
             "test-download-refusal-answers",
+            "c05-notarize-refused-peers",
         }
         tests = {t["name"]: t for t in json.load(open("network-safety-tests.json"))["tests"]}
         missing = expected - tests.keys()
