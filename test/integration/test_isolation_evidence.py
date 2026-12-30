@@ -1650,8 +1650,8 @@ class ManyNetworks(unittest.TestCase):
         # As they come from the files.
         return json.loads(json.dumps(results))
 
-    def verdicts(self, results: dict[str, Any], waves: int = 1) -> tuple[str, dict[str, str]]:
-        joined = evidence.Joined("cd", results, waves)
+    def verdicts(self, results: dict[str, Any]) -> tuple[str, dict[str, str]]:
+        joined = evidence.Joined("cd", results)
         rows = {name: row.verdict(with_red=True) for name, row in joined.rows.items()}
         self.assertEqual("ISOLATION_REHEARSAL_OK" in joined.text(), joined.verdict() == "PASS")
         return joined.verdict(), {name: v for name, v in rows.items() if v != "PASS"}
@@ -1666,6 +1666,100 @@ class ManyNetworks(unittest.TestCase):
         one = evidence.balanced(1, 14, 2)
         self.assertEqual(one, evidence.balanced(1, 14, 2))
         self.assertNotEqual(one, evidence.balanced(2, 14, 2))
+
+    def test_the_waves(self):
+        """As many networks of one allowance as of the other in each, five at the most with those of
+        run C. At any time one of each allowance has the load, and two networks have none: as many as
+        it takes to say that the host stood. There is no third wave."""
+        groups = evidence.SUITES["cd"]
+        self.assertEqual({group.wave for group in groups.values()}, {1, 2})
+        orders: list[tuple[bool, ...]] = []
+        for wave in (1, 2):
+            names = [name for name, group in groups.items() if group.wave == wave]
+            self.assertLessEqual(len(names), 5)
+            for allowance in (evidence.HEAVY_ALLOWANCE, evidence.LOWERED_ALLOWANCE):
+                some = [
+                    group.order
+                    for name in names
+                    if (group := groups[name]).kind == "d" and group.allowance == allowance
+                ]
+                self.assertEqual(len(some), 2)
+                for turn in zip(*some, strict=True):
+                    self.assertEqual(sum(turn), 1)
+                orders += some
+        self.assertEqual({len(order) for order in orders}, {evidence.PAIRS_OF_ONE})
+        self.assertEqual(sum(map(len, orders)), 24)
+        self.assertEqual(groups["c-delayed"].wave, 2)
+        self.assertEqual({groups[name].kind for name in evidence.wave_of("d2-01")}, {"d"})
+
+    def test_one_wave_alone_decides_nothing_of_the_load(self):
+        """However good or bad it looks. The other one may not be left out."""
+        for slow in (1.0, 1.3):
+            for wave in (1, 2):
+                results = {
+                    name: result
+                    for name, result in self.results(slow=slow, lowered=slow).items()
+                    if evidence.GROUPS[name].wave == wave
+                }
+                joined = evidence.Joined("cd", results)
+                self.assertEqual(joined.verdict(), "NOT DECIDED")
+                for name in ("C1", "C1L"):
+                    row = joined.rows[name]
+                    self.assertEqual(row.verdict(with_red=True), "NOT DECIDED")
+                    self.assertNotIn(evidence.WHOLE_NETWORK, [check.what for check in row.checks])
+
+    def test_a_failure_of_either_wave_is_one_of_all(self):
+        for name in ("d1-02", "d2-02"):
+            results = self.results()
+            for pair in results[name]["pairs"]:
+                for period in (pair[1]["look"]["period"],):
+                    period["longest"] = {"-1": 6.0, "0": 6.0}
+            self.assertEqual(self.verdicts(results), ("FAIL", {"C1": "FAIL"}))
+
+    def join(self, at: Path, waves: Sequence[int], left_out: str = "") -> tuple[int, str, bool]:
+        """The program that joins, after these waves were started. One group left nothing."""
+        results = self.results(slow=1.3)
+        commit = evidence.commit_of(HERE)
+        for wave in waves:
+            (at / f"{wave}").mkdir(exist_ok=True)
+            names = [n for n, group in evidence.SUITES["cd"].items() if group.wave == wave]
+            _ = (at / f"{wave}/{evidence.WAVE_LIST}").write_text(json.dumps({"groups": names}))
+            for name in names:
+                if name == left_out:
+                    continue
+                result = results[name] | {"run": name}
+                result["driver"]["commit"] = commit
+                (at / f"{wave}/{name}").mkdir(exist_ok=True)
+                _ = (at / f"{wave}/{name}/result.json").write_text(json.dumps(result))
+        places = [
+            str(at / f"{group.wave}/{name}")
+            for name, group in evidence.SUITES["cd"].items()
+            if group.wave in waves
+        ]
+        command = [sys.executable, str(HERE / "isolation_join.py"), "--suite", "cd", *places]
+        done = subprocess.run(
+            [*command, "--out", str(at / "joined.txt")], capture_output=True, text=True
+        )
+        return done.returncode, done.stdout + done.stderr, (at / "joined.txt").exists()
+
+    def test_nothing_is_said_before_both_waves_were_started(self):
+        """Although what is there has failed."""
+        for wave in (1, 2):
+            with self.subTest(wave=wave), tempfile.TemporaryDirectory() as directory:
+                code, said, written = self.join(Path(directory), [wave])
+                self.assertEqual((code, written), (2, False))
+                self.assertIn("nothing is said before all waves were started", said)
+                self.assertNotIn("FAIL", said)
+        with tempfile.TemporaryDirectory() as directory:
+            code, said, written = self.join(Path(directory), [1, 2])
+            self.assertEqual((code, written), (1, True))
+            self.assertRegex(said, "FAIL +C1 ")
+        # One that was started and left nothing keeps nobody from judging the others.
+        with tempfile.TemporaryDirectory() as directory:
+            code, said, written = self.join(Path(directory), [1, 2], "l2-01")
+            self.assertEqual((code, written), (1, True))
+            self.assertIn("l2-01 has no result", said)
+            self.assertRegex(said, "NOT DECIDED +C1L ")
 
     def test_a_network_counts_once(self):
         """However alike its pairs are, they are not two proofs."""
@@ -1723,7 +1817,7 @@ class ManyNetworks(unittest.TestCase):
         self.assertEqual(verdict, ("NOT DECIDED", {"C1": "NOT DECIDED", "C1L": "NOT DECIDED"}))
 
     def test_a_network_that_is_missing(self):
-        for name, row in (("d1-03", "C1"), ("l1-03", "C1L")):
+        for name, row in (("d2-01", "C1"), ("l2-01", "C1L")):
             results = self.results()
             del results[name]
             verdict, rows = self.verdicts(results)
@@ -1744,7 +1838,7 @@ class ManyNetworks(unittest.TestCase):
     def test_results_of_another_driver(self):
         for change in ({"commit": "b" * 40}, {"plan": "q"}, {"commit": "a" * 40 + "-dirty"}):
             results = self.results()
-            results["d1-04"]["driver"] |= change
+            results["d2-02"]["driver"] |= change
             self.assertEqual(self.verdicts(results), ("NOT DECIDED", {}), change)
         results = self.results()
         for result in results.values():
@@ -1754,7 +1848,7 @@ class ManyNetworks(unittest.TestCase):
             del result["driver"]
         self.assertEqual(self.verdicts(results), ("NOT DECIDED", {}))
         for commit, wanted in (("a" * 40, "PASS"), ("b" * 40, "NOT DECIDED")):
-            joined = evidence.Joined("cd", self.results(), 1, commit)
+            joined = evidence.Joined("cd", self.results(), commit)
             self.assertEqual(joined.verdict(), wanted)
 
     def test_the_plan(self):
@@ -1772,8 +1866,8 @@ class ManyNetworks(unittest.TestCase):
 
     def test_half_of_the_networks_have_the_load_at_any_time(self):
         """By the timetable, from the first change of the load to the end of the last period."""
-        waves = [evidence.wave_of(name) for name in ("look-01", "d1-01", "l1-04")]
-        self.assertEqual([len(wave) for wave in waves], [4, 8, 8])
+        waves = [evidence.wave_of(name) for name in ("look-01", "d1-01", "l2-02")]
+        self.assertEqual([len(wave) for wave in waves], [4, 4, 4])
         for wave in waves:
             orders = [evidence.GROUPS[name].order for name in wave]
             ends = 0.0
@@ -1786,17 +1880,17 @@ class ManyNetworks(unittest.TestCase):
 
     def test_a_pair_that_was_not_measured(self):
         results = self.results()
-        results["d1-03"]["pairs"][1] = None
+        results["d2-01"]["pairs"][1] = None
         verdict, rows = self.verdicts(results)
         self.assertEqual((verdict, rows.keys()), ("NOT DECIDED", {"C1"}))
 
     def test_one_bad_pair_is_named(self):
         """All together keep the limits."""
         results = self.results()
-        results["d1-04"]["pairs"][1][1]["look"]["period"]["votes"][:2] = [9.0] * 2
+        results["d2-02"]["pairs"][1][1]["look"]["period"]["votes"][:2] = [9.0] * 2
         joined = evidence.Joined("cd", results)
         self.assertEqual(joined.verdict(), "PASS")
-        self.assertIn("('d1-04, pair 2', ['from a candidate to the vote, p95", joined.text())
+        self.assertIn("('d2-02, pair 2', ['from a candidate to the vote, p95", joined.text())
 
     def test_the_look_accepts_nothing(self):
         pairs = {name: self.network(0)[:1] for name in evidence.SUITES["look"]}
@@ -1952,11 +2046,13 @@ class ManyNetworks(unittest.TestCase):
         def results(stood: float, others: bool) -> dict[str, Any]:
             found = self.results()
             for name, result in found.items():
+                # The other wave was at another time, and nobody there says anything about this one.
+                base = 100_000.0 * (evidence.GROUPS[name].wave - 1)
                 for number, pair in enumerate(result["pairs"]):
                     for look, loaded in ((pair[0]["look"], False), (pair[1]["look"], True)):
                         # The first network has the load while the others do not.
                         first = loaded == (name == "d1-01")
-                        look["start"] = 1000.0 * number + 500 * (not first)
+                        look["start"] = base + 1000.0 * number + 500 * (not first)
                         look["end"] = look["start"] + 500
                         if number or not (name == "d1-01" and loaded or others and not loaded):
                             continue
@@ -1964,7 +2060,8 @@ class ManyNetworks(unittest.TestCase):
                         look["period"]["longest"] = {"-1": 6.8, "0": 6.8}
                         rest["period"]["longest"] = {"-1": 6.8 - stood, "0": 6.8 - stood}
                         for one in (look, rest):
-                            one["period"]["long"] = [[c, 100.0, 106.8, stood] for c in (-1, 0)]
+                            long = [[c, base + 100, base + 106.8, stood] for c in (-1, 0)]
+                            one["period"]["long"] = long
                         if stood:
                             look["rest"] = rest
             return found
@@ -1979,7 +2076,7 @@ class ManyNetworks(unittest.TestCase):
                 self.assertEqual((verdict, rows), (wanted, {"C1": wanted}))
         text = evidence.Joined("cd", results(0.0, True)).text()
         self.assertIn("d1-01, pair 1 with load, chain -1, 00:01:40 for 6.8 s", text)
-        self.assertIn("stood 0.0 s of them, and at least 2 of 7 others without load 6.8 s", text)
+        self.assertIn("stood 0.0 s of them, and at least 2 of 3 others without load 6.8 s", text)
 
     def test_a_look_at_who_is_behind_while_the_disk_stands(self):
         """It is left out, but there was one: that is no time without a look."""

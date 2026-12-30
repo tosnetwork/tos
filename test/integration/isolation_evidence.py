@@ -136,7 +136,8 @@ class Group:
     order: tuple[bool, ...] = ()
     archives: int = ARCHIVES
     allowance: int = HEAVY_ALLOWANCE
-    # A later wave is run only if the ones before it did not decide.
+    # Of a suite whose networks do not all run at the same time. All waves are run, whatever the ones
+    # before have shown.
     wave: int = 1
 
 
@@ -160,7 +161,12 @@ def balanced(seed: int, networks: int, pairs: int) -> list[tuple[bool, ...]]:
 # decide about one in a hundred. More pairs on fewer networks need less room on the disk.
 NETWORKS = 4
 PAIRS_OF_ONE = 3
-WAVES = 1
+# So many networks at once make the disk of the host stand, so half of them run after the others. Each
+# wave has as many of one allowance as of the other. Both waves are laid down here, and they are judged
+# only together: nothing is said after the first, and there is no third.
+WAVES = 2
+# The starter of a wave writes there, beside its networks, which ones it starts.
+WAVE_LIST = "wave.json"
 # Of the order, drawn before there were any data: of the waves, and of the two short looks.
 WAVE_SEED = 20261230
 LOWERED_SEED = 20270100
@@ -200,14 +206,17 @@ SUITES["e"] = {
 # With the usual waits, so the loaded validator is of the ordinary engine.
 SUITES["cd"] = {
     "c-archives": Group("c", ("C0", "C4"), waits=USUAL),
-    "c-delayed": Group("c", ("C0", "C5"), waits=USUAL),
+    # In the last wave, so that all of C1 comes at the end.
+    "c-delayed": Group("c", ("C0", "C5"), waits=USUAL, wave=WAVES),
 }
 for _wave in range(1, WAVES + 1):
     SUITES["cd"] |= of_run_d(
-        f"d{_wave}", WAVE_SEED + _wave, NETWORKS, PAIRS_OF_ONE, waits=USUAL, wave=_wave
+        *(f"d{_wave}", WAVE_SEED + _wave, NETWORKS // WAVES, PAIRS_OF_ONE),
+        waits=USUAL,
+        wave=_wave,
     )
     SUITES["cd"] |= of_run_d(
-        *(f"l{_wave}", LOWERED_SEED + _wave, NETWORKS, PAIRS_OF_ONE),
+        *(f"l{_wave}", LOWERED_SEED + _wave, NETWORKS // WAVES, PAIRS_OF_ONE),
         waits=USUAL,
         wave=_wave,
         allowance=LOWERED_ALLOWANCE,
@@ -234,6 +243,16 @@ def judged_in(group: Group) -> str:
 def suite_of(run: str) -> str | None:
     """What a group is joined in. None of a whole run and of the usual one."""
     return next((name for name, groups in SUITES.items() if run in groups), None)
+
+
+def not_started(suite: str, lists: Iterable[Path]) -> list[str]:
+    """The groups that none of these lists of waves names. As long as there is one, the suite is not
+    to be judged. One that was started and left no result is judged as that."""
+    started: set[str] = set()
+    for path in lists:
+        if path.exists():
+            started |= set(json.loads(path.read_text())["groups"])
+    return sorted(SUITES[suite].keys() - started)
 
 
 def wave_of(run: str) -> list[str]:
@@ -462,14 +481,13 @@ class Joined:
     """The rows of all groups, from the results that each of them wrote. A row that has parts in
     several groups is good only if all of them are, and one red control is enough for it.
 
-    `waves` were started, whether they left a result or not. `commit` is that of the program that
-    joins: another one may understand a result differently."""
+    All groups of the suite count, whether they left a result or not. `commit` is that of the program
+    that joins: another one may understand a result differently."""
 
     def __init__(
         self,
         suite: str,
         results: Mapping[str, Mapping[str, Any]],
-        waves: int = 1,
         commit: str | None = None,
     ):
         self.suite: str = suite
@@ -497,7 +515,8 @@ class Joined:
         if commit is not None and commits != {commit}:
             self.comparable = False
             self.lines.append(f"joined by {commit}, and that is not the driver that ran")
-        for wave in range(1, waves + 1):
+        groups = SUITES[suite]
+        for wave in sorted({plan.wave for plan in groups.values()}):
             began = {
                 result.get("began")
                 for group, result in results.items()
@@ -509,7 +528,6 @@ class Joined:
         for name, result in results.items():
             waits = " ".join(f"{what}={value}" for what, value in result["waits"].items())
             self.lines.append(f"{name} ran with the waits {waits}")
-        groups = {n: plan for n, plan in SUITES[suite].items() if plan.wave <= waves}
         self.passed: bool = results.keys() >= groups.keys()
         for group, plan in groups.items():
             result = results.get(group)

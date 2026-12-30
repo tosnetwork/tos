@@ -91,6 +91,7 @@ from isolation_evidence import (
     SUITES,
     TOGETHER_WITHIN,
     USUAL,
+    WAVE_LIST,
     WAY_IN,
     WHOLE_NETWORK,
     Answer,
@@ -395,8 +396,6 @@ SLICE = 2**21
 READY = "ready"
 ALL_KNOW = 30
 WAIT_FOR_THE_WAVE = 600
-# The starter writes there which networks it starts.
-WAVE_LIST = "wave.json"
 
 # Of run E. How long a validator stands, so that it misses blocks and has half a minute to get them.
 MISSED = 30
