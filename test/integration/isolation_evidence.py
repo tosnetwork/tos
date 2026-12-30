@@ -48,6 +48,8 @@ NO_RED = {
     "A2": "it is itself the red control of A5: the same measurements, and they have to find something",
     "C0": "it only prepares the load",
     "D0": "it only prepares the load",
+    "D1": "its limits are those of C1, and the red control of C1 is C5",
+    "C1L": "C1L against C1 shows whether the check tells two loads apart, and no more",
     "E0": "it only prepares the load",
     "C5": "it is itself the red control of C1",
     "A0": "it only prepares the rows after it",
@@ -100,6 +102,8 @@ class Elections:
 
 # So many slices a validator gives in a second to all who ask, as long as nobody tells it otherwise.
 HEAVY_ALLOWANCE = 64
+# And so many as the design allows at the least.
+LOWERED_ALLOWANCE = 29
 # So many whole archives the chain is filled with for the load.
 ARCHIVES = 10
 
@@ -133,12 +137,18 @@ def balanced(seed: int, networks: int, pairs: int) -> list[tuple[bool, ...]]:
     return list(zip(*turns, strict=True))
 
 
-# Run D on several networks at once. Its three looks are after one, two and three waves of them.
-NETWORKS = 14
-PAIRS_OF_ONE = 2
-WAVES = 3
+# Run D on several networks at once, as many with the usual allowance as with the lowered one, and
+# each of the two judged by itself. Of four pairs that were measured before, the time until the vote
+# varied most against its limit: the ratio had a deviation of 0.16 from pair to pair, and all together
+# were 0.09 below the limit. With twelve pairs that is twice the error of their mean. They also have
+# over nine hundred windows of the validator with the load, so one that is lost by chance does not
+# decide about one in a hundred. More pairs on fewer networks need less room on the disk.
+NETWORKS = 4
+PAIRS_OF_ONE = 3
+WAVES = 1
 # Of the order, drawn before there were any data: of the waves, and of the two short looks.
 WAVE_SEED = 20261230
+LOWERED_SEED = 20270100
 LOOK_SEED = 20261231
 
 
@@ -166,7 +176,7 @@ SUITES["ab"] = {
 # Whether the loaded validator loses its signatures at all, and whether it still does if it gives
 # only as much as the design allows at the least. They are no acceptance.
 SUITES["look"] = of_run_d("look", LOOK_SEED, 4, 1, archives=3)
-SUITES["less"] = of_run_d("less", LOOK_SEED, 4, 1, archives=3, allowance=29)
+SUITES["less"] = of_run_d("less", LOOK_SEED, 4, 1, archives=3, allowance=LOWERED_ALLOWANCE)
 SUITES["e"] = {
     "e-served": Group("e", ("E0", "E1", "E2", "E5"), archives=3),
     "e-masterchain": Group("e", ("E0", "E3"), archives=3),
@@ -181,6 +191,12 @@ for _wave in range(1, WAVES + 1):
     SUITES["cd"] |= of_run_d(
         f"d{_wave}", WAVE_SEED + _wave, NETWORKS, PAIRS_OF_ONE, waits=USUAL, wave=_wave
     )
+    SUITES["cd"] |= of_run_d(
+        *(f"l{_wave}", LOWERED_SEED + _wave, NETWORKS, PAIRS_OF_ONE),
+        waits=USUAL,
+        wave=_wave,
+        allowance=LOWERED_ALLOWANCE,
+    )
 # What goes wrong at the hands of an operator, and a network without its directory of addresses. No
 # whole run has these rows.
 SUITES["more"] = {
@@ -193,6 +209,11 @@ GROUPS = {name: group for suite in SUITES.values() for name, group in suite.item
 
 # Not a part of the whole: the program of the operators, with the usual waits.
 ALONE = {"usual": Group("a", ("A1", "A0", "A19", "A10"), waits=USUAL)}
+
+
+def judged_in(group: Group) -> str:
+    """The row for the pairs of this network. Those of two allowances are never put together."""
+    return "C1L" if group.allowance < HEAVY_ALLOWANCE else "C1"
 
 
 def suite_of(run: str) -> str | None:
@@ -479,7 +500,7 @@ class Joined:
             result = results.get(group)
             if result is None:
                 self.lines.append(f"{group} has no result")
-                for name in plan.rows:
+                for name in (*plan.rows, *([judged_in(plan)] if plan.kind == "d" else [])):
                     ends[name].append((False, True))
                     _ = self.rows.setdefault(name, Row(name, f"see {group}"))
                 continue
@@ -499,7 +520,10 @@ class Joined:
                 row = self.rows.setdefault(name, Row(name, str(part["title"])))
                 row.title = str(part["title"]) or row.title
                 if part["planned"]:
-                    ends[name].append((bool(part["finished"]), bool(part["no_evidence"])))
+                    end = bool(part["finished"]), bool(part["no_evidence"])
+                    ends[name].append(end)
+                    if name == "D1":
+                        ends[judged_in(plan)].append(end)
                 for check in part["checks"]:
                     known: dict[str, Any] = dict(check)
                     known["see"] = known["see"] and tuple(known["see"])
@@ -507,40 +531,39 @@ class Joined:
                     row.checks[-1].measured += f" [{group}]"
                     if check["red"]:
                         self.controls[name].add(group)
-        if loaded := [group for group, plan in groups.items() if plan.kind == "d"]:
-            self.judge_the_load(
-                {group: results.get(group, {}).get("pairs", []) for group in loaded}
+        # What each of the two loads broke, for the comparison of the two.
+        self.broken: dict[str, list[str] | None] = {}
+        for name in ("C1", "C1L"):
+            if loaded := [g for g, p in groups.items() if p.kind == "d" and judged_in(p) == name]:
+                self.judge_the_load(name, {g: results.get(g, {}).get("pairs", []) for g in loaded})
+        if len(self.broken) == 2:
+            self.rows["C1L"].tell(
+                "C1L against C1 shows whether the check tells two loads apart: limits not kept",
+                ", ".join(
+                    f"{name}: {'not decided' if broken is None else broken or 'none'}"
+                    for name, broken in self.broken.items()
+                ),
             )
-            ends["C1"] = ends["D1"]
         look_up(self.rows)
         for name, row in self.rows.items():
             row.finished = bool(ends[name]) and all(end for end, _ in ends[name])
             row.no_evidence = all(end or nothing for end, nothing in ends[name])
 
-    def judge_the_load(self, networks: Mapping[str, Sequence[Any]]):
-        """What needs the pairs of all networks: rows D1 and C1."""
-        row = self.rows["D1"]
+    def judge_the_load(self, name: str, networks: Mapping[str, Sequence[Any]]):
+        """What needs the pairs of all networks with one allowance."""
+        row = self.rows.setdefault(name, Row(name, ""))
+        allowance = LOWERED_ALLOWANCE if name == "C1L" else HEAVY_ALLOWANCE
+        row.title = f"what the load costs with {allowance} slices a second, all its pairs together"
+        self.broken[name] = None
         tallies: list[list[Pair]] = [
             [pair and (Tally(**pair[0]["tally"]), Tally(**pair[1]["tally"])) for pair in pairs]
             for pairs in networks.values()
         ]
-        row.check(
-            f"final certificates without its signature, more with load, {len(networks)} networks",
+        row.tell(
+            f"final certificates without its signature, more with load, {len(networks)} networks; "
+            f"{NO_CONDITION}",
             shown_loss(loss_of_networks(tallies)),
-            f"the interval within +{SIGNATURE_LIMIT}; beyond it is a failure",
-            judge_networks(tallies),
         )
-        worse = [[p and (p[0], p[1].without_signatures(0.05)) for p in pairs] for pairs in tallies]
-        verdict = judge_networks(worse)
-        row.red(
-            "5 % of the certificates without its signature in addition",
-            shown_loss(loss_of_networks(worse)),
-            None if verdict is None else not verdict,
-        )
-        self.controls["D1"].add("the joined pairs")
-
-        row = self.rows.setdefault("C1", Row("C1", ""))
-        row.title = "what the load costs, all pairs together"
         looks = {
             f"{group}, pair {number}": pair and [Look.read(period["look"]) for period in pair]
             for group, pairs in networks.items()
@@ -551,8 +574,22 @@ class Joined:
             row.check("pairs", f"{len(known)} measured", "all of all networks", None)
             return
         quiet, loaded = (Look.of_all([pair[i] for pair in known]) for i in (0, 1))
-        for check in compare(quiet, loaded):
+        checks = compare(quiet, loaded)
+        for check in checks:
             row.check(*check)
+        for told in certificates(quiet.period, loaded.period):
+            row.tell(*told)
+        if all(good is not None for *_, good in checks):
+            self.broken[name] = [what for what, *_, good in checks if not good]
+        enough = len(networks) >= NETWORKS and all(
+            len(pairs) == PAIRS_OF_ONE for pairs in networks.values()
+        )
+        row.check(
+            "networks and pairs",
+            f"{len(networks)} and {len(known)}",
+            f"at least {NETWORKS} networks with {PAIRS_OF_ONE} pairs each",
+            enough or None,
+        )
         # One bad pair can hide among so many.
         broken = {
             where: [f"{what}: {measured}" for what, measured, _, good in compare(*pair) if not good]
@@ -573,7 +610,7 @@ class Joined:
 
     def text(self) -> str:
         lines = [f"{self.suite}, joined from its groups", *self.lines]
-        for name in sorted(self.rows, key=lambda name: (name[0], int(name[1:]))):
+        for name in sorted(self.rows, key=lambda name: (name[0], int(name[1:].rstrip("L")), name)):
             row = self.rows[name]
             lines.append(f"{row.verdict(with_red=True):<12} {name:<4} {row.title}")
             if not row.finished:
@@ -975,13 +1012,16 @@ class Watch:
     def is_back(self, at: float):
         self.away[-1] = (self.away[-1][0], at)
 
+    def hidden(self, start: float, end: float) -> float:
+        """How much of that time it was away."""
+        return sum(max(0.0, min(end, e) - max(start, s)) for s, e in self.away)
+
     def longest_gap(self, start: float, end: float) -> float:
         """The longest time in which nobody saw it though it was there."""
         marks = [start, *(t for t in self.seen if start < t < end), end]
         longest = 0.0
         for a, b in pairwise(marks):
-            hidden = sum(max(0.0, min(b, e) - max(a, s)) for s, e in self.away)
-            longest = max(longest, b - a - hidden)
+            longest = max(longest, b - a - self.hidden(a, b))
         return longest
 
 
@@ -1107,6 +1147,24 @@ class Session:
     # When each validator began it.
     began: dict[str, float] = field(default_factory=dict)
 
+    def place_of(self, name: str) -> int:
+        """Which windows it leads. Below 0 if that is not known."""
+        left = set(range(self.leaders)) - set(self.places.values())
+        if name not in self.places and len(left) == 1:
+            # It never spoke in this session. The place is the one nobody else has.
+            return left.pop()
+        return self.places.get(name, -1)
+
+
+# Whether the whole network gets slower, or only the loaded validator learns of it later; and whether
+# that concerns all blocks, or those that this validator makes itself. By the logs of the validators.
+FINALS = {
+    "own": "until v1 has the certificate",
+    "last": "until the last of the others has it",
+    "led": "of the blocks that v1 makes, until the first validator has it",
+    "not_led": "of the blocks that the others make, until the first validator has it",
+}
+
 
 @dataclass
 class Period:
@@ -1119,8 +1177,11 @@ class Period:
     # Of each chain, the times between two blocks, and the longest one with the edges.
     gaps: dict[int, list[float]] = field(default_factory=dict)
     longest: dict[int, float | None] = field(default_factory=lambda: {-1: None, 0: None})
-    # Of each block, from its candidate to the final certificate.
+    # Of each block of the network, from the moment when the first validator had its candidate until
+    # the first one had its final certificate.
     finals: list[float] = field(default_factory=list)
+    # The same, but until others had the certificate, or only of some blocks: see FINALS.
+    finals_of: dict[str, list[float]] = field(default_factory=dict)
 
     @property
     def receive_to_vote(self) -> float | None:
@@ -1165,6 +1226,10 @@ class Period:
             {c: together([period.gaps.get(c, []) for period in periods]) for c in (-1, 0)},
             longest,
             together([period.finals for period in periods]),
+            {
+                key: together([period.finals_of.get(key, []) for period in periods])
+                for key in FINALS
+            },
         )
 
 
@@ -1180,6 +1245,7 @@ class Consensus:
         self.accepted: dict[Slot, float] = {}
         self.accepted_by: dict[str, set[Slot]] = defaultdict(set)
         self.final: dict[Slot, float] = {}
+        self.final_by: dict[str, dict[Slot, float]] = defaultdict(dict)
         # The final votes of each.
         self.decided: dict[str, dict[Slot, float]] = defaultdict(dict)
         self.blocks: dict[Slot, tuple[int, int]] = {}
@@ -1223,6 +1289,7 @@ class Consensus:
         elif kind == "consensus.simplex.stats.certObserved":
             if event["vote"]["@type"] == "consensus.simplex.finalizeVote":
                 first(self.final, event["vote"]["id"]["slot"])
+                first(self.final_by[name], event["vote"]["id"]["slot"])
 
     def changes(self, chain: int, start: float, end: float) -> list[float]:
         """When the chain got a new session in that time, by the first validator that began it."""
@@ -1238,10 +1305,30 @@ class Consensus:
             if slot in self.accepted_by[name]
         )
 
+    def made(self) -> dict[Slot, float]:
+        """Each slot with a block, and when the first validator accepted it. Of the last block of a
+        session no log says that: the session ends before. Its final certificate stands for it. Any
+        other block that nobody accepted, or a second one after the last, stays a hole."""
+        found = dict(self.accepted)
+        blocks = {self.blocks[slot] for slot in found if slot in self.blocks}
+        ends: dict[str, int] = {}
+        for session, slot in found:
+            ends[session] = max(slot, ends.get(session, slot))
+        after: dict[str, dict[tuple[int, int], Slot]] = defaultdict(dict)
+        for slot in sorted(self.final):
+            block = self.blocks.get(slot)
+            if block and block not in blocks and slot[1] > ends.get(slot[0], -1):
+                _ = after[slot[0]].setdefault(block, slot)
+        for last in after.values():
+            if len(last) == 1:
+                (slot,) = last.values()
+                found[slot] = self.final[slot]
+        return found
+
     def slots(self, chain: int) -> dict[int, Slot]:
         """Where the consensus agreed on each block of the chain, as far as the logs say it."""
         found: dict[int, Slot] = {}
-        for slot in self.accepted:
+        for slot in self.made():
             block = self.blocks.get(slot)
             if block and block[0] == chain:
                 found.setdefault(block[1], slot)
@@ -1264,6 +1351,7 @@ class Consensus:
             *(self.received.values()),
             *(self.voted.values()),
             *(self.decided.values()),
+            *(self.final_by.values()),
             self.accepted,
             self.final,
             self.blocks,
@@ -1278,17 +1366,13 @@ class Consensus:
         those between two blocks count: before and after them the session may not have run. None if
         its place in a session is not known."""
         slots: dict[str, set[int]] = defaultdict(set)
-        for (session, slot), at in self.accepted.items():
+        for (session, slot), at in self.made().items():
             if start <= at <= end:
                 slots[session].add(slot)
         led = skipped = 0
         for session, found in slots.items():
             known = self.sessions[session]
-            place = known.places.get(name, -1)
-            left = set(range(known.leaders)) - set(known.places.values())
-            if place < 0 and len(left) == 1:
-                # It never spoke in this session. The place is the one nobody else has.
-                place = left.pop()
+            place = known.place_of(name)
             if place < 0 or not known.slots_per_window:
                 return None
             fruitful = {slot // known.slots_per_window for slot in found}
@@ -1321,16 +1405,17 @@ class Consensus:
             return Period()
         # A block that it did not receive or did not vote for took it longer than any other.
         received, voted = self.received[name], self.voted[name]
+        made = self.made()
         waits = [
             voted[slot] - received[slot] if slot in voted and slot in received else math.inf
-            for slot, at in self.accepted.items()
+            for slot, at in made.items()
             if start <= at <= end
         ]
         between: dict[int, list[float]] = {}
         longest: dict[int, float | None] = {}
         for chain in (-1, 0):
             heights: dict[int, float] = {}
-            for slot, at in self.accepted.items():
+            for slot, at in made.items():
                 block = self.blocks.get(slot)
                 if block and block[0] == chain and start <= at <= end:
                     heights[block[1]] = min(at, heights.get(block[1], at))
@@ -1342,13 +1427,23 @@ class Consensus:
         for times_of_one in self.received.values():
             for slot, at in times_of_one.items():
                 firsts[slot] = min(at, firsts.get(slot, at))
-        finals = [
-            at - firsts[slot]
-            for slot, at in self.final.items()
-            if start <= at <= end and slot in firsts
-        ]
+        finals: list[float] = []
+        finals_of: dict[str, list[float]] = {key: [] for key in FINALS}
+        for slot, at in self.final.items():
+            if not start <= at <= end or slot not in firsts:
+                continue
+            finals.append(at - firsts[slot])
+            # One that never had it took longer than any other.
+            own = self.final_by[name].get(slot, math.inf)
+            last = max(self.final_by[other].get(slot, math.inf) for other in others)
+            finals_of["own"].append(own - firsts[slot])
+            finals_of["last"].append(last - firsts[slot])
+            session = self.sessions[slot[0]]
+            if (place := session.place_of(name)) >= 0 and session.slots_per_window:
+                led = slot[1] // session.slots_per_window % session.leaders == place
+                finals_of["led" if led else "not_led"].append(at - firsts[slot])
         led, skipped = self._windows(name, start, end) or (0, 0)
-        return Period(waits, led, skipped, between, longest, finals)
+        return Period(waits, led, skipped, between, longest, finals, finals_of)
 
 
 def behind(
@@ -1434,7 +1529,7 @@ def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
         ),
         line("its windows without a block", a.skipped, b.skipped, "+0.01", plus(a.skipped, 0.01)),
         line(
-            "from a candidate to the final certificate, p95",
+            "the whole network, from a candidate to the final certificate, p95",
             a.received_to_final,
             b.received_to_final,
             "x1.2",
@@ -1449,16 +1544,29 @@ def compare(base: Look, load: Look) -> list[tuple[str, str, str, bool | None]]:
     return result
 
 
-# Run D: the signatures of the loaded validator, from all pairs together. Fixed before there were
-# data. The estimate is the mean, over repeated pairs, of how much larger the share of final
-# certificates without its signature is with the load than without.
+def certificates(base: Period, load: Period) -> list[tuple[str, str]]:
+    """Who has the final certificates later, beside the limit for the network. Without a limit."""
+    result: list[tuple[str, str]] = []
+    for key, what in FINALS.items():
+        a, b = (share_of(period.finals_of.get(key, ())) for period in (base, load))
+        shown = (
+            "not measured" if a is None or b is None else f"{a:.4g} without, {b:.4g} with load"
+        ) + (f", x{b / a:.2f}" if a and b else "")
+        result.append((f"from a candidate to the final certificate, p95, {what}", shown))
+    return result
 
-SIGNATURE_LIMIT = 0.01
-# How often the interval may be looked at. Each time it gets its part of the 5 % for being wrong.
-LOOKS = WAVES
-CONFIDENCE = 1 - 0.05 / LOOKS
-PAIRS_PER_LOOK = NETWORKS * PAIRS_OF_ONE
-MOST_PAIRS = LOOKS * PAIRS_PER_LOOK
+
+# Run D: the signatures of the loaded validator, from all pairs together. The estimate is the mean,
+# over repeated pairs, of how much larger the share of final certificates without its signature is
+# with the load than without. It is told and not judged.
+
+NO_CONDITION = (
+    "no condition of this row since 30 December 2026, by the owner's decision: its votes are cast in "
+    "time and only wait in the line behind what it gives away. The loss measured before, with "
+    f"{HEAVY_ALLOWANCE} slices a second, was 48 points"
+)
+CONFIDENCE = 0.95
+PAIRS_OF_RUN = NETWORKS * PAIRS_OF_ONE
 # A masterchain session. The validators change their places with each.
 SIGNATURE_PERIOD = 250
 # After each change of the load; not counted.
@@ -1479,7 +1587,7 @@ def period_begins(pair: int, second: bool) -> float:
     return before + SIGNATURE_SETTLE + second * (SIGNATURE_PERIOD + SIGNATURE_SETTLE)
 
 
-def quiet_first(pairs: int = MOST_PAIRS) -> list[bool]:
+def quiet_first(pairs: int = PAIRS_OF_RUN) -> list[bool]:
     chance = random.Random(ORDER_SEED)
     return [chance.random() < 0.5 for _ in range(pairs)]
 
@@ -1522,11 +1630,6 @@ class Tally:
             self.unlogged + other.unlogged,
             self.unknown + other.unknown,
         )
-
-    def without_signatures(self, share: float) -> "Tally":
-        """For the red control."""
-        gone = min(self.counted, math.ceil(self.total * share))
-        return replace(self, counted=self.counted - gone, silent=self.silent + gone)
 
 
 def tally(
@@ -1595,11 +1698,6 @@ class Interval:
         half = student(len(differences) - 1, CONFIDENCE) * spread / math.sqrt(len(differences))
         return Interval(mean, mean - half, mean + half)
 
-    def good(self) -> bool | None:
-        if self.low <= SIGNATURE_LIMIT < self.high:
-            return None
-        return self.high <= SIGNATURE_LIMIT
-
     def __str__(self) -> str:
         return f"{self.mean:+.4f}, {CONFIDENCE:.1%} between {self.low:+.4f} and {self.high:+.4f}"
 
@@ -1666,35 +1764,6 @@ def among_the_first(
         for i in range(len(others)):
             found.append(cast["v1"] + waits < max(others[:i] + others[i + 1 :]))
     return sum(found) / len(found) if found else None
-
-
-def judge_networks(networks: Sequence[Sequence[Pair]]) -> bool | None:
-    """After each wave, as `judge_signatures` does it."""
-    loss = loss_of_networks(networks)
-    whole = all(len(pairs) == PAIRS_OF_ONE for pairs in networks)
-    if loss is None or not whole or len(networks) not in range(NETWORKS, 99, NETWORKS):
-        return None
-    if len(networks) > WAVES * NETWORKS:
-        return None
-    low, high = (interval.good() for interval in loss)
-    return low if low is high else None
-
-
-def judge_signatures(pairs: Sequence[Pair]) -> bool | None:
-    """Only after as many pairs as were laid down for a look, and only if both bounds agree."""
-    loss = signature_loss(pairs)
-    if loss is None or len(pairs) % PAIRS_PER_LOOK or len(pairs) > MOST_PAIRS:
-        return None
-    low, high = (interval.good() for interval in loss)
-    return low if low is high else None
-
-
-def pairs_to_add(pairs: Sequence[Pair]) -> int:
-    """More pairs only because it is not decided, always as many, whichever way it leans. A pair
-    that was not measured does not get better by others."""
-    if pairs and (signature_loss(pairs) is None or judge_signatures(pairs) is not None):
-        return 0
-    return max(0, min(PAIRS_PER_LOOK, MOST_PAIRS - len(pairs)))
 
 
 def space_needed(kept_free: float, seconds: float, per_second: float) -> float:
@@ -2100,7 +2169,8 @@ class Item:
     refused: int
     # From the first request to the end of the first good answer. None: no member served it.
     took: float | None
-    # From the first request until the node had applied what a member gave it.
+    # From the first request until the node had applied what a member gave it. If the node stood in
+    # between, only that time is left out: what it waited before the pause and after it counts.
     applied: float | None
 
     @property
@@ -2132,8 +2202,12 @@ def asked_after(
 
 
 def items(
-    answers: Iterable[Answer], downloads: Sequence[Download] = (), back: float | None = None
+    answers: Iterable[Answer],
+    downloads: Sequence[Download] = (),
+    back: float | None = None,
+    watch: Watch | None = None,
 ) -> list[Item]:
+    """`watch` is that of the node that asked. It says when the node stood."""
     by_item: dict[tuple[str, int], list[Answer]] = defaultdict(list)
     for answer in answers:
         by_item[answer.block, answer.function].append(answer)
@@ -2156,7 +2230,9 @@ def items(
                 most_at_once(found, back),
                 refused,
                 None if served is None else served - first,
-                None if applied is None else applied - first,
+                None
+                if applied is None
+                else applied - first - (watch.hidden(first, applied) if watch else 0.0),
             )
         )
     return result

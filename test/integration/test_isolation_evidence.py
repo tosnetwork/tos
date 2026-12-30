@@ -608,8 +608,8 @@ class Signatures(unittest.TestCase):
         return period(quiet), period(quiet + loss)
 
     def look(self, middle: float, spread: float) -> list[Pair]:
-        """As many pairs as a look needs, half of them above the middle and half below."""
-        half = evidence.PAIRS_PER_LOOK // 2
+        """As many pairs as a run has, half of them above the middle and half below."""
+        half = evidence.PAIRS_OF_RUN // 2
         return [self.pair(middle + sign * spread) for sign in (-1, 1) for _ in range(half)]
 
     def test_the_t_distribution(self):
@@ -630,7 +630,7 @@ class Signatures(unittest.TestCase):
         assert interval is not None
         self.assertAlmostEqual(interval.mean, 0.02)
         self.assertAlmostEqual(
-            interval.high - 0.02, evidence.student(1, 1 - 0.05 / 3) * 0.02 / 2**0.5 / 2**0.5
+            interval.high - 0.02, evidence.student(1, 0.95) * 0.02 / 2**0.5 / 2**0.5
         )
 
     def test_the_difference_from_pair_to_pair_counts(self):
@@ -638,21 +638,8 @@ class Signatures(unittest.TestCase):
         some = [self.pair(loss) for loss in (0, 0, 0.029)]
         loss = evidence.signature_loss(some)
         assert loss is not None
-        self.assertLess(loss[0].mean, evidence.SIGNATURE_LIMIT)
-        self.assertGreater(loss[0].high, evidence.SIGNATURE_LIMIT)
-        self.assertIsNone(loss[0].good())
-        self.assertIsNone(evidence.judge_signatures(some))
-
-    def test_within_beyond_and_neither(self):
-        for middle, spread, verdict in (
-            (0.0, 0.01, True),
-            (-0.05, 0.03, True),
-            (0.03, 0.01, False),
-            (0.01, 0.01, None),
-            (0.0, 0.05, None),
-        ):
-            with self.subTest((middle, spread)):
-                self.assertIs(evidence.judge_signatures(self.look(middle, spread)), verdict)
+        self.assertLess(loss[0].mean, 0.01)
+        self.assertGreater(loss[0].high, 0.04)
 
     def test_only_those_without_its_signature_are_missing(self):
         """With the load 2.5 points more are without it, and one certificate in 26 is not found,
@@ -660,7 +647,7 @@ class Signatures(unittest.TestCase):
         heights = range(625)
         chance = random.Random(3)
         pairs: list[Pair] = []
-        for _ in range(evidence.PAIRS_PER_LOOK):
+        for _ in range(evidence.PAIRS_OF_RUN):
             both: list[Tally] = []
             for loaded in (False, True):
                 stores: list[dict[int, bool]] = []
@@ -679,23 +666,22 @@ class Signatures(unittest.TestCase):
         ]
         left = evidence.Interval.of(found)
         assert left is not None
-        self.assertIs(left.good(), True)
-        self.assertIsNone(evidence.judge_signatures(pairs))
-
-    def test_a_few_missing_ones_do_not_matter(self):
-        pairs = self.look(0.0, 0.01)
-        pairs[0] = self.pair(-0.01, unknown=2)
-        self.assertIs(evidence.judge_signatures(pairs), True)
+        self.assertLess(left.high, 0.01)
+        loss = evidence.signature_loss(pairs)
+        assert loss is not None
+        self.assertGreater(loss[1].mean, 0.02)
 
     def test_missing_ones_in_the_quiet_period_count_too(self):
-        # A loss of 3 points is certain, unless what is missing had no signature before either.
+        # What is missing may have had no signature before either.
         pairs = self.look(0.03, 0.01)
-        self.assertIs(evidence.judge_signatures(pairs), False)
         for number, pair in enumerate(pairs):
             assert pair is not None
             quiet, loaded = pair
             pairs[number] = (Tally(quiet.counted - 75, quiet.late, unknown=75), loaded)
-        self.assertIsNone(evidence.judge_signatures(pairs))
+        loss = evidence.signature_loss(pairs)
+        assert loss is not None
+        self.assertAlmostEqual(loss[0].mean, 0.03 - 75 / self.TOTAL, places=3)
+        self.assertAlmostEqual(loss[1].mean, 0.03, places=3)
 
     def test_what_became_of_each_vote(self):
         stores = [{1: True, 2: False, 3: False}, {1: True, 2: True}]
@@ -714,59 +700,32 @@ class Signatures(unittest.TestCase):
         empty: Pair = (Tally(), Tally(counted=1))
         for pairs in ([None, *good[1:]], [*good[1:], empty], [good[0]] * len(good)):
             self.assertIsNone(evidence.signature_loss(pairs))
-            self.assertIsNone(evidence.judge_signatures(pairs))
-            self.assertEqual(evidence.pairs_to_add(pairs), 0)
-
-    def test_the_looks(self):
-        step = evidence.PAIRS_PER_LOOK
-        self.assertEqual(evidence.pairs_to_add([]), step)
-        # Neither decided; one leans to each side. Both get the same.
-        for middle in (0.008, 0.012):
-            undecided = self.look(middle, 0.03)
-            added = [evidence.pairs_to_add(undecided * looks) for looks in (1, 2, 3)]
-            self.assertEqual(added, [step, step, 0])
-        for middle in (0.0, 0.05):
-            self.assertEqual(evidence.pairs_to_add(self.look(middle, 0.01)), 0)
-
-    def test_no_look_in_between(self):
-        pairs = self.look(0.0, 0.01)
-        self.assertIsNone(evidence.judge_signatures(pairs[:-1]))
-        self.assertIsNone(evidence.judge_signatures([*pairs, pairs[0]]))
-        self.assertIsNone(evidence.judge_signatures(pairs * 4))
 
     def test_the_order_is_laid_down(self):
         order = evidence.quiet_first()
-        self.assertEqual(len(order), evidence.MOST_PAIRS)
+        self.assertEqual(len(order), evidence.PAIRS_OF_RUN)
         self.assertEqual(order, evidence.quiet_first())
         self.assertEqual("".join("LQ"[quiet] for quiet in order[:12]), "LLLQLQLLQLLQ")
-        for start in range(0, len(order), evidence.PAIRS_PER_LOOK):
-            self.assertIn(sum(order[start : start + evidence.PAIRS_PER_LOOK]), range(9, 20))
 
     def test_coverage(self):
-        """The share changes from session to session, and by chance. In 95 of 100 runs all three
-        intervals have to hold the truth. A loss at the limit may pass in at most 5 of 100."""
+        """The share changes from session to session, and by chance. In 95 of 100 runs the interval
+        has to hold the truth."""
         chance = random.Random(1)
-        runs = 1500
+        runs, truth = 1500, 0.01
         by_chance = (2 / 9 / 625) ** 0.5
-        held = passed = 0
+        held = 0
         for _ in range(runs):
             losses: list[float] = []
-            truth, good, decided = evidence.SIGNATURE_LIMIT + 1e-9, True, False
-            for _ in range(evidence.LOOKS):
-                for _ in range(evidence.PAIRS_PER_LOOK):
-                    quiet, loaded = (
-                        chance.gauss(0, 0.013) + chance.gauss(0, by_chance) for _ in range(2)
-                    )
-                    losses.append(truth + loaded - quiet)
-                interval = evidence.Interval.of(losses)
-                assert interval is not None
-                good = good and interval.low <= truth <= interval.high
-                decided = decided or interval.good() is True
-            held += good
-            passed += decided
-        self.assertGreater(held / runs, 0.945)
-        self.assertLess(held / runs, 0.985)
-        self.assertLess(passed / runs, 0.05)
+            for _ in range(evidence.PAIRS_OF_RUN):
+                quiet, loaded = (
+                    chance.gauss(0, 0.013) + chance.gauss(0, by_chance) for _ in range(2)
+                )
+                losses.append(truth + loaded - quiet)
+            interval = evidence.Interval.of(losses)
+            assert interval is not None
+            held += interval.low <= truth <= interval.high
+        self.assertGreater(held / runs, 0.935)
+        self.assertLess(held / runs, 0.965)
 
     def test_room_on_the_disk(self):
         self.assertAlmostEqual(evidence.space_needed(50, 100, 2), 290)
@@ -805,6 +764,75 @@ class HeightsAndVotes(unittest.TestCase):
             height = min(100 + at, 110)
             chain.seen(at + 0.5, height, bytes([height]), height)
         return chain
+
+    def certificate(self, found: evidence.Consensus, slot: int, height: int, *names: str):
+        """A block with a final certificate, that nobody has accepted."""
+        block = {"id": {"workchain": -1, "seqno": height}}
+        vote = {"@type": "consensus.simplex.finalizeVote", "id": {"slot": slot}}
+        for place, name in enumerate(names or ("v1", *OTHERS)):
+            for at, event in (
+                (slot, {"@type": "consensus.stats.candidateReceived", "block": block}),
+                (slot + 0.1 + place, {"@type": "consensus.simplex.stats.certObserved"}),
+            ):
+                event |= {"id": {"slot": slot}} if "block" in event else {"vote": vote}
+                line = {"id": "s", "events": [{"ts": at, "event": event}]}
+                found.read(name, json.dumps({"@type": "consensus.stats.events", **line}).encode())
+
+    def test_the_last_block_of_a_session(self):
+        """Nobody writes that it accepted that one, because the session ends before."""
+        found = self.consensus()
+        self.assertFalse(found.holds({-1: range(105, 112)}))
+        self.certificate(found, 11, 111)
+        self.assertTrue(found.holds({-1: range(105, 112)}))
+        self.assertEqual(found.made()[("s", 11)], 11.1)
+        period = found.period("v1", OTHERS, 4, 12, {-1: range(105, 112)})
+        self.assertEqual((len(period.votes), period.votes[-1]), (8, math.inf))
+        # A block between others, or two at the end, are no end of a session.
+        self.certificate(found, 12, 112)
+        self.assertFalse(found.holds({-1: range(105, 113)}))
+        self.assertFalse(found.holds({-1: range(105, 112)}))
+        found = self.consensus()
+        found.accepted = {slot: at for slot, at in found.accepted.items() if slot[1] != 7}
+        self.certificate(found, 7, 107)
+        self.assertFalse(found.holds({-1: range(105, 111)}))
+
+    def test_a_certificate_for_a_block_that_was_accepted_before(self):
+        found = self.consensus()
+        self.certificate(found, 11, 110)
+        self.assertEqual(found.made(), found.accepted)
+
+    def test_whose_certificates_come_later(self):
+        found = self.consensus()
+        found.sessions["s"] = evidence.Session(
+            slots_per_window=2, leaders=4, places={"v1": 1, "v2": 0, "v3": 2, "v4": 3}
+        )
+        for slot in range(1, 11):
+            # The order in which they have it: v1 is the second or the last.
+            names = ("v2", "v1", "v3", "v4") if slot % 2 else ("v2", "v3", "v4", "v1")
+            self.certificate(found, slot, 100 + slot, *names)
+        period = found.period("v1", OTHERS, 0.5, 20, {-1: range(101, 111)})
+        for values, wanted in (
+            (period.finals, [0.1] * 10),
+            (period.finals_of["own"], [1.1, 3.1] * 5),
+            (period.finals_of["last"], [3.1, 2.1] * 5),
+            # Its windows are the slots 2 and 3, and 10 and 11.
+            (period.finals_of["led"], [0.1] * 3),
+            (period.finals_of["not_led"], [0.1] * 7),
+        ):
+            self.assertEqual([round(value, 6) for value in values], wanted)
+        # One that never got it is later than all others.
+        del found.final_by["v3"][("s", 5)]
+        period = found.period("v1", OTHERS, 0.5, 20, {-1: range(101, 111)})
+        self.assertEqual(period.finals_of["last"].count(math.inf), 1)
+        told = dict(evidence.certificates(period, evidence.Period()))
+        self.assertEqual(len(told), 4)
+        self.assertEqual(set(told.values()), {"not measured"})
+        slower = replace(
+            period, finals_of={k: [2 * x for x in v] for k, v in period.finals_of.items()}
+        )
+        told = dict(evidence.certificates(period, slower))
+        own = told["from a candidate to the final certificate, p95, until v1 has the certificate"]
+        self.assertEqual(own, "3.1 without, 6.2 with load, x2.00")
 
     def test_heights_come_from_the_chain(self):
         chain = self.chain()
@@ -1288,6 +1316,27 @@ class AnswersOfMembers(unittest.TestCase):
         (item,) = evidence.items([served], [self.download()])
         self.assertEqual(item.applied, 4)
 
+    def test_the_time_of_a_pause_is_no_wait_for_an_answer(self):
+        """The node stood from 100 to 130. Only that is left out, and nothing before or after it."""
+        watch = evidence.Watch()
+        watch.is_back(0)
+        watch.leaves(100)
+        watch.is_back(130)
+        for what, asked, applied, wanted in (
+            ("asked just before the pause", 99.9, 131, 1.1),
+            ("it waited long before the pause", 80, 145, 35),
+            ("it waited long after the pause", 99.9, 165, 35.1),
+            ("all of it before the pause", 60, 99, 39),
+            ("all of it after the pause", 130.5, 170, 39.5),
+        ):
+            with self.subTest(what):
+                served = self.answer(asked, applied - 1, "served", block=SHARD)
+                came = [self.download(at=applied - 1)]
+                (item,) = evidence.items([served], came, watch=watch)
+                self.assertAlmostEqual(item.applied or 0, wanted)
+                (item,) = evidence.items([served], came)
+                self.assertAlmostEqual(item.applied or 0, applied - asked)
+
     def test_a_download_from_somewhere_else(self):
         served = self.answer(1, 3, "served", block=SHARD)
         for other in (
@@ -1535,12 +1584,10 @@ class ManyNetworks(unittest.TestCase):
             pairs.append(both)
         return pairs
 
-    def results(self, waves: int = 1, loss: float = 0.0, slow: float = 1.0) -> dict[str, Any]:
+    def results(self, loss: float = 0.0, slow: float = 1.0, lowered: float = 1.0) -> dict[str, Any]:
         results: dict[str, Any] = {}
         good = {"what": "x", "measured": "m", "limit": "l", "good": True, "red": False, "see": None}
         for number, (name, group) in enumerate(evidence.SUITES["cd"].items()):
-            if group.wave > waves:
-                continue
             rows = [
                 {"row": row, "title": row, "planned": True, "finished": True}
                 | {"no_evidence": False, "checks": [good]}
@@ -1554,7 +1601,8 @@ class ManyNetworks(unittest.TestCase):
                     | {"no_evidence": False, "checks": [good | {"red": True}]}
                 )
             spread = 0.002 if number % 2 else -0.002
-            pairs = self.network(loss + spread, slow) if group.kind == "d" else []
+            factor = lowered if group.allowance == evidence.LOWERED_ALLOWANCE else slow
+            pairs = self.network(loss + spread, factor) if group.kind == "d" else []
             result: dict[str, Any] = {"waits": {}, "programs": {}, "rows": rows}
             result |= {"pairs": pairs, "stopped": ""}
             result["driver"] = {"commit": "a" * 40, "plan": "p"}
@@ -1571,7 +1619,7 @@ class ManyNetworks(unittest.TestCase):
 
     def test_the_order(self):
         """At any time half of the networks have the load."""
-        for suite, networks in (("look", 4), ("cd", 3 * evidence.NETWORKS)):
+        for suite, networks in (("look", 4), ("cd", 2 * evidence.NETWORKS)):
             orders = [g.order for g in evidence.SUITES[suite].values() if g.kind == "d"]
             self.assertEqual(len(orders), networks)
             for turn in zip(*orders, strict=True):
@@ -1592,63 +1640,72 @@ class ManyNetworks(unittest.TestCase):
         self.assertEqual(str(found[0]), str(alone))
         self.assertIsNone(evidence.loss_of_networks([*pairs, []]))
         self.assertIsNone(evidence.loss_of_networks([*pairs, [None, pairs[0][0]]]))
-        self.assertIsNone(evidence.judge_networks(pairs))
-        # Only whole waves of whole networks, or one could stop where it looks best.
-        good = [
-            [(Tally(counted=800, late=200), Tally(counted=800 - i, late=200 + i))] * 2
-            for i in range(4)
-        ]
-        wave = (good * evidence.NETWORKS)[: evidence.NETWORKS]
-        self.assertIs(evidence.judge_networks(wave), True)
-        self.assertIs(evidence.judge_networks(wave * 3), True)
-        self.assertIsNone(evidence.judge_networks([pairs[:1] for pairs in wave]))
-        self.assertIsNone(evidence.judge_networks(wave[1:]))
-        self.assertIsNone(evidence.judge_networks(wave * 4))
 
     def test_all_good(self):
-        for waves in (1, 2, 3):
-            self.assertEqual(self.verdicts(self.results(waves), waves), ("PASS", {}), waves)
+        self.assertEqual(self.verdicts(self.results()), ("PASS", {}))
 
-    def test_it_loses_signatures(self):
-        self.assertEqual(self.verdicts(self.results(loss=0.05)), ("FAIL", {"D1": "FAIL"}))
+    def test_the_signatures_are_told_and_not_judged(self):
+        results = self.results(loss=0.3)
+        self.assertEqual(self.verdicts(results), ("PASS", {}))
+        rows = evidence.Joined("cd", results).rows
+        for name in ("C1", "C1L"):
+            told = [c for c in rows[name].checks if "without its signature" in c.what]
+            self.assertEqual(len(told), 1)
+            for words in ("since 30 December 2026", "owner", "wait in the line", "48 points"):
+                self.assertIn(words, told[0].what)
+            self.assertIn("95.0% between", told[0].measured)
 
-    def test_one_wave_does_not_decide(self):
-        verdict = self.verdicts(self.results(loss=0.01))
-        self.assertEqual(verdict, ("NOT DECIDED", {"D1": "NOT DECIDED"}))
+    def test_the_load_makes_the_network_slow(self):
+        """Each allowance has its own verdict, and no pair of one is counted for the other."""
+        for slow, lowered, wanted in (
+            (1.3, 1.0, {"C1": "FAIL"}),
+            (1.0, 1.3, {"C1L": "FAIL"}),
+            (1.3, 1.3, {"C1": "FAIL", "C1L": "FAIL"}),
+        ):
+            with self.subTest((slow, lowered)):
+                results = self.results(slow=slow, lowered=lowered)
+                self.assertEqual(self.verdicts(results), ("FAIL", wanted))
 
-    def test_the_load_makes_the_votes_slow(self):
-        self.assertEqual(self.verdicts(self.results(slow=1.3)), ("FAIL", {"C1": "FAIL"}))
+    def test_whether_the_check_tells_two_loads_apart(self):
+        def told(**more: float) -> str:
+            row = evidence.Joined("cd", self.results(**more)).rows["C1L"]
+            what = "C1L against C1 shows whether the check tells two loads apart"
+            return next(c.measured for c in row.checks if c.what.startswith(what))
+
+        self.assertEqual(told(), "C1: none, C1L: none")
+        words = told(slow=1.3)
+        self.assertTrue(words.startswith("C1: ['") and words.endswith("C1L: none"), words)
+
+    def test_too_few_pairs(self):
+        results = self.results()
+        for name in ("d1-01", "l1-02"):
+            results[name]["pairs"] = results[name]["pairs"][:-1]
+        verdict = self.verdicts(results)
+        self.assertEqual(verdict, ("NOT DECIDED", {"C1": "NOT DECIDED", "C1L": "NOT DECIDED"}))
 
     def test_a_network_that_is_missing(self):
-        wanted = ("NOT DECIDED", {"D0", "D1", "C1"})
-        for waves, name in ((1, "d1-03"), (2, "d2-03"), (2, "d1-03")):
-            results = self.results(waves)
+        for name, row in (("d1-03", "C1"), ("l1-03", "C1L")):
+            results = self.results()
             del results[name]
-            verdict, rows = self.verdicts(results, waves)
-            self.assertEqual((verdict, rows.keys()), wanted)
-
-    def test_a_wave_that_left_nothing(self):
-        """The first one would be good for itself."""
-        self.assertEqual(self.verdicts(self.results(1), 1)[0], "PASS")
-        verdict, rows = self.verdicts(self.results(1), 2)
-        self.assertEqual((verdict, rows.keys()), ("NOT DECIDED", {"D0", "D1", "C1"}))
+            verdict, rows = self.verdicts(results)
+            self.assertEqual((verdict, rows.keys()), ("NOT DECIDED", {"D0", "D1", row}))
+            self.assertFalse(evidence.Joined("cd", results).rows[row].finished)
 
     def test_networks_that_did_not_measure_together(self):
         for began in (1001.0, None):
-            results = self.results(2)
-            self.assertEqual(self.verdicts(results, 2)[0], "PASS")
-            results["d2-05"]["began"] = began
-            self.assertEqual(self.verdicts(results, 2), ("NOT DECIDED", {}))
+            results = self.results()
+            results["l1-02"]["began"] = began
+            self.assertEqual(self.verdicts(results), ("NOT DECIDED", {}))
         # Not one of them says when.
-        results = self.results(2)
-        for name in evidence.wave_of("d2-05"):
+        results = self.results()
+        for name in evidence.wave_of("d1-02"):
             results[name]["began"] = None
-        self.assertEqual(self.verdicts(results, 2), ("NOT DECIDED", {}))
+        self.assertEqual(self.verdicts(results), ("NOT DECIDED", {}))
 
     def test_results_of_another_driver(self):
         for change in ({"commit": "b" * 40}, {"plan": "q"}, {"commit": "a" * 40 + "-dirty"}):
             results = self.results()
-            results["d1-05"]["driver"] |= change
+            results["d1-04"]["driver"] |= change
             self.assertEqual(self.verdicts(results), ("NOT DECIDED", {}), change)
         results = self.results()
         for result in results.values():
@@ -1666,7 +1723,7 @@ class ManyNetworks(unittest.TestCase):
         plan = evidence.digest_of_plan("cd", {"UPLINK": 1})
         self.assertEqual(plan, evidence.digest_of_plan("cd", {"UPLINK": 1}))
         changed = [evidence.digest_of_plan("cd", {"UPLINK": 2})]
-        with mock.patch.object(evidence, "SIGNATURE_LIMIT", 0.02):
+        with mock.patch.object(evidence, "LOWERED_ALLOWANCE", 30):
             changed.append(evidence.digest_of_plan("cd", {"UPLINK": 1}))
         one = evidence.SUITES["cd"]["d1-01"]
         other = replace(one, order=tuple(not first for first in one.order))
@@ -1676,8 +1733,8 @@ class ManyNetworks(unittest.TestCase):
 
     def test_half_of_the_networks_have_the_load_at_any_time(self):
         """By the timetable, from the first change of the load to the end of the last period."""
-        waves = [evidence.wave_of(name) for name in ("look-01", "d1-01", "d3-14")]
-        self.assertEqual([len(wave) for wave in waves], [4, 14, 14])
+        waves = [evidence.wave_of(name) for name in ("look-01", "d1-01", "l1-04")]
+        self.assertEqual([len(wave) for wave in waves], [4, 8, 8])
         for wave in waves:
             orders = [evidence.GROUPS[name].order for name in wave]
             ends = 0.0
@@ -1692,30 +1749,36 @@ class ManyNetworks(unittest.TestCase):
         results = self.results()
         results["d1-03"]["pairs"][1] = None
         verdict, rows = self.verdicts(results)
-        self.assertEqual((verdict, rows.keys()), ("NOT DECIDED", {"D1", "C1"}))
+        self.assertEqual((verdict, rows.keys()), ("NOT DECIDED", {"C1"}))
 
     def test_one_bad_pair_is_named(self):
         """All together keep the limits."""
         results = self.results()
-        results["d1-05"]["pairs"][1][1]["look"]["period"]["votes"] = [9.0] * 20
+        results["d1-04"]["pairs"][1][1]["look"]["period"]["votes"][:2] = [9.0] * 2
         joined = evidence.Joined("cd", results)
         self.assertEqual(joined.verdict(), "PASS")
-        self.assertIn("('d1-05, pair 2', ['from a candidate to the vote, p95", joined.text())
+        self.assertIn("('d1-04, pair 2', ['from a candidate to the vote, p95", joined.text())
 
     def test_the_look_accepts_nothing(self):
         pairs = {name: self.network(0)[:1] for name in evidence.SUITES["look"]}
         joined = evidence.Joined("look", {})
-        joined.judge_the_load(pairs)
+        joined.judge_the_load("C1", pairs)
         self.assertEqual(joined.verdict(), "NOT DECIDED")
 
     def test_periods_together(self):
         one = evidence.Period([1.0], 10, 1, {-1: [1.0], 0: [2.0]}, {-1: 1.0, 0: 2.0}, [3.0])
         two = evidence.Period([5.0], 30, 1, {-1: [4.0], 0: [2.0]}, {-1: 4.0, 0: 2.0}, [7.0])
+        one.finals_of, two.finals_of = {"own": [1.0]}, {"own": [2.0], "led": [4.0]}
+        # What one of them has not measured is not measured.
         both = evidence.Period.of_all([one, two])
+        self.assertEqual((both.finals_of["own"], both.finals_of["led"]), ([1.0, 2.0], []))
         self.assertEqual((both.votes, both.finals), ([1.0, 5.0], [3.0, 7.0]))
         self.assertEqual((both.skipped, both.longest), (0.05, {-1: 4.0, 0: 2.0}))
         nothing = evidence.Period.of_all([one, evidence.Period()])
-        self.assertEqual(nothing, evidence.Period(windows_skipped=1, gaps={-1: [], 0: []}))
+        empty: dict[str, list[float]] = {key: [] for key in evidence.FINALS}
+        self.assertEqual(
+            nothing, evidence.Period(windows_skipped=1, gaps={-1: [], 0: []}, finals_of=empty)
+        )
         self.assertIsNone(nothing.skipped)
 
     def test_what_the_line_alone_would_cost(self):

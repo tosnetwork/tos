@@ -5,7 +5,7 @@ Run A enters the isolation, keeps it for over an hour, moves a validator, takes 
 the download sources and the majority, and removes the relays from the registry. Run B restarts and
 pauses validators, lets them catch up from inside, changes the validator set, and adds a relay. Run C asks one isolated validator for as many
 archives as it gives, and looks whether it still takes its part in the consensus. Run D does the
-same in many short periods, and counts in how many final certificates its signature is missing.
+same in many short periods, and also counts in how many final certificates its signature is missing.
 Run E lets isolated validators miss blocks, while the others are overloaded or answer nothing but
 pings.
 
@@ -78,9 +78,9 @@ from isolation_evidence import (
     HEAVY_ALLOWANCE,
     INTERVAL,
     LONGEST_GAP,
+    NO_CONDITION,
     PAIR_SECONDS,
-    PAIRS_PER_LOOK,
-    SIGNATURE_LIMIT,
+    PAIRS_OF_RUN,
     SIGNATURE_PERIOD,
     SIGNATURE_SETTLE,
     SUITES,
@@ -124,6 +124,7 @@ from isolation_evidence import (
     asked_after,
     behind,
     block_ids,
+    certificates,
     commit_of,
     compare,
     describe,
@@ -134,7 +135,6 @@ from isolation_evidence import (
     how_long,
     in_time,
     items,
-    judge_signatures,
     judge_single,
     judge_stream,
     judge_way_in,
@@ -149,7 +149,6 @@ from isolation_evidence import (
     none_sent,
     numbers,
     outcome,
-    pairs_to_add,
     period_begins,
     prove_own_world,
     quiet_first,
@@ -248,10 +247,10 @@ GIB = 2**30
 FREE_TO_GO_ON = 50 * GIB
 # What a network with load writes in a second, at most, until a run has measured it.
 GROWTH = 8 * GIB / 3600
-# Run D begins only if there is room for its first look, after half an hour of preparation.
+# Run D begins only if there is room for all its pairs, after half an hour of preparation.
 FREE_TO_START = {
     **dict.fromkeys("abce", 70 * GIB),
-    "d": space_needed(FREE_TO_GO_ON, 1800 + PAIRS_PER_LOOK * PAIR_SECONDS, GROWTH),
+    "d": space_needed(FREE_TO_GO_ON, 1800 + PAIRS_OF_RUN * PAIR_SECONDS, GROWTH),
     **dict.fromkeys((*GROUPS, *ALONE), FREE_TO_GO_ON + 16 * GIB),
 }
 
@@ -1284,7 +1283,7 @@ class IsolationRehearsal(Rehearsal):
                 with suppress(Exception):
                     if (progress := await self.read_progress(name)) is not None:
                         machine.progress = progress
-                        if self.kind == "c":
+                        if self.kind in ("c", "d"):
                             # The shards are never ahead of the masterchain, so this is both.
                             self.looks.append((progress.at, name, progress.shards))
             await asyncio.sleep(0.4)
@@ -4416,36 +4415,22 @@ class IsolationRehearsal(Rehearsal):
         row.check("returns", gone, "none", gone.none)
 
     async def d_signatures(self):
-        """Pairs of short periods until the loss of signatures is decided, or there are as many as
-        were laid down, or the disk has no room for more."""
+        """Pairs of short periods, as many as were laid down, or until the disk has no room."""
         row = self.row("D1")
-        begun, before = time.time(), size_of(self.out)
+        begun = time.time()
         _ = self.meanwhile(row, self.seats, begun, interval=False)
         order = self.group.order if self.group else quiet_first()
         (self.out / "order.json").write_text(json.dumps({"quiet": order}))
-
-        def missing() -> int:
-            """One network of many has its pairs. If they do not decide, other networks follow."""
-            return len(order) - len(self.seen) if self.group else pairs_to_add(self.pairs())
-
-        growth, why = GROWTH, ""
         if self.group:
             self.wave_began = await self.wave_begins()
             await self.until(self.wave_began)
-        while not why and (more := missing()):
-            done = len(self.seen)
-            if done:
-                self.note(f"not decided after {done} pairs: {self.loss()}")
-                growth = (size_of(self.out) - before) / (time.time() - begun)
-            why = self.no_room(more) if not self.room_for(more, growth) else ""
-            if not why:
-                self.note(f"pairs {done + 1} to {done + more} begin")
-                why = await self.d_pairs(order[done : done + more])
-                await self.find_the_rest()
+        why = "" if self.room_for(len(order), GROWTH) else self.no_room(len(order))
+        if not why:
+            why = await self.d_pairs(order)
+            await self.find_the_rest()
         self.write_look()
-        if why or self.group:
-            shown = why or len(self.seen)
-            row.check("the pairs that were laid down", shown, "all of them", None if why else True)
+        shown = why or len(self.seen)
+        row.check("the pairs that were laid down", shown, "all of them", None if why else True)
         gone = self.leavers(self.seats, begun)
         row.check("returns", gone, "none", gone.none)
         pairs = self.pairs()
@@ -4453,19 +4438,17 @@ class IsolationRehearsal(Rehearsal):
         if self.group:
             # The pairs of all networks together decide.
             return
-        row.check(
-            f"final certificates without its signature, more with load, mean of {len(pairs)} pairs",
-            self.loss(),
-            f"the interval within +{SIGNATURE_LIMIT}; beyond it is a failure",
-            judge_signatures(pairs),
-        )
-        # The same data, but without its signature in one certificate out of twenty.
-        worse = [pair and (pair[0], pair[1].without_signatures(0.05)) for pair in pairs]
-        verdict = judge_signatures(worse)
-        row.red(
-            "5 % of the certificates without its signature in addition",
-            self.loss(worse),
-            None if verdict is None else not verdict,
+        looks = [self.pair_looks[number] for number, pair in enumerate(self.seen, 1) if pair]
+        if looks and not why:
+            quiet, loaded = (Look.of_all([look[i] for look in looks]) for i in (0, 1))
+            for check in compare(quiet, loaded):
+                row.check(*check)
+            for told in certificates(quiet.period, loaded.period):
+                row.tell(*told)
+        row.tell(
+            f"final certificates without its signature, more with load, mean of {len(pairs)} pairs; "
+            f"{NO_CONDITION}",
+            shown_loss(signature_loss(pairs)),
         )
 
     def tell_the_votes(self, row: Row, pairs: Sequence[Pair]):
@@ -4518,9 +4501,6 @@ class IsolationRehearsal(Rehearsal):
             middle, most = share_of(late, 0.5) or 0, share_of(late) or 0
             text += f"; after the first vote of the others: {middle:.4f} s, p95 {most:.4f} s"
         return text
-
-    def loss(self, pairs: Sequence[Pair] | None = None) -> str:
-        return shown_loss(signature_loss(self.pairs() if pairs is None else pairs))
 
     def pairs(self) -> list[Pair]:
         """From what the stores have shown until now."""
@@ -4613,8 +4593,7 @@ class IsolationRehearsal(Rehearsal):
             known = list(heights or ())
             both.append(Seen(start, end, share, known, [], set(known), []))
         self.match_votes(both)
-        if self.group:
-            self.pair_looks[number] = [await self.look(*found[loaded]) for loaded in (False, True)]
+        self.pair_looks[number] = [await self.look(*found[loaded]) for loaded in (False, True)]
         start, end, _ = found[True]
         counts = await asyncio.to_thread(self.asked, start, end)
         for what, measured, limit, good in self.load_checks(both[1].sent, counts, start, end):
@@ -5048,12 +5027,14 @@ class IsolationRehearsal(Rehearsal):
         known, first = True, self.in_force
 
         def refused_then_applied(answers: Iterable[Answer]) -> list[Item]:
-            found = items(answers, self.downloads_of("v4"))
+            # It may have asked just before a pause. The pause is no wait for an answer.
+            watch = self.machines["v4"].watch
+            found = items(answers, self.downloads_of("v4"), watch=watch)
             return [i for i in found if i.refused and i.applied is not None]
 
         def check_slowest(row: Row, after: Iterable[Item]):
             slowest = max((i.applied for i in after if i.applied is not None), default=None)
-            row.at_most("the slowest of them", slowest, 30)
+            row.at_most("the slowest of them, without the time in which v4 stood", slowest, 30)
 
         def judge(row: Row):
             check_slowest(row, refused_then_applied(self.answers_so_far("v4", first)))
@@ -5329,7 +5310,7 @@ class IsolationRehearsal(Rehearsal):
                     functools.partial(self.c0_enter, "D0"),
                     {"D0": "isolated, with full archives to give"},
                 ),
-                (self.d_signatures, {"D1": "its signatures under the load"}),
+                (self.d_signatures, {"D1": "pairs of periods without and with the load"}),
             ]
         if self.kind == "e":
             return [
@@ -5528,8 +5509,8 @@ class IsolationRehearsal(Rehearsal):
             lines.append("ISOLATION_REHEARSAL_NOT_DECIDED")
         else:
             lines.append("ISOLATION_REHEARSAL_FAILED")
-        if self.kind == "c":
-            lines.append("not an acceptance under load: run D decides on the signatures")
+        if self.kind in ("c", "d") and not self.group:
+            lines.append("not an acceptance under load: the joined pairs of the suite cd decide")
         text = "\n".join(lines)
         (self.out / "result.txt").write_text(text + "\n")
         document = {
