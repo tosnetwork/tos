@@ -54,6 +54,7 @@
 #include "td/utils/filesystem.h"
 #include "td/utils/port/Clocks.h"
 #include "td/utils/port/path.h"
+#include "td/utils/port/sleep.h"
 #include "td/utils/tests.h"
 #include "tl-utils/tl-utils.hpp"
 #include "tos/tos-tl.hpp"
@@ -869,15 +870,26 @@ class NodeHarness {
   }
 
  public:
-  // The node lives as long as its process, and catching up never ends: a node
-  // that goes away before that is a fatal error.
+  // Catching up never ends, and a node that goes away before that is a fatal error. So a node is stopped at the end of
+  // its test, and not destroyed.
   static NodeHarness &create(double initial_sync_delay, std::vector<adnl::AdnlNodeIdShort> peers = {},
                              std::map<adnl::AdnlNodeIdShort, std::string> capabilities = {},
                              bool with_external_master = false) {
     return *new NodeHarness(initial_sync_delay, std::move(peers), std::move(capabilities), with_external_master);
   }
-  // What the node stored is not read again.
+  // Holds the only thread of the node for good. Otherwise the node goes on beside the tests that follow, and while the
+  // process ends. Stopping the scheduler would drop what the catching up waits for, which is a fatal error too.
   void finish() {
+    auto held = std::make_shared<std::atomic<bool>>(false);
+    scheduler_.run_in_context([&] {
+      td::actor::send_lambda_later(node_.get(), [held] {
+        held->store(true);
+        while (true) {
+          td::usleep_for(1000000);
+        }
+      });
+    });
+    run_until([&] { return held->load(); });
     td::rmrf(directory_).ignore();
   }
 
@@ -926,6 +938,17 @@ class NodeHarness {
   // The node has one more validator identity.
   void add_validator_identity(adnl::AdnlNodeIdShort id) {
     scheduler_.run_in_context([&] { td::actor::send_closure(node_, &FullNodeImpl::add_validator_adnl_id, id); });
+    run_for(0.05);
+  }
+  void remove_validator_identity(adnl::AdnlNodeIdShort id) {
+    scheduler_.run_in_context([&] { td::actor::send_closure(node_, &FullNodeImpl::del_validator_adnl_id, id); });
+    run_for(0.05);
+  }
+  // The node goes by another identity of its own.
+  void change_identity(adnl::AdnlNodeIdShort id) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNodeImpl::update_adnl_id, id, [](td::Result<td::Unit> R) { R.ensure(); });
+    });
     run_for(0.05);
   }
   // The masterchain goes on, with these validators and shards. The node follows
@@ -1908,6 +1931,43 @@ TEST(InternalDownloads, NeverSelectsLocalIdentity) {
   h.add_validator_identity(member(3));
   ASSERT_EQ((std::vector{member(4)}), h.sources(kLocal));
   h.finish();
+}
+
+// A node learns which identities it validates with from the masterchain state, so after a restart it can know them only
+// when it has the last stored block. It may need the internal network to get the next one: it must not wait for a block
+// to enter or to leave that network.
+TEST(InternalDownloads, AnIdentityNeedsNoFurtherBlock) {
+  auto asks_as = [](NodeHarness &h, std::optional<adnl::AdnlNodeIdShort> identity) {
+    auto [query, status] = h.download(block_request(kBlock));
+    ASSERT_EQ(identity.has_value(), query.has_value());
+    if (query) {
+      ASSERT_TRUE(query->internal && query->from == *identity);
+    }
+  };
+  auto node = []() -> NodeHarness & {
+    auto &h = NodeHarness::create(3600.0, {kPublicPeer});
+    h.set_answering({member(2), member(3)});
+    h.new_state(1, {member(1), member(2), member(3)});
+    h.leave_public_overlays();
+    return h;
+  };
+  {
+    auto &h = node();
+    asks_as(h, std::nullopt);
+    h.add_validator_identity(member(1));
+    asks_as(h, member(1));
+    h.remove_validator_identity(member(1));
+    asks_as(h, std::nullopt);
+    h.finish();
+  }
+  {
+    auto &h = node();
+    h.change_identity(member(1));
+    asks_as(h, member(1));
+    h.change_identity(kLocal);
+    asks_as(h, std::nullopt);
+    h.finish();
+  }
 }
 
 // An identity that nobody answers is passed over: another one of the node asks.
