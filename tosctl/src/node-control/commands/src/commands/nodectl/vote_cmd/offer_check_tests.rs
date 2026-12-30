@@ -3,7 +3,10 @@ use super::*;
 use base64::Engine;
 use chain_block::{BuilderData, IBitstring, write_boc};
 use contracts::{config_contract::ProposedParam, validator_registry::registry_address};
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const NOW: u64 = 1_800_000_000;
@@ -129,7 +132,8 @@ fn both_forms_of_the_report_are_complete() {
     assert_eq!(json["registry_salt"], 0);
     let address = registry_address(0).unwrap().to_string();
     assert_eq!(json["registry_address"], address);
-    assert!(json["not_checked"].as_str().unwrap().contains("show-registry"));
+    let not_checked = json["not_checked"].as_str().unwrap();
+    assert!(not_checked.contains("show-registry") && not_checked.contains("never a public one"));
     assert_eq!(json["checks"].as_array().unwrap().len(), report.checks.len());
     let table = report.render(false).unwrap();
     assert!(table.contains(&address) && table.contains("show-registry"));
@@ -302,6 +306,15 @@ fn answer(request: &serde_json::Value, file_hash: &[u8]) -> serde_json::Value {
 
 /// A JSON-RPC endpoint whose answers, except for the head, name a block with `file_hash`.
 async fn endpoint(file_hash: [u8; 32]) -> (DefaultChainProvider, Requests) {
+    slow_endpoint(file_hash, Arc::default(), 0).await
+}
+
+/// The same; every answer takes `delay` seconds of `clock`.
+async fn slow_endpoint(
+    file_hash: [u8; 32],
+    clock: Arc<AtomicU64>,
+    delay: u64,
+) -> (DefaultChainProvider, Requests) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Requests::default();
@@ -322,6 +335,7 @@ async fn endpoint(file_hash: [u8; 32]) -> (DefaultChainProvider, Requests) {
                 "result": answer(&request, &file_hash)})
             .to_string();
             seen.lock().unwrap().push(request);
+            clock.fetch_add(delay, Ordering::SeqCst);
             let head = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
                  connection: close\r\n\r\n",
@@ -338,10 +352,14 @@ async fn endpoint(file_hash: [u8; 32]) -> (DefaultChainProvider, Requests) {
 async fn everything_is_read_at_one_block() {
     let (chain, requests) = endpoint(FILE_HASH).await;
     let mut asked = None;
-    let read = read(&chain, NOW, |block| {
-        asked = Some(block);
-        async { Ok(Some(proposal())) }
-    })
+    let read = read(
+        &chain,
+        || NOW,
+        |block| {
+            asked = Some(block);
+            async { Ok(Some(proposal())) }
+        },
+    )
     .await
     .unwrap();
     let block = asked.unwrap();
@@ -371,9 +389,30 @@ async fn everything_is_read_at_one_block() {
 #[tokio::test]
 async fn an_answer_from_another_block_is_not_used() {
     let (chain, _) = endpoint([5; 32]).await;
-    let read = read(&chain, NOW, |_| async { Ok(Some(proposal())) }).await.unwrap();
+    let read = read(&chain, || NOW, |_| async { Ok(Some(proposal())) }).await.unwrap();
     assert!(read.block_time.is_err() && read.global_id.is_err());
     assert!(read.current.is_err() && read.account.is_err());
+}
+
+/// Both limits hold when the last read begins and are over when it ends.
+#[tokio::test]
+async fn what_runs_out_during_the_reads_fails() {
+    let failed = async |delay: u64, expires: u64| {
+        let clock = Arc::new(AtomicU64::new(NOW));
+        let (chain, requests) = slow_endpoint(FILE_HASH, clock.clone(), delay).await;
+        let mut offer = proposal();
+        offer.expires = expires as u32;
+        let read = read(&chain, || clock.load(Ordering::SeqCst), |_| async { Ok(Some(offer)) });
+        let read = read.await.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 5);
+        let report = judge(content_hash(&read), NETWORK, &read).unwrap();
+        ["block", "not_expired"]
+            .map(|name| !report.checks.iter().find(|check| check.name == name).unwrap().ok)
+    };
+    // The block is from NOW - 2.
+    assert_eq!(failed(119, NOW + 596).await, [false, false]);
+    assert_eq!(failed(119, NOW + 595).await, [false, true]);
+    assert_eq!(failed(120, NOW + 1000).await, [true, false]);
 }
 
 #[test]

@@ -459,6 +459,11 @@ and the salt, and what cannot be read has failed. Take `<network>`, the `global_
 announcement and not from the node that is asked. The command sends nothing and needs no
 wallet. It cannot see which release the nodes run: call `show-registry` in the console of each.
 
+It verifies no proofs. The block, the account, the `global_id` and the present value are taken on
+the word of the endpoints in `chain_rpc` of the configuration, the proposal on that of the node's
+control server. Both have to be the operator's own node: a public endpoint that lies about the
+account makes a bad proposal look good.
+
 - The first deployment has salt 0.
 - A replacement uses the next salt. Release the readers that know it, deploy it, change
   the parameter, and let every owner register again.

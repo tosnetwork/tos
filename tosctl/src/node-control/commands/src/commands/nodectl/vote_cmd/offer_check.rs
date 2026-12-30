@@ -30,9 +30,12 @@ const PARAMETER: u32 = chain_block::VALIDATOR_REGISTRY_CONFIG_PARAM;
 const LEAST_BALANCE: u64 = 50_000_000_000;
 /// An older block says nothing about the present state of the account, in seconds.
 const OLDEST_BLOCK: u64 = 600;
-const NODES_NOT_CHECKED: &str = "This command cannot see which release the validators run. Before \
-    voting, run `show-registry` in the console of every node: a release that does not know \
-    parameter 46 does not know that command either, and stops validating once the parameter is set.";
+const NOT_CHECKED: &str = "The block, the account, the global_id and the present value are taken \
+    on the word of the endpoints in `chain_rpc` of the configuration, and the proposal on that of \
+    the node's control server. Both have to be your own node, never a public one. This command \
+    cannot see which release the validators run. Before voting, run `show-registry` in the console \
+    of every node: a release that does not know parameter 46 does not know that command either, \
+    and stops validating once the parameter is set.";
 
 #[derive(clap::Args, Clone)]
 #[command(
@@ -63,7 +66,7 @@ impl VoteOfferCheckCmd {
         let endpoints = config.chain_rpc.resolved_endpoints();
         let rpc = ClientJsonRpc::connect_many(endpoints, config.chain_rpc.api_key.clone())?;
         let chain = DefaultChainProvider::new(Arc::new(rpc));
-        let reading = read(&chain, now(), |block| async {
+        let reading = read(&chain, now, |block| async {
             let mut client = operator_control_client(&config, None).await?;
             offer_detail(&mut client, hash, Some(block)).await
         })
@@ -76,7 +79,7 @@ impl VoteOfferCheckCmd {
 
 /// What was read, each part with the reason if it could not be.
 struct Reading {
-    /// The local time.
+    /// The local time after everything was read. What runs out during slow reads has run out.
     now: u64,
     block_seqno: Option<u32>,
     block_time: anyhow::Result<u64>,
@@ -132,7 +135,11 @@ fn target(proposal: &anyhow::Result<Option<ConfigProposal>>) -> anyhow::Result<T
 
 /// Reads everything at the newest masterchain block. The node is asked for the proposal at the
 /// same block, so an endpoint of another network than the node's is noticed.
-async fn read<F, A>(chain: &dyn ChainProvider, now: u64, ask_node: F) -> anyhow::Result<Reading>
+async fn read<F, A>(
+    chain: &dyn ChainProvider,
+    clock: impl FnOnce() -> u64,
+    ask_node: F,
+) -> anyhow::Result<Reading>
 where
     F: FnOnce(BlockIdExt) -> A,
     A: Future<Output = anyhow::Result<Option<ConfigProposal>>>,
@@ -156,7 +163,7 @@ where
         Err(error) => {
             let why = || anyhow!("the newest masterchain block cannot be read: {error:#}");
             return Ok(Reading {
-                now,
+                now: clock(),
                 block_seqno: None,
                 block_time: Err(why()),
                 proposal: Err(why()),
@@ -188,9 +195,10 @@ where
         data: root(account.data, "data"),
     });
     let current = chain.get_optional_config_param_cell_at_unverified(PARAMETER, &checkpoint).await;
+    let block_time = chain.get_exact_block_timestamp(&last).await.map(u64::from);
     Ok(Reading {
-        now,
-        block_time: chain.get_exact_block_timestamp(&last).await.map(u64::from),
+        now: clock(),
+        block_time,
         proposal,
         global_id,
         current: current.map(|cell| cell.map(|cell| *cell.repr_hash().as_array())),
@@ -385,7 +393,7 @@ fn judge(hash: [u8; 32], expected_global_id: i32, read: &Reading) -> anyhow::Res
         registry_address: target.address.to_string(),
         registry_salt: target.salt,
         checks,
-        not_checked: NODES_NOT_CHECKED,
+        not_checked: NOT_CHECKED,
     })
 }
 
