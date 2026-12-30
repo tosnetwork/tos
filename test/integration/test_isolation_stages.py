@@ -673,22 +673,22 @@ class FurtherRows(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sorted(path.name for path in at.iterdir()), wanted)
 
     async def test_whether_a_node_has_a_block(self):
-        async def answer(seqno: int | None, error: str = "") -> Any:
+        async def answer(seqno: int | None, error: str) -> Any:
             if error:
                 raise ToslibError(toslib_api.Error(code=500, message=error))
             return mock.Mock(last=mock.Mock(seqno=seqno))
 
-        for says, wanted in (
-            ((7,), 7),
-            ((0,), 0),
-            ((None, "LITE_SERVER_NOTREADY: x"), 0),
-            ((None, "LITE_SERVER_NETWORK: x"), None),
+        for seqno, error, wanted in (
+            (7, "", 7),
+            (0, "", 0),
+            (None, "LITE_SERVER_NOTREADY: x", 0),
+            (None, "LITE_SERVER_NETWORK: x", None),
         ):
-            client = mock.Mock(get_masterchain_info=lambda says=says: answer(*says))
+            client = mock.Mock(get_masterchain_info=mock.Mock(return_value=answer(seqno, error)))
             node = mock.Mock(toslib_client=mock.AsyncMock(return_value=client))
             driver: Any = rehearsal.IsolationRehearsal.__new__(rehearsal.IsolationRehearsal)
             driver.machines = {"p3": mock.Mock(client_lock=asyncio.Lock(), node=node)}
-            with self.subTest(says=says):
+            with self.subTest(seqno=seqno, error=error):
                 self.assertEqual(await driver.height_of("p3"), wanted)
 
 
