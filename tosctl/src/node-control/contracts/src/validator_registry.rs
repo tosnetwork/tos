@@ -25,6 +25,8 @@ const RELAY_SIGNATURE_TAG: u32 = 0x5245_4c53;
 /// A relay change can be carried out until this many seconds after it was written.
 pub const RELAY_CHANGE_LIFETIME: u32 = 7 * 86400;
 pub const MAX_RELAYS: usize = 16;
+/// With the removed ones, whose rows stay until older files have expired.
+pub const MAX_RELAY_ROWS: usize = 32;
 /// The domain of a vote for a configuration proposal, which this signature shares.
 const VOTE_CONTEXT: &[u8] = b"TOS-VALIDATOR-CONFIG-VOTE-v1";
 /// The longest signature of a consensus suite, that of ML-DSA-87.
