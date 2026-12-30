@@ -755,6 +755,10 @@ async fn set_address(
     let view = view.context(NOTHING_SENT)?;
     seen.registry = view.last_lt;
     let row = row_of(view.data, account, order)?;
+    // Nothing to clear. A message would only open an empty row and pay for it.
+    if order.relay.is_none() && row.is_none() && order.address.is_none() {
+        return Ok(Outcome::NothingToDo);
+    }
     let is_operator = row.is_some_and(|row| row.operator[..] == account.wallet_id()[..]);
     match row {
         Some(row) if !is_operator && !direct => anyhow::bail!(

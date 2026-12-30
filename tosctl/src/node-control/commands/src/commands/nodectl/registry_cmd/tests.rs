@@ -551,6 +551,27 @@ async fn a_first_row_needs_a_place_in_the_current_or_the_next_set() {
 }
 
 #[tokio::test]
+async fn there_is_nothing_to_clear_without_a_row() {
+    let chain = FakeChain::new(None).with(|state| state.validators = relays::set_of(&[WALLET]));
+    for account in [direct(), pooled()] {
+        let mut desk = Desk::new();
+        assert_eq!(desk.run(&chain, &account, None).await.unwrap(), Outcome::NothingToDo);
+        assert!(desk.ui.asked.is_empty());
+    }
+    assert_eq!((chain.signed().len(), chain.sent()), (0, 0));
+    // An earlier message that could still open the row comes first.
+    chain.change(|state| state.next = Next::IsNeverSeen);
+    let mut desk = Desk::new();
+    let outcome = desk.run(&chain, &direct(), Some(NEW)).await.unwrap();
+    assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+    let error = desk.run(&chain, &direct(), None).await.unwrap_err().to_string();
+    assert!(error.contains("still take effect"), "{error}");
+    chain.change(|state| state.time = NOW + 121);
+    assert_eq!(desk.run(&chain, &direct(), None).await.unwrap(), Outcome::NothingToDo);
+    assert_eq!(chain.sent(), 1);
+}
+
+#[tokio::test]
 async fn a_new_operator_is_shown_before_the_question() {
     let of_operator = |desk: &Desk| {
         desk.ui.lines.iter().filter(|line| line.starts_with("operator:")).cloned().collect()
