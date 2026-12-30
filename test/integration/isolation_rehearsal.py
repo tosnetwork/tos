@@ -201,6 +201,8 @@ FRESH = 60
 # Of the rehearsal, in seconds.
 RECORD_LIFETIME = 3600
 HALT = 300
+# So long a relay is away that it takes whole archives when it is back.
+AWAY = 600
 FIRST_SET = {"a": 5 * 3600, "b": 9000, "c": 5 * 3600, "d": 20 * 3600, "e": 5 * 3600}
 LATER_SETS = 2700
 ELECTION_OPENS = 1380
@@ -669,6 +671,12 @@ class Machine:
         return self.states[-1][1]
 
 
+def imported(log: str) -> int:
+    """How many masterchain blocks the archives brought that a node imported, by its log."""
+    line = r"archive import attempt summary: .* start=(\d+) mc_top=(\d+) "
+    return sum(max(0, int(top) - int(start) + 1) for start, top in re.findall(line, log))
+
+
 async def ended(*tasks: asyncio.Task[Any]):
     """Stops them and waits until they are gone."""
     for task in tasks:
@@ -746,6 +754,7 @@ class IsolationRehearsal(Rehearsal):
         self.in_force: int = 0
         # Of runs C and D.
         self.more_options: dict[str, list[str]] = {}
+        self.verbosity: dict[str, int] = {}
         self.consensus: Consensus = Consensus()
         self.looks: list[tuple[float, str, int]] = []
         self.full: list[int] = []
@@ -766,10 +775,15 @@ class IsolationRehearsal(Rehearsal):
         self.state_log: TextIO = (out / "states.log").open("w", buffering=1)
         self.packet_log: TextIO = (out / "packets.log").open("w", buffering=1)
         # The wrapper: the commands run beside the public node, whose JSON-RPC is on its loopback.
-        self.wrapper: Path = out / "tosctl-beside-p"
-        self.wrapper.write_text(f'#!/bin/sh\nexec {shlex.join(inside("p", tosctl))} "$@"\n')
-        self.wrapper.chmod(0o700)
+        self.wrapper: Path = self.beside("p", tosctl)
+        self.plain_tosctl: Path = tosctl
         self.tosctl: Path = self.wrapper
+
+    def beside(self, name: str, tosctl: Path) -> Path:
+        wrapper = self.out / f"tosctl-beside-{name}"
+        wrapper.write_text(f'#!/bin/sh\nexec {shlex.join(inside(name, tosctl))} "$@"\n')
+        wrapper.chmod(0o700)
+        return wrapper
 
     @override
     def note(self, text: str):
@@ -822,7 +836,8 @@ class IsolationRehearsal(Rehearsal):
             env[ANSWERS] = str(self.answers_of(name))
         args += self.more_options.get(name, [])
         threads = 4 if self.under_load and name in self.seats else 1
-        return StartOptions(threads=threads, verbosity=2, args=args, env=env)
+        verbosity = self.verbosity.get(name, 2)
+        return StartOptions(threads=threads, verbosity=verbosity, args=args, env=env)
 
     def orders_of(self, name: str) -> Path:
         """What the client inside this node is to ask for."""
@@ -925,18 +940,22 @@ class IsolationRehearsal(Rehearsal):
                         self.stop_with(stop)
             await asyncio.sleep(0.4)
 
-    async def watch_progress(self, name: str):
+    async def read_progress(self, name: str) -> Progress | None:
         """What the lite server says of its height is neither the masterchain nor the shards: it
         follows the shards, but if they stay behind it follows the masterchain. So ask the engine."""
         machine = self.machines[name]
         request = tos_api.Engine_validator_getStatsRequest()
+        async with machine.console_lock, asyncio.timeout(4):
+            answer = await machine.node.engine_console.request(request)
+        stats = {item.key: item.value for item in request.parse_result(answer).stats}
+        return Progress.read(time.time(), stats)
+
+    async def watch_progress(self, name: str):
+        machine = self.machines[name]
         while True:
             if machine.running:
                 with suppress(Exception):
-                    async with machine.console_lock, asyncio.timeout(4):
-                        answer = await machine.node.engine_console.request(request)
-                    stats = {item.key: item.value for item in request.parse_result(answer).stats}
-                    if (progress := Progress.read(time.time(), stats)) is not None:
+                    if (progress := await self.read_progress(name)) is not None:
                         machine.progress = progress
                         if self.kind == "c":
                             # The shards are never ahead of the masterchain, so this is both.
@@ -2032,6 +2051,7 @@ class IsolationRehearsal(Rehearsal):
         a7.check("returns with one relay left", gone, "none", gone.none)
         self.so_far.remove(one_relay)
         await self.start("r1")
+        await self.a18_far_behind()
 
         await self.until(start + RECORD_LIFETIME + 90)
         end = time.time()
@@ -2054,6 +2074,61 @@ class IsolationRehearsal(Rehearsal):
         unknown = None in found.values()
         good = False if any(found.values()) else None if unknown else True
         a5.check("addresses in the DHT 61 min after the last entry", found, "none", good)
+
+    async def a18_far_behind(self):
+        """A relay was away for ten minutes, and the only public node it reaches was away as long.
+        What it loads then, whole archives too, it has from the validators."""
+        row, name, public = self.row("A18"), RELAY_MOVER, "p2"
+        begun = time.time()
+        stays = self.meanwhile(row, self.genesis_seats, begun)
+        stopped = await self.halt(name, public)
+        await self.until(stopped + AWAY)
+        servers = [self.space.ip(server) for server in self.dhts]
+        without = [self.ip(public), *servers]
+        block_all_but(public, [self.ip(name), *servers])
+        block_all_but(name, without)
+        since = await self.start(name, public)
+        if self.with_red:
+            await self.until(since + 20)
+            low = await self.read_progress(name)
+            await self.until(since + 60)
+            high = await self.read_progress(name)
+            still = None
+            if low is not None and high is not None:
+                still = (low.masterchain, low.shards) == (high.masterchain, high.shards)
+            row.red("with the public node alone nothing more is applied", (low, high), still)
+        # Anew, because a node that found nothing for a minute no longer asks for archives.
+        await self.halt(name)
+        block_all_but(name, [*without, *(self.ip(seat) for seat in self.genesis_seats)])
+        # Only this level says what an import has brought.
+        self.verbosity[name] = 3
+        try:
+            since = await self.start(name)
+        finally:
+            del self.verbosity[name]
+
+        async def level(name: str) -> tuple[float, bool] | None:
+            progress = await self.read_progress(name)
+            if progress is None:
+                return None
+            least = min(progress.masterchain, progress.shards)
+            return progress.at, least >= self.chain.best[-1] - IN_STEP
+
+        what = f"until {name} is within {IN_STEP} blocks, from the validators alone"
+        _ = await self.wait_for(row, what, [name], level, since, 600)
+        log = self.machines[name].node.log_path.read_text(errors="replace")
+        brought = imported(log)
+        good = brought > 0 or None
+        row.check("masterchain blocks that it took from whole archives", brought, "above 0", good)
+        unblock(name)
+        unblock(public)
+        what = "until the public node is level again"
+        await self.needed(row, what, [public], level, time.time(), 2 * CATCH_UP)
+        gone = self.leavers(self.genesis_seats, begun)
+        row.check("returns", gone, "none", gone.none)
+        interval = self.chain.interval(begun, time.time())
+        row.at_most("longest time without a new block", interval, INTERVAL)
+        self.so_far.remove(stays)
 
     def move(self, name: str):
         """Gives the namespace and the configuration of a stopped node another address."""
@@ -2086,7 +2161,10 @@ class IsolationRehearsal(Rehearsal):
         begun = await self.halt(MOVER)
         _ = self.meanwhile(row, others, begun)
         self.move(MOVER)
+        # Its operator asks nobody else: the command talks to this node, which is new where it is.
+        self.more_options[MOVER] = ["--json-rpc-address", f"127.0.0.1:{RPC_PORT}"]
         await self.start(MOVER)
+        del self.more_options[MOVER]
 
         async def mismatch(_: str) -> bool:
             return (await self.status(self.machines[MOVER].node)).reason == "mismatch"
@@ -2105,7 +2183,17 @@ class IsolationRehearsal(Rehearsal):
         else:
             await asyncio.sleep(5)
         written = await self.counted(*others)
-        await self.set_address(seat, self.address(seat))
+        self.tosctl = self.beside(MOVER, self.plain_tosctl)
+        try:
+            output = await self.set_address(seat, self.address(seat))
+        finally:
+            self.tosctl = self.wrapper
+        row.check(
+            "registered through v3 itself, while the others are isolated",
+            "Done" in output,
+            "yes",
+            "Done" in output,
+        )
         what = "from the command until all five have a new list of addresses"
         _ = await self.check_new_lists(row, what, others, written, written)
         await self.first_block(row, "until v3 makes blocks again", MOVER, written, 180, 180)
@@ -2630,6 +2718,17 @@ class IsolationRehearsal(Rehearsal):
             *(lambda: self.chain.grew[-1][-1], FRESH - 2, FRESH + 4),
             *(lambda reason: reason.startswith("in-step"), "in-step"),
         )
+        if self.with_red:
+
+            async def too_few(name: str) -> bool:
+                unmet = {u.condition for u in (await self.isolation(name)).unmet}
+                return "reachable" in unmet
+
+            def judge(row: Row, took: float | None):
+                caught = in_time(took, 60)
+                row.red("three of six are not enough", caught, caught)
+
+            _ = await self.wait_for(self.row("A17"), "", rest, too_few, time.time(), 60, judge)
         gap = self.chain.interval(halted, time.time())
         a4.red("the interval of a halted chain", gap, None if gap is None else gap > INTERVAL)
         height = self.chain.best[-1]
@@ -2641,7 +2740,8 @@ class IsolationRehearsal(Rehearsal):
         what = "until blocks come again, four of six up"
         await self.needed(row, what, ["the chain"], grows_again, started, HALT)
         self.halt_limit = HALT
-        await self.start("v5", "v6")
+        # The last one stays down for now.
+        await self.start("v5")
         states = [
             u.detail
             for name in rest
@@ -2654,8 +2754,26 @@ class IsolationRehearsal(Rehearsal):
             "six hours",
             len(states) == len(rest) and all(int(text.split()[0]) > 5 * 3600 for text in states),
         )
-        allowed = await self.set_isolation(True, *self.genesis_seats)
-        await self.isolated(row, self.genesis_seats, allowed, SETTLE + 400)
+        await self.a17_one_down("v6")
+
+    async def a17_one_down(self, down: str):
+        """One that is down keeps nobody else public, and when it is back it goes in as well."""
+        row, others = self.row("A17"), self.others(down)
+        allowed = await self.set_isolation(True, *others)
+        await self.isolated(row, others, allowed, SETTLE + 400)
+        row.check(
+            f"{down} was down meanwhile",
+            not self.machines[down].running,
+            "yes",
+            not self.machines[down].running,
+        )
+        begun = time.time()
+        _ = self.meanwhile(row, others, begun)
+        await self.start(down)
+        back = await self.set_isolation(True, down)
+        await self.isolated(row, [down], back, SETTLE + 400)
+        gone = self.leavers(others, begun)
+        row.check("returns of the others", gone, "none", gone.none)
 
     async def turn_off(self, row: Row, name: str):
         """`off`, which needs nothing and nobody."""
@@ -4003,13 +4121,14 @@ class IsolationRehearsal(Rehearsal):
                         "A5": "nothing leads outside",
                         "A6": "user messages",
                         "A7": "one relay away",
+                        "A18": "a relay far behind loads from inside",
                     },
                 ),
                 (self.a13_relay_moves, {"A13": "a relay moves while all are isolated"}),
                 (self.a11_move, {"A11": "a validator moves while the others are isolated"}),
                 (self.a12_sources, {"A12": "no download source while consensus goes on"}),
                 (self.a8_no_relay, {"A8": "both relays away"}),
-                (self.a9_halt, {"A9": "a halted chain"}),
+                (self.a9_halt, {"A9": "a halted chain", "A17": "one is down, the others go in"}),
                 (self.a16_steady, {"A16": "a relay sends while the other one comes and goes"}),
                 (self.a14_relay_removed, {"A14": "a relay is removed while all are isolated"}),
                 (self.a15_last_relay_removed, {"A15": "the last relay is removed"}),

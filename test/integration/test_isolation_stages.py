@@ -303,7 +303,7 @@ class Stages(unittest.IsolatedAsyncioTestCase):
             }
             driver = self.driver("a", nodes)
             driver.relays, driver.users = ["r1", "r2"], []
-            for row in ("A4", "A6", "A7", "A8", "A9"):
+            for row in ("A4", "A6", "A7", "A8", "A9", "A17"):
                 driver.rows_by_name[row] = evidence.Row(row, "")
             driver.chain.grew[-1] = [clock.now]
 
@@ -775,6 +775,13 @@ class Stages(unittest.IsolatedAsyncioTestCase):
                 row.finished = True
                 row.red("see A14", "", True)
                 self.assertEqual(row.verdict(with_red=True), wanted, row.checks)
+
+    def test_blocks_from_archives(self):
+        line = "x archive import attempt summary: mode=legacy start={} mc_top={} shard_client=1 error={}\n"
+        self.assertEqual(rehearsal.imported("asking for something\n"), 0)
+        self.assertEqual(rehearsal.imported(line.format(101, 100, "[Error : 651 : none]")), 0)
+        log = line.format(101, 200, "none") + line.format(201, 250, "none")
+        self.assertEqual(rehearsal.imported(log), 150)
 
     def test_packets_of_the_public_overlays(self):
         line = (
