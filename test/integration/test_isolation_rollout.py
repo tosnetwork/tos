@@ -7,9 +7,11 @@ Needs the bindings, but no node and no right.
 import asyncio
 import base64
 import json
+import math
 import sys
 import tempfile
 import unittest
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -63,7 +65,9 @@ class Host:
         self.log: Any = mock.Mock(complete="cut" not in town.wrong)
         # The first block that it missed.
         self.missed: int = 0
-        self.behind: bool = False
+        # What anybody sees at it, and until when it applies nothing.
+        self.looks: list[tuple[float, int]] = []
+        self.stands_until: float = 0
 
     @property
     def old(self) -> bool:
@@ -87,6 +91,14 @@ class Host:
     def unmet(self) -> set[str]:
         return self.lacking() or (set() if self.isolated else {"waiting"})
 
+    def look(self, now: float):
+        """What the watchers of the driver write down."""
+        top, applied = self.town.chain.best[-1], self.town.applied[self.name]
+        self.looks.append((now, top))
+        stands = now < self.stands_until
+        if not (stands and "hidden" in self.town.wrong):
+            applied.append((now, applied[-1][1] if stands and applied else top))
+
     def second(self, now: float):
         if not self.running or self.old:
             return
@@ -106,11 +118,6 @@ class Host:
 
     def read_logs(self):
         """They are all there."""
-
-    def fresh_height(self) -> tuple[float, int, int] | None:
-        if self.height is None or not self.behind:
-            return self.height
-        return None if "hidden" in self.town.wrong else (self.height[0], 0, 0)
 
     def catch_up(self):
         """What the log says of the blocks that it missed, and what the engine for tests writes."""
@@ -215,8 +222,8 @@ class Town(rollout.Rollout):
     offers: dict[str, dict[str, Any]] = {}
     genesis: float = 0
     made_up: MadeUpChain = cast(Any, None)
-    # With which start the third validator falls behind.
-    trouble_after: str = ""
+    # With which stop the third validator is in trouble, and for how long.
+    trouble: tuple[str, float] = "", 0
     # Of a node that is cut off: whom it reaches.
     reached: dict[str, list[str]] = {}
     # Each such time: who, and whom it reached.
@@ -244,9 +251,18 @@ class Town(rollout.Rollout):
         self.stopped = asyncio.get_running_loop().create_future()
         self.space = rehearsal.Namespaces(["d1", *names])
         self.dhts, self.reached, self.cuts = cast(Any, {"d1": None}), {}, []
-        self.others_behind, self.others_unknown = [], []
-        late = "v6" if "lagging-late" in wrong else "none"
-        self.trouble_after = "v2" if {"lagging", "hidden"} & set(wrong) else late
+        self.applied, self.away = defaultdict(list), defaultdict(list)
+        # A short one is over before the node that is changed is in step again.
+        self.trouble = {
+            "lagging": ("v2", 1000),
+            "passing": ("v2", 5),
+            "hidden": ("v1", 20),
+            "lagging-back": ("v1", 5),
+            "lagging-then": ("v4", 5),
+            "lagging-late": ("v6", 5),
+            "lagging-at-last": ("v6", 5),
+            "lagging-in": ("v4", 5),
+        }.get(next(iter(wrong), ""), ("", 0))
         self.test_engine = Path("new")
         self._before = cast(
             Any, mock.Mock(validator_engine_exe=Path("old"), dht_server_exe=Path("old-dht"))
@@ -292,6 +308,7 @@ class Town(rollout.Rollout):
         for name, host in self.hosts.items():
             if host.running:
                 host.height = (now, self.chain.best[-1], 0)
+                host.look(now)
             if name in self.seats:
                 host.second(now)
 
@@ -316,6 +333,10 @@ class Town(rollout.Rollout):
             host.running = host.isolated = False
             host.missed = self.chain.best[-1] + 1
             host.met_since = None
+        who, how_long = self.trouble
+        when = "lagging-in" not in self.wrong or bool(self.with_option)
+        if [*names] == [who] and when:
+            self.hosts["v3"].stands_until = self.clock.now + how_long
         await self.go(1)
         return self.clock.now
 
@@ -326,8 +347,6 @@ class Town(rollout.Rollout):
         for name in names:
             self.hosts[name].running = True
             self.hosts[name].catch_up()
-            # The third one is in trouble as soon as another one is new.
-            self.hosts["v3"].behind = name == self.trouble_after
         return begun
 
     @override
@@ -709,7 +728,10 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             "handed": ("R1", "v6, which is old, got from new nodes and applied: 0 of the"),
             "own-kind": ("R1", "v1, which is new, got from old nodes and applied: 0 of the"),
             "other-bytes": ("R1", "v1, which is new, got from old nodes and applied: 0 of the"),
-            "lagging": ("R1", "not in step after the upgrade of another node: ['v3 after v2'"),
+            "lagging": ("R1", "fell behind while others were changed, first half: {'v3':"),
+            "passing": ("R1", "fell behind while others were changed, first half: {'v3':"),
+            "lagging-then": ("R1", "fell behind while others were changed, second half: {'v3':"),
+            "lagging-back": ("R2", "fell behind while others were changed, back and forth: {'v3':"),
             "stuck": ("R1", "until v2 is in step"),
             "tolerant": ("R2", "is refused by the old and by the new release"),
             "forgets": ("R2", "reads the custom overlay"),
@@ -717,7 +739,7 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             "refuses-overlay": ("R2", "the old release has added the custom overlay: False"),
             "keeps-quic": ("R2", "after the old release wrote the file: there"),
             # The vote.
-            "lagging-late": ("R3", "not in step after the upgrade of another node: ['v3 after v6'"),
+            "lagging-late": ("R3", "fell behind while others were changed, the last one: {'v3':"),
             "willing": ("R3", "proposal_hash"),
             "swapped": ("R4", "'v1': \"no vote, failed: ['proposal', 'address']\""),
             "poor": ("R4", "'v2': \"no vote, failed: ['block']\", 'v3': 'voted'"),
@@ -734,6 +756,7 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             "early": ("R7", "has the option, and `relay` is not met"),
             "wordless": ("R7", "has the option, and `relay` is not met"),
             "unasked": ("R7", "has the option, and `registered` is not met"),
+            "lagging-in": ("R7", "while others were changed, one restart after the other: {'v3':"),
             "hasty": ("R7", "v3, from the last condition to leaving"),
             "late": ("R7", "v3, from the last condition to leaving"),
             "mute": ("R7", "messages on chain"),
@@ -751,7 +774,7 @@ class Rows(unittest.IsolatedAsyncioTestCase):
             "silent": "got from old nodes and applied: its log cannot tell",
             "cut": "got from new nodes and applied: its log cannot tell",
             "unwritten": "got from old nodes and applied: its log cannot tell",
-            "hidden": "v3 after v2: not known",
+            "hidden": "first half: {'v3': 'not seen for 2",
         }.items():
             with self.subTest(fault=fault):
                 self.assertEqual((await self.verdicts("r-rollout", fault))["R1"], "NOT DECIDED")
@@ -802,12 +825,54 @@ class Rows(unittest.IsolatedAsyncioTestCase):
         cases = {
             "careless": "masterchain blocks of v6, which is not",
             "halt": "for all others",
+            "lagging-at-last": "while others were changed, all that are upgraded: {'v3':",
             "idle": "masterchain blocks of v3, which is upgraded",
         }
         for fault, words in cases.items():
             with self.subTest(fault=fault):
                 self.assertEqual(await self.verdicts("r-left-behind", fault), {"R5": "FAIL"})
                 self.assertIn(words, self.failed())
+
+    def test_the_time_without_the_absences(self):
+        for away, left in (
+            ([], [(10, 50)]),
+            ([(20, 30)], [(10, 20), (30, 50)]),
+            ([(40, math.inf), (5, 12)], [(12, 40)]),
+            ([(20, 30), (25, 27)], [(10, 20), (30, 50)]),
+            ([(1, 10), (50, 60)], [(10, 50)]),
+            ([(60, 70)], [(10, 50)]),
+            ([(5, math.inf)], []),
+        ):
+            with self.subTest(away=away):
+                self.assertEqual(rollout.without(10, 50, away), left)
+
+    def test_one_bad_look_is_enough(self):
+        tops = [(at, 2 * at) for at in range(100, 0, -1)]
+        good = [(at, 2 * at - 1) for at in range(1, 101)]
+        stood = [(at, 80 if 40 <= at < 60 else height) for at, height in good]
+        spans = [(10, 90)]
+        self.assertEqual(rollout.out_of_step(tops, good, spans), (1, 1))
+        # It is level again long before the end.
+        self.assertEqual(rollout.out_of_step(tops, stood, spans), (38, 1))
+        self.assertEqual(rollout.out_of_step(tops, stood, [(10, 39), (60, 90)]), (1, 1))
+        hidden = [look for look in good if not 40 <= look[0] < 60]
+        self.assertEqual(rollout.out_of_step(tops, hidden, spans), (1, 21))
+        self.assertEqual(rollout.out_of_step(tops, [], [(10, 20), (30, 90)]), (0, 60))
+        self.assertEqual(rollout.out_of_step(tops, good[:50], spans), (1, 40))
+        self.assertEqual(rollout.out_of_step([], good, spans), (0, 1))
+
+    async def test_what_a_validator_applied_is_kept(self):
+        town, answers = self.town("r-rollout"), [evidence.Progress(7, 9, 8), None]
+        with mock.patch.object(
+            rehearsal.IsolationRehearsal, "read_progress", mock.AsyncMock(side_effect=answers)
+        ):
+            self.assertEqual(await town.read_progress("v2"), answers[0])
+            self.assertIsNone(await town.read_progress("v2"))
+        self.assertEqual(town.applied["v2"], [(7, 8)])
+
+    async def test_a_stall_counts_if_the_run_is_stopped_after_it(self):
+        self.assertEqual((await self.verdicts("r-rollout", "passing", "stuck"))["R1"], "FAIL")
+        self.assertIn("before the stop: validators that fell behind", self.failed())
 
     async def test_the_driver_asks_with_the_new_library(self):
         """The library of the old release refuses the question for the height of a node. The rest of

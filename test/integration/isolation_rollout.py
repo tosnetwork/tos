@@ -16,21 +16,26 @@ It is driven like isolation_rehearsal.py, which says what the results mean, and 
 import asyncio
 import base64
 import json
+import math
 import os
 import re
 import subprocess
 import time
-from collections import Counter
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, override
 
 import isolation_rehearsal as rehearsal
 from isolation_evidence import (
     INTERVAL,
+    LONGEST_GAP,
     Ask,
     Fetched,
+    Progress,
     Row,
     Stopped,
     all_arrived,
@@ -41,6 +46,7 @@ from isolation_evidence import (
     fields_of,
     in_time,
     judge_fetched,
+    keep_failures,
     lost_inside,
     root_of,
 )
@@ -139,6 +145,40 @@ def met_since(
     return begun
 
 
+Span = tuple[float, float]
+
+
+def without(start: float, end: float, away: Iterable[Span]) -> list[Span]:
+    """What is left of a time without these parts of it."""
+    left: list[Span] = []
+    for begins, ends in sorted(away):
+        if start < min(begins, end):
+            left.append((start, min(begins, end)))
+        start = max(start, ends)
+    return [*left, (start, end)] if start < end else left
+
+
+def out_of_step(
+    tops: Iterable[tuple[float, int]], looks: Sequence[tuple[float, int]], spans: Iterable[Span]
+) -> tuple[int, float]:
+    """By how many blocks a node was behind the chain at the worst look at it in these times, and
+    the longest time without a look. `tops` is what anybody has seen of the chain, and when."""
+    times: list[float] = []
+    best: list[int] = []
+    for at, height in sorted(tops):
+        times.append(at)
+        best.append(max(height, best[-1] if best else 0))
+    most, longest = 0, 0.0
+    for start, end in spans:
+        inside = [(at, height) for at, height in looks if start <= at <= end]
+        for at, height in inside:
+            known = bisect_right(times, at)
+            most = max(most, best[known - 1] - height if known else 0)
+        marks = [start, *(at for at, _ in inside), end]
+        longest = max(longest, *(b - a for a, b in pairwise(marks)))
+    return most, longest
+
+
 @dataclass
 class Exchange:
     """One stop and start of a node with another program."""
@@ -173,9 +213,10 @@ class Rollout(IsolationRehearsal):
         self.made: bool = False
         # When the first validator got the option. It goes in as soon as it can, whatever row runs.
         self.first_on: float = 0
-        # Who was not in step when the upgrade of another node had ended.
-        self.others_behind: list[str] = []
-        self.others_unknown: list[str] = []
+        # What each validator had applied, the shards too: all looks.
+        self.applied: defaultdict[str, list[tuple[float, int]]] = defaultdict(list)
+        # When each one was away for a change, from the stop to its first block after it.
+        self.away: defaultdict[str, list[Span]] = defaultdict(list)
         self._before: Install | None = None
 
     # Two releases in one network.
@@ -261,6 +302,14 @@ class Rollout(IsolationRehearsal):
         return await super().isolation(name)
 
     @override
+    async def read_progress(self, name: str) -> Progress | None:
+        progress = await super().read_progress(name)
+        if progress is not None:
+            # The shards are never ahead of the masterchain, so this is both.
+            self.applied[name].append((progress.at, progress.shards))
+        return progress
+
+    @override
     async def first_order(self):
         """Nobody has the option for the isolation yet."""
         # Whoever watches the nodes passes over an error. Here it ends the run, and says why.
@@ -288,6 +337,7 @@ class Rollout(IsolationRehearsal):
             self.verbosity[name] = tell
         else:
             _ = self.verbosity.pop(name, None)
+        self.away[name].append((time.time(), math.inf))
         stopped = await self.halt(name)
         self.run_with(old, name)
         if not old:
@@ -315,18 +365,18 @@ class Rollout(IsolationRehearsal):
         only: Sequence[str] | None = None,
     ) -> Exchange:
         done = await self.exchange(row, name, tell=tell, away=away, only=only)
-        for other in self.seats:
-            if other == name:
-                continue
-            height = self.machines[other].fresh_height()
-            if height is None:
-                self.others_unknown.append(f"{other} after {name}")
-            elif height[1] < self.chain.best[-1] - IN_STEP:
-                self.others_behind.append(f"{other} after {name}")
         if name in self.seats:
             what = f"until {name} makes a block after the upgrade"
             await self.first_block(row, what, name, done.started, 180, 180)
         return done
+
+    @override
+    async def first_block(
+        self, row: Row, what: str, name: str, since: float, limit: float, timeout: float
+    ):
+        await super().first_block(row, what, name, since, limit, timeout)
+        if self.away[name] and self.away[name][-1][1] == math.inf:
+            self.away[name][-1] = (self.away[name][-1][0], time.time())
 
     # The elections go on all the time.
 
@@ -370,15 +420,43 @@ class Rollout(IsolationRehearsal):
 
         await eventually(f"the message of operator {seat + 1}", later, 20)
 
-    def judge_the_others(self, row: Row):
-        """An upgrade is felt by the node itself and by no other."""
-        row.check(
-            "validators that were not in step after the upgrade of another node",
-            [*self.others_behind, *(f"{one}: not known" for one in self.others_unknown)] or "none",
-            "none",
-            False if self.others_behind else None if self.others_unknown else True,
-        )
-        self.others_behind, self.others_unknown = [], []
+    def watch_the_others(
+        self, row: Row, when: str, names: Sequence[str] | None = None
+    ) -> Callable[[], None]:
+        """A change is felt by the node itself and by no other. From now on until the stage calls
+        what this returns, each look at each validator counts, except while it is changed itself."""
+        begun = time.time()
+
+        def judge(row: Row):
+            now = time.time()
+            tops = [look for machine in self.machines.values() for look in machine.looks]
+            behind: dict[str, str] = {}
+            unseen: dict[str, str] = {}
+            worst = 0
+            for name in names or self.seats:
+                spans = without(begun, now, self.away[name])
+                most, longest = out_of_step(tops, self.applied[name], spans)
+                worst = max(worst, most)
+                if most > IN_STEP:
+                    behind[name] = f"{most} blocks"
+                if longest > LONGEST_GAP:
+                    unseen[name] = f"not seen for {longest:.0f} s"
+            row.check(
+                f"validators that fell behind while others were changed, {when}",
+                behind | unseen if behind or unseen else f"none, at most {worst} blocks",
+                f"none by more than {IN_STEP} blocks, and each seen every {LONGEST_GAP} s",
+                False if behind else None if unseen else True,
+            )
+
+        def broken():
+            keep_failures(row, judge)
+
+        def ended():
+            self.so_far.remove(broken)
+            judge(row)
+
+        self.so_far.append(broken)
+        return ended
 
     async def until_staked(self):
         """While an election is open the command of the registry refuses until the stake is there. So
@@ -594,6 +672,7 @@ class Rollout(IsolationRehearsal):
         r1, r2 = self.row("R1"), self.row("R2")
         begun = time.time()
         goes_on = self.meanwhile(r1, (), begun)
+        others_judged = self.watch_the_others(r1, "first half")
         # Of the things that a node loses when it goes back or forth.
         client = "ab" * 32
         _ = await self.ordered(FIRST, f"add-fast-sync-overlay-client {client} 0", before=True)
@@ -618,11 +697,13 @@ class Rollout(IsolationRehearsal):
         r1.at_most("longest time without a new block, first half", interval, INTERVAL)
         r2.at_most("longest time without a new block", interval, INTERVAL)
         self.so_far.remove(goes_on)
+        others_judged()
         if self.with_red:
             await self.r1_three_at_once(r1)
 
         begun_again = time.time()
         goes_on = self.meanwhile(r1, (), begun_again)
+        others_judged = self.watch_the_others(r1, "second half")
         before = await self.active_set()
         since = await self.another_set(before["since"])
         await self.until(since + 20)
@@ -640,8 +721,10 @@ class Rollout(IsolationRehearsal):
         others = [name for name in self.machines if name not in self.old]
         last = await self.exchange(r1, LAST, old=True, tell=TELLS_DOWNLOADS, away=AWAY)
         await self.judge_downloads(r1, last, others)
+        what = f"until {LAST}, which is old, makes a block after it was away"
+        await self.first_block(r1, what, LAST, last.started, 180, 180)
         self.tell_the_upgrades(r1, done)
-        self.judge_the_others(r1)
+        others_judged()
         interval = self.chain.interval(begun_again, time.time())
         r1.at_most("longest time without a new block, second half", interval, INTERVAL)
         self.so_far.remove(goes_on)
@@ -712,6 +795,7 @@ class Rollout(IsolationRehearsal):
 
     async def r2_back_and_forth(self, row: Row):
         """The first validator is new now. It goes back, and forth again."""
+        others_judged = self.watch_the_others(row, "back and forth")
         old, new = self.base_install.validator_engine_exe, self.install.validator_engine_exe
         # So that the new release writes the file once.
         for value in ("0", "1"):
@@ -797,6 +881,7 @@ class Rollout(IsolationRehearsal):
         for label in ("with-quic", "without-quic"):
             _ = await self.ordered(FIRST, f"del-custom-overlay {label}")
         self.tell_the_upgrades(row, [back, forth])
+        others_judged()
 
     # Parameter 46.
 
@@ -820,6 +905,7 @@ class Rollout(IsolationRehearsal):
         """The command cannot know versions. So each node is asked, and the operators say yes."""
         row, begun = self.row("R3"), time.time()
         goes_on = self.meanwhile(row, (), begun)
+        others_judged = self.watch_the_others(row, "the last one")
         _, value, _ = await self.the_contract()
         said = await self.create(value, fails="only after every validator supports its schema")
         row.check("the proposal without the word of the operators", "refused", "refused", True)
@@ -835,7 +921,7 @@ class Rollout(IsolationRehearsal):
             "validators that do not know `show-registry`", unknown, f"['{LAST}']", unknown == [LAST]
         )
         _ = await self.upgrade(row, LAST)
-        self.judge_the_others(row)
+        others_judged()
         await self.all_show(
             row,
             "all know it, and there is no registry",
@@ -1064,6 +1150,7 @@ class Rollout(IsolationRehearsal):
         row, new = self.row("R5"), self.others(LAST)
         begun = time.time()
         goes_on = self.meanwhile(row, (), begun)
+        others_judged = self.watch_the_others(row, "all that are upgraded", new)
         shown = await self.registry_shown()
         unknown = [name for name, fields in shown.items() if fields is None]
         row.check("the check of the operators finds", unknown, f"['{LAST}']", unknown == [LAST])
@@ -1105,6 +1192,7 @@ class Rollout(IsolationRehearsal):
         with self.if_stopped(row, judge):
             made = await self.own_block(LAST, done.started, 180, only=-1)
         judge(row)
+        others_judged()
         if self.with_red:
             row.red(
                 f"the same look finds blocks of {LAST} once it is upgraded",
@@ -1146,6 +1234,8 @@ class Rollout(IsolationRehearsal):
         # The control of the next row: this one has the option before anybody is registered.
         early = await self.turn_on(self.row("R7"), FIRST)
         self.first_on = early.started
+        what = f"until {FIRST} makes a block after its restart"
+        await self.first_block(self.row("R7"), what, FIRST, early.started, 180, 180)
         for seat, operator in enumerate(self.operators):
             await self.owner_registers(seat, operator)
         if self.with_red:
@@ -1222,12 +1312,14 @@ class Rollout(IsolationRehearsal):
     async def r7_one_by_one(self):
         row, begun = self.row("R7"), time.time()
         goes_on = self.meanwhile(row, (), begun)
+        others_judged = self.watch_the_others(row, "one restart after the other")
         row.tell("each relay alone, which operators test before this", NOT_HERE)
         for name in self.others(FIRST):
             done = await self.turn_on(row, name)
             await self.first_block(
                 row, f"until {name} makes a block after its restart", name, done.started, 180, 180
             )
+        others_judged()
         await self.goes_in(row, [FIRST], self.first_on)
         await self.goes_in(row, self.others(FIRST), begun)
         entered = time.time()
