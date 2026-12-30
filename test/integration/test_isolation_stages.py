@@ -717,11 +717,12 @@ class FurtherRows(unittest.IsolatedAsyncioTestCase):
         def fresh_height():
             return world.now, next(h for at, h in reversed(heights.items()) if at <= world.now)
 
-        for heights, wanted in (
+        cases: tuple[tuple[dict[float, int], str], ...] = (
             ({0: 174}, "FAIL"),
             ({0: 178}, "FAIL"),
             ({0: 174, world.now + 60: 200}, "PASS"),
-        ):
+        )
+        for heights, wanted in cases:
             row = evidence.Row("N1", "")
             row.finished = True
             with (
