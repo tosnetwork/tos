@@ -90,6 +90,7 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::registry_cmd::tests::a_person_can_take_back_a_time_that_is_too_high"
     "commands::nodectl::registry_cmd::tests::a_record_without_a_network_settles_nothing"
     "commands::nodectl::registry_cmd::tests::a_refusal_is_told_apart_from_a_message_that_was_not_sent"
+    "commands::nodectl::registry_cmd::tests::a_refusal_keeps_what_has_been_seen"
     "commands::nodectl::registry_cmd::tests::a_stake_comes_first"
     "commands::nodectl::registry_cmd::tests::a_wallet_that_cannot_pay_sends_nothing"
     "commands::nodectl::registry_cmd::tests::a_wallet_that_stakes_itself_opens_its_own_row"

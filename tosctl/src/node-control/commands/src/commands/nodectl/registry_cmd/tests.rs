@@ -54,6 +54,8 @@ struct State {
     advertised: Option<SocketAddrV4>,
     next: Next,
     unreadable: bool,
+    /// Only the state of the wallet is not told; its transactions are.
+    wallet_unreadable: bool,
     /// An endpoint that lags.
     late: Late,
     /// The node has thrown the old transactions away.
@@ -132,6 +134,7 @@ impl FakeChain {
             advertised: None,
             next: Next::Executes,
             unreadable: false,
+            wallet_unreadable: false,
             late: Late::default(),
             history_gone: false,
             history_gone_at: None,
@@ -316,7 +319,7 @@ impl RegistryChain for FakeChain {
     async fn wallet(&self, address: &MsgAddressInt) -> anyhow::Result<WalletView> {
         assert_eq!(*address, masterchain(WALLET));
         let mut state = self.0.lock().unwrap();
-        ensure!(!state.unreadable, "no answer");
+        ensure!(!state.unreadable && !state.wallet_unreadable, "no answer");
         if let Some((old, view)) = &mut state.late.wallet
             && *old > 0
         {
@@ -1016,6 +1019,44 @@ async fn what_the_way_out_has_seen_counts() {
     chain.show_later(1, 1, &before);
     assert_eq!(desk.forget(&chain, Some(NEW)).await.unwrap(), Outcome::Done);
     assert_eq!(chain.sent(), 2);
+}
+
+/// Only a lower time needs a person. A newer one of the other account counts without an answer.
+#[tokio::test]
+async fn a_refusal_keeps_what_has_been_seen() {
+    const WRONG: u64 = 9_000_000;
+    for of_wallet in [true, false] {
+        // The person refuses, or the wallet cannot be read before there is a question.
+        for asked in [true, false] {
+            let what = format!("wallet {of_wallet}, asked {asked}");
+            let chain = FakeChain::new(row(WALLET, Some(OLD)));
+            let mut desk = Desk::new();
+            assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+            let before = chain.registry_now();
+            chain.change(|state| {
+                state.row = row(WALLET, Some(OLD));
+                append(&mut state.registry_steps, 2000, id(3), vec![], None);
+                append(&mut state.wallet_steps, 3000, id(4), vec![], None);
+            });
+            let mut attempt = desk.attempt().unwrap();
+            *if of_wallet { &mut attempt.wallet_lt } else { &mut attempt.registry_lt } = WRONG;
+            Journal::open(&desk.config, -7, &id(POOL)).unwrap().save(&attempt).unwrap();
+            if !asked {
+                chain.change(|state| state.wallet_unreadable = true);
+            }
+            desk.ui = Script { refuse: true, ..Script::default() };
+            let outcome = desk.forget(&chain, Some(NEW)).await;
+            assert_eq!(outcome.is_ok(), asked, "{what}: {outcome:?}");
+            assert_eq!(desk.ui.asked.len(), usize::from(asked), "{what}");
+            let kept = desk.attempt().unwrap();
+            let expected = if of_wallet { (2000, WRONG) } else { (WRONG, 3000) };
+            assert_eq!((kept.registry_lt, kept.wallet_lt), expected, "{what}");
+            // The older state that shows the wanted address no longer counts.
+            chain.show_later(0, 1, &before);
+            desk.run(&chain, &pooled(), Some(NEW)).await.unwrap_err();
+            assert_eq!(chain.sent(), 1, "{what}");
+        }
+    }
 }
 
 /// The way out does not give up what the chain still settles by itself.

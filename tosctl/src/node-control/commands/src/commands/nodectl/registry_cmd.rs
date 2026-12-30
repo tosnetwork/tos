@@ -314,6 +314,15 @@ struct Seen {
 }
 
 impl Attempt {
+    /// This record, with the times of `before` where those are higher.
+    fn not_lower_than(&self, before: &Self) -> Self {
+        Self {
+            registry_lt: self.registry_lt.max(before.registry_lt),
+            wallet_lt: self.wallet_lt.max(before.wallet_lt),
+            ..self.clone()
+        }
+    }
+
     /// What the record says about these two accounts. Another deployment is another account.
     fn seen(&self, registry: &MsgAddressInt, wallet: &MsgAddressInt) -> Seen {
         let known = |same, lt| if same { lt } else { 0 };
@@ -615,6 +624,7 @@ async fn settle_earlier(
         let Attempt { registry, registry_lt, wallet, wallet_lt, .. } = &mut attempt;
         lowered.extend(lower(chain, "registry", registry, registry_lt).await?);
         lowered.extend(lower(chain, "wallet", wallet, wallet_lt).await?);
+        journal.save(&attempt.not_lower_than(&before))?;
     }
     if attempt.settled && lowered.is_empty() {
         return Ok(Some(attempt.seen(registry, wallet)));
@@ -627,10 +637,8 @@ async fn settle_earlier(
         attempt.wallet_lt = known;
     }
     let fate = fate(chain, &mut attempt).await;
-    // Also without a result, but never lower than before.
-    if lowered.is_empty() {
-        journal.save(&attempt)?;
-    }
+    // Also without a result. A lower time waits for the answer of a person.
+    journal.save(&attempt.not_lower_than(&before))?;
     let (reason, waiting) = match fate {
         _ if attempt.settled => ("its result was known".to_owned(), false),
         Ok(fate @ (Fate::Executed | Fate::Refused(_) | Fate::NotSent(_)))
