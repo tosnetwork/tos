@@ -264,6 +264,10 @@ and neither pays nor reports success by an older one. It asks again for about ha
 then stops with `nothing is sent` and `older state`: repeat it later, or take the endpoint that
 lags out of the configuration.
 
+The file keeps these times for each account, independent of the last message: they count also after
+a run that sent nothing, or that another wallet paid for. It holds at most 64 accounts and forgets
+none for a new one. A command that needs one more stops and says what to do.
+
 If the known time is too high because a wrong endpoint once named it, no waiting helps. Take
 that endpoint out of the configuration first, and then repeat the command with
 `--forget-earlier`. It shows the last message, the known time and the newest one that the

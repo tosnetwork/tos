@@ -814,10 +814,8 @@ async fn a_person_can_take_back_a_time_for_a_relay() {
     let change = addition(&chain, RELAY).await;
     let signatures = desk.signed_by(&chain, &change, &voters).await;
     assert_eq!(desk.submit(&chain, &change, &signatures).await.unwrap(), Outcome::Done);
-    let journal = Journal::open(&desk.config, -7, &change.adnl_id).unwrap();
-    let mut attempt = journal.load().unwrap().unwrap();
-    attempt.registry_lt = 9_000_000;
-    journal.save(&attempt).unwrap();
+    let mut journal = Journal::open(&desk.config, -7, &change.adnl_id).unwrap();
+    journal.see(&registry_address(0).unwrap(), 9_000_000).unwrap();
     drop(journal);
     let error = desk.submit(&chain, &change, &signatures).await.unwrap_err();
     assert!(format!("{error:#}").contains("--forget-earlier"), "{error:#}");

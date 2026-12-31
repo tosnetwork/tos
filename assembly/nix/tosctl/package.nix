@@ -81,6 +81,7 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::native_registry_cmd::tests::custody_authorization_sign_and_verify_run_through_the_commands"
     # The lock that lets one message to the validator registry go out at a time is a file.
     "commands::nodectl::registry_cmd::tests::a_copy_of_the_lock_in_a_child_process_holds_nobody_out"
+    "commands::nodectl::registry_cmd::tests::a_damaged_record_stops_the_command"
     "commands::nodectl::registry_cmd::tests::a_first_row_needs_a_place_in_the_current_or_the_next_set"
     "commands::nodectl::registry_cmd::tests::a_history_that_is_gone_needs_a_person"
     "commands::nodectl::registry_cmd::tests::a_message_between_the_wallet_and_the_registry_is_waited_for"
@@ -88,10 +89,12 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::registry_cmd::tests::a_new_operator_is_shown_before_the_question"
     "commands::nodectl::registry_cmd::tests::a_newer_state_counts_against_an_older_one_that_matches"
     "commands::nodectl::registry_cmd::tests::a_person_can_take_back_a_time_that_is_too_high"
+    "commands::nodectl::registry_cmd::tests::a_record_that_is_full_forgets_nothing"
     "commands::nodectl::registry_cmd::tests::a_record_without_a_network_settles_nothing"
     "commands::nodectl::registry_cmd::tests::a_refusal_is_told_apart_from_a_message_that_was_not_sent"
     "commands::nodectl::registry_cmd::tests::a_refusal_keeps_what_has_been_seen"
     "commands::nodectl::registry_cmd::tests::a_stake_comes_first"
+    "commands::nodectl::registry_cmd::tests::a_time_is_written_when_it_is_seen"
     "commands::nodectl::registry_cmd::tests::a_wallet_that_cannot_pay_sends_nothing"
     "commands::nodectl::registry_cmd::tests::a_wallet_that_stakes_itself_opens_its_own_row"
     "commands::nodectl::registry_cmd::tests::an_address_the_node_does_not_advertise_is_pointed_out"
@@ -131,6 +134,8 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::registry_cmd::tests::what_a_poll_has_seen_survives_the_end_of_the_process"
     "commands::nodectl::registry_cmd::tests::what_a_run_has_seen_counts_for_the_next_one"
     "commands::nodectl::registry_cmd::tests::what_a_run_without_a_message_has_seen_counts"
+    "commands::nodectl::registry_cmd::tests::what_is_seen_of_another_registry_counts"
+    "commands::nodectl::registry_cmd::tests::what_is_seen_of_another_wallet_counts"
     "commands::nodectl::registry_cmd::tests::what_the_way_out_has_seen_counts"
   ] ++ lib.optionals shielded [
     # The shield store persists state, pointers, locks and the journal under the same

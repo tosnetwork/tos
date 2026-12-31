@@ -56,6 +56,8 @@ struct State {
     unreadable: bool,
     /// Only the state of the wallet is not told; its transactions are.
     wallet_unreadable: bool,
+    /// The two answers about the wallet do not agree.
+    wallet_changes: bool,
     /// An endpoint that lags.
     late: Late,
     /// The node has thrown the old transactions away.
@@ -135,6 +137,7 @@ impl FakeChain {
             next: Next::Executes,
             unreadable: false,
             wallet_unreadable: false,
+            wallet_changes: false,
             late: Late::default(),
             history_gone: false,
             history_gone_at: None,
@@ -316,22 +319,26 @@ impl RegistryChain for FakeChain {
             last,
         })
     }
-    async fn wallet(&self, address: &MsgAddressInt) -> anyhow::Result<WalletView> {
-        assert_eq!(*address, masterchain(WALLET));
+    async fn wallet(
+        &self,
+        address: &MsgAddressInt,
+    ) -> anyhow::Result<(u64, anyhow::Result<WalletView>)> {
+        // Both wallets have the same history.
+        assert!([WALLET, OTHER].map(masterchain).contains(address));
         let mut state = self.0.lock().unwrap();
         ensure!(!state.unreadable && !state.wallet_unreadable, "no answer");
         if let Some((old, view)) = &mut state.late.wallet
             && *old > 0
         {
             *old -= 1;
-            return Ok(*view);
+            return Ok((view.last_lt, Ok(*view)));
         }
-        Ok(WalletView {
-            seqno: state.seqno,
-            balance: state.balance,
-            time: state.time,
-            last_lt: state.wallet_steps.last().unwrap().position.lt,
-        })
+        let last_lt = state.wallet_steps.last().unwrap().position.lt;
+        if state.wallet_changes {
+            return Ok((last_lt, Err(anyhow::anyhow!("changed while it was read"))));
+        }
+        let (seqno, balance, time) = (state.seqno, state.balance, state.time);
+        Ok((last_lt, Ok(WalletView { seqno, balance, time, last_lt })))
     }
     async fn price(
         &self,
@@ -447,8 +454,33 @@ impl Desk {
         Self { _dir: dir, config, ui: Script::default() }
     }
 
+    fn record(&self) -> Record {
+        Journal::open(&self.config, -7, &id(POOL)).unwrap().record.clone()
+    }
+
+    fn save(&self, record: &Record) {
+        Journal::open(&self.config, -7, &id(POOL)).unwrap().save(record.clone()).unwrap();
+    }
+
     fn attempt(&self) -> Option<Attempt> {
-        Journal::open(&self.config, -7, &id(POOL)).unwrap().load().unwrap()
+        self.record().last
+    }
+
+    fn registry_lt(&self) -> u64 {
+        self.record().seen[&registry_address(0).unwrap().to_string()]
+    }
+
+    fn wallet_lt(&self) -> u64 {
+        self.record().seen[&masterchain(WALLET).to_string()]
+    }
+
+    /// Records a time of the wallet or of the registry. Returns the record.
+    fn know(&self, of_wallet: bool, lt: u64) -> Record {
+        let mut record = self.record();
+        let account = if of_wallet { masterchain(WALLET) } else { registry_address(0).unwrap() };
+        record.seen.insert(account.to_string(), lt);
+        self.save(&record);
+        record
     }
 
     async fn run(
@@ -813,7 +845,7 @@ async fn a_newer_state_counts_against_an_older_one_that_matches() {
         let mut desk = Desk::new();
         let outcome = desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
         assert!(matches!(&outcome, Outcome::Unknown(why) if why.contains(OLD)), "{outcome:?}");
-        assert_eq!(desk.attempt().unwrap().registry_lt, 2000);
+        assert_eq!(desk.registry_lt(), 2000);
         // The next run knows it too, and writes the address again.
         chain.change(|state| state.next = Next::Executes);
         chain.show_later(1, 1, &right_after_the_message());
@@ -843,7 +875,7 @@ async fn what_a_run_has_seen_counts_for_the_next_one() {
     assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
     chain.change(|state| append(&mut state.registry_steps, 5000, id(5), vec![], None));
     desk.run(&chain, &pooled(), Some(OLD)).await.unwrap_err();
-    assert_eq!(desk.attempt().unwrap().registry_lt, 5000);
+    assert_eq!(desk.registry_lt(), 5000);
 }
 
 /// The process ends in the pause after a look that has shown a newer state.
@@ -863,7 +895,7 @@ async fn what_a_poll_has_seen_survives_the_end_of_the_process() {
         let (account, wait) = (pooled(), std::time::Duration::from_millis(300));
         let run = desk.run(&chain, &account, Some(NEW));
         assert!(tokio::time::timeout(wait, run).await.is_err(), "the pause has an end");
-        assert_eq!(desk.attempt().unwrap().registry_lt, 2000, "{next:?}, {unreadable}");
+        assert_eq!(desk.registry_lt(), 2000, "{next:?}, {unreadable}");
         if next == Next::IsUndone {
             chain.change(|state| state.next = Next::Executes);
             chain.show_later(1, 1, &right_after_the_message());
@@ -876,7 +908,7 @@ async fn what_a_poll_has_seen_survives_the_end_of_the_process() {
 async fn an_older_state_of_the_wallet_makes_no_message() {
     let chain = FakeChain::new(row(WALLET, Some(OLD)));
     let mut desk = Desk::new();
-    let before = chain.wallet(&masterchain(WALLET)).await.unwrap();
+    let before = chain.wallet(&masterchain(WALLET)).await.unwrap().1.unwrap();
     assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
     chain.change(|state| state.late.wallet = Some((usize::MAX, before)));
     let error = desk.run(&chain, &pooled(), Some(OLD)).await.unwrap_err();
@@ -940,9 +972,9 @@ async fn a_history_that_is_gone_needs_a_person() {
     other.config = desk.config.clone();
     assert_eq!(other.forget(&chain, Some(OLD)).await.unwrap(), Outcome::NothingToDo);
     assert!(desk.attempt().unwrap().settled);
-    let mut attempt = desk.attempt().unwrap();
-    attempt.settled = false;
-    Journal::open(&desk.config, -7, &id(POOL)).unwrap().save(&attempt).unwrap();
+    let mut record = desk.record();
+    record.last.as_mut().unwrap().settled = false;
+    desk.save(&record);
 
     // The new message is followed on its own, so the old history is not needed any more.
     desk.ui.refuse = false;
@@ -967,10 +999,9 @@ async fn a_person_can_take_back_a_time_that_is_too_high() {
             state.next = Next::Executes;
             state.time = NOW + 1000;
         });
-        let mut attempt = desk.attempt().unwrap();
+        let attempt = desk.attempt().unwrap();
         assert_eq!(attempt.settled, settled);
-        *if of_wallet { &mut attempt.wallet_lt } else { &mut attempt.registry_lt } = WRONG;
-        Journal::open(&desk.config, -7, &id(POOL)).unwrap().save(&attempt).unwrap();
+        let record = desk.know(of_wallet, WRONG);
 
         // The error names the way out, and nothing is lowered without it.
         for _ in 0..2 {
@@ -981,7 +1012,7 @@ async fn a_person_can_take_back_a_time_that_is_too_high() {
         }
         desk.ui = Script { refuse: true, ..Script::default() };
         assert_eq!(desk.forget(&chain, None).await.unwrap(), Outcome::Cancelled, "{what}");
-        assert_eq!(desk.attempt().unwrap(), attempt, "{what}");
+        assert_eq!(desk.record(), record, "{what}");
         assert_eq!((desk.ui.asked.len(), chain.sent()), (1, 1), "{what}");
         let shown = desk.ui.lines.join("\n");
         let now = if of_wallet { 1001 } else { if settled { 1002 } else { 90 } };
@@ -998,9 +1029,9 @@ async fn a_person_can_take_back_a_time_that_is_too_high() {
             hex::encode(id(POOL))
         );
         let kept = std::fs::read_to_string(desk.config.with_file_name(name)).unwrap();
-        assert_eq!(serde_json::from_str::<Attempt>(&kept).unwrap(), attempt, "{what}");
-        let new = desk.attempt().unwrap();
-        assert!(new.settled && new.registry_lt < WRONG && new.wallet_lt < WRONG, "{what}");
+        assert_eq!(serde_json::from_str::<Record>(&kept).unwrap(), record, "{what}");
+        let settled = desk.attempt().unwrap().settled;
+        assert!(settled && desk.registry_lt().max(desk.wallet_lt()) < WRONG, "{what}");
         assert_eq!(desk.run(&chain, &pooled(), Some(OLD)).await.unwrap(), Outcome::Done);
     }
 }
@@ -1038,9 +1069,7 @@ async fn a_refusal_keeps_what_has_been_seen() {
                 append(&mut state.registry_steps, 2000, id(3), vec![], None);
                 append(&mut state.wallet_steps, 3000, id(4), vec![], None);
             });
-            let mut attempt = desk.attempt().unwrap();
-            *if of_wallet { &mut attempt.wallet_lt } else { &mut attempt.registry_lt } = WRONG;
-            Journal::open(&desk.config, -7, &id(POOL)).unwrap().save(&attempt).unwrap();
+            desk.know(of_wallet, WRONG);
             if !asked {
                 chain.change(|state| state.wallet_unreadable = true);
             }
@@ -1048,9 +1077,8 @@ async fn a_refusal_keeps_what_has_been_seen() {
             let outcome = desk.forget(&chain, Some(NEW)).await;
             assert_eq!(outcome.is_ok(), asked, "{what}: {outcome:?}");
             assert_eq!(desk.ui.asked.len(), usize::from(asked), "{what}");
-            let kept = desk.attempt().unwrap();
             let expected = if of_wallet { (2000, WRONG) } else { (WRONG, 3000) };
-            assert_eq!((kept.registry_lt, kept.wallet_lt), expected, "{what}");
+            assert_eq!((desk.registry_lt(), desk.wallet_lt()), expected, "{what}");
             // The older state that shows the wanted address no longer counts.
             chain.show_later(0, 1, &before);
             desk.run(&chain, &pooled(), Some(NEW)).await.unwrap_err();
@@ -1076,18 +1104,153 @@ async fn what_a_run_without_a_message_has_seen_counts() {
     assert_eq!((desk.ui.asked.len(), chain.sent()), (0, 0));
 
     // A time that is too high has the same way out as after a message.
-    let mut record = desk.attempt().unwrap();
-    record.registry_lt = WRONG;
-    Journal::open(&desk.config, -7, &id(POOL)).unwrap().save(&record).unwrap();
+    desk.know(false, WRONG);
     let error = desk.run(&chain, &pooled(), Some(NEW)).await.unwrap_err();
     assert!(format!("{error:#}").contains("--forget-earlier"), "{error:#}");
     assert_eq!(desk.forget(&chain, Some(NEW)).await.unwrap(), Outcome::NothingToDo);
     assert_eq!((desk.ui.asked.len(), chain.sent()), (1, 0));
     let shown = desk.ui.lines.join("\n");
     assert!(shown.contains("no message was sent") && !shown.contains("sequence number"), "{shown}");
-    assert_eq!(desk.attempt().unwrap().registry_lt, 2000);
+    assert_eq!(desk.registry_lt(), 2000);
     // The first message starts from there.
     assert_eq!(desk.run(&chain, &pooled(), Some(OLD)).await.unwrap(), Outcome::Done);
+    assert_eq!(chain.sent(), 1);
+}
+
+/// An account whose operator is another wallet than the one that has paid before.
+fn other_wallet() -> Account {
+    Account { validator_id: masterchain(POOL), wallet: masterchain(OTHER) }
+}
+
+/// What a run sees of its wallet counts also when the last message came from another one, and
+/// however the run ends.
+#[tokio::test]
+async fn what_is_seen_of_another_wallet_counts() {
+    // The person refuses, the wallet cannot pay, or it changes while it is read.
+    for (refuses, balance, changes) in
+        [(true, 10_000_000_000, false), (false, 1, false), (false, 10_000_000_000, true)]
+    {
+        let chain = FakeChain::new(row(WALLET, Some(OLD)));
+        let mut desk = Desk::new();
+        assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+        let before = chain.wallet(&masterchain(OTHER)).await.unwrap().1.unwrap();
+        chain.change(|state| {
+            state.row = row(OTHER, Some(NEW));
+            append(&mut state.wallet_steps, 3000, id(4), vec![], None);
+            state.seqno += 1;
+            (state.balance, state.wallet_changes) = (balance, changes);
+        });
+        desk.ui.refuse = true;
+        let outcome = desk.run(&chain, &other_wallet(), Some(OLD)).await;
+        assert_eq!(outcome.ok(), refuses.then_some(Outcome::Cancelled));
+
+        // The sequence number of the older state is used up.
+        desk.ui.refuse = false;
+        chain.change(|state| {
+            state.balance = 10_000_000_000;
+            state.late.wallet = Some((usize::MAX, before));
+        });
+        let error = desk.run(&chain, &other_wallet(), Some(OLD)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("older state"), "{error:#}");
+        assert_eq!((chain.signed().len(), chain.sent()), (1, 1));
+    }
+}
+
+/// The last message went to another registry than the one that the network names now.
+#[tokio::test]
+async fn what_is_seen_of_another_registry_counts() {
+    // The person refuses, there is nothing to do, or the pool has not staked yet.
+    for (to, staked) in [(OLD, true), (NEW, true), (OLD, false)] {
+        let chain = FakeChain::new(row(WALLET, Some(OLD)));
+        let mut desk = Desk::new();
+        assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Done);
+        let name = format!("tosctl-config.json.registry-{}.network-7.json", hex::encode(id(POOL)));
+        let file = desk.config.with_file_name(name);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let [here, elsewhere] = [0, 1].map(|salt| registry_address(salt).unwrap().to_string());
+        assert!(text.contains(&here));
+        let text = text.replace(&here, &elsewhere);
+        secrets_vault::private_file::write_private_atomic(&file, text.as_bytes()).unwrap();
+
+        let before = (FakeChain::table(row(WALLET, Some(OLD))), chain.registry_now().1);
+        chain.change(|state| {
+            append(&mut state.registry_steps, 2000, id(3), vec![], None);
+            state.election = (!staked).then(Vec::new);
+        });
+        desk.ui.refuse = true;
+        let outcome = desk.run(&chain, &pooled(), Some(to)).await;
+        assert_eq!(outcome.is_ok(), staked, "{outcome:?}");
+        // The older state shows the address that is asked for now.
+        chain.change(|state| state.election = None);
+        chain.show_later(0, usize::MAX, &before);
+        let error = desk.run(&chain, &pooled(), Some(OLD)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("older state"), "{error:#}");
+        assert_eq!(chain.sent(), 1);
+    }
+}
+
+/// What has been seen is in the file before anything else happens, and only rises.
+#[test]
+fn a_time_is_written_when_it_is_seen() {
+    let desk = Desk::new();
+    let [wallet, other] = [WALLET, OTHER].map(masterchain);
+    let written = || {
+        let name = format!("tosctl-config.json.registry-{}.network-7.json", hex::encode(id(POOL)));
+        let text = std::fs::read_to_string(desk.config.with_file_name(name)).unwrap();
+        serde_json::from_str::<Record>(&text).unwrap()
+    };
+    let mut journal = Journal::open(&desk.config, -7, &id(POOL)).unwrap();
+    journal.see(&wallet, 5).unwrap();
+    journal.see(&other, 3).unwrap();
+    assert!(journal.see(&wallet, 4).is_err());
+    let expected = [(wallet.to_string(), 5), (other.to_string(), 3)];
+    assert_eq!(written().seen, expected.into());
+    // A lower time counts at once, and is written when a person has agreed.
+    journal.lowered.insert(wallet.to_string(), 2);
+    journal.see(&wallet, 3).unwrap();
+    assert!(journal.see(&wallet, 2).is_err());
+    assert_eq!(written().seen[&wallet.to_string()], 5);
+    journal.settle().unwrap();
+    assert_eq!(written().seen[&wallet.to_string()], 3);
+}
+
+/// A state that would be forgotten could hide a message, so the last place is the last.
+#[test]
+fn a_record_that_is_full_forgets_nothing() {
+    let desk = Desk::new();
+    let mut journal = Journal::open(&desk.config, -7, &id(POOL)).unwrap();
+    for account in 0..MAX_ACCOUNTS {
+        journal.see(&masterchain(account as u8), 1).unwrap();
+    }
+    let one_more = masterchain(MAX_ACCOUNTS as u8);
+    let error = journal.see(&one_more, 1).unwrap_err().to_string();
+    assert!(error.contains("nothing is sent") && error.contains("move the file away"), "{error}");
+    // Those that are known go on.
+    journal.see(&masterchain(0), 2).unwrap();
+    drop(journal);
+    let record = desk.record();
+    assert_eq!((record.seen.len(), record.seen[&masterchain(0).to_string()]), (MAX_ACCOUNTS, 2));
+    assert!(!record.seen.contains_key(&one_more.to_string()));
+}
+
+#[tokio::test]
+async fn a_damaged_record_stops_the_command() {
+    let chain = FakeChain::new(row(WALLET, Some(OLD)));
+    let mut desk = Desk::new();
+    desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
+    let name = format!("tosctl-config.json.registry-{}.network-7.json", hex::encode(id(POOL)));
+    let file = desk.config.with_file_name(name);
+    let whole: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    // Without the part about the message it does not say that there was none.
+    for part in ["network", "seen", "last"] {
+        let mut damaged = whole.clone();
+        damaged.as_object_mut().unwrap().remove(part);
+        let text = damaged.to_string();
+        secrets_vault::private_file::write_private_atomic(&file, text.as_bytes()).unwrap();
+        let error = desk.run(&chain, &pooled(), Some(OLD)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("is damaged"), "{part}: {error:#}");
+    }
     assert_eq!(chain.sent(), 1);
 }
 
@@ -1097,13 +1260,11 @@ async fn a_message_that_can_still_be_taken_is_not_given_up() {
     let chain = FakeChain::new(row(WALLET, Some(OLD))).with(|state| state.next = Next::IsNeverSeen);
     let mut desk = Desk::new();
     desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
-    let mut attempt = desk.attempt().unwrap();
-    attempt.wallet_lt = 9_000_000;
-    Journal::open(&desk.config, -7, &id(POOL)).unwrap().save(&attempt).unwrap();
+    let record = desk.know(true, 9_000_000);
     desk.ui.asked.clear();
     let error = desk.forget(&chain, None).await.unwrap_err().to_string();
     assert!(error.contains("in 121 seconds") && desk.ui.asked.is_empty(), "{error}");
-    assert_eq!(desk.attempt().unwrap(), attempt);
+    assert_eq!(desk.record(), record);
     // Without a record, or with one that holds nothing back, there is nothing to ask.
     let mut other = Desk::new();
     assert_eq!(other.forget(&chain, Some(OLD)).await.unwrap(), Outcome::NothingToDo);
@@ -1167,9 +1328,13 @@ fn the_lock_file_is_not_a_link() {
 #[tokio::test]
 async fn a_search_from_an_older_state_decides_nothing() {
     let chain = FakeChain::new(row(WALLET, Some(OLD)));
-    let step = find(&chain, &masterchain(WALLET), 0, &mut 101, |_| false).await;
+    let wallet = masterchain(WALLET);
+    let mut journal = Journal::default();
+    journal.see(&wallet, 100).unwrap();
+    assert!(find(&chain, &mut journal, &wallet, 0, |_| false).await.unwrap().is_none());
+    journal.see(&wallet, 101).unwrap();
+    let step = find(&chain, &mut journal, &wallet, 0, |_| false).await;
     assert!(step.unwrap_err().to_string().contains("older state"));
-    assert!(find(&chain, &masterchain(WALLET), 0, &mut 100, |_| false).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1187,8 +1352,8 @@ async fn an_older_state_decides_nothing() {
     let mut desk = Desk::new();
     desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
     chain.change(|state| state.seqno -= 1);
-    let mut attempt = desk.attempt().unwrap();
-    let error = fate(&chain, &mut attempt).await.unwrap_err().to_string();
+    let attempt = desk.attempt().unwrap();
+    let error = fate(&chain, &mut Journal::default(), &attempt).await.unwrap_err().to_string();
     assert!(error.contains("old state"), "{error}");
 }
 
@@ -1198,7 +1363,8 @@ async fn an_incomplete_history_decides_nothing() {
     let mut desk = Desk::new();
     desk.run(&chain, &pooled(), Some(NEW)).await.unwrap();
     let mut attempt = desk.attempt().unwrap();
-    assert_eq!(fate(&chain, &mut attempt).await.unwrap(), Fate::Executed);
+    let journal = &mut Journal::default();
+    assert_eq!(fate(&chain, journal, &attempt).await.unwrap(), Fate::Executed);
     chain.change(|state| {
         // Two later transactions, and the one between them and ours is left out.
         append(&mut state.wallet_steps, 2000, id(3), vec![], None);
@@ -1206,7 +1372,7 @@ async fn an_incomplete_history_decides_nothing() {
         state.wallet_steps.remove(2);
     });
     attempt.message_hash = hex::encode(id(5));
-    let error = fate(&chain, &mut attempt).await.unwrap_err().to_string();
+    let error = fate(&chain, journal, &attempt).await.unwrap_err().to_string();
     assert!(error.contains("history"), "{error}");
 }
 
@@ -1228,7 +1394,7 @@ async fn nothing_is_signed_before_the_operator_agrees() {
     desk.ui.refuse = true;
     assert_eq!(desk.run(&chain, &pooled(), Some(NEW)).await.unwrap(), Outcome::Cancelled);
     assert_eq!((desk.ui.asked.len(), chain.signed().len()), (1, 0));
-    assert!(!desk.attempt().unwrap().is_message());
+    assert!(desk.attempt().is_none());
     let order =
         Order { relay: None, address: Some(address(NEW)), yes: true, forget_earlier: false };
     let outcome = set_address(&chain, &pooled(), &order, &desk.config, &mut desk.ui).await;
@@ -1342,7 +1508,7 @@ fn a_copy_of_the_lock_in_a_child_process_holds_nobody_out() {
     let desk = Desk::new();
     let journal = Journal::open(&desk.config, -7, &id(POOL)).unwrap();
     // A child has the same open file until it starts its own program.
-    let copy = journal.lock.try_clone().unwrap();
+    let copy = journal.file.as_ref().unwrap().lock.try_clone().unwrap();
     assert!(Journal::open(&desk.config, -7, &id(POOL)).is_err());
     drop(journal);
     assert!(Journal::open(&desk.config, -7, &id(POOL)).is_ok());

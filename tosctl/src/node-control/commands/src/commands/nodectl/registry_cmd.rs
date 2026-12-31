@@ -28,8 +28,10 @@ use contracts::{
         relay_address_body, relay_rows,
     },
 };
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     net::SocketAddrV4,
     os::unix::fs::OpenOptionsExt,
@@ -48,6 +50,9 @@ const OLDER_ANSWERS: usize = 15;
 const NOTHING_SENT: &str = "nothing is sent";
 /// Transactions of one account that are searched for a message.
 const HISTORY_PAGES: usize = 32;
+/// Accounts whose newest state one record keeps: registries, and wallets that have paid for the
+/// row. None is dropped for another one; a command that needs one more stops.
+const MAX_ACCOUNTS: usize = 64;
 
 #[derive(clap::Args, Clone)]
 #[command(about = "The validator registry: this validator's address, and the relays")]
@@ -248,7 +253,11 @@ trait RegistryChain: Sync {
     /// Configuration parameter 46, empty when it is absent.
     async fn named_registry(&self) -> anyhow::Result<Option<[u8; 32]>>;
     async fn account(&self, address: &MsgAddressInt) -> anyhow::Result<AccountView>;
-    async fn wallet(&self, address: &MsgAddressInt) -> anyhow::Result<WalletView>;
+    /// The newest time that the answers about the wallet show, and the wallet, if they agree.
+    async fn wallet(
+        &self,
+        address: &MsgAddressInt,
+    ) -> anyhow::Result<(u64, anyhow::Result<WalletView>)>;
     /// The contract's own price of a message, from one of its getters.
     async fn price(
         &self,
@@ -287,8 +296,6 @@ trait Ui: Send {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Attempt {
-    /// The global id of the network it was sent on.
-    network: i32,
     wallet: String,
     registry: String,
     /// What it writes, for a person to read.
@@ -298,74 +305,56 @@ struct Attempt {
     message_hash: String,
     /// The wallet's last transaction before it.
     after_lt: u64,
-    /// The newest state of the registry, and of the wallet, that the chain has shown to this
-    /// command: the logical time of the last transaction. An older answer decides nothing.
-    registry_lt: u64,
-    wallet_lt: u64,
     /// Whether its fate is known.
     settled: bool,
 }
 
-/// The newest state of the registry and of the wallet that is known.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Seen {
-    registry: u64,
-    wallet: u64,
-}
-
 impl Attempt {
-    /// The record of a run that has sent nothing: only what it has seen.
-    fn none(network: i32, registry: &MsgAddressInt, wallet: &MsgAddressInt, seen: Seen) -> Self {
-        Self {
-            network,
-            wallet: wallet.to_string(),
-            registry: registry.to_string(),
-            entry: String::new(),
-            seqno: 0,
-            valid_until: 0,
-            message_hash: String::new(),
-            after_lt: seen.wallet,
-            registry_lt: seen.registry,
-            wallet_lt: seen.wallet,
-            settled: true,
-        }
-    }
-
-    /// Whether it stands for a message.
-    fn is_message(&self) -> bool {
-        !self.message_hash.is_empty()
-    }
-
-    /// This record, with the times of `before` where those are higher.
-    fn not_lower_than(&self, before: &Self) -> Self {
-        Self {
-            registry_lt: self.registry_lt.max(before.registry_lt),
-            wallet_lt: self.wallet_lt.max(before.wallet_lt),
-            ..self.clone()
-        }
-    }
-
-    /// What the record says about these two accounts. Another deployment is another account.
-    fn seen(&self, registry: &MsgAddressInt, wallet: &MsgAddressInt) -> Seen {
-        let known = |same, lt| if same { lt } else { 0 };
-        Seen {
-            registry: known(self.registry == registry.to_string(), self.registry_lt),
-            wallet: known(self.wallet == wallet.to_string(), self.wallet_lt),
-        }
+    /// For a person to find it in an explorer.
+    fn described(&self) -> String {
+        format!(
+            "{}, wallet {}, sequence number {}, expired at {} (Unix time), message {}",
+            self.entry, self.wallet, self.seqno, self.valid_until, self.message_hash
+        )
     }
 }
 
-/// The last attempt for one row on one network, in a file beside the configuration. The same
-/// accounts exist on every network, and another one says nothing about the message.
-#[derive(Debug)]
-struct Journal {
+/// What is known about one row on one network. The two parts are independent: what has been seen
+/// counts whatever the last message was, and also without one.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    /// The global id of the network.
     network: i32,
+    /// The newest state of each account that the chain has shown to this command: the logical
+    /// time of its last transaction. An older answer decides nothing.
+    seen: BTreeMap<String, u64>,
+    /// The last message. The file has to say so when there is none.
+    #[serde(deserialize_with = "Option::deserialize")]
+    last: Option<Attempt>,
+}
+
+/// The record in a file beside the configuration. The same accounts exist on every network, and
+/// another one says nothing about the message. The default one has no file: it is for a command
+/// that sends nothing, and lasts as long as the command.
+#[derive(Debug, Default)]
+struct Journal {
+    /// As it is in the file.
+    record: Record,
+    /// Times below the recorded ones, to which a person has not agreed yet. They count for this
+    /// run and are not written.
+    lowered: BTreeMap<String, u64>,
+    file: Option<RecordFile>,
+}
+
+#[derive(Debug)]
+struct RecordFile {
     path: PathBuf,
     /// Held for as long as this value lives. The system releases it when the process ends.
     lock: File,
 }
 
-impl Drop for Journal {
+impl Drop for RecordFile {
     /// Closing the file is not enough while a child process that was just started has a copy.
     fn drop(&mut self) {
         // The system still does it at the end of this process.
@@ -374,8 +363,8 @@ impl Drop for Journal {
 }
 
 impl Journal {
-    /// Opens the record of this network and keeps every other run for this row out. Without that, a second
-    /// run could read the record before the first one writes it, and pay as well.
+    /// Opens the record of this network and keeps every other run for this row out. Without that, a
+    /// second run could read the record before the first one writes it, and pay as well.
     fn open(config: &Path, network: i32, key: &[u8; 32]) -> anyhow::Result<Self> {
         let id = hex::encode(key);
         let name = config.file_name().context("the configuration path names no file")?;
@@ -411,74 +400,111 @@ impl Journal {
                  Wait for its result"
             )
         })?;
-        Ok(Self { network, path, lock })
-    }
-
-    fn load(&self) -> anyhow::Result<Option<Attempt>> {
-        if !self.path.try_exists()? {
-            return Ok(None);
-        }
-        let text = secrets_vault::private_file::read_regular(&self.path)?;
-        let attempt = serde_json::from_str::<Attempt>(&text).with_context(|| {
-            format!(
-                "{} is damaged, so an earlier message may be forgotten. Compare the last \
+        let record = if path.try_exists()? {
+            let text = secrets_vault::private_file::read_regular(&path)?;
+            serde_json::from_str(&text).with_context(|| {
+                format!(
+                    "{} is damaged, so an earlier message may be forgotten. Compare the last \
                      messages of the wallet with the registry in an explorer, then move the file \
                      away",
-                self.path.display()
-            )
-        })?;
+                    path.display()
+                )
+            })?
+        } else {
+            Record { network, ..Record::default() }
+        };
         ensure!(
-            attempt.network == self.network,
-            "{} is about a message on network {}, and this is network {}; nothing is sent",
-            self.path.display(),
-            attempt.network,
-            self.network
+            record.network == network,
+            "{} is about a message on network {}, and this is network {network}; nothing is sent",
+            path.display(),
+            record.network
         );
-        Ok(Some(attempt))
+        Ok(Self { record, file: Some(RecordFile { path, lock }), ..Self::default() })
     }
 
-    /// Keeps the newest states with the record, also of a run that sends nothing. Without a record
-    /// nothing was sent that an older state could hide.
-    fn note(
-        &self,
-        registry: &MsgAddressInt,
-        wallet: &MsgAddressInt,
-        seen: Seen,
-    ) -> anyhow::Result<()> {
-        let Some(mut attempt) = self.load()? else {
-            return self.save(&Attempt::none(self.network, registry, wallet, seen));
-        };
-        let before = attempt.clone();
-        if attempt.registry == registry.to_string() {
-            attempt.registry_lt = attempt.registry_lt.max(seen.registry);
+    fn path(&self) -> &Path {
+        self.file.as_ref().map_or(Path::new(""), |file| &file.path)
+    }
+
+    /// The record is not changed when it cannot be written.
+    fn save(&mut self, record: Record) -> anyhow::Result<()> {
+        if self.file.is_some() {
+            let path = self.path();
+            ensure!(
+                record.seen.len() <= MAX_ACCOUNTS,
+                "{} already has the states of {MAX_ACCOUNTS} accounts, and this command needs one \
+                 more; nothing is sent. Compare the last messages of the wallet with the registry \
+                 in an explorer, then move the file away",
+                path.display()
+            );
+            write_record(path, &record)?;
         }
-        if attempt.wallet == wallet.to_string() {
-            attempt.wallet_lt = attempt.wallet_lt.max(seen.wallet);
-        }
-        if attempt == before { Ok(()) } else { self.save(&attempt) }
+        self.record = record;
+        Ok(())
     }
 
     /// Writes a copy beside the record, under a name that no other one has.
-    fn keep(&self, attempt: &Attempt) -> anyhow::Result<PathBuf> {
+    fn keep(&self) -> anyhow::Result<PathBuf> {
         for number in 1..u32::MAX {
-            let path = self.path.with_extension(format!("earlier-{number}.json"));
+            let path = self.path().with_extension(format!("earlier-{number}.json"));
             if !path.try_exists()? {
-                self.save_as(&path, attempt)?;
+                write_record(&path, &self.record)?;
                 return Ok(path);
             }
         }
-        anyhow::bail!("too many earlier records beside {}", self.path.display())
+        anyhow::bail!("too many earlier records beside {}", self.path().display())
     }
 
-    fn save(&self, attempt: &Attempt) -> anyhow::Result<()> {
-        self.save_as(&self.path, attempt)
+    fn known(&self, account: &str) -> u64 {
+        let known = self.lowered.get(account).or_else(|| self.record.seen.get(account));
+        known.copied().unwrap_or_default()
     }
 
-    fn save_as(&self, path: &Path, attempt: &Attempt) -> anyhow::Result<()> {
-        let text = serde_json::to_vec_pretty(attempt)?;
-        secrets_vault::private_file::write_private_atomic(path, &text)
-            .with_context(|| format!("cannot write {}", path.display()))
+    /// Every state of an account passes here before anything is decided on it. An older one than
+    /// before is refused. A newer one takes its place, also when it then shows something else than
+    /// what is wanted, and it is in the file when this returns.
+    fn see(&mut self, account: &MsgAddressInt, shown: u64) -> anyhow::Result<()> {
+        let name = account.to_string();
+        let known = self.known(&name);
+        ensure!(
+            shown >= known,
+            "the RPC endpoints show an older state of {account} than this command has seen before: \
+             its last transaction there has the logical time {shown}, and {known} is known. Repeat \
+             the command later, or take the endpoint that lags out of the configuration. If the \
+             known time came from a wrong endpoint, take that one out and repeat the command with \
+             --forget-earlier: it shows both times and asks before it starts from the present state"
+        );
+        if let Some(lowered) = self.lowered.get_mut(&name) {
+            *lowered = shown;
+        }
+        if self.record.seen.get(&name).is_none_or(|seen| *seen < shown) {
+            let mut record = self.record.clone();
+            record.seen.insert(name, shown);
+            self.save(record)?;
+        }
+        Ok(())
     }
+
+    fn sending(&mut self, attempt: Attempt) -> anyhow::Result<()> {
+        self.save(Record { last: Some(attempt), ..self.record.clone() })
+    }
+
+    /// The fate of the last message is known, or a person has given up on it. The lowered times,
+    /// which only a person allows, are written with it.
+    fn settle(&mut self) -> anyhow::Result<()> {
+        let mut record = self.record.clone();
+        record.seen.extend(std::mem::take(&mut self.lowered));
+        if let Some(last) = &mut record.last {
+            last.settled = true;
+        }
+        self.save(record)
+    }
+}
+
+fn write_record(path: &Path, record: &Record) -> anyhow::Result<()> {
+    let text = serde_json::to_vec_pretty(record)?;
+    secrets_vault::private_file::write_private_atomic(path, &text)
+        .with_context(|| format!("cannot write {}", path.display()))
 }
 
 /// What the chain shows about a message.
@@ -522,18 +548,57 @@ impl Outcome {
     }
 }
 
-/// The transaction that `matches`, going back from the newest one down to `after_lt`. The newest
-/// one is not older than `known`, which becomes its time.
+/// Asks for the state of an account, and `again` as often while the answer is older than what is
+/// known: the endpoints take turns, and one that lags catches up.
+async fn newest<'a, T: Send>(
+    chain: &dyn RegistryChain,
+    journal: &mut Journal,
+    address: &MsgAddressInt,
+    again: usize,
+    ask: impl Fn() -> BoxFuture<'a, anyhow::Result<T>> + Send + Sync,
+    lt: fn(&T) -> u64,
+) -> anyhow::Result<T> {
+    let mut state = ask().await?;
+    for _ in 0..again {
+        if lt(&state) >= journal.known(&address.to_string()) {
+            break;
+        }
+        chain.pause().await;
+        state = ask().await?;
+    }
+    journal.see(address, lt(&state))?;
+    Ok(state)
+}
+
+async fn read_account(
+    chain: &dyn RegistryChain,
+    journal: &mut Journal,
+    address: &MsgAddressInt,
+    again: usize,
+) -> anyhow::Result<AccountView> {
+    newest(chain, journal, address, again, || chain.account(address), |view| view.last.lt).await
+}
+
+/// An older state of the wallet shows a sequence number that is used up.
+async fn read_wallet(
+    chain: &dyn RegistryChain,
+    journal: &mut Journal,
+    address: &MsgAddressInt,
+    again: usize,
+) -> anyhow::Result<WalletView> {
+    newest(chain, journal, address, again, || chain.wallet(address), |(lt, _)| *lt).await?.1
+}
+
+/// The transaction that `matches`, going back from the newest one down to `after_lt`.
 async fn find(
     chain: &dyn RegistryChain,
+    journal: &mut Journal,
     address: &MsgAddressInt,
     after_lt: u64,
-    known: &mut u64,
     matches: impl Fn(&Step) -> bool + Send,
 ) -> anyhow::Result<Option<Step>> {
-    let mut next = chain.account(address).await?.last;
     // An older state would hide the transaction, and the search would miss it in silence.
-    not_older(address, next.lt, known)?;
+    let mut next = read_account(chain, journal, address, 0).await?.last;
     for _ in 0..HISTORY_PAGES {
         if next.lt <= after_lt {
             return Ok(None);
@@ -555,15 +620,17 @@ async fn find(
     anyhow::bail!("the history of {address} is too long to search")
 }
 
-/// Also notes every state that it reads, for all later decisions.
-async fn fate(chain: &dyn RegistryChain, attempt: &mut Attempt) -> anyhow::Result<Fate> {
+async fn fate(
+    chain: &dyn RegistryChain,
+    journal: &mut Journal,
+    attempt: &Attempt,
+) -> anyhow::Result<Fate> {
     let address = attempt.wallet.parse::<MsgAddressInt>()?;
-    let wallet = chain.wallet(&address).await?;
+    let wallet = read_wallet(chain, journal, &address, 0).await?;
     ensure!(
         wallet.seqno >= attempt.seqno,
         "the wallet has a lower sequence number than before; this may be an old state"
     );
-    not_older(&address, wallet.last_lt, &mut attempt.wallet_lt)?;
     if wallet.seqno == attempt.seqno {
         // Both are of the same block, so the wallet has refused the message from here on.
         let expired = wallet.time > u64::from(attempt.valid_until);
@@ -574,7 +641,7 @@ async fn fate(chain: &dyn RegistryChain, attempt: &mut Attempt) -> anyhow::Resul
         });
     }
     let hash = &attempt.message_hash;
-    let sent = find(chain, &address, attempt.after_lt, &mut attempt.wallet_lt, |step| {
+    let sent = find(chain, journal, &address, attempt.after_lt, |step| {
         step.inbound.is_some_and(|inbound| hex::encode(inbound) == *hash)
     })
     .await?;
@@ -588,9 +655,9 @@ async fn fate(chain: &dyn RegistryChain, attempt: &mut Attempt) -> anyhow::Resul
         return Ok(Fate::NotSent("the wallet accepted the message but did not pay for it"));
     };
     let registry = attempt.registry.parse::<MsgAddressInt>()?;
-    let known = &mut attempt.registry_lt;
     let received =
-        find(chain, &registry, sent.position.lt, known, |step| step.inbound == Some(order)).await?;
+        find(chain, journal, &registry, sent.position.lt, |step| step.inbound == Some(order))
+            .await?;
     Ok(match received {
         None => Fate::OnTheWay,
         Some(Step { failure: None, .. }) => Fate::Executed,
@@ -598,138 +665,130 @@ async fn fate(chain: &dyn RegistryChain, attempt: &mut Attempt) -> anyhow::Resul
     })
 }
 
-/// Sets a bound that the endpoints no longer reach to what they show at most, and says so. The
-/// caller does not write it down before a person has agreed.
+/// Lowers a time that the endpoints no longer reach to what they show at most, and says so. It is
+/// not written before a person has agreed.
 async fn lower(
     chain: &dyn RegistryChain,
+    journal: &mut Journal,
     what: &str,
     account: &str,
-    known: &mut u64,
 ) -> anyhow::Result<Option<String>> {
     let address = account.parse::<MsgAddressInt>()?;
+    let known = journal.known(account);
     let mut newest = None;
     for _ in 0..OLDER_ANSWERS {
         // A read that fails says nothing about the time.
         newest = newest.max(chain.account(&address).await.ok().map(|view| view.last.lt));
-        if let Some(present) = newest.filter(|newest| newest >= known) {
+        if let Some(present) = newest.filter(|newest| *newest >= known) {
             // Nothing to lower. What has been seen counts all the same.
-            *known = present;
+            journal.see(&address, present)?;
             return Ok(None);
         }
         chain.pause().await;
     }
     Ok(newest.map(|newest| {
-        let line = format!(
+        journal.lowered.insert(account.to_owned(), newest);
+        format!(
             "{what} {account}: the logical time {known} is known, and the endpoints now show at \
              most {newest}"
-        );
-        *known = newest;
-        line
+        )
     }))
 }
 
 /// An earlier message that could still arrive would undo what this run writes. Its result comes
 /// from the chain; no length of time stands for it, because what the wallet has sent on has no
-/// expiry. Returns what this run may not fall behind, and nothing when it must not go on.
+/// expiry. Returns whether this run may go on.
 async fn settle_earlier(
     chain: &dyn RegistryChain,
     registry: &MsgAddressInt,
     wallet: &MsgAddressInt,
     forget_earlier: bool,
-    journal: &Journal,
+    journal: &mut Journal,
     ui: &mut dyn Ui,
-) -> anyhow::Result<Option<Seen>> {
-    let Some(mut attempt) = journal.load()? else {
-        return Ok(Some(Seen::default()));
-    };
-    let before = attempt.clone();
+) -> anyhow::Result<bool> {
+    let last = journal.record.last.clone();
     let mut lowered = Vec::new();
     if forget_earlier {
-        let Attempt { registry, registry_lt, wallet, wallet_lt, .. } = &mut attempt;
-        lowered.extend(lower(chain, "registry", registry, registry_lt).await?);
-        lowered.extend(lower(chain, "wallet", wallet, wallet_lt).await?);
-        journal.save(&attempt.not_lower_than(&before))?;
+        let mut accounts =
+            BTreeSet::from([("registry", registry.to_string()), ("wallet", wallet.to_string())]);
+        if let Some(last) = &last {
+            accounts.insert(("registry", last.registry.clone()));
+            accounts.insert(("wallet", last.wallet.clone()));
+        }
+        accounts.retain(|(_, account)| journal.record.seen.contains_key(account));
+        for (what, account) in &accounts {
+            lowered.extend(lower(chain, journal, what, account).await?);
+        }
     }
-    if attempt.settled && lowered.is_empty() {
-        return Ok(Some(attempt.seen(registry, wallet)));
+    let unsettled = last.as_ref().filter(|last| !last.settled);
+    if unsettled.is_none() && lowered.is_empty() {
+        return Ok(true);
     }
     let undecided = "an earlier message of this command may still take effect, and its result \
                      cannot be read; nothing is sent";
-    let mut known = attempt.seen(registry, wallet).wallet;
-    let now = read_wallet(chain, wallet, &mut known).await.context(undecided)?.time;
-    if attempt.wallet == wallet.to_string() {
-        attempt.wallet_lt = known;
+    let present = read_wallet(chain, journal, wallet, OLDER_ANSWERS).await;
+    let now = present.context(undecided)?.time;
+    let mut reason = "its result was known".to_owned();
+    if let Some(attempt) = unsettled {
+        let waiting;
+        (reason, waiting) = match fate(chain, journal, attempt).await {
+            Ok(Fate::Executed | Fate::Refused(_) | Fate::NotSent(_)) if lowered.is_empty() => {
+                journal.settle()?;
+                return Ok(true);
+            }
+            Ok(fate @ (Fate::Executed | Fate::Refused(_) | Fate::NotSent(_))) => {
+                (format!("by what the endpoints show now: {fate:?}"), false)
+            }
+            Ok(Fate::Waiting) => ("the wallet can still take it".to_owned(), true),
+            Ok(Fate::OnTheWay) => {
+                ("the wallet has sent it, and the registry does not show it yet".to_owned(), false)
+            }
+            Err(error) => (format!("{error:#}"), false),
+        };
+        let valid_until = u64::from(attempt.valid_until);
+        if waiting || now <= valid_until {
+            anyhow::bail!(
+                "an earlier message of this command may still take effect: {reason}. Nothing is \
+                 sent. Repeat the command in {} seconds",
+                valid_until.saturating_sub(now).saturating_add(1)
+            );
+        }
+        if !forget_earlier {
+            anyhow::bail!(
+                "the result of an earlier message is unknown: {reason}. Nothing is sent, because \
+                 it may still take effect ({}). Repeat the command in a minute. If the result \
+                 stays unknown, for example because the node no longer keeps that history, look \
+                 the message up in an explorer. When it has reached the registry {}, or cannot \
+                 reach it any more, repeat the command with --forget-earlier",
+                attempt.described(),
+                attempt.registry
+            );
+        }
     }
-    let fate = if attempt.is_message() {
-        fate(chain, &mut attempt).await
-    } else {
-        Ok(Fate::NotSent("no message was sent"))
+    let question = match &last {
+        None => {
+            ui.show("no message was sent from here before");
+            "Have you seen in an explorer that the endpoints show the present state?"
+        }
+        Some(last) => {
+            ui.show(&format!("earlier message: {}", last.described()));
+            ui.show(&format!("its state: {reason}"));
+            ui.show("If it still arrives, it replaces what this command writes now.");
+            if lowered.is_empty() {
+                "Have you seen in an explorer that it cannot arrive any more?"
+            } else {
+                "Have you seen in an explorer that it cannot arrive any more, and that the \
+                 endpoints show the present state?"
+            }
+        }
     };
-    // Also without a result. A lower time waits for the answer of a person.
-    journal.save(&attempt.not_lower_than(&before))?;
-    let (reason, waiting) = match fate {
-        _ if attempt.settled => ("its result was known".to_owned(), false),
-        Ok(fate @ (Fate::Executed | Fate::Refused(_) | Fate::NotSent(_)))
-            if !lowered.is_empty() =>
-        {
-            (format!("by what the endpoints show now: {fate:?}"), false)
-        }
-        Ok(Fate::Executed | Fate::Refused(_) | Fate::NotSent(_)) => {
-            attempt.settled = true;
-            journal.save(&attempt)?;
-            return Ok(Some(attempt.seen(registry, wallet)));
-        }
-        Ok(Fate::Waiting) => ("the wallet can still take it".to_owned(), true),
-        Ok(Fate::OnTheWay) => {
-            ("the wallet has sent it, and the registry does not show it yet".to_owned(), false)
-        }
-        Err(error) => (format!("{error:#}"), false),
-    };
-    let valid_until = u64::from(attempt.valid_until);
-    if waiting || !attempt.settled && now <= valid_until {
-        anyhow::bail!(
-            "an earlier message of this command may still take effect: {reason}. Nothing is \
-             sent. Repeat the command in {} seconds",
-            valid_until.saturating_sub(now).saturating_add(1)
-        );
-    }
-    let earlier = format!(
-        "{}, wallet {}, sequence number {}, expired at {valid_until} (Unix time), message {}",
-        attempt.entry, attempt.wallet, attempt.seqno, attempt.message_hash
-    );
-    if !forget_earlier {
-        anyhow::bail!(
-            "the result of an earlier message is unknown: {reason}. Nothing is sent, because it \
-             may still take effect ({earlier}). Repeat the command in a minute. If the result \
-             stays unknown, for example because the node no longer keeps that history, look the \
-             message up in an explorer. When it has reached the registry {}, or cannot reach it \
-             any more, repeat the command with --forget-earlier",
-            attempt.registry
-        );
-    }
-    if attempt.is_message() {
-        ui.show(&format!("earlier message: {earlier}"));
-        ui.show(&format!("its state: {reason}"));
-        ui.show("If it still arrives, it replaces what this command writes now.");
-    } else {
-        ui.show("no message was sent from here before");
-    }
     lowered.iter().for_each(|line| ui.show(line));
-    let question = if !attempt.is_message() {
-        "Have you seen in an explorer that the endpoints show the present state?"
-    } else if lowered.is_empty() {
-        "Have you seen in an explorer that it cannot arrive any more?"
-    } else {
-        "Have you seen in an explorer that it cannot arrive any more, and that the endpoints show \
-         the present state?"
-    };
     if !ui.confirm(question)? {
-        return Ok(None);
+        return Ok(false);
     }
-    ui.show(&format!("the old record is kept: {}", journal.keep(&before)?.display()));
-    attempt.settled = true;
-    journal.save(&attempt)?;
-    Ok(Some(attempt.seen(registry, wallet)))
+    ui.show(&format!("the old record is kept: {}", journal.keep()?.display()));
+    journal.settle()?;
+    Ok(true)
 }
 
 /// The registry of this network. Only a deployment this release knows is accepted.
@@ -747,60 +806,16 @@ struct RegistryView {
     time: u64,
 }
 
-/// Every state of the registry and of the wallet passes here before anything is decided on it.
-/// `known` is the newest one so far. An older one is refused; a newer one takes its place, also
-/// when it then shows something else than what is wanted.
-fn not_older(account: &MsgAddressInt, shown: u64, known: &mut u64) -> anyhow::Result<()> {
-    ensure!(
-        shown >= *known,
-        "the RPC endpoints show an older state of {account} than this command has seen before: \
-         its last transaction there has the logical time {shown}, and {known} is known. Repeat \
-         the command later, or take the endpoint that lags out of the configuration. If the known \
-         time came from a wrong endpoint, take that one out and repeat the command with \
-         --forget-earlier: it shows both times and asks before it starts from the present state"
-    );
-    *known = shown;
-    Ok(())
-}
-
-/// The registry's data. An answer from before `known` is asked for again, `again` times: the
-/// endpoints take turns, and one that lags catches up.
 async fn read_registry(
     chain: &dyn RegistryChain,
+    journal: &mut Journal,
     registry: &MsgAddressInt,
-    known: &mut u64,
     again: usize,
 ) -> anyhow::Result<RegistryView> {
-    let mut view = chain.account(registry).await?;
-    for _ in 0..again {
-        if view.last.lt >= *known {
-            break;
-        }
-        chain.pause().await;
-        view = chain.account(registry).await?;
-    }
-    not_older(registry, view.last.lt, known)?;
+    let view = read_account(chain, journal, registry, again).await?;
     ensure!(view.active, "the validator registry {registry} is not deployed, or is frozen");
     let data = registry_data(&view.code, &view.data)?;
     Ok(RegistryView { data, time: view.time })
-}
-
-/// The wallet, not older than `known`: an older one shows a sequence number that is used up.
-async fn read_wallet(
-    chain: &dyn RegistryChain,
-    address: &MsgAddressInt,
-    known: &mut u64,
-) -> anyhow::Result<WalletView> {
-    let mut wallet = chain.wallet(address).await?;
-    for _ in 0..OLDER_ANSWERS {
-        if wallet.last_lt >= *known {
-            break;
-        }
-        chain.pause().await;
-        wallet = chain.wallet(address).await?;
-    }
-    not_older(address, wallet.last_lt, known)?;
-    Ok(wallet)
 }
 
 /// The row an order changes. A relay that was removed has none.
@@ -884,17 +899,15 @@ async fn set_address(
         Some(id) => (id, format!("relay {}", hex::encode(id)), "the validators".to_owned()),
     };
     // Kept until this function returns: over reading, signing, sending and the record.
-    let journal = Journal::open(config, chain.network_id().await?, &key)?;
+    let mut journal = Journal::open(config, chain.network_id().await?, &key)?;
     // First, because it could change the row that is read next.
     let forget = order.forget_earlier;
-    let earlier = settle_earlier(chain, &registry, &account.wallet, forget, &journal, ui).await?;
-    let Some(mut seen) = earlier else {
+    if !settle_earlier(chain, &registry, &account.wallet, forget, &mut journal, ui).await? {
         return Ok(Outcome::Cancelled);
-    };
+    }
 
     let direct = order.relay.is_none() && account.validator_id == account.wallet;
-    let view = read_registry(chain, &registry, &mut seen.registry, OLDER_ANSWERS).await;
-    journal.note(&registry, &account.wallet, seen)?;
+    let view = read_registry(chain, &mut journal, &registry, OLDER_ANSWERS).await;
     let view = view.context(NOTHING_SENT)?;
     let row = row_of(view.data, account, order)?;
     // Nothing to clear. A message would only open an empty row and pay for it.
@@ -967,7 +980,6 @@ async fn set_address(
     let entry = Entry {
         registry: &registry,
         wallet: &account.wallet,
-        seen,
         name: format!("address {}", shown(order.address)),
         price: chain.price(&registry, "get_min_value", &[sweep]).await?,
         body: &body,
@@ -979,15 +991,13 @@ async fn set_address(
             Ok((!written).then(|| shown(row.and_then(|row| row.address))))
         },
     };
-    entry.write(chain, &lines, order.yes, &journal, ui).await
+    entry.write(chain, &lines, order.yes, &mut journal, ui).await
 }
 
 /// One entry of the registry and the message that writes it.
 struct Entry<'a> {
     registry: &'a MsgAddressInt,
     wallet: &'a MsgAddressInt,
-    /// The decision to write goes by these states.
-    seen: Seen,
     /// For the record, so that a person can recognise the message.
     name: String,
     /// What the contract asks for.
@@ -1005,13 +1015,11 @@ impl Entry<'_> {
         chain: &dyn RegistryChain,
         lines: &[String],
         yes: bool,
-        journal: &Journal,
+        journal: &mut Journal,
         ui: &mut dyn Ui,
     ) -> anyhow::Result<Outcome> {
         let value = attached_value(self.price)?;
-        let mut seen = self.seen;
-        let wallet = read_wallet(chain, self.wallet, &mut seen.wallet).await;
-        journal.note(self.registry, self.wallet, seen)?;
+        let wallet = read_wallet(chain, journal, self.wallet, OLDER_ANSWERS).await;
         let wallet = wallet.context(NOTHING_SENT)?;
         // The time of the chain: a wrong clock of this machine must not make a message that lives
         // long.
@@ -1030,7 +1038,7 @@ impl Entry<'_> {
             display_tos(wallet.balance)
         );
 
-        ui.show(&format!("network:  {}", journal.network));
+        ui.show(&format!("network:  {}", journal.record.network));
         ui.show(&format!("registry: {}", self.registry));
         ui.show(&format!("wallet:   {}", self.wallet));
         for line in lines {
@@ -1057,8 +1065,7 @@ impl Entry<'_> {
              with the shorter ones of ML-DSA-44",
             signed.boc.len()
         );
-        let mut attempt = Attempt {
-            network: journal.network,
+        let attempt = Attempt {
             wallet: self.wallet.to_string(),
             registry: self.registry.to_string(),
             entry: self.name.clone(),
@@ -1066,12 +1073,10 @@ impl Entry<'_> {
             valid_until,
             message_hash: hex::encode(signed.hash),
             after_lt: wallet.last_lt,
-            registry_lt: seen.registry,
-            wallet_lt: seen.wallet,
             settled: false,
         };
         // Written before it is sent: afterwards a crash must not forget it.
-        journal.save(&attempt)?;
+        journal.sending(attempt.clone())?;
         let mut last = match chain.send(&signed).await {
             Ok(()) => "the message was handed over, and nothing has been seen of it".to_owned(),
             // It may have been forwarded before the answer was lost.
@@ -1079,18 +1084,13 @@ impl Entry<'_> {
         };
         for _ in 0..POLLS {
             chain.pause().await;
-            let before = attempt.clone();
-            let outcome = self.poll(chain, &mut attempt).await.unwrap_or_else(|error| {
-                last = format!("{error:#}");
-                None
-            });
-            attempt.settled = outcome.is_some();
-            // Before anything else: what has been seen counts also if the process ends now.
-            if attempt != before {
-                journal.save(&attempt)?;
-            }
-            if let Some(outcome) = outcome {
-                return Ok(outcome);
+            match self.poll(chain, journal, &attempt).await {
+                Ok(None) => {}
+                Ok(Some(outcome)) => {
+                    journal.settle()?;
+                    return Ok(outcome);
+                }
+                Err(error) => last = format!("{error:#}"),
             }
         }
         Ok(Outcome::Unknown(last))
@@ -1100,15 +1100,16 @@ impl Entry<'_> {
     async fn poll(
         &self,
         chain: &dyn RegistryChain,
-        attempt: &mut Attempt,
+        journal: &mut Journal,
+        attempt: &Attempt,
     ) -> anyhow::Result<Option<Outcome>> {
-        Ok(match fate(chain, attempt).await? {
+        Ok(match fate(chain, journal, attempt).await? {
             Fate::Waiting | Fate::OnTheWay => None,
             Fate::Refused(code) => Some(Outcome::Refused(code)),
             Fate::NotSent(why) => Some(Outcome::NotSent(why)),
             Fate::Executed => {
                 // The caller asks again by itself.
-                let view = read_registry(chain, self.registry, &mut attempt.registry_lt, 0).await?;
+                let view = read_registry(chain, journal, self.registry, 0).await?;
                 if let Some(found) = (self.missing)(view.data)? {
                     anyhow::bail!("the registry accepted the message, but shows {found}");
                 }

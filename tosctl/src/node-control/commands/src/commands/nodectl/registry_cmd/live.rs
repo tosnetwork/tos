@@ -164,23 +164,28 @@ impl RegistryChain for LiveChain {
         })
     }
 
-    async fn wallet(&self, address: &MsgAddressInt) -> anyhow::Result<WalletView> {
+    async fn wallet(
+        &self,
+        address: &MsgAddressInt,
+    ) -> anyhow::Result<(u64, anyhow::Result<WalletView>)> {
         let account = self.rpc.get_address_information(address).await?;
-        let wallet = self.rpc.get_wallet_information(address).await?;
-        // The time comes with one answer and the sequence number with the other. Without a
-        // transaction in between, both describe the wallet at that time.
-        ensure!(
-            account.last_transaction_id.lt == wallet.last_transaction_id.lt,
-            "the wallet {address} changed while it was read"
-        );
-        Ok(WalletView {
-            seqno: wallet.seqno.with_context(|| {
+        let wallet = self.rpc.get_wallet_information(address).await;
+        let last_lt = account.last_transaction_id.lt;
+        let newest = wallet.as_ref().map_or(last_lt, |w| w.last_transaction_id.lt.max(last_lt));
+        let view = || {
+            let wallet = wallet?;
+            // The time comes with one answer and the sequence number with the other. Without a
+            // transaction in between, both describe the wallet at that time.
+            ensure!(
+                last_lt == wallet.last_transaction_id.lt,
+                "the wallet {address} changed while it was read"
+            );
+            let seqno = wallet.seqno.with_context(|| {
                 format!("{address} is not an active wallet with a sequence number")
-            })?,
-            balance: account.balance,
-            time: account.sync_utime,
-            last_lt: account.last_transaction_id.lt,
-        })
+            })?;
+            Ok(WalletView { seqno, balance: account.balance, time: account.sync_utime, last_lt })
+        };
+        Ok((newest, view()))
     }
 
     async fn price(
