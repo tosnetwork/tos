@@ -553,6 +553,20 @@ void FullNodeImpl::update_internal_overlays() {
                                       zero_state_file_hash_, opts_.fast_sync_broadcast_speed_multiplier_, keyring_,
                                       adnl_, overlays_, validator_manager_, actor_id(this), internal_limiter_,
                                       refusal_answers_, opts_.archive_budget);
+
+  // Custom overlays have no per-shard consensus config of their own, so the overlay-id signing gate is
+  // cached from the masterchain state here; a custom overlay reads it when it is (re-)created. It is
+  // not re-applied to a live overlay: that would have to tear the old actor down while its replacement
+  // shares the same overlay id, and the late teardown would delete the replacement's registration.
+  // This cache is false until the first masterchain state is seen, and a saved custom overlay can be
+  // constructed before then (startup loads it without waiting for the first state), freezing the
+  // legacy form on that actor even if protocol 3 is already active. A restart does not reliably fix
+  // this because the same ordering can recur. Protocol 0-2 are unaffected (the gate is false either
+  // way); before protocol 3 is activated the format must instead be initialized once from the first
+  // masterchain state, before two-step traffic starts, while keeping the no-replacement behavior.
+  auto new_consensus_config = last_masterchain_state_->get_new_consensus_config(masterchainId);
+  custom_overlay_twostep_sign_overlay_id_ =
+      new_consensus_config && new_consensus_config.value().twostep_sign_overlay_id();
 }
 
 std::set<adnl::AdnlNodeIdShort> FullNodeImpl::local_adnl_ids() const {
@@ -1372,8 +1386,8 @@ void FullNodeImpl::update_custom_overlay(CustomOverlayInfo &overlay) {
         old_actors.erase(it);
       } else {
         overlay.actors_[local_id] = td::actor::create_actor<FullNodeCustomOverlay>(
-            "CustomOverlay", local_id, params, zero_state_file_hash_, opts_, keyring_, adnl_, overlays_,
-            validator_manager_, actor_id(this));
+            "CustomOverlay", local_id, params, zero_state_file_hash_, opts_, custom_overlay_twostep_sign_overlay_id_,
+            keyring_, adnl_, overlays_, validator_manager_, actor_id(this));
       }
     }
   };

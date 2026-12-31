@@ -21,6 +21,7 @@
 #include <array>
 
 #include "common/bitstring.h"
+#include "td/utils/SipHash.h"
 #include "td/utils/as.h"
 #include "vm/cells/CellTraits.h"
 namespace td {
@@ -75,8 +76,7 @@ struct CellHash {
 }  // namespace vm
 
 inline size_t cell_hash_slice_hash(td::Slice hash) {
-  // use offset 8, because in db keys are grouped by first bytes.
-  return td::as<size_t>(hash.substr(8, 8).ubegin());
+  return td::sip_hash13(hash);
 }
 namespace std {
 template <>

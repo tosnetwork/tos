@@ -113,7 +113,8 @@ struct FirstHop {
 class Fixture {
  public:
   Fixture(size_t members, size_t online, std::vector<size_t> selection, bool receiver_default = false,
-          bool sender_default = false, bool authorize = true)
+          bool sender_default = false, bool authorize = true, bool twostep_sign = false,
+          td::Slice overlay_tag = "twostep-relay-test")
       : directory_(td::mkdtemp("/tmp", "twostep-relays").move_as_ok())
       , network_(std::make_shared<SimNetwork>())
       , received_(online)
@@ -138,7 +139,7 @@ class Fixture {
     std::set<adnl::AdnlNodeIdShort> selected;
     for (auto i : selection)
       selected.insert(ids_.at(i));
-    full_ = create_serialize_tl_object<tos_api::pub_overlay>(td::BufferSlice("twostep-relay-test"));
+    full_ = create_serialize_tl_object<tos_api::pub_overlay>(td::BufferSlice(overlay_tag));
     overlay_id_ = OverlayIdFull{full_.clone()}.compute_short_id();
     scheduler_.run_in_context([&] {
       errorlog::ErrorLog::create(directory_);
@@ -158,6 +159,7 @@ class Fixture {
       for (size_t i = 0; i < online_; ++i) {
         OverlayOptions options;
         options.send_twostep_broadcast_ = true;
+        options.twostep_sign_overlay_id_ = twostep_sign;
         options.allow_old_broadcasts_ = false;
         if (!(i == 0 ? sender_default : receiver_default))
           options.twostep_intermediate_nodes_ = selected;
@@ -327,6 +329,77 @@ TEST(Twostep, CurrentRelaysAndObserverDelivery) {
   f.send();
   f.expect_hops({1, 2, 3, 4, 5, 6}, true);
   f.expect_delivery(true);
+}
+
+// With the overlay-id-bound signing form on (as it is once the consensus protocol reaches 3),
+// a two-step broadcast still signs, relays and delivers end to end for both carriers. The
+// protocol-admission tests reject version 3, so without this the V2 sign-and-verify path is unrun.
+TEST(Twostep, OverlayIdSignedDeliveryFec) {
+  Fixture f(9, 9, {0, 1, 2, 3, 4, 5, 6, 9}, /*receiver_default=*/false, /*sender_default=*/false,
+            /*authorize=*/true, /*twostep_sign=*/true);
+  f.send();
+  f.expect_hops({1, 2, 3, 4, 5, 6}, true);
+  f.expect_delivery(true);
+}
+TEST(Twostep, OverlayIdSignedDeliverySimple) {
+  Fixture f(7, 7, {0, 1, 2, 3}, /*receiver_default=*/false, /*sender_default=*/false,
+            /*authorize=*/true, /*twostep_sign=*/true);
+  f.send();
+  f.expect_hops({1, 2, 3}, false);
+  f.expect_delivery(true);
+}
+// The overlay-id-bound signing form (V2, active once the consensus protocol reaches 3) must be
+// verified, not merely produced: the wire message is identical, only the signed bytes differ by the
+// overlay id, so a broadcast signed under one form is rejected by a peer verifying under the other.
+// Keys and the overlay id are shared across fixtures (deterministic seeds, a fixed descriptor), so
+// the sole difference here is twostep_sign_overlay_id_ — the signature mismatch can only be the
+// overlay-id binding. Both carriers: a non-empty relay selection takes the simple path, empty FEC.
+TEST(Twostep, OverlayIdSigningFormIsVerified) {
+  auto capture = [](bool twostep_sign, std::vector<size_t> selection) {
+    Fixture source(7, 7, std::move(selection), /*receiver_default=*/false, /*sender_default=*/false,
+                   /*authorize=*/true, twostep_sign);
+    source.send();
+    return source.captured();
+  };
+  for (const std::vector<size_t>& selection : {std::vector<size_t>{0, 1, 2, 3}, std::vector<size_t>{}}) {
+    td::BufferSlice signed_v1 = capture(/*twostep_sign=*/false, selection);
+    td::BufferSlice signed_v2 = capture(/*twostep_sign=*/true, selection);
+    {  // Matching forms verify on both carriers.
+      Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/false);
+      ASSERT_TRUE(target.replay(signed_v1.clone()).is_ok());
+    }
+    {
+      Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/true);
+      ASSERT_TRUE(target.replay(signed_v2.clone()).is_ok());
+    }
+    {  // A legacy signature is rejected once the verifier binds the overlay id.
+      Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/true);
+      auto result = target.replay(signed_v1.clone());
+      ASSERT_TRUE(result.is_error());
+      ASSERT_TRUE(result.message().str().find("Wrong signature") != std::string::npos);
+    }
+    {  // An overlay-id-bound signature is rejected by a verifier that does not reconstruct it.
+      Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/false);
+      auto result = target.replay(signed_v2.clone());
+      ASSERT_TRUE(result.is_error());
+      ASSERT_TRUE(result.message().str().find("Wrong signature") != std::string::npos);
+    }
+  }
+}
+// The binding is to the overlay id itself, not merely to the fact that signing is on: with the bound
+// form on both sides, a signature made in one overlay is rejected by a peer in another. Keys are
+// shared across fixtures, so only the overlay descriptor (hence the signed overlay id) differs.
+TEST(Twostep, OverlayIdBindingRejectsAnotherOverlay) {
+  for (const std::vector<size_t>& selection : {std::vector<size_t>{0, 1, 2, 3}, std::vector<size_t>{}}) {
+    Fixture source(7, 7, selection, false, false, /*authorize=*/true, /*twostep_sign=*/true,
+                   /*overlay_tag=*/"twostep-relay-other");
+    source.send();
+    td::BufferSlice signed_elsewhere = source.captured();
+    Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/true);
+    auto result = target.replay(signed_elsewhere.clone());
+    ASSERT_TRUE(result.is_error());
+    ASSERT_TRUE(result.message().str().find("Wrong signature") != std::string::npos);
+  }
 }
 TEST(Twostep, SimpleRelayCountFallback) {
   Fixture f(7, 7, {0, 1, 2, 3});

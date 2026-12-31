@@ -471,8 +471,8 @@ class Fixture {
     scheduler_.run_in_context([&] {
       internal_.push_back(td::actor::create_actor<FullNodeFastSyncOverlay>(
           "internal", id(node), ShardIdFull{masterchainId}, kZeroStateFileHash, members(), std::move(relays), false,
-          false, true, 1.0, keyring_.get(), adnl_.get(), manager_.get(), validator_manager_.get(),
-          td::actor::ActorId<FullNode>{}, 65535, owner,
+          false, /*send_twostep_sign_overlay_id=*/false, true, 1.0, keyring_.get(), adnl_.get(), manager_.get(),
+          validator_manager_.get(), td::actor::ActorId<FullNode>{}, 65535, owner,
           make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
                                                             k_default_ratelimit_medium)),
           std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},

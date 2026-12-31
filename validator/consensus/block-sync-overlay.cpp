@@ -72,6 +72,7 @@ class BlockSyncOverlayImpl : public td::actor::SpawnsWith<Bus>, public td::actor
       options.twostep_intermediate_nodes_ = *bus.all_current_validators;
     }
     options.allow_old_broadcasts_ = false;
+    options.twostep_sign_overlay_id_ = bus.config.twostep_sign_overlay_id();
 
     td::actor::send_closure(overlays_, &overlay::Overlays::create_private_overlay_ex, local_adnl_id_,
                             std::move(overlay_full_id), bus.all_validators, make_callback(),

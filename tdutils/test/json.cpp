@@ -106,3 +106,29 @@ TEST(JSON, kphp) {
       "{\"keyboard\":[[\"\\u2022 abcdefg\"],[\"\\u2022 hijklmnop\"],[\"\\u2022 "
       "qrstuvwxyz\"]],\"one_time_keyboard\":true}");
 }
+
+TEST(JSON, lone_surrogate) {
+  // A lone surrogate or an out-of-range code point must be written as the
+  // Unicode replacement character, not drive the encoder into an unreachable
+  // branch that aborts the process.
+  char tmp[100];
+  {
+    StringBuilder sb(MutableSlice{tmp, sizeof(tmp)});
+    sb << JsonChar(0xD800);
+    ASSERT_EQ("\\ufffd", sb.as_cslice().str());
+  }
+  {
+    StringBuilder sb(MutableSlice{tmp, sizeof(tmp)});
+    sb << JsonChar(0x110000);
+    ASSERT_EQ("\\ufffd", sb.as_cslice().str());
+  }
+  // End to end: a JSON string that carries a lone surrogate must decode and
+  // re-encode without aborting.
+  string with_surrogate = "\"\\uD800\"";
+  auto decoded = json_decode(with_surrogate);
+  ASSERT_TRUE(decoded.is_ok());
+  if (decoded.is_ok()) {
+    auto reencoded = json_encode<string>(decoded.ok());
+    ASSERT_EQ("\"\\ufffd\"", reencoded);
+  }
+}

@@ -23,10 +23,12 @@
 #include "common/bigint.hpp"
 #include "fift/utils.h"
 #include "td/utils/ScopeGuard.h"
+#include "td/utils/SipHash.h"
 #include "td/utils/StringBuilder.h"
 #include "td/utils/base64.h"
 #include "td/utils/crypto.h"
 #include "td/utils/tests.h"
+#include "vm/cells/CellHash.h"
 #include "vm/cp0.h"
 #include "vm/dict.h"
 #include "vm/vm.h"
@@ -95,6 +97,57 @@ void test_run_vm_raw(td::Slice code64) {
 
 TEST(VM, simple) {
   test_run_vm("ABCBABABABA");
+}
+
+// The size a copy will have is asked for before the copy is made, to charge for it. A request
+// the copy refuses must have size zero, so that nothing is charged and the refusal is reported.
+TEST(VM, size_of_a_refused_stack_copy_is_zero) {
+  vm::Stack from, to;
+  for (int i = 0; i < 5; i++) {
+    from.push_smallint(i);
+  }
+  to.push_smallint(7);
+
+  ASSERT_EQ(0u, from.split_top_result_size(6));
+  ASSERT_EQ(0u, from.split_top_result_size(3, 3));
+  ASSERT_TRUE(from.split_top(6).is_null());
+  ASSERT_TRUE(from.split_top(3, 3).is_null());
+  ASSERT_EQ(5, from.depth());
+
+  ASSERT_EQ(0u, to.move_from_stack_result_size(from, 6));
+  bool refused = false;
+  try {
+    to.move_from_stack(from, 6);
+  } catch (vm::VmError &error) {
+    refused = error.get_errno() == static_cast<int>(vm::Excno::stk_und);
+  }
+  ASSERT_TRUE(refused);
+  ASSERT_EQ(5, from.depth());
+  ASSERT_EQ(1, to.depth());
+
+  ASSERT_EQ(3u, from.split_top_result_size(3, 2));
+  ASSERT_EQ(3, from.split_top(3, 2)->depth());
+  ASSERT_EQ(0, from.depth());
+
+  from.push_smallint(1);
+  from.push_smallint(2);
+  ASSERT_EQ(3u, to.move_from_stack_result_size(from, 2));
+  to.move_from_stack(from, 2);
+  ASSERT_EQ(3, to.depth());
+}
+
+// Pin that the CellHash hash-table function routes through keyed SipHash of the hash bytes.
+// The explicit-key sip_hash13 vector test does not exercise this wrapper, so it would stay green
+// if the wrapper reverted to a raw slice of the hash; this comparison catches that.
+TEST(VM, cell_hash_uses_keyed_siphash) {
+  for (td::uint8 b : {td::uint8{0}, td::uint8{1}, td::uint8{0x7f}, td::uint8{0xff}}) {
+    std::array<td::uint8, vm::CellTraits::hash_bytes> bytes;
+    bytes.fill(b);
+    auto h = vm::CellHash::from_slice(td::Slice(bytes.data(), bytes.size()));
+    auto expected = static_cast<size_t>(td::sip_hash13(h.as_slice()));
+    ASSERT_EQ(expected, std::hash<vm::CellHash>()(h));
+    ASSERT_EQ(expected, cell_hash_slice_hash(h.as_slice()));
+  }
 }
 
 TEST(VM, sha256_canonical_snake) {

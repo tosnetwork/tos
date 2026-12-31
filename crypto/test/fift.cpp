@@ -181,6 +181,11 @@ TEST(Fift, test_tvm_runvm) {
   run_fift("tvm_runvm.fif");
 }
 
+// Each operation that copies a stack or a tuple, under every gas limit up to the one it needs.
+TEST(Fift, test_gas_before_copy) {
+  run_fift("gas-before-copy.fif");
+}
+
 TEST(Fift, test_hash_ext) {
   run_fift("hash_ext.fif");
 }
