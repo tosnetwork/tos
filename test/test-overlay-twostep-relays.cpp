@@ -347,6 +347,40 @@ TEST(Twostep, OverlayIdSignedDeliverySimple) {
   f.expect_hops({1, 2, 3}, false);
   f.expect_delivery(true);
 }
+// The overlay-id-bound signing form (V2, active once the consensus protocol reaches 3) must be
+// verified, not merely produced: the wire message is identical, only the signed bytes differ by the
+// overlay id, so a broadcast signed under one form is rejected by a peer verifying under the other.
+// Keys and the overlay id are shared across fixtures (deterministic seeds, a fixed descriptor), so
+// the sole difference here is twostep_sign_overlay_id_ — the signature mismatch can only be the
+// overlay-id binding. Both carriers: a non-empty relay selection takes the simple path, empty FEC.
+TEST(Twostep, OverlayIdSigningFormIsVerified) {
+  auto capture = [](bool twostep_sign, std::vector<size_t> selection) {
+    Fixture source(7, 7, std::move(selection), /*receiver_default=*/false, /*sender_default=*/false,
+                   /*authorize=*/true, twostep_sign);
+    source.send();
+    return source.captured();
+  };
+  for (const std::vector<size_t>& selection : {std::vector<size_t>{0, 1, 2, 3}, std::vector<size_t>{}}) {
+    td::BufferSlice signed_v1 = capture(/*twostep_sign=*/false, selection);
+    td::BufferSlice signed_v2 = capture(/*twostep_sign=*/true, selection);
+    {  // Matching forms verify on both carriers.
+      Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/false);
+      ASSERT_TRUE(target.replay(signed_v1.clone()).is_ok());
+    }
+    {
+      Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/true);
+      ASSERT_TRUE(target.replay(signed_v2.clone()).is_ok());
+    }
+    {  // A legacy signature is rejected once the verifier binds the overlay id.
+      Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/true);
+      ASSERT_TRUE(target.replay(signed_v1.clone()).is_error());
+    }
+    {  // An overlay-id-bound signature is rejected by a verifier that does not reconstruct it.
+      Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/false);
+      ASSERT_TRUE(target.replay(signed_v2.clone()).is_error());
+    }
+  }
+}
 TEST(Twostep, SimpleRelayCountFallback) {
   Fixture f(7, 7, {0, 1, 2, 3});
   f.send();
