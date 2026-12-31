@@ -27,7 +27,7 @@ file://<path_to_vault>?master_key=<64_character_hex_key>
 hashicorp://<vault_address>?api_key=<token>&namespace=<namespace>
 ```
 
-- **vault_address**: HashiCorp Vault server URL (e.g., `https://vault.example.com:8200`)
+- **vault_address**: HashiCorp Vault server URL (e.g., `https://vault.example.com:8200`). Plain `http://` is accepted only for a server on this machine (`localhost` or a loopback address)
 - **api_key**: Authentication token
 - **namespace**: Vault namespace (optional)
 
@@ -70,6 +70,8 @@ secrets-vault-cli --url='hashicorp://https://vault.example.com:8200?api_key=<API
 ```
 
 ### Import a Secret
+
+Without `--overwrite`, the import refuses an ID that is already in use, for every backend.
 
 ```bash
 # Import an Ed25519 key pair

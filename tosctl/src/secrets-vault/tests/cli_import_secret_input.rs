@@ -118,3 +118,18 @@ fn import_reads_protected_channels_and_refuses_the_argument_form() {
         assert!(!listed.contains(refused_id), "{listed}");
     }
 }
+
+#[test]
+fn a_wrong_vault_url_is_not_repeated() {
+    for command in ["migrate", "list"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_secrets-vault-cli"))
+            .arg(command)
+            .env("VAULT_URL", format!("{MASTER_KEY}://vault.json?master_key={MASTER_KEY}"))
+            .output()
+            .expect("run vault CLI");
+        assert!(!output.status.success());
+        let message = text(&output);
+        assert!(message.contains("storage type"), "{message}");
+        assert!(!message.contains(MASTER_KEY), "{message}");
+    }
+}

@@ -195,6 +195,30 @@ impl ProvenAccountState {
     }
 }
 
+/// The answer of a proven read when the account does not exist at the target block: it
+/// was never funded, or it was deleted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccountAbsent;
+
+impl std::fmt::Display for AccountAbsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the proven account does not exist")
+    }
+}
+
+impl std::error::Error for AccountAbsent {}
+
+/// Which accounts a proven read accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Admit {
+    /// An active account.
+    Active,
+    /// Also an account that holds funds and was never initialized.
+    Funded,
+    /// Also an account that was frozen: only the hash of its last state is left of it.
+    Existing,
+}
+
 /// The local clock, in Unix seconds.
 pub type LocalClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -210,6 +234,7 @@ pub struct ProvenGetterProvider {
     config: ProofVerifierConfig,
     anchor: AnchorRecord,
     clock: LocalClock,
+    save_material: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ProvenGetterProvider {
@@ -262,12 +287,24 @@ impl ProvenGetterProvider {
         let anchor: AnchorRecord =
             serde_json::from_slice(&text).context("proof anchor file is malformed")?;
         anchor.validate().context("proof anchor file is invalid")?;
-        Ok(Self { config: config.clone(), anchor, clock: Arc::new(system_clock) })
+        Ok(Self {
+            config: config.clone(),
+            anchor,
+            clock: Arc::new(system_clock),
+            save_material: None,
+        })
     }
 
     /// Replaces the local clock live reads are judged against.
     pub fn with_clock(mut self, clock: LocalClock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Keep the proof material of the next read in `directory`, which must not exist yet.
+    /// Another machine can then repeat the read at the same block without a network.
+    pub fn saving_material_to(mut self, directory: PathBuf) -> Self {
+        self.save_material = Some(directory);
         self
     }
 
@@ -306,7 +343,18 @@ impl ProvenGetterProvider {
         params: &[u32],
         policy: &ReadPolicy,
     ) -> anyhow::Result<ProvenAccountState> {
-        Ok(self.read_account_request(address, params, &[], policy, false).await?.0)
+        Ok(self.read_account_request(address, params, &[], policy, Admit::Active).await?.0)
+    }
+
+    /// Authenticate an account in any state it can exist in: active, uninitialized, or
+    /// frozen. An account that does not exist fails with [`AccountAbsent`].
+    pub async fn read_existing_account_with_config(
+        &self,
+        address: &MsgAddressInt,
+        params: &[u32],
+        policy: &ReadPolicy,
+    ) -> anyhow::Result<ProvenAccountState> {
+        Ok(self.read_account_request(address, params, &[], policy, Admit::Existing).await?.0)
     }
 
     /// Authenticate an active account or an existing uninitialized account proven
@@ -317,7 +365,7 @@ impl ProvenGetterProvider {
         params: &[u32],
         policy: &ReadPolicy,
     ) -> anyhow::Result<ProvenAccountState> {
-        Ok(self.read_account_request(address, params, &[], policy, true).await?.0)
+        Ok(self.read_account_request(address, params, &[], policy, Admit::Funded).await?.0)
     }
 
     /// Authenticate raw account state and the native verifier's execution
@@ -331,7 +379,7 @@ impl ProvenGetterProvider {
         policy: &ReadPolicy,
     ) -> anyhow::Result<(ProvenAccountState, serde_json::Value)> {
         let (account, context) =
-            self.read_account_request(address, &[], &[call], policy, false).await?;
+            self.read_account_request(address, &[], &[call], policy, Admit::Active).await?;
         anyhow::ensure!(context.is_object(), "verified execution context absent");
         let root =
             context["config_root_hash"].as_str().context("execution configuration root absent")?;
@@ -345,48 +393,30 @@ impl ProvenGetterProvider {
         params: &[u32],
         calls: &[GetMethodCall],
         policy: &ReadPolicy,
-        allow_uninitialized: bool,
+        admit: Admit,
     ) -> anyhow::Result<(ProvenAccountState, serde_json::Value)> {
         let address = canonical_address(address)?;
         let mut request =
             Request::build(&address, calls, policy, &self.config)?.with_config(params)?;
-        request.allow_uninitialized = allow_uninitialized;
+        request.admit = admit;
         let output = self.invoke(&request.bytes, policy).await?;
         let evidence = check_verified(&output, &request, &self.anchor, (self.clock)())?;
         let wire: VerifiedOutput = serde_json::from_slice(&output)?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(wire.account.state_boc.context("proof verifier omitted raw account state")?)
-            .context("invalid account state base64")?;
-        let root = read_single_root_boc(&bytes).context("invalid account state BOC")?;
-        anyhow::ensure!(
-            root.repr_hash().to_hex_string() == evidence.account.state_hash,
-            "raw account state hash mismatch"
-        );
-        let account = Account::construct_from_cell(root.clone())?;
-        anyhow::ensure!(
-            canonical_address(account.get_addr().context("raw account has no address")?)?
-                == address,
-            "raw account address mismatch"
-        );
-        if wire.account.active {
-            anyhow::ensure!(
-                account.get_code_hash().context("raw account has no code")?.to_hex_string()
-                    == evidence.account.code_hash
-                    && account.get_data_hash().context("raw account has no data")?.to_hex_string()
-                        == evidence.account.data_hash,
-                "raw account code/data mismatch"
-            );
-        } else {
-            anyhow::ensure!(
-                account.status() == chain_block::AccountStatus::AccStateUninit,
-                "raw funded account is not uninitialized"
-            );
-        }
-        anyhow::ensure!(
-            account.get_balance().context("raw account has no balance")?.coins.to_string()
-                == evidence.account.balance,
-            "raw account balance mismatch"
-        );
+        let active = wire.account.active;
+        let (root, account) =
+            bound_raw_account(wire.account.state_boc, &evidence.account, &address, |account| {
+                if active {
+                    return Ok(true);
+                }
+                use chain_block::AccountStatus;
+                let admitted = match account.status() {
+                    AccountStatus::AccStateUninit => true,
+                    AccountStatus::AccStateFrozen => admit == Admit::Existing,
+                    AccountStatus::AccStateActive | AccountStatus::AccStateNonexist => false,
+                };
+                anyhow::ensure!(admitted, "raw funded account is not uninitialized");
+                Ok(false)
+            })?;
         let config_params = checked_config_params(&wire.config_params, &request.config_params)?;
         let last_hash =
             wire.account.last_trans_hash.context("proof verifier omitted last transaction hash")?;
@@ -439,6 +469,9 @@ impl ProvenGetterProvider {
                 .as_deref()
                 .context("live proven reads need a configured live state file")?;
             command.arg("--state").arg(state);
+        }
+        if let Some(directory) = &self.save_material {
+            command.arg("--save-material").arg(directory);
         }
         command
             .arg("--min-interval-ms")
@@ -499,15 +532,135 @@ impl ProvenGetterProvider {
     }
 }
 
+/// Whether an account exists at a proven block, and its state when it does.
+pub enum ProvenPresence {
+    /// The block's state has no account at the address.
+    Absent,
+    /// The account in whatever state it has: active, uninitialized or frozen.
+    Present(Box<ProvenAccountState>),
+}
+
+impl ProvenGetterProvider {
+    /// Prove whether an account exists at the block `policy` names, and authenticate its
+    /// raw state when it does. Unlike the other readers this one answers for an account
+    /// that is absent or frozen; the caller decides what each state means. An error is
+    /// never a statement about the account.
+    pub async fn read_account_presence(
+        &self,
+        address: &MsgAddressInt,
+        policy: &ReadPolicy,
+    ) -> anyhow::Result<ProvenPresence> {
+        let address = canonical_address(address)?;
+        let mut request = Request::build(&address, &[], policy, &self.config)?;
+        request.admit = Admit::Existing;
+        request.allow_absent = true;
+        let output = self.invoke(&request.bytes, policy).await?;
+        let evidence = check_verified(&output, &request, &self.anchor, (self.clock)())?;
+        let wire: VerifiedOutput = serde_json::from_slice(&output)?;
+        if !wire.account.exists {
+            return Ok(ProvenPresence::Absent);
+        }
+        let active = wire.account.active;
+        let (root, account) =
+            bound_raw_account(wire.account.state_boc, &evidence.account, &address, |account| {
+                match account.status() {
+                    chain_block::AccountStatus::AccStateActive => {
+                        anyhow::ensure!(active, "raw account is active, its proof is not");
+                        Ok(true)
+                    }
+                    chain_block::AccountStatus::AccStateUninit
+                    | chain_block::AccountStatus::AccStateFrozen => {
+                        anyhow::ensure!(!active, "raw account is not active, its proof is");
+                        Ok(false)
+                    }
+                    chain_block::AccountStatus::AccStateNonexist => {
+                        anyhow::bail!("raw account state describes no account")
+                    }
+                }
+            })?;
+        let last_hash =
+            wire.account.last_trans_hash.context("proof verifier omitted last transaction hash")?;
+        ensure_digest(&last_hash, "last transaction hash")?;
+        let last_transaction_hash = hex::decode(last_hash)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("last transaction hash width"))?;
+        let anchor_id = sha2::Sha256::digest(serde_json::to_vec(&self.anchor)?).into();
+        Ok(ProvenPresence::Present(Box::new(ProvenAccountState {
+            evidence,
+            root,
+            account,
+            config_params: BTreeMap::new(),
+            last_transaction_hash,
+            anchor_id,
+        })))
+    }
+}
+
+/// Decode the raw account state a verified answer carries and bind it to that answer's
+/// evidence and to the requested address. Every raw account reader goes through this, so
+/// the binding is one set of checks. `status` runs once the state hash and the address
+/// hold; it applies the reader's own rule for the account's status and says whether the
+/// code and data hashes are to be bound, which only an active account has.
+fn bound_raw_account(
+    state_boc: Option<String>,
+    evidence: &ProvenAccount,
+    address: &str,
+    status: impl FnOnce(&Account) -> anyhow::Result<bool>,
+) -> anyhow::Result<(Cell, Account)> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(state_boc.context("proof verifier omitted raw account state")?)
+        .context("invalid account state base64")?;
+    let root = read_single_root_boc(&bytes).context("invalid account state BOC")?;
+    anyhow::ensure!(
+        root.repr_hash().to_hex_string() == evidence.state_hash,
+        "raw account state hash mismatch"
+    );
+    let account = Account::construct_from_cell(root.clone())?;
+    anyhow::ensure!(
+        canonical_address(account.get_addr().context("raw account has no address")?)? == address,
+        "raw account address mismatch"
+    );
+    if status(&account)? {
+        anyhow::ensure!(
+            account.get_code_hash().context("raw account has no code")?.to_hex_string()
+                == evidence.code_hash
+                && account.get_data_hash().context("raw account has no data")?.to_hex_string()
+                    == evidence.data_hash,
+            "raw account code/data mismatch"
+        );
+    }
+    anyhow::ensure!(
+        account.get_balance().context("raw account has no balance")?.coins.to_string()
+            == evidence.balance,
+        "raw account balance mismatch"
+    );
+    Ok((root, account))
+}
+
 fn refusal_reason(output: &[u8]) -> String {
     #[derive(Deserialize)]
     struct Refusal {
         reason: String,
     }
     match serde_json::from_slice::<Refusal>(output) {
-        Ok(refusal) => refusal.reason.chars().take(MAX_REFUSAL_REASON_CHARS).collect(),
+        Ok(refusal) => printable(refusal.reason.chars().take(MAX_REFUSAL_REASON_CHARS)),
         Err(_) => "no readable refusal".to_owned(),
     }
+}
+
+/// Text for a terminal. A refusal can quote a file name that another machine chose, and
+/// control or direction characters in it could change what a person sees.
+fn printable(text: impl Iterator<Item = char>) -> String {
+    let mut shown = String::new();
+    for character in text {
+        match character {
+            '"' | '\'' => shown.push(character),
+            // Escapes everything that is not visible: control, direction and other format
+            // characters, line separators and private or unassigned code points.
+            other => shown.extend(other.escape_debug()),
+        }
+    }
+    shown
 }
 
 /// `workchain:hex` for a standard address on a workchain the verifier serves.
@@ -566,7 +719,10 @@ struct Request {
     max_age_seconds: Option<u32>,
     methods: Vec<(String, Vec<serde_json::Value>)>,
     config_params: Vec<u32>,
-    allow_uninitialized: bool,
+    admit: Admit,
+    /// Only the reader of an account's presence sets this: a proof that no account
+    /// exists is then an answer and not a refusal.
+    allow_absent: bool,
 }
 
 impl Request {
@@ -661,7 +817,8 @@ impl Request {
             max_age_seconds,
             methods,
             config_params: Vec::new(),
-            allow_uninitialized: false,
+            admit: Admit::Active,
+            allow_absent: false,
         })
     }
 }
@@ -752,8 +909,13 @@ struct AccountOutput {
     address: String,
     shard_block: BlockId,
     exists: bool,
+    /// The verifier leaves the three fields below out when it proved that no account
+    /// exists. Every reader of an existing account still requires them.
+    #[serde(default)]
     active: bool,
+    #[serde(default)]
     state_hash: String,
+    #[serde(default)]
     balance: String,
     #[serde(default)]
     code_hash: String,
@@ -867,8 +1029,29 @@ fn check_verified(
 
     let account = &verified.account;
     anyhow::ensure!(account.address == request.account, "proof verifier read another account");
+    if !account.exists {
+        // A proof of absence counts only where it was asked for: by the reader of an
+        // account's presence as an answer, by the reader of an existing account as the
+        // named refusal. It carries no state at all.
+        anyhow::ensure!(
+            request.allow_absent || request.admit == Admit::Existing,
+            "proven account is not active"
+        );
+        anyhow::ensure!(
+            !account.active
+                && account.state_hash.is_empty()
+                && account.balance.is_empty()
+                && account.code_hash.is_empty()
+                && account.data_hash.is_empty()
+                && account.state_boc.is_none(),
+            "proof of an absent account carries account state"
+        );
+        if !request.allow_absent {
+            return Err(anyhow::Error::new(AccountAbsent));
+        }
+    }
     anyhow::ensure!(
-        account.exists && (account.active || request.allow_uninitialized),
+        !account.exists || account.active || request.admit != Admit::Active,
         "proven account is not active"
     );
     let shard = &account.shard_block;
@@ -886,11 +1069,13 @@ fn check_verified(
             "masterchain account was proven from another block"
         );
     }
-    for (value, what) in [
-        (&account.state_hash, "account state hash"),
-        (&shard.root_hash, "shard block root hash"),
-        (&shard.file_hash, "shard block file hash"),
-    ] {
+    if account.exists {
+        // An absent account has no state to hash; its hash was checked to be empty.
+        ensure_digest(&account.state_hash, "account state hash")?;
+    }
+    for (value, what) in
+        [(&shard.root_hash, "shard block root hash"), (&shard.file_hash, "shard block file hash")]
+    {
         ensure_digest(value, what)?;
     }
     if account.active {
@@ -903,7 +1088,8 @@ fn check_verified(
         );
     }
     anyhow::ensure!(
-        !account.balance.is_empty() && account.balance.bytes().all(|b| b.is_ascii_digit()),
+        !account.exists
+            || (!account.balance.is_empty() && account.balance.bytes().all(|b| b.is_ascii_digit())),
         "proven balance is not a decimal"
     );
     anyhow::ensure!(
@@ -1015,6 +1201,16 @@ fn stack_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_cannot_control_the_terminal() {
+        let reason = "entry \u{1b}[2J\u{9b}\u{7}\n\r\t\\ \u{202e}\u{2066}\u{200f}\u{feff}\u{2028} \"it's\" é";
+        let answer = serde_json::to_vec(&serde_json::json!({ "reason": reason })).unwrap();
+        assert_eq!(
+            refusal_reason(&answer),
+            r#"entry \u{1b}[2J\u{9b}\u{7}\n\r\t\\ \u{202e}\u{2066}\u{200f}\u{feff}\u{2028} "it's" é"#
+        );
+    }
 
     #[test]
     fn method_ids_match_the_vm() {
@@ -4153,3 +4349,128 @@ pub(crate) mod transaction_receipt_tests {
 #[cfg(all(test, feature = "native-wallet-signer"))]
 #[path = "wallet_quantum_recorded_migration_tests.rs"]
 mod recorded_migration_tests;
+
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+
+    const ACCOUNT: &str = "0:1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn anchor() -> AnchorRecord {
+        AnchorRecord {
+            kind: "zerostate".to_owned(),
+            workchain: -1,
+            shard: MASTERCHAIN_SHARD.to_owned(),
+            seqno: 0,
+            root_hash: "aa".repeat(32),
+            file_hash: "bb".repeat(32),
+        }
+    }
+
+    fn checkpoint() -> MasterchainCheckpoint {
+        MasterchainCheckpoint { seqno: 7, root_hash: "cc".repeat(32), file_hash: "dd".repeat(32) }
+    }
+
+    fn request(allow_uninitialized: bool, allow_absent: bool) -> Request {
+        let config = ProofVerifierConfig {
+            executable: PathBuf::from("/nonexistent/verifier"),
+            anchor_file: PathBuf::from("/nonexistent/anchor"),
+            liteserver_config: None,
+            material_dir: Some(PathBuf::from("/nonexistent/material")),
+            live_state_file: None,
+            live_max_age_seconds: None,
+            timeout_seconds: 10,
+            min_interval_ms: 0,
+        };
+        let policy = ReadPolicy::Historical(checkpoint());
+        let mut request = Request::build(ACCOUNT, &[], &policy, &config).unwrap();
+        request.admit = if allow_uninitialized { Admit::Funded } else { Admit::Active };
+        request.allow_absent = allow_absent;
+        request
+    }
+
+    /// The verifier's answer for an address without an account, with `extra` fields.
+    fn answer(request: &Request, exists: bool, extra: serde_json::Value) -> Vec<u8> {
+        let target = checkpoint();
+        let mut account = serde_json::json!({
+            "address": ACCOUNT,
+            "shard_block": {
+                "workchain": 0, "shard": MASTERCHAIN_SHARD, "seqno": 9,
+                "root_hash": "ee".repeat(32), "file_hash": "ff".repeat(32),
+            },
+            "exists": exists,
+            "gen_utime": 1_000,
+            "gen_lt": 5,
+            "last_trans_lt": 0,
+            "last_trans_hash": "00".repeat(32),
+        });
+        for (name, value) in extra.as_object().unwrap() {
+            account[name] = value.clone();
+        }
+        let mut text = serde_json::to_vec(&serde_json::json!({
+            "status": "verified",
+            "interface": PROOF_VERIFIER_INTERFACE,
+            "mode": "historical",
+            "anchor": anchor(),
+            "target": {
+                "workchain": -1, "shard": MASTERCHAIN_SHARD, "seqno": target.seqno,
+                "root_hash": target.root_hash, "file_hash": target.file_hash, "gen_utime": 1_000,
+            },
+            "request_sha256": request.sha256,
+            "account": account,
+        }))
+        .unwrap();
+        text.push(b'\n');
+        text
+    }
+
+    fn checked(request: &Request, output: &[u8]) -> anyhow::Result<ProvenGetterResults> {
+        check_verified(output, request, &anchor(), 1_000)
+    }
+
+    #[test]
+    fn proven_absence_is_an_answer_only_where_it_was_asked_for() {
+        let none = serde_json::json!({});
+        let asked = request(true, true);
+        let proven = checked(&asked, &answer(&asked, false, none.clone())).unwrap();
+        assert!(proven.account.state_hash.is_empty() && proven.account.balance.is_empty());
+        assert_eq!(proven.checkpoint, checkpoint());
+        // Every other reader refuses it as before.
+        for (uninitialized, absent) in [(false, false), (true, false)] {
+            let other = request(uninitialized, absent);
+            let error = checked(&other, &answer(&other, false, none.clone())).unwrap_err();
+            assert!(error.to_string().contains("not active"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_absent_account_carries_no_state_and_an_existing_one_carries_all_of_it() {
+        let asked = request(true, true);
+        for extra in [
+            serde_json::json!({"active": true}),
+            serde_json::json!({"balance": "5"}),
+            serde_json::json!({"state_hash": "ab".repeat(32)}),
+            serde_json::json!({"state_boc": "AAAA"}),
+            serde_json::json!({"code_hash": "ab".repeat(32)}),
+            serde_json::json!({"data_hash": "ab".repeat(32)}),
+        ] {
+            let error = checked(&asked, &answer(&asked, false, extra.clone())).unwrap_err();
+            assert!(error.to_string().contains("carries account state"), "{extra}: {error}");
+        }
+        // An account that exists without its state hash or its balance is no proof, and
+        // an inactive one is read only where that was asked for.
+        let state = "ab".repeat(32);
+        let whole = serde_json::json!({"state_hash": state, "balance": "5"});
+        assert!(checked(&asked, &answer(&asked, true, whole.clone())).is_ok());
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({"state_hash": state}),
+            serde_json::json!({"balance": "5"}),
+        ] {
+            assert!(checked(&asked, &answer(&asked, true, extra.clone())).is_err(), "{extra}");
+        }
+        let absent_only = request(false, true);
+        let error = checked(&absent_only, &answer(&absent_only, true, whole)).unwrap_err();
+        assert!(error.to_string().contains("not active"), "{error}");
+    }
+}

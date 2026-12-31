@@ -8,7 +8,9 @@
  */
 use colored::Colorize;
 use secrets_vault::{
-    crypto::key_material::KeyMaterial, errors::error::VaultError, vault_builder::VaultUrl,
+    crypto::key_material::KeyMaterial,
+    errors::error::VaultError,
+    vault_builder::{VaultUrl, UNSUPPORTED_STORAGE},
 };
 
 pub async fn execute() -> anyhow::Result<()> {
@@ -64,10 +66,7 @@ pub async fn execute() -> anyhow::Result<()> {
             anyhow::bail!("hashicorp-storage feature is not enabled");
         }
     } else {
-        anyhow::bail!(VaultError::invalid_config_url(format!(
-            "unsupported storage '{}'",
-            parsed.storage_name
-        )));
+        anyhow::bail!(VaultError::invalid_config_url(UNSUPPORTED_STORAGE));
     }
 
     println!("\n{} {}\n", "✓".green().bold(), "Migration completed successfully".green());

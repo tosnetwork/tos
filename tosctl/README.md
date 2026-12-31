@@ -246,7 +246,7 @@ Imperative wallet lifecycle and transfers (separate from declarative `config wal
 wallet create            Create a new wallet
 wallet activate          Activate a wallet on-chain
 wallet ls                List wallets with balances
-wallet import            Import an existing keypair
+wallet import            Import an existing keypair; never replaces a stored key
 wallet mnemonic-generate Generate a recoverable TOS mnemonic and TVM address
 wallet mnemonic-import   Recover a wallet from a TOS mnemonic
 wallet sign              Sign exact bytes with a configured Ed25519 wallet

@@ -11,6 +11,10 @@ name = 'secrets-vault-cli'
 path = 'cli/main.rs'
 required-features = ["secrets-vault-cli"]
 
+[[test]]
+name = 'hashicorp_vault'
+required-features = ["hashicorp-storage", "with-base64"]
+
 [features]
 secrets-vault-cli = ["dep:clap", "dep:colored", "with-base64"]
 with-base64 = ["dep:base64"]

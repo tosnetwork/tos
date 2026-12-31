@@ -111,8 +111,9 @@ pub fn write_private_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     persist_private(path, data, true)
 }
 
-#[cfg(feature = "file-storage-json")]
-pub(crate) fn write_private_new_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+/// As `write_private_atomic`, for a file that must not exist yet: an existing target is
+/// refused and left as it is.
+pub fn write_private_new_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     persist_private(path, data, false)
 }
 

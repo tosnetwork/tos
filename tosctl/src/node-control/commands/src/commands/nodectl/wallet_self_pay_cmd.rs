@@ -7,12 +7,13 @@ use chain_block::{
 };
 use chain_rpc_client::v2::data_models::{ExactBocSubmissionStatus, RelayNetworkDomainPin};
 use common::app_config::ProofVerifierConfig;
+use contracts::owner_orders::PoolRecord;
 use contracts::proven_getters::{ProvenAccountState, ProvenGetterProvider, ReadPolicy};
 use contracts::wallet::send_fees::{
     AccountStorage, ENVELOPE_BITS, ENVELOPE_CELLS, forward_fee, gas_fee, outbound_forward_param,
     storage_due, tree_size,
 };
-use contracts::wallet_self_pay::{self, Birth, PaymentRole, Profile};
+use contracts::wallet_self_pay::{self, Birth, PaymentRole, Profile, WalletState, key_fingerprint};
 use secrets_vault::{
     secret_input::{SecretSource, read_secret},
     types::secret_id::SecretId,
@@ -57,12 +58,22 @@ impl From<QuantumAlgorithm> for Profile {
     }
 }
 
-fn primary_role(profile: Profile) -> Role {
+pub(super) fn primary_role(profile: Profile) -> Role {
     match profile {
         Profile::MlDsa44 => Role::Primary,
         Profile::MlDsa65 => Role::Primary65,
         Profile::MlDsa87 => Role::Primary87,
     }
+}
+
+/// One key of a wallet, for a vault that is to hold that key and not the other.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub enum OnlyKey {
+    /// The key that signs everyday orders.
+    Daily,
+    /// The key that pauses, locks and migrates the wallet, and signs when the daily key
+    /// must not.
+    Rescue,
 }
 
 #[derive(Clone, clap::Args)]
@@ -89,16 +100,25 @@ pub struct CreateOptions {
     /// New private file containing the recoverable 24 words. Keep it offline.
     #[arg(long, requires = "wallet_type", required_if_eq("wallet_type", "quantum"))]
     mnemonic_backup_file: Option<PathBuf>,
+    /// Store only this key in the vault. The other one stays in the 24 words alone, to be
+    /// restored on another machine.
+    #[arg(long, value_enum, requires = "wallet_type")]
+    only: Option<OnlyKey>,
 }
 
 #[derive(Clone, clap::Args)]
-#[command(about = "Restore the enrolled keys for a Quantum self-pay wallet")]
+#[command(about = "Restore keys of a Quantum self-pay wallet from their 24 words")]
 pub struct RestoreCmd {
-    /// The originally enrolled public identity from a trusted copy.
+    /// The wallet's public identity file from a trusted copy. After a pause or a
+    /// migration, the copy that names the wallet's current keys or the recorded change.
     #[arg(long)]
     quantum_identity: PathBuf,
+    /// The 24 words of the first keys, of the current keys, or of a recorded change.
     #[arg(long)]
     mnemonic_backup_file: PathBuf,
+    /// Store only this key in the vault.
+    #[arg(long, value_enum)]
+    only: Option<OnlyKey>,
 }
 
 #[derive(Clone, clap::Args)]
@@ -137,6 +157,8 @@ const MLDSA87_MIN_PAYMENT_GAS_LIMIT: u64 = 34_000;
 // limit. Reserve headroom in both separate budgets.
 const MLDSA65_MIN_GAS_CREDIT: u64 = 26_000;
 const MLDSA65_MIN_PAYMENT_GAS_LIMIT: u64 = 29_000;
+/// The global version from which the rescue check has its higher base charge.
+const RESCUE_BUDGET_FROM_VERSION: u32 = 17;
 // A v17 SLH-DSA single transfer requires 25,094 credit and a 28,536 paid
 // limit; the costliest measured RESCUE operation, configure with StateInit,
 // requires 25,416 credit. Reserve headroom in both separate budgets.
@@ -151,31 +173,104 @@ fn identity_schema(profile: Profile) -> &'static str {
     }
 }
 
+/// The public identity of a wallet. It has two parts. The fields up to `rescue_key` are
+/// the initial authority: they fix the address and never change. `current` is the
+/// authority the wallet obeys now, once a pause or a migration has replaced the initial
+/// one; while it is absent the wallet still has its initial authority.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Identity {
-    schema: String,
+pub(super) struct Identity {
+    pub(super) schema: String,
     name: String,
-    address: String,
+    pub(super) address: String,
     global_id: i32,
     namespace: String,
     wallet_id: u32,
     primary_key: String,
     rescue_key: String,
+    /// The pools this wallet owns, by the roles they were deployed with. Only the owner
+    /// orders read them; a payment does not need them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) pools: Vec<PoolRecord>,
+    /// Only the owner orders read and write the two sections below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) current: Option<AuthorityRecord>,
+    /// The authority of a pause or migration that was signed or sent and is not decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) candidate: Option<CandidateRecord>,
 }
 
-fn fixed_hex<const N: usize>(value: &str, field: &str) -> anyhow::Result<[u8; N]> {
+/// One authority of the wallet: both public keys in lowercase hex, and the policy.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AuthorityRecord {
+    pub(super) primary_key: String,
+    pub(super) rescue_key: String,
+    pub(super) policy: u8,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CandidateRecord {
+    pub(super) operation: String,
+    pub(super) request_hash: String,
+    /// The epoch the request was signed for. It executes in that epoch or never.
+    pub(super) epoch: u64,
+    pub(super) authority: AuthorityRecord,
+}
+
+/// The two public keys a migration will install, as `wallet owner new-keys` wrote them.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Successor {
+    pub(super) schema: String,
+    pub(super) address: String,
+    pub(super) primary_key: String,
+    pub(super) rescue_key: String,
+}
+
+pub(super) const SUCCESSOR_SCHEMA: &str = "tos-owner-successor-v1";
+/// Three authorities of the largest keys, and the pools.
+const MAX_IDENTITY_BYTES: u64 = 32 << 10;
+
+pub(super) fn fixed_hex<const N: usize>(value: &str, field: &str) -> anyhow::Result<[u8; N]> {
     let mut bytes = [0; N];
     hex::decode_to_slice(value, &mut bytes)
         .with_context(|| format!("{field} must be {N} bytes in hex"))?;
     Ok(bytes)
 }
 
-fn read_identity(path: &Path) -> anyhow::Result<Identity> {
+pub(super) fn read_identity(path: &Path) -> anyhow::Result<Identity> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Without O_NONBLOCK, opening a pipe would wait for its other end.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    // Only a regular file has an end that the size limit below can rely on.
+    ensure!(file.metadata()?.is_file(), "Quantum identity file is not a regular file");
     let mut bytes = Vec::new();
-    File::open(path)?.take(8193).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 8192, "Quantum identity file exceeds 8192 bytes");
+    file.take(MAX_IDENTITY_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
+    ensure!(
+        u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_IDENTITY_BYTES),
+        "Quantum identity file exceeds {MAX_IDENTITY_BYTES} bytes"
+    );
+    ensure!(!bytes.is_empty(), "Quantum identity file is empty");
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Put a changed identity in the place of the old one. A reader sees the old file or
+/// the new one, never a part of either.
+pub(super) fn replace_identity(path: &Path, identity: &Identity) -> anyhow::Result<()> {
+    let directory =
+        path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer_pretty(temporary.as_file_mut(), identity)?;
+    temporary.write_all(b"\n")?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 fn write_identity(path: &Path, identity: &Identity) -> anyhow::Result<()> {
@@ -190,7 +285,7 @@ fn write_identity(path: &Path, identity: &Identity) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn unused_output(path: &Path) -> anyhow::Result<PathBuf> {
+pub(super) fn unused_output(path: &Path) -> anyhow::Result<PathBuf> {
     let name = path.file_name().context("wallet output must name a file")?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let target = parent.canonicalize()?.join(name);
@@ -273,33 +368,82 @@ fn birth_from_master(
     })
 }
 
+/// An identity file whose stated address is not the one its birth identity produces.
+#[derive(Debug)]
+pub(super) struct AddressMismatch {
+    /// The address that the wallet id, the network and the two birth keys produce.
+    pub(super) derived: String,
+    /// The address as the file states it. Nothing has checked its form.
+    pub(super) stated: String,
+}
+
+impl std::fmt::Display for AddressMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Quantum identity address mismatch")
+    }
+}
+
+impl std::error::Error for AddressMismatch {}
+
 fn identity_address(birth: &Birth) -> anyhow::Result<String> {
     Ok(wallet_self_pay::address(&birth.build()?)?.to_string())
 }
 
 impl Identity {
-    fn birth(&self) -> anyhow::Result<Birth> {
-        let profile = match self.schema.as_str() {
-            SCHEMA_V1 => Profile::MlDsa44,
-            SCHEMA_V2 => Profile::MlDsa87,
-            SCHEMA_V3 => Profile::MlDsa65,
-            _ => anyhow::bail!("unsupported Quantum identity format"),
-        };
+    /// The birth identity as the file gives it, and the address it produces. Whether the
+    /// file states that address is not looked at here.
+    pub(super) fn derivation(&self) -> anyhow::Result<(Birth, String)> {
         let birth = Birth {
-            profile,
+            profile: schema_profile(&self.schema)?,
             global_id: self.global_id,
             namespace: fixed_hex(&self.namespace, "AUTH namespace")?,
             wallet_id: self.wallet_id,
             primary_key: hex::decode(&self.primary_key).context("invalid PRIMARY key hex")?,
             rescue_key: fixed_hex(&self.rescue_key, "rescue key")?,
         };
-        ensure!(identity_address(&birth)? == self.address, "Quantum identity address mismatch");
-        Ok(birth)
+        let derived = identity_address(&birth)?;
+        Ok((birth, derived))
+    }
+
+    /// The refusal for a file that states another address than `derived`.
+    pub(super) fn address_mismatch(&self, derived: String) -> Option<AddressMismatch> {
+        (derived != self.address).then(|| AddressMismatch { derived, stated: self.address.clone() })
+    }
+
+    pub(super) fn birth(&self) -> anyhow::Result<Birth> {
+        let (birth, derived) = self.derivation()?;
+        match self.address_mismatch(derived) {
+            Some(mismatch) => Err(mismatch.into()),
+            None => Ok(birth),
+        }
     }
 }
 
-fn role_id(address: &str, role: Role) -> SecretId {
+/// The wallet version that an identity file of this format describes.
+pub(super) fn schema_profile(schema: &str) -> anyhow::Result<Profile> {
+    match schema {
+        SCHEMA_V1 => Ok(Profile::MlDsa44),
+        SCHEMA_V2 => Ok(Profile::MlDsa87),
+        SCHEMA_V3 => Ok(Profile::MlDsa65),
+        _ => anyhow::bail!("unsupported Quantum identity format"),
+    }
+}
+
+pub(super) fn role_id(address: &str, role: Role) -> SecretId {
     let name = format!("self-pay:{address}:{}", vault::role_tag(role));
+    SecretId::new(name.as_str())
+}
+
+/// The vault record of one key of a wallet. A key of the initial authority keeps the
+/// name it was enrolled under. A later key is named by its public key, so the old and the
+/// new key of one role lie side by side and neither replaces the other.
+pub(super) fn key_id(address: &str, role: Role, key: &[u8], initial_key: &[u8]) -> SecretId {
+    if key == initial_key {
+        return role_id(address, role);
+    }
+    let fingerprint = key_fingerprint(key);
+    let short = fingerprint.get(..32).unwrap_or(&fingerprint);
+    let name = format!("self-pay:{address}:{}:{short}", vault::role_tag(role));
     SecretId::new(name.as_str())
 }
 
@@ -308,13 +452,37 @@ async fn store_roles(
     birth: &Birth,
     master: &[u8; 32],
     address: &str,
+    only: Option<OnlyKey>,
 ) -> anyhow::Result<()> {
+    store_keys(vault, birth, birth, master, address, only).await
+}
+
+/// Store the keys that `master` derives for this wallet: both, or the one that `only`
+/// names. `keys` holds their public keys; `initial` holds those the wallet was created
+/// with, which decide the record names.
+async fn store_keys(
+    vault: &SecretVault,
+    initial: &Birth,
+    keys: &Birth,
+    master: &[u8; 32],
+    address: &str,
+    only: Option<OnlyKey>,
+) -> anyhow::Result<()> {
+    let birth = keys;
     let context = derive_context(birth.global_id, birth.namespace, birth.wallet_id);
-    for (role, key) in [
-        (primary_role(birth.profile), birth.primary_key.as_slice()),
-        (Role::Rescue, birth.rescue_key.as_slice()),
+    for (which, role, key, initial_key) in [
+        (
+            OnlyKey::Daily,
+            primary_role(birth.profile),
+            birth.primary_key.as_slice(),
+            initial.primary_key.as_slice(),
+        ),
+        (OnlyKey::Rescue, Role::Rescue, birth.rescue_key.as_slice(), initial.rescue_key.as_slice()),
     ] {
-        let id = role_id(address, role);
+        if only.is_some_and(|only| only != which) {
+            continue;
+        }
+        let id = key_id(address, role, key, initial_key);
         if vault.exists(&id).await? {
             vault::load_bound(vault, &id, role, key)
                 .await
@@ -328,36 +496,85 @@ async fn store_roles(
     Ok(())
 }
 
-fn check_network(
+/// What a payment of `payment_role` needs from the network. The wallet contract reads
+/// the AUTH policy (ConfigParam 48) for the daily key only: the rescue key signs under
+/// the network tag in the wallet's own authority, with or without that parameter.
+pub(super) fn check_network(
     account: &ProvenAccountState,
     birth: &Birth,
     deadline_for_payment: u32,
     payment_role: PaymentRole,
 ) -> anyhow::Result<()> {
-    let read = |number| -> anyhow::Result<SliceData> {
-        let cell = account.config_param(number).context("missing proven configuration")?;
-        ensure!(
-            cell.cell_type() == CellType::Ordinary && cell.level() == 0,
-            "proven configuration is not an ordinary cell"
-        );
-        Ok(SliceData::load_cell(cell.clone())?)
-    };
-    let mut version = read(8)?;
-    let minimum_version = birth.profile.min_global_version();
+    check_chain(account, birth, payment_role)?;
+    match payment_role {
+        PaymentRole::Primary => check_auth_policy(account, birth, deadline_for_payment),
+        PaymentRole::Rescue => Ok(()),
+    }
+}
+
+/// The configuration parameters `self-pay-send` proves with the wallet. A proven read
+/// fails as a whole when one of them is absent, so the AUTH policy is asked for only
+/// when the signing key depends on it.
+pub(super) fn send_config_params(rescue: bool, masterchain_recipient: bool) -> Vec<u32> {
+    let mut params = vec![8, 18, 19, 21, 25];
+    if !rescue {
+        params.push(48);
+    }
+    if masterchain_recipient {
+        params.push(24);
+    }
+    params
+}
+
+fn config_slice(account: &ProvenAccountState, number: u32) -> anyhow::Result<SliceData> {
+    let cell = account.config_param(number).context("missing proven configuration")?;
     ensure!(
-        version.get_next_byte()? == 0xc4 && version.get_next_u32()? >= minimum_version,
+        cell.cell_type() == CellType::Ordinary && cell.level() == 0,
+        "proven configuration is not an ordinary cell"
+    );
+    SliceData::load_cell(cell.clone())
+}
+
+/// The network's version, gas prices and global ID, on which every key depends.
+pub(super) fn check_chain(
+    account: &ProvenAccountState,
+    birth: &Birth,
+    payment_role: PaymentRole,
+) -> anyhow::Result<()> {
+    let mut version = config_slice(account, 8)?;
+    let minimum_version = birth.profile.min_global_version();
+    ensure!(version.get_next_byte()? == 0xc4, "unexpected global version format");
+    let version = version.get_next_u32()?;
+    ensure!(
+        version >= minimum_version,
         "this Quantum wallet requires VM version {minimum_version} or later"
     );
-    if birth.profile.supports_rescue_payment() {
+    let own_budget = match (birth.profile, payment_role) {
+        // The daily key of the first wallet version fits the default budget.
+        (Profile::MlDsa44, PaymentRole::Primary) => false,
+        // So does its rescue key, until the rescue check costs more from version 17 on.
+        (Profile::MlDsa44, PaymentRole::Rescue) => version >= RESCUE_BUDGET_FROM_VERSION,
+        (Profile::MlDsa87 | Profile::MlDsa65, PaymentRole::Primary | PaymentRole::Rescue) => true,
+    };
+    if own_budget {
         let gas = account.config_param(21).context("missing proven basechain gas prices")?;
         check_payment_gas(gas, birth.profile, payment_role)?;
     }
-    let mut id = read(19)?;
+    let mut id = config_slice(account, 19)?;
     ensure!(
         id.get_next_i32()? == birth.global_id && id.is_empty_cell(),
         "wallet is enrolled on another network"
     );
-    let mut policy = read(48)?;
+    Ok(())
+}
+
+/// The network's AUTH policy. The wallet contract reads it for the daily key only.
+pub(super) fn check_auth_policy(
+    account: &ProvenAccountState,
+    birth: &Birth,
+    deadline_for_payment: u32,
+) -> anyhow::Result<()> {
+    let mut policy = config_slice(account, 48)?;
     ensure!(
         policy.get_next_byte()? == 0xa1 && policy.get_next_u256()? == birth.namespace,
         "proven AUTH policy does not match the enrolled namespace"
@@ -419,7 +636,11 @@ fn proven_config(state: &ProvenAccountState, number: u32) -> anyhow::Result<Conf
     Ok(ConfigParamEnum::construct_from_cell_and_number(cell.clone(), number)?)
 }
 
-fn require_payment_balance(balance: u128, amount: u64, reserve: u128) -> anyhow::Result<()> {
+pub(super) fn require_payment_balance(
+    balance: u128,
+    amount: u64,
+    reserve: u128,
+) -> anyhow::Result<()> {
     let needed = u128::from(amount).checked_add(reserve).context("payment and fees overflow")?;
     ensure!(
         balance >= needed,
@@ -428,13 +649,12 @@ fn require_payment_balance(balance: u128, amount: u64, reserve: u128) -> anyhow:
     Ok(())
 }
 
-fn payment_fee_reserve(
+pub(super) fn payment_fee_reserve(
     state: &ProvenAccountState,
     deadline: u32,
     request: &Cell,
     install: Option<&chain_block::StateInit>,
-    payment: &Message,
-    recipient: &MsgAddressInt,
+    payment: Option<(&Message, &MsgAddressInt)>,
     signature_bytes: u64,
 ) -> anyhow::Result<u128> {
     let ConfigParamEnum::ConfigParam18(storage) = proven_config(state, 18)? else {
@@ -446,13 +666,6 @@ fn payment_fee_reserve(
     let ConfigParamEnum::ConfigParam25(import) = proven_config(state, 25)? else {
         anyhow::bail!("missing basechain forward prices");
     };
-    let outbound = match outbound_forward_param(0, recipient.workchain_id()) {
-        25 => import.clone(),
-        number => match proven_config(state, number)? {
-            ConfigParamEnum::ConfigParam24(prices) => prices,
-            _ => anyhow::bail!("missing masterchain forward prices"),
-        },
-    };
     let init = install.map(|state| state.serialize()).transpose()?;
     let mut roots = vec![request];
     roots.extend(init.as_ref());
@@ -463,9 +676,22 @@ fn payment_fee_reserve(
         bits + signature_bytes * 8 + ENVELOPE_BITS,
         cells + signature_cells + ENVELOPE_CELLS,
     )?;
-    let outbound_cell = payment.serialize()?;
-    let (cells, bits) = tree_size(&[&outbound_cell])?;
-    let outbound_fee = forward_fee(&outbound, bits + ENVELOPE_BITS, cells + ENVELOPE_CELLS)?;
+    // A request that sends no message pays no forwarding fee.
+    let outbound_fee = match payment {
+        Some((payment, recipient)) => {
+            let outbound = match outbound_forward_param(0, recipient.workchain_id()) {
+                25 => import.clone(),
+                number => match proven_config(state, number)? {
+                    ConfigParamEnum::ConfigParam24(prices) => prices,
+                    _ => anyhow::bail!("missing masterchain forward prices"),
+                },
+            };
+            let outbound_cell = payment.serialize()?;
+            let (cells, bits) = tree_size(&[&outbound_cell])?;
+            forward_fee(&outbound, bits + ENVELOPE_BITS, cells + ENVELOPE_CELLS)?
+        }
+        None => 0,
+    };
     let compute_fee = gas_fee(&gas, gas.gas_limit)?;
     let storage_fee =
         storage_due(&storage.prices()?, &AccountStorage::from_account(state.account())?, deadline)?;
@@ -493,10 +719,14 @@ fn check_payment_gas(gas: &Cell, profile: Profile, role: PaymentRole) -> anyhow:
         (Profile::MlDsa65, PaymentRole::Primary) => {
             ("ML-DSA-65 PRIMARY", MLDSA65_MIN_GAS_CREDIT, MLDSA65_MIN_PAYMENT_GAS_LIMIT)
         }
-        (Profile::MlDsa87 | Profile::MlDsa65, PaymentRole::Rescue) => {
+        // The first wallet version runs the same rescue check, and from version 17 on it
+        // costs the same there.
+        (Profile::MlDsa44 | Profile::MlDsa87 | Profile::MlDsa65, PaymentRole::Rescue) => {
             ("SLH-DSA RESCUE", V17_RESCUE_MIN_GAS_CREDIT, V17_RESCUE_MIN_PAYMENT_GAS_LIMIT)
         }
-        (Profile::MlDsa44, _) => anyhow::bail!("the v1 gas policy is checked separately"),
+        (Profile::MlDsa44, PaymentRole::Primary) => {
+            anyhow::bail!("the daily key of the first wallet version has no budget of its own")
+        }
     };
     ensure!(
         prices.gas_credit >= credit,
@@ -509,34 +739,32 @@ fn check_payment_gas(gas: &Cell, profile: Profile, role: PaymentRole) -> anyhow:
     Ok(())
 }
 
-fn payment_state(
+pub(super) fn payment_state(
     data: Cell,
     birth: &Birth,
     birth_authority: &Cell,
     role: PaymentRole,
 ) -> anyhow::Result<(u64, u64, Cell)> {
-    let mut state = SliceData::load_cell(data)?;
-    ensure!(
-        state.get_next_byte()? == birth.profile.state_version(),
-        "unexpected self-pay wallet state version"
-    );
-    let _seqno = state.get_next_u32()?;
-    let wallet_id = state.get_next_u32()?;
+    let WalletState {
+        version,
+        seqno: _,
+        wallet_id,
+        retired,
+        epoch,
+        primary_nonce,
+        rescue_nonce,
+        authority,
+    } = WalletState::read(data)?;
+    ensure!(version == birth.profile.state_version(), "unexpected self-pay wallet state version");
     if birth.profile == Profile::MlDsa65 {
         ensure!(
             wallet_id == birth.wallet_id,
             "the installed wallet ID differs from the enrolled identity"
         );
     }
-    let retired = state.get_next_u16()?;
     if role == PaymentRole::Primary {
         ensure!(retired == 0, "the wallet has retired PRIMARY");
     }
-    let epoch = state.get_next_u64()?;
-    let primary_nonce = state.get_next_u64()?;
-    let rescue_nonce = state.get_next_u64()?;
-    let authority = state.checked_drain_reference()?;
-    ensure!(state.is_empty_cell(), "unexpected self-pay wallet state fields");
     if birth.profile.supports_rescue_payment() && role == PaymentRole::Rescue {
         ensure!(
             authority.cell_type() == CellType::Ordinary && authority.level() == 0,
@@ -572,7 +800,7 @@ fn payment_state(
     Ok((epoch, nonce, authority))
 }
 
-fn bind_submission_pin(
+pub(super) fn bind_submission_pin(
     pin: &RelayNetworkDomainPin,
     anchor: Option<(&str, &str)>,
     global_id: i32,
@@ -594,7 +822,8 @@ impl SendCmd {
         let birth = identity.birth()?;
         ensure!(
             !self.rescue || birth.profile.supports_rescue_payment(),
-            "--rescue requires a v2 or v3 wallet"
+            "--rescue of this command requires a v2 or v3 wallet. For a v1 wallet use \
+             `wallet owner prepare --rescue ... transfer`, which signs with its rescue key"
         );
         let (payment_role, role, key, purpose) = if self.rescue {
             (
@@ -621,10 +850,7 @@ impl SendCmd {
         let authority = init.data().context("birth state has no data")?.reference(0)?;
         let proof: ProofVerifierConfig = serde_json::from_reader(File::open(&self.proof_config)?)?;
         let provider = ProvenGetterProvider::new(&proof)?;
-        let mut params = vec![8, 18, 19, 21, 25, 48];
-        if self.recipient.workchain_id() == -1 {
-            params.push(24);
-        }
+        let params = send_config_params(self.rescue, self.recipient.workchain_id() == -1);
         let state =
             provider.read_funded_account_with_config(&address, &params, &ReadPolicy::Live).await?;
         let checkpoint_time = state.evidence().block_gen_utime;
@@ -680,8 +906,7 @@ impl SendCmd {
             deadline,
             &request,
             install.as_ref(),
-            &payment,
-            &self.recipient,
+            Some((&payment, &self.recipient)),
             u64::try_from(role.signature_bytes())?,
         )?;
         require_payment_balance(balance, self.amount_nanotos, reserve)?;
@@ -761,11 +986,14 @@ impl CreateOptions {
             wallet_id,
             primary_key: hex::encode(&birth.primary_key),
             rescue_key: hex::encode(birth.rescue_key),
+            pools: Vec::new(),
+            current: None,
+            candidate: None,
         };
         // Preserve recovery inputs before the first vault write. A restore can retry
         // after a partially completed enrollment without replacing any existing key.
         save_enrollment(&identity_path, &backup_path, &identity, &phrase)?;
-        store_roles(&vault, &birth, &master, &identity.address).await?;
+        store_roles(&vault, &birth, &master, &identity.address, self.only).await?;
         println!("{}", serde_json::to_string_pretty(&identity)?);
         Ok(())
     }
@@ -773,27 +1001,234 @@ impl CreateOptions {
 
 impl RestoreCmd {
     pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
-        let identity = read_identity(&self.quantum_identity)?;
-        let enrolled = identity.birth()?;
-        let phrase = read_secret(&SecretSource::File(self.mnemonic_backup_file.clone()))?;
-        let phrase = std::str::from_utf8(&phrase).context("mnemonic backup is not UTF-8")?;
-        let master = Zeroizing::new(tos_native_mnemonic::private_seed(phrase, "")?);
-        let birth = birth_from_master(
-            enrolled.profile,
-            &master,
-            derive_context(enrolled.global_id, enrolled.namespace, enrolled.wallet_id),
-        )?;
-        ensure!(
-            birth.primary_key == enrolled.primary_key
-                && birth.rescue_key == enrolled.rescue_key
-                && identity_address(&birth)? == identity.address,
-            "mnemonic does not match the enrolled identity"
-        );
+        // Nothing is opened or created for words that do not belong to this wallet.
+        let restored = Restored::read(&self.quantum_identity, &self.mnemonic_backup_file)?;
         let (_, vault) = super::utils::load_config_vault(Path::new(config_path)).await?;
-        store_roles(&vault, &birth, &master, &identity.address).await?;
-        println!("{}", identity.address);
+        restored.store(&vault, self.only).await?;
+        eprintln!("{}", restored.note());
+        println!("{}", restored.address);
         Ok(())
     }
+}
+
+/// Which authority of the identity file a set of 24 words belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RestoredAs {
+    /// The wallet's first keys, which it still obeys as far as this file knows.
+    Initial,
+    Current,
+    /// The keys of a recorded change that no proof has shown installed yet.
+    Candidate,
+}
+
+/// The keys that 24 words derive for a wallet, matched against its identity file.
+pub(super) struct Restored {
+    pub(super) address: String,
+    pub(super) matched: RestoredAs,
+    initial: Birth,
+    keys: Birth,
+    master: Zeroizing<[u8; 32]>,
+}
+
+impl Restored {
+    /// Derive both keys from the words and find the authority they belong to. The address
+    /// is checked from the wallet's first keys, whatever keys the words derive. Words that
+    /// match neither the first keys, nor the current ones, nor a recorded change are
+    /// refused.
+    pub(super) fn read(identity_path: &Path, words_path: &Path) -> anyhow::Result<Self> {
+        let identity = read_identity(identity_path)?;
+        let initial = identity.birth()?;
+        let phrase = read_secret(&SecretSource::File(words_path.to_path_buf()))?;
+        let phrase = std::str::from_utf8(&phrase).context("mnemonic backup is not UTF-8")?;
+        let master = Zeroizing::new(tos_native_mnemonic::private_seed(phrase, "")?);
+        let keys = birth_from_master(
+            initial.profile,
+            &master,
+            derive_context(initial.global_id, initial.namespace, initial.wallet_id),
+        )?;
+        let same = |record: &AuthorityRecord| {
+            record.primary_key == hex::encode(&keys.primary_key)
+                && record.rescue_key == hex::encode(keys.rescue_key)
+        };
+        let first =
+            keys.primary_key == initial.primary_key && keys.rescue_key == initial.rescue_key;
+        let current = identity.current.as_ref();
+        let candidate = identity.candidate.as_ref().map(|candidate| &candidate.authority);
+        let matched = if current.is_some_and(same) {
+            RestoredAs::Current
+        } else if candidate.is_some_and(same) {
+            RestoredAs::Candidate
+        } else if first && current.is_some() {
+            anyhow::bail!(
+                "these words derive the wallet's first keys, and the identity file names other \
+                 keys as the current ones. The wallet does not obey the first keys any more; \
+                 they are not restored. Use the words of the current keys"
+            )
+        } else if first {
+            RestoredAs::Initial
+        } else {
+            anyhow::bail!(
+                "these words derive neither the first keys of this wallet, nor the current keys \
+                 of the identity file, nor those of a change recorded in it. Use the identity \
+                 file that names the keys of these words"
+            )
+        };
+        Ok(Self { address: identity.address, matched, initial, keys, master })
+    }
+
+    /// Store both keys, or the one that `only` names, under the names the signing
+    /// commands look for. A record that is already there is checked and left as it is.
+    pub(super) async fn store(
+        &self,
+        vault: &SecretVault,
+        only: Option<OnlyKey>,
+    ) -> anyhow::Result<()> {
+        store_keys(vault, &self.initial, &self.keys, &self.master, &self.address, only).await
+    }
+
+    fn note(&self) -> &'static str {
+        match self.matched {
+            RestoredAs::Initial => "restored the wallet's first keys",
+            RestoredAs::Current => "restored the current keys of the identity file",
+            RestoredAs::Candidate => {
+                "restored the keys of a change that is recorded in the identity file and not \
+                 proven installed yet. Keep the earlier keys and words until it is"
+            }
+        }
+    }
+}
+
+/// Make the two keys a migration will install: 24 new words in a new private file, both
+/// keys in this machine's vault beside the present ones, and a public file with the two
+/// public keys. The words are saved before the first key is stored.
+pub(super) async fn create_successor(
+    identity_path: &Path,
+    backup_path: &Path,
+    output_path: &Path,
+    vault_url: &str,
+) -> anyhow::Result<Successor> {
+    let identity = read_identity(identity_path)?;
+    let initial = identity.birth()?;
+    // The vault is the one that holds the wallet's present keys; the two files are new.
+    let (output_path, backup_path) = enrollment_paths(output_path, backup_path, vault_url)?;
+    // Opening a vault creates its file. A path that names no vault is a mistake, and no
+    // vault is made there.
+    let (vault_file, _) = SecretVaultBuilder::file_persistence_paths(vault_url)?
+        .context("new keys are made in a vault in a local file")?;
+    ensure!(
+        vault_file.symlink_metadata().is_ok_and(|meta| meta.is_file()),
+        "there is no vault at {}. New keys are made in the vault that holds the wallet's rescue \
+         key; nothing was written",
+        vault_file.display()
+    );
+    let vault = SecretVaultBuilder::from_url(vault_url).await.map_err(|_| {
+        anyhow::anyhow!("cannot open the vault: wrong password, damaged file, or in use")
+    })?;
+    // The migration is signed where the rescue key is, and both new keys must be there.
+    let rescue = match &identity.current {
+        Some(current) => fixed_hex::<32>(&current.rescue_key, "rescue key")?,
+        None => initial.rescue_key,
+    };
+    let rescue_id = key_id(&identity.address, Role::Rescue, &rescue, &initial.rescue_key);
+    ensure!(
+        vault.exists(&rescue_id).await?,
+        "this vault does not hold the wallet's current rescue key. New keys are made on the \
+         machine that signs the migration; nothing was written"
+    );
+    let words = Zeroizing::new(tos_native_mnemonic::generate(24)?);
+    let phrase = Zeroizing::new(words.join(" "));
+    let master = Zeroizing::new(tos_native_mnemonic::private_seed(&phrase, "")?);
+    let keys = birth_from_master(
+        initial.profile,
+        &master,
+        derive_context(initial.global_id, initial.namespace, initial.wallet_id),
+    )?;
+    super::wallet_pq_cmd::save_new_backup(&backup_path, &phrase)?;
+    // From here on a failure leaves something behind, and says what.
+    store_keys(&vault, &initial, &keys, &master, &identity.address, None).await.with_context(
+        || {
+            format!(
+                "the new words are in {}, but their keys are not both in the vault. Destroy \
+                 that file and start again with new file names",
+                backup_path.display()
+            )
+        },
+    )?;
+    write_successor(&output_path, &identity.address, &keys).with_context(|| {
+        format!(
+            "the new words are in {} and both keys are in the vault, but the public file was \
+             not written. Destroy the words file and start again with new file names; the \
+             unused keys in the vault do no harm",
+            backup_path.display()
+        )
+    })
+}
+
+fn write_successor(path: &Path, address: &str, keys: &Birth) -> anyhow::Result<Successor> {
+    let successor = Successor {
+        schema: SUCCESSOR_SCHEMA.to_owned(),
+        address: address.to_owned(),
+        primary_key: hex::encode(&keys.primary_key),
+        rescue_key: hex::encode(keys.rescue_key),
+    };
+    let directory =
+        path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer_pretty(temporary.as_file_mut(), &successor)?;
+    temporary.write_all(b"\n")?;
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(path)?;
+    File::open(directory)?.sync_all()?;
+    Ok(successor)
+}
+
+/// New keys of a wallet from a fixed test master key: its vault records and its public file.
+#[cfg(all(test, feature = "owner-order-tests"))]
+pub(super) async fn successor_fixture(
+    vault_url: &str,
+    identity_path: &Path,
+    output_path: &Path,
+    master: [u8; 32],
+) -> anyhow::Result<Successor> {
+    let identity = read_identity(identity_path)?;
+    let initial = identity.birth()?;
+    let keys = birth_from_master(
+        initial.profile,
+        &master,
+        derive_context(initial.global_id, initial.namespace, initial.wallet_id),
+    )?;
+    let vault = SecretVaultBuilder::from_url(vault_url).await?;
+    store_keys(&vault, &initial, &keys, &master, &identity.address, None).await?;
+    write_successor(output_path, &identity.address, &keys)
+}
+
+/// Enroll a wallet from a fixed test master key: its identity file and its vault records.
+#[cfg(all(test, feature = "owner-order-tests"))]
+pub(super) async fn enroll_fixture(
+    vault_url: &str,
+    identity_path: &Path,
+    profile: Profile,
+    (global_id, network): (i32, [u8; 32]),
+    pools: Vec<PoolRecord>,
+) -> anyhow::Result<()> {
+    let master = [0x5a; 32];
+    let birth = birth_from_master(profile, &master, derive_context(global_id, network, 7))?;
+    let identity = Identity {
+        schema: identity_schema(profile).to_owned(),
+        name: "owner".to_owned(),
+        address: identity_address(&birth)?,
+        global_id,
+        namespace: hex::encode(network),
+        wallet_id: birth.wallet_id,
+        primary_key: hex::encode(&birth.primary_key),
+        rescue_key: hex::encode(birth.rescue_key),
+        pools,
+        current: None,
+        candidate: None,
+    };
+    let vault = SecretVaultBuilder::from_url(vault_url).await?;
+    store_roles(&vault, &birth, &master, &identity.address, None).await?;
+    write_identity(identity_path, &identity)
 }
 
 #[cfg(test)]
@@ -842,13 +1277,24 @@ mod tests {
                 GasLimitsPrices { gas_credit: credit, gas_limit: limit, ..Default::default() }
                     .serialize()
                     .unwrap();
-            let outcome = check_payment_gas(&gas, Profile::MlDsa87, PaymentRole::Rescue);
-            if let Some(expected) = error {
-                assert!(outcome.unwrap_err().to_string().contains(expected));
-            } else {
-                outcome.unwrap();
+            // The first wallet version has the same rescue budget.
+            for profile in [Profile::MlDsa87, Profile::MlDsa44] {
+                let outcome = check_payment_gas(&gas, profile, PaymentRole::Rescue);
+                if let Some(expected) = error {
+                    assert!(outcome.unwrap_err().to_string().contains(expected));
+                } else {
+                    outcome.unwrap();
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_rescue_payment_does_not_ask_for_the_auth_policy() {
+        assert_eq!(send_config_params(false, false), [8, 18, 19, 21, 25, 48]);
+        assert_eq!(send_config_params(false, true), [8, 18, 19, 21, 25, 48, 24]);
+        assert_eq!(send_config_params(true, false), [8, 18, 19, 21, 25]);
+        assert_eq!(send_config_params(true, true), [8, 18, 19, 21, 25, 24]);
     }
 
     #[test]
@@ -964,6 +1410,9 @@ mod tests {
             wallet_id: birth.wallet_id,
             primary_key: hex::encode(&birth.primary_key),
             rescue_key: hex::encode(birth.rescue_key),
+            pools: Vec::new(),
+            current: None,
+            candidate: None,
         };
         assert_eq!(identity.birth().unwrap().profile, profile);
         for schema in [SCHEMA_V1, SCHEMA_V2] {
@@ -1036,6 +1485,9 @@ mod tests {
             wallet_id: 7,
             primary_key: String::new(),
             rescue_key: String::new(),
+            pools: Vec::new(),
+            current: None,
+            candidate: None,
         };
         assert!(save_enrollment(&identity_path, &backup_path, &identity, "fixture").is_err());
         assert!(!identity_path.exists(), "receiving address published without a backup");

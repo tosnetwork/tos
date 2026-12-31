@@ -163,10 +163,11 @@ vault login
 # Enter the Root Token when prompted
 ```
 
-### 2.6 Enable Transit Secrets Engine
+### 2.6 Enable the Secrets Engines
 
 ```bash
 vault secrets enable transit
+vault secrets enable -path=secret kv-v2
 ```
 
 ### 2.7 Set Environment Variables

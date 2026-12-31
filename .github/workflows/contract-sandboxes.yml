@@ -27,6 +27,14 @@ on:
       - "emulator/**"
       - "CMakeLists.txt"
       - "tosctl/src/node-control/contracts/**"
+      # The Quantum wallet commands, whose tests run on the sandbox.
+      - "tosctl/src/node-control/commands/src/commands/nodectl/wallet_*.rs"
+      - "tosctl/src/node-control/commands/Cargo.toml"
+      - "tosctl/src/node-control/commands/tests/fixtures/owner-orders/**"
+      # The sealing of a daily key transfer file: its key derivation and the vault
+      # adapter of the signer. The owner wallet step runs their tests by number.
+      - "tosctl/src/node-control/common/src/password.rs"
+      - "tosctl/src/wallet-pq-signer/src/vault.rs"
       # The shard bench contract's sandbox suite compiles it from here.
       - "bench/shard/hop.fc"
       # Proven pool snapshots run the shared proof verifier on recorded material.
@@ -113,6 +121,14 @@ on:
       - "emulator/**"
       - "CMakeLists.txt"
       - "tosctl/src/node-control/contracts/**"
+      # The Quantum wallet commands, whose tests run on the sandbox.
+      - "tosctl/src/node-control/commands/src/commands/nodectl/wallet_*.rs"
+      - "tosctl/src/node-control/commands/Cargo.toml"
+      - "tosctl/src/node-control/commands/tests/fixtures/owner-orders/**"
+      # The sealing of a daily key transfer file: its key derivation and the vault
+      # adapter of the signer. The owner wallet step runs their tests by number.
+      - "tosctl/src/node-control/common/src/password.rs"
+      - "tosctl/src/wallet-pq-signer/src/vault.rs"
       # The shard bench contract's sandbox suite compiles it from here.
       - "bench/shard/hop.fc"
       # Proven pool snapshots run the shared proof verifier on recorded material.
@@ -504,6 +520,48 @@ jobs:
             --features pq-wallet --lib wallet_self_pay_cmd::tests
           cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
             --features native-wallet-vault --test wallet_self_pay_cli_sandbox
+
+      - name: Pool orders of a Quantum wallet owner, signed offline
+        run: |
+          # The counted runs below go through a pipe; without this a test binary that
+          # prints its summary and then exits abnormally would pass the count check.
+          set -o pipefail
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p commands \
+            --features owner-order-tests --lib wallet_owner_cmd::tests
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
+            --features native-wallet-vault --lib owner_orders::tests
+          # The receipt module is compiled only with this feature, so the default-feature
+          # contracts run above never sees its tests. A filter that matches nothing
+          # still passes, so the number of tests that ran is checked.
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
+            --features native-wallet-vault --lib owner_order_receipts::tests 2>&1 \
+            | tee "$RUNNER_TEMP/owner-order-receipts.log"
+          grep -Eq '^test result: ok\. ([7-9]|[1-9][0-9]+) passed; 0 failed' \
+            "$RUNNER_TEMP/owner-order-receipts.log"
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p contracts \
+            --features native-wallet-vault --test signing_ledger
+          # The Nix package check cannot run the stored-key import cases: its build
+          # sandbox has a root directory the persistence check refuses. They are
+          # required here by number, for the same reason as the receipt tests.
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p commands \
+            --features owner-order-tests --lib wallet_import_store_tests 2>&1 \
+            | tee "$RUNNER_TEMP/wallet-import-store.log"
+          grep -Eq '^test result: ok\. ([6-9]|[1-9][0-9]+) passed; 0 failed' \
+            "$RUNNER_TEMP/wallet-import-store.log"
+          # The transfer file of a daily key rests on two tests outside the crates above:
+          # the key derivation against a value from another implementation, and the
+          # signer's vault adapter, which hands out a daily seed and never a rescue seed.
+          # No other job selects them, so they are required here by number as well.
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p common --lib \
+            password::tests::a_derived_key_follows_from_the_passphrase_and_the_salt 2>&1 \
+            | tee "$RUNNER_TEMP/transfer-key-derivation.log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' \
+            "$RUNNER_TEMP/transfer-key-derivation.log"
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p wallet-pq-signer \
+            --features vault --lib vault::transfer_tests 2>&1 \
+            | tee "$RUNNER_TEMP/transfer-vault-adapter.log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' \
+            "$RUNNER_TEMP/transfer-vault-adapter.log"
 
       # Every VM crate test, not a filtered subset: its get-method tests run against the
       # Elector fixtures the contracts suite above checks against the zerostate.

@@ -79,6 +79,15 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::native_registry_cmd::tests::agent_guarantor_sign_and_verify_run_through_the_commands"
     "commands::nodectl::native_registry_cmd::tests::action_authority_sign_and_verify_run_through_the_commands"
     "commands::nodectl::native_registry_cmd::tests::custody_authorization_sign_and_verify_run_through_the_commands"
+    # `wallet import` saves the configuration it changed, and the sandbox's root directory is
+    # owned by neither root nor the build user, so the persistence check refuses every
+    # directory under it. These cases run in the contract sandboxes job of the repository's CI,
+    # which requires the number of them that ran.
+    "commands::nodectl::wallet_cmd::wallet_import_store_tests::a_configuration_that_cannot_be_saved_names_the_stored_key"
+    "commands::nodectl::wallet_cmd::wallet_import_store_tests::an_address_that_cannot_be_made_stores_nothing"
+    "commands::nodectl::wallet_cmd::wallet_import_store_tests::an_imported_key_is_stored_and_configured"
+    "commands::nodectl::wallet_cmd::wallet_import_store_tests::import_never_replaces_a_stored_key"
+    "commands::nodectl::wallet_cmd::wallet_import_store_tests::import_never_replaces_another_kind_of_secret"
     # The lock that lets one message to the validator registry go out at a time is a file.
     "commands::nodectl::registry_cmd::tests::a_copy_of_the_lock_in_a_child_process_holds_nobody_out"
     "commands::nodectl::registry_cmd::tests::a_damaged_record_stops_the_command"

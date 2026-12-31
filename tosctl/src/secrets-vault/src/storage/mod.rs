@@ -18,5 +18,6 @@ pub mod hashicorp;
 #[cfg(feature = "hashicorp-storage")]
 pub(crate) mod hashicorp_api;
 
+pub mod server_address;
 pub mod storage_trait;
 pub mod utils;

@@ -118,9 +118,9 @@ vault namespace list
 
 ---
 
-## Step 6: Enable Transit Secrets Engine for tosctl Namespace
+## Step 6: Enable the Secrets Engines for tosctl Namespace
 
-Switch to the `tosctl` namespace and enable the transit secrets engine:
+Switch to the `tosctl` namespace and enable the transit secrets engine, which holds the keys:
 
 ```bash
 export VAULT_NAMESPACE="admin/tosctl"
@@ -132,13 +132,19 @@ vault secrets enable transit
 Success! Enabled the transit secrets engine at: transit/
 ```
 
-Verify the secrets engine is enabled:
+Enable the key-value engine, version 2, at `secret/`. It holds the metadata of every key, and the secrets that are not keys:
+
+```bash
+vault secrets enable -path=secret kv-v2
+```
+
+Verify the secrets engines are enabled:
 
 ```bash
 vault secrets list
 ```
 
-You should see `transit/` in the list.
+You should see `transit/` and `secret/` in the list.
 
 ---
 
@@ -181,6 +187,20 @@ path "transit/wrapping_key" {
 path "secret/data/transit-metadata/*" {
   capabilities = [ "read" ]
 }
+
+# The service creates its token signing key on the first start.
+path "secret/data/blobs/auth.jwt-signing-key" {
+  capabilities = [ "create", "read" ]
+}
+
+path "secret/data/transit-metadata/auth.jwt-signing-key" {
+  capabilities = [ "create", "read" ]
+}
+
+# Password hashes of the API users.
+path "secret/data/blobs/auth.users.*" {
+  capabilities = [ "read" ]
+}
 EOF
 ```
 
@@ -194,6 +214,8 @@ vault policy write tosctl-service-policy tosctl-policy.hcl
 ```
 Success! Uploaded policy: tosctl-service-policy
 ```
+
+This policy is for the service. With it, the service reads wallet keys and password hashes but cannot create them. Create the master wallet key, the wallets and the users with `tosctl` and a token that may write, before you start the service. If a user's `password_name` in the configuration does not start with `auth.users.`, add a `read` rule for that name.
 
 Verify the policy was created:
 
@@ -372,8 +394,9 @@ vault namespace create tosctl
 # Switch to tosctl namespace
 export VAULT_NAMESPACE="admin/tosctl"
 
-# Enable transit engine
+# Enable the transit and key-value engines
 vault secrets enable transit
+vault secrets enable -path=secret kv-v2
 
 # Create policy
 vault policy write tosctl-service-policy tosctl-policy.hcl
@@ -401,6 +424,22 @@ This occurs when `VAULT_ADDR` is not set or is using the wrong protocol. Ensure 
 ```bash
 export VAULT_ADDR="https://your-cluster.hashicorp.cloud:8200"
 ```
+
+### Error: "plain HTTP is accepted only for a vault server on this machine"
+
+`tosctl` refuses `http://` for every server that is not `localhost` or a loopback address. Use the `https://` address of the server in `VAULT_ADDR` and in `VAULT_URL`.
+
+### Error: "the vault server redirected to another address"
+
+`tosctl` follows a redirect only within the same server. Another scheme, host or port is refused. If your address belongs to a standby server that redirects to the active one, put the address of the active server, or of a load balancer that forwards to it, in `VAULT_ADDR` and in `VAULT_URL`.
+
+### Error: "without its metadata, as after an interrupted call"
+
+An earlier call was interrupted between its two writes, and the secret it stored is not the one given now. See [Interrupted writes](../../secrets-vault/README.md#hashicorp-vault-backend-hashicorp).
+
+### Error: "Only the metadata of secret ... is left"
+
+An earlier deletion was interrupted. Delete the secret again, for example with `tosctl key rm`, and then repeat your command.
 
 ### Error: "permission denied"
 

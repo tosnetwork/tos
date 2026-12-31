@@ -41,6 +41,10 @@ pub mod lms_fee_vault;
 pub mod native_registry;
 pub mod nominator;
 pub mod nominator_pool;
+#[cfg(feature = "native-wallet-vault")]
+pub mod owner_order_receipts;
+#[cfg(feature = "native-wallet-vault")]
+pub mod owner_orders;
 pub mod prediction_market;
 pub mod proof_attestation;
 pub mod proven_getters;
@@ -51,6 +55,8 @@ pub mod service_actor;
 pub mod service_actor_token;
 pub mod settlement_assets;
 pub mod shielded_pool;
+#[cfg(all(unix, feature = "native-wallet-vault"))]
+pub mod signing_ledger;
 pub mod smart_contract;
 pub mod stack_utils;
 pub mod task_escrow;
