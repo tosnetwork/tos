@@ -1189,6 +1189,31 @@ async fn what_is_seen_of_another_registry_counts() {
     }
 }
 
+/// The disk is full for a moment while a message is followed. The next look must not take an older
+/// state for the present one.
+#[test]
+fn a_time_counts_also_when_it_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let desk = Desk::new();
+    let directory = desk.config.parent().unwrap();
+    let writable =
+        |mode| std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+    let wallet = masterchain(WALLET);
+    let mut journal = Journal::open(&desk.config, -7, &id(POOL)).unwrap();
+    journal.see(&wallet, 5).unwrap();
+    writable(0o500);
+    let error = journal.see(&wallet, 9);
+    writable(0o700);
+    assert!(format!("{:#}", error.unwrap_err()).contains("cannot write"));
+    let error = journal.see(&wallet, 5).unwrap_err().to_string();
+    assert!(error.contains("older state"), "{error}");
+    // It is written with the next state, also when that is the same one.
+    journal.see(&wallet, 9).unwrap();
+    drop(journal);
+    let journal = Journal::open(&desk.config, -7, &id(POOL)).unwrap();
+    assert_eq!(journal.known(&wallet.to_string()), 9);
+}
+
 /// What has been seen is in the file before anything else happens, and only rises.
 #[test]
 fn a_time_is_written_when_it_is_seen() {

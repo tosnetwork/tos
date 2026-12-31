@@ -339,8 +339,9 @@ struct Record {
 /// that sends nothing, and lasts as long as the command.
 #[derive(Debug, Default)]
 struct Journal {
-    /// As it is in the file.
+    /// As it is in the file, except for a time that could not be written.
     record: Record,
+    unwritten: bool,
     /// Times below the recorded ones, to which a person has not agreed yet. They count for this
     /// run and are not written.
     lowered: BTreeMap<String, u64>,
@@ -426,20 +427,13 @@ impl Journal {
         self.file.as_ref().map_or(Path::new(""), |file| &file.path)
     }
 
-    /// The record is not changed when it cannot be written.
+    /// `record` takes effect only when it can be written.
     fn save(&mut self, record: Record) -> anyhow::Result<()> {
         if self.file.is_some() {
-            let path = self.path();
-            ensure!(
-                record.seen.len() <= MAX_ACCOUNTS,
-                "{} already has the states of {MAX_ACCOUNTS} accounts, and this command needs one \
-                 more; nothing is sent. Compare the last messages of the wallet with the registry \
-                 in an explorer, then move the file away",
-                path.display()
-            );
-            write_record(path, &record)?;
+            write_record(self.path(), &record)?;
         }
         self.record = record;
+        self.unwritten = false;
         Ok(())
     }
 
@@ -477,10 +471,21 @@ impl Journal {
         if let Some(lowered) = self.lowered.get_mut(&name) {
             *lowered = shown;
         }
-        if self.record.seen.get(&name).is_none_or(|seen| *seen < shown) {
-            let mut record = self.record.clone();
-            record.seen.insert(name, shown);
-            self.save(record)?;
+        ensure!(
+            self.file.is_none()
+                || self.record.seen.len() < MAX_ACCOUNTS
+                || self.record.seen.contains_key(&name),
+            "{} already has the states of {MAX_ACCOUNTS} accounts, and this command needs one \
+             more; nothing is sent. Compare the last messages of the wallet with the registry \
+             in an explorer, then move the file away",
+            self.path().display()
+        );
+        let seen = self.record.seen.entry(name).or_default();
+        if *seen < shown || self.unwritten {
+            *seen = shown.max(*seen);
+            // Should that fail, the time counts all the same, and the next state writes it.
+            self.unwritten = true;
+            self.save(self.record.clone())?;
         }
         Ok(())
     }

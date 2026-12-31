@@ -95,6 +95,7 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::registry_cmd::tests::a_refusal_keeps_what_has_been_seen"
     "commands::nodectl::registry_cmd::tests::a_stake_comes_first"
     "commands::nodectl::registry_cmd::tests::a_time_is_written_when_it_is_seen"
+    "commands::nodectl::registry_cmd::tests::a_time_counts_also_when_it_cannot_be_written"
     "commands::nodectl::registry_cmd::tests::a_wallet_that_cannot_pay_sends_nothing"
     "commands::nodectl::registry_cmd::tests::a_wallet_that_stakes_itself_opens_its_own_row"
     "commands::nodectl::registry_cmd::tests::an_address_the_node_does_not_advertise_is_pointed_out"
