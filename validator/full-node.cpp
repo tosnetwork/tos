@@ -555,15 +555,14 @@ void FullNodeImpl::update_internal_overlays() {
                                       refusal_answers_, opts_.archive_budget);
 
   // Custom overlays have no per-shard consensus config of their own, so the overlay-id signing gate is
-  // taken from the masterchain state here and re-applied to them when the protocol version crosses it.
+  // cached from the masterchain state here; a custom overlay reads it when it is (re-)created. It is
+  // not re-applied to a live overlay: that would have to tear the old actor down while its replacement
+  // shares the same overlay id, and the late teardown would delete the replacement's registration.
+  // Overlays created after the gate turns on sign with the new form; existing ones take it on their
+  // next recreation (an adnl-id or config change, or a restart at the protocol-3 flag day).
   auto new_consensus_config = last_masterchain_state_->get_new_consensus_config(masterchainId);
-  bool twostep_sign = new_consensus_config && new_consensus_config.value().twostep_sign_overlay_id();
-  if (twostep_sign != custom_overlay_twostep_sign_overlay_id_) {
-    custom_overlay_twostep_sign_overlay_id_ = twostep_sign;
-    for (auto &p : custom_overlays_) {
-      update_custom_overlay(p.second, /*force_recreate=*/true);
-    }
-  }
+  custom_overlay_twostep_sign_overlay_id_ =
+      new_consensus_config && new_consensus_config.value().twostep_sign_overlay_id();
 }
 
 std::set<adnl::AdnlNodeIdShort> FullNodeImpl::local_adnl_ids() const {
@@ -1371,14 +1370,14 @@ void FullNodeImpl::update_private_overlays() {
   }
 }
 
-void FullNodeImpl::update_custom_overlay(CustomOverlayInfo &overlay, bool force_recreate) {
+void FullNodeImpl::update_custom_overlay(CustomOverlayInfo &overlay) {
   auto old_actors = std::move(overlay.actors_);
   overlay.actors_.clear();
   CustomOverlayParams &params = overlay.params_;
   auto try_local_id = [&](const adnl::AdnlNodeIdShort &local_id) {
     if (std::find(params.nodes_.begin(), params.nodes_.end(), local_id) != params.nodes_.end()) {
       auto it = old_actors.find(local_id);
-      if (!force_recreate && it != old_actors.end()) {
+      if (it != old_actors.end()) {
         overlay.actors_[local_id] = std::move(it->second);
         old_actors.erase(it);
       } else {

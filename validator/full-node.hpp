@@ -336,7 +336,7 @@ class FullNodeImpl : public FullNode {
   CustomOverlayRelay custom_overlays_relay_{10000};
 
   void update_private_overlays();
-  void update_custom_overlay(CustomOverlayInfo& overlay, bool force_recreate = false);
+  void update_custom_overlay(CustomOverlayInfo& overlay);
 
   // The configured addresses of all custom overlays together.
   std::map<adnl::AdnlNodeIdShort, td::IPAddress> configured_quic_endpoints() const;
