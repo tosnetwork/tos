@@ -17,13 +17,19 @@
     Copyright 2017-2020 Telegram Systems LLP
     Copyright 2025-2026 TOS Blockchain Teams
 */
+#include "adnl/adnl-peer-table.h"
 #include "block/validator-session-members.h"
+#include "common/checksum.h"
 #include "common/delay.h"
 #include "common/global-version.h"
+#include "crypto/pq/pq-launch-limits.h"
 #include "impl/out-msg-queue-proof.hpp"
 #include "td/actor/MultiPromise.h"
 #include "td/actor/coro_utils.h"
 #include "td/utils/Random.h"
+#include "td/utils/port/FileFd.h"
+#include "td/utils/port/Stat.h"
+#include "td/utils/port/path.h"
 #include "tos/tos-io.hpp"
 #include "tos/tos-tl.hpp"
 
@@ -39,6 +45,77 @@ namespace fullnode {
 
 static const double INACTIVE_SHARD_TTL = (double)overlay::Overlays::overlay_peer_ttl() + 60.0;
 
+namespace {
+
+// Runs a download with the route of an overlay. If the overlay is gone, or nobody in an own one answers any more, the
+// promise gets an error.
+template <class Overlay, class T, class F>
+void download_in(td::actor::ActorId<Overlay> overlay, td::Promise<T> promise, F run) {
+  td::actor::send_closure(overlay, &Overlay::with_route,
+                          td::PromiseCreator::lambda([promise = std::move(promise),
+                                                      run = std::move(run)](td::Result<DownloadRoute *> R) mutable {
+                            TRY_RESULT_PROMISE(promise, route, std::move(R));
+                            run(*route, std::move(promise));
+                          }));
+}
+
+// Of the time of a small download in two networks, what the first one gets.
+td::Timestamp first_part_of(td::Timestamp timeout) {
+  const double left = timeout.in();
+  return timeout && left > 0 ? td::Timestamp::in(left / 2) : timeout;
+}
+
+// An answer that is no error and still says that the peer has nothing. The empty answers for blocks and proofs are
+// errors already when they arrive here.
+template <class T>
+bool brings_nothing(const T &) {
+  return false;
+}
+bool brings_nothing(const std::vector<BlockIdExt> &next_key_blocks) {
+  return next_key_blocks.empty();
+}
+
+// A download, with `run(route, timeout, promise)`. With both networks at hand the second one is asked in the same
+// request if the first one brings nothing until `first_timeout`. With one of them it has all of the time. If the first
+// one says that there is nothing and the second one fails, the answer of the first one stands.
+template <class T, class F>
+void download(DownloadSides sides, td::Timestamp first_timeout, td::Timestamp timeout, td::Promise<T> promise, F run) {
+  if (sides.own.empty() && sides.shard.empty()) {
+    VLOG(FULL_NODE_WARNING) << "dropping download query to unknown shard";
+    promise.set_error(td::Status::Error(ErrorCode::notready, "shard not ready"));
+    return;
+  }
+  auto ask = [sides, run = std::move(run)](bool own, td::Timestamp timeout, td::Promise<T> promise) {
+    auto with_route = [run, timeout](DownloadRoute &route, td::Promise<T> promise) {
+      run(route, timeout, std::move(promise));
+    };
+    if (own) {
+      download_in(sides.own, std::move(promise), std::move(with_route));
+    } else {
+      download_in(sides.shard, std::move(promise), std::move(with_route));
+    }
+  };
+  if (sides.own.empty() || sides.shard.empty()) {
+    ask(!sides.own.empty(), timeout, std::move(promise));
+    return;
+  }
+  const bool own_first = sides.own_first;
+  ask(own_first, first_timeout,
+      [ask, second = !own_first, timeout, promise = std::move(promise)](td::Result<T> R) mutable {
+        if (R.is_error()) {
+          ask(second, timeout, std::move(promise));
+        } else if (brings_nothing(R.ok())) {
+          ask(second, timeout, [nothing = R.move_as_ok(), promise = std::move(promise)](td::Result<T> R) mutable {
+            promise.set_result(R.is_ok() ? std::move(R) : td::Result<T>{std::move(nothing)});
+          });
+        } else {
+          promise.set_result(std::move(R));
+        }
+      });
+}
+
+}  // namespace
+
 void FullNodeImpl::update_validator_transport_authority() {
   sign_cert_by_ = select_validator_transport_signer(validator_transport_roots_, local_validator_adnl_ids_);
   for (auto &shard : shards_) {
@@ -53,6 +130,7 @@ void FullNodeImpl::add_validator_adnl_id(adnl::AdnlNodeIdShort id) {
   if (!add_validator_adnl_reference(local_validator_adnl_ids_, id)) {
     return;
   }
+  update_internal_overlays();
   update_validator_transport_authority();
   update_private_overlays();
   update_build_record_eligibility();
@@ -62,6 +140,7 @@ void FullNodeImpl::del_validator_adnl_id(adnl::AdnlNodeIdShort id) {
   if (!del_validator_adnl_reference(local_validator_adnl_ids_, id)) {
     return;
   }
+  update_internal_overlays();
   update_validator_transport_authority();
   update_private_overlays();
   update_validator_telemetry_collector();
@@ -160,33 +239,77 @@ void FullNodeImpl::got_build_record_neighbours(td::uint64 token, td::Result<Buil
 
 void FullNodeImpl::arm_build_record_timer() {
   const double in = build_record_sender_.next_wakeup() - build_record_clock_.monotonic();
-  alarm_timestamp() = td::Timestamp::in(in > 0 ? in : 0);
+  build_record_wakeup_at_ = td::Timestamp::in(in > 0 ? in : 0);
+  arm_alarm();
 }
 
 void FullNodeImpl::alarm() {
-  alarm_timestamp() = td::Timestamp::never();
-  build_record_send_tick();
+  if (sync_completed_at_ && sync_completed_at_.is_in_past()) {
+    if (sync_promise_) {
+      sync_promise_.set_value(td::Unit());
+    }
+    sync_completed_at_ = td::Timestamp::never();
+  }
+  if (build_record_wakeup_at_ && build_record_wakeup_at_.is_in_past()) {
+    build_record_wakeup_at_ = td::Timestamp::never();
+    build_record_send_tick();
+  }
+  if (isolation_tick_at_ && isolation_tick_at_.is_in_past()) {
+    isolation_tick();
+  }
+  arm_alarm();
+}
+
+void FullNodeImpl::arm_alarm() {
+  alarm_timestamp() = build_record_wakeup_at_;
+  alarm_timestamp().relax(sync_completed_at_);
+  alarm_timestamp().relax(isolation_tick_at_);
 }
 
 void FullNodeImpl::add_collator_adnl_id(adnl::AdnlNodeIdShort id) {
   ++local_collator_nodes_[id];
+  update_internal_overlays();
 }
 
 void FullNodeImpl::del_collator_adnl_id(adnl::AdnlNodeIdShort id) {
   if (--local_collator_nodes_[id] == 0) {
     local_collator_nodes_.erase(id);
   }
+  update_internal_overlays();
 }
 
 void FullNodeImpl::sign_shard_overlay_certificate(ShardIdFull shard_id, PublicKeyHash signed_key, td::uint32 expiry_at,
                                                   td::uint32 max_size, td::Promise<td::BufferSlice> promise) {
-  auto it = shards_.find(shard_id);
-  if (it == shards_.end() || it->second.actor.empty()) {
+  if (!shards_.contains(shard_id)) {
     promise.set_error(td::Status::Error(ErrorCode::error, "shard not found"));
     return;
   }
-  td::actor::send_closure(it->second.actor, &FullNodeShard::sign_overlay_certificate, signed_key, expiry_at, max_size,
-                          std::move(promise));
+  if (sign_cert_by_.is_zero()) {
+    promise.set_error(td::Status::Error("Node has no key with signing authority"));
+    return;
+  }
+
+  auto id = create_hash_tl_object<tos_api::tosNode_shardPublicOverlayId>(shard_id.workchain, shard_id.shard,
+                                                                         zero_state_file_hash_);
+  td::BufferSlice id_data{32};
+  id_data.as_slice().copy_from(as_slice(id));
+  auto overlay_id = overlay::OverlayIdFull{std::move(id_data)}.compute_short_id();
+  tos::overlay::Certificate cert{sign_cert_by_, static_cast<td::int32>(expiry_at), max_size,
+                                 overlay::CertificateFlags::Trusted | overlay::CertificateFlags::AllowFec,
+                                 td::BufferSlice{}};
+  auto to_sign = cert.to_sign(overlay_id, signed_key);
+  td::actor::send_closure(
+      keyring_, &tos::keyring::Keyring::sign_add_get_public_key, sign_cert_by_, std::move(to_sign),
+      [expiry_at, max_size,
+       promise = std::move(promise)](td::Result<std::pair<td::BufferSlice, PublicKey>> result) mutable {
+        if (result.is_error()) {
+          promise.set_error(result.move_as_error_prefix("failed to create certificate: failed to sign: "));
+          return;
+        }
+        auto [signature, public_key] = result.move_as_ok();
+        promise.set_value(create_serialize_tl_object<tos_api::overlay_certificate>(
+            public_key.tl(), static_cast<td::int32>(expiry_at), max_size, std::move(signature)));
+      });
 }
 
 void FullNodeImpl::import_shard_overlay_certificate(ShardIdFull shard_id, PublicKeyHash signed_key,
@@ -203,6 +326,7 @@ void FullNodeImpl::import_shard_overlay_certificate(ShardIdFull shard_id, Public
 
 void FullNodeImpl::update_adnl_id(adnl::AdnlNodeIdShort adnl_id, td::Promise<td::Unit> promise) {
   adnl_id_ = adnl_id;
+  update_internal_overlays();
 
   td::MultiPromise mp;
   auto ig = mp.init_guard();
@@ -217,6 +341,7 @@ void FullNodeImpl::update_adnl_id(adnl::AdnlNodeIdShort adnl_id, td::Promise<td:
   for (auto &p : custom_overlays_) {
     update_custom_overlay(p.second);
   }
+  update_quic_endpoints();
 }
 
 void FullNodeImpl::set_config(FullNodeConfig config) {
@@ -243,10 +368,26 @@ void FullNodeImpl::add_custom_overlay(CustomOverlayParams params, td::Promise<td
     promise.set_error(td::Status::Error(PSTRING() << "duplicate custom overlay name \"" << name << "\""));
     return;
   }
+  // Connections are shared by all networks, so a peer has one address in all of them.
+  auto endpoints = configured_quic_endpoints();
+  for (const auto &[id, address] : params.quic_endpoints_) {
+    if (auto [it, inserted] = endpoints.emplace(id, address); !inserted && it->second != address) {
+      promise.set_error(td::Status::Error(PSTRING() << "another custom overlay states the QUIC address " << it->second
+                                                    << " for " << id << ", not " << address));
+      return;
+    }
+  }
+  if (endpoints.size() > adnl::QuicEndpointTable::MAX_CUSTOM_ENTRIES) {
+    promise.set_error(td::Status::Error(PSTRING()
+                                        << "custom overlays state QUIC addresses for " << endpoints.size()
+                                        << " nodes, more than " << adnl::QuicEndpointTable::MAX_CUSTOM_ENTRIES));
+    return;
+  }
   VLOG(FULL_NODE_WARNING) << "Adding custom overlay \"" << name << "\", " << params.nodes_.size() << " nodes";
   auto &p = custom_overlays_[name];
   p.params_ = std::move(params);
   update_custom_overlay(p);
+  update_quic_endpoints();
   promise.set_result(td::Unit());
 }
 
@@ -257,21 +398,75 @@ void FullNodeImpl::del_custom_overlay(std::string name, td::Promise<td::Unit> pr
     return;
   }
   custom_overlays_.erase(it);
+  update_quic_endpoints();
   promise.set_result(td::Unit());
 }
 
 void FullNodeImpl::initial_read_complete(BlockHandle top_handle) {
-  auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Unit> R) {
-    R.ensure();
-    td::actor::send_closure(SelfId, &FullNodeImpl::sync_completed);
-  });
-  auto it = shards_.find(ShardIdFull{masterchainId});
-  CHECK(it != shards_.end() && !it->second.actor.empty());
-  td::actor::send_closure(it->second.actor, &FullNodeShard::set_handle, top_handle, std::move(P));
+  CHECK(!handle_);
+  handle_ = std::move(top_handle);
+  // Without a value the promise was dropped together with this actor.
+  sync_promise_ = [SelfId = actor_id(this)](td::Result<td::Unit> R) {
+    if (R.is_ok()) {
+      td::actor::send_closure(SelfId, &FullNodeImpl::sync_completed);
+    }
+  };
+  get_next_blocks_loop().start().detach_ensure("get_next_blocks_loop");
+
+  sync_completed_at_ = td::Timestamp::in(opts_.initial_sync_delay_);
+  alarm_timestamp().relax(sync_completed_at_);
+}
+
+td::actor::Task<> FullNodeImpl::get_next_blocks_loop() {
+  CHECK(handle_);
+  td::uint32 attempt = 0;
+  while (true) {
+    ++attempt;
+    auto [task, promise] = td::actor::StartedTask<BlockHandle>::make_bridge();
+    download<BlockHandle>(get_download_sides(ShardIdFull{masterchainId}), td::Timestamp::never(),
+                          td::Timestamp::never(), std::move(promise),
+                          [handle = handle_](DownloadRoute &route, td::Timestamp, auto promise) {
+                            route.download_next_blocks(handle, std::move(promise));
+                          });
+    auto R = co_await std::move(task).wrap();
+    if (R.is_error()) {
+      auto S = R.move_as_error();
+      if (S.code() != ErrorCode::notready && S.code() != ErrorCode::timeout) {
+        VLOG(FULL_NODE_WARNING) << "failed to download next block after " << handle_->id() << ": " << S;
+      } else {
+        if ((attempt % 128) == 0) {
+          VLOG(FULL_NODE_INFO) << "failed to download next block after " << handle_->id() << ": " << S;
+        } else {
+          VLOG(FULL_NODE_DEBUG) << "failed to download next block after " << handle_->id() << ": " << S;
+        }
+      }
+      co_await td::actor::coro_sleep(td::Timestamp::in(0.1));
+      continue;
+    }
+    attempt = 0;
+    handle_ = R.move_as_ok();
+    if (sync_promise_) {
+      if (handle_->unix_time() > td::Clocks::system() - 300) {
+        sync_promise_.set_value(td::Unit());
+      } else {
+        sync_completed_at_ = td::Timestamp::in(opts_.initial_sync_delay_);
+        alarm_timestamp().relax(sync_completed_at_);
+      }
+    }
+  }
 }
 
 void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std::set<ShardIdFull> shards_to_monitor) {
   CHECK(shards_to_monitor.count(ShardIdFull(masterchainId)));
+  auto registry = state->get_validator_registry_address();
+  has_validator_registry_ = registry.is_ok() && registry.ok();
+  shard_times_.clear();
+  for (const auto &info : state->get_shards()) {
+    shard_times_[info->shard()] = info->created_at();
+  }
+  auto config = state->get_config_holder();
+  current_set_until_ = config.is_ok() ? config.ok()->get_validator_set_start_stop(0).second : 0;
+  ask_registry();
   bool join_all_overlays = !sign_cert_by_.is_zero();
   std::set<ShardIdFull> all_shards;
   std::set<ShardIdFull> new_active;
@@ -324,7 +519,8 @@ void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std
   for (ShardIdFull shard : all_shards) {
     bool active = new_active.contains(shard);
     bool overlay_exists = !shards_[shard].actor.empty();
-    if (active || join_all_overlays || overlay_exists) {
+    // While the node has left, only the flags change: they tell it what to join.
+    if (active || join_all_overlays || overlay_exists || public_overlays_left_) {
       const bool enable_plumtree_broadcast = true;
       update_shard_actor(shard, active, enable_plumtree_broadcast);
     }
@@ -337,36 +533,55 @@ void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std
     }
   }
 
-  std::set<adnl::AdnlNodeIdShort> my_adnl_ids;
-  my_adnl_ids.insert(adnl_id_);
-  for (const auto &[adnl_id, _] : local_collator_nodes_) {
-    my_adnl_ids.insert(adnl_id);
+  last_monitoring_shards_.clear();
+  for (ShardIdFull shard : shards_to_monitor) {
+    last_monitoring_shards_.insert(cut_shard(shard));
+  }
+  last_masterchain_state_ = std::move(state);
+  update_internal_overlays();
+  std::erase_if(relays_seen_at_, [&](const auto &seen) {
+    return !fast_sync_overlays_.relays().contains(adnl::AdnlNodeIdShort{seen.first});
+  });
+  update_validator_telemetry_collector();
+}
+
+void FullNodeImpl::update_internal_overlays() {
+  if (last_masterchain_state_.is_null()) {
+    return;
+  }
+  fast_sync_overlays_.update_overlays(last_masterchain_state_, local_adnl_ids(), last_monitoring_shards_,
+                                      zero_state_file_hash_, opts_.fast_sync_broadcast_speed_multiplier_, keyring_,
+                                      adnl_, overlays_, validator_manager_, actor_id(this), internal_limiter_,
+                                      refusal_answers_, opts_.archive_budget);
+}
+
+std::set<adnl::AdnlNodeIdShort> FullNodeImpl::local_adnl_ids() const {
+  std::set<adnl::AdnlNodeIdShort> ids{adnl_id_};
+  for (const auto &[id, _] : local_collator_nodes_) {
+    ids.insert(id);
   }
   for (const auto &[id, _] : local_validator_adnl_ids_) {
-    my_adnl_ids.insert(id);
+    ids.insert(id);
   }
-  std::set<ShardIdFull> monitoring_shards;
-  for (ShardIdFull shard : shards_to_monitor) {
-    monitoring_shards.insert(cut_shard(shard));
-  }
-  fast_sync_overlays_.update_overlays(state, std::move(my_adnl_ids), std::move(monitoring_shards),
-                                      zero_state_file_hash_, opts_.fast_sync_broadcast_speed_multiplier_, keyring_,
-                                      adnl_, overlays_, validator_manager_, actor_id(this));
-  update_validator_telemetry_collector();
+  return ids;
 }
 
 void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enable_plumtree_broadcast) {
   ShardInfo &info = shards_[shard];
-  if (info.actor.empty()) {
+  if (public_overlays_left_) {
+    // No actor and no overlay.
+  } else if (info.actor.empty()) {
     if (info.local_id.is_zero()) {
       auto private_key = tos::PrivateKey{tos::privkeys::Ed25519::random()};
       info.local_id = private_key.compute_short_id();
       td::actor::send_closure(keyring_, &tos::keyring::Keyring::add_key, std::move(private_key), true,
                               [](td::Result<>) {});
     }
-    info.actor = FullNodeShard::create(shard, info.local_id, adnl_id_, zero_state_file_hash_, opts_, limiter_,
-                                       refusal_answers_, keyring_, adnl_, overlays_, validator_manager_, client_,
-                                       actor_id(this), active, enable_plumtree_broadcast, build_record_budget_);
+    info.actor =
+        FullNodeShard::create(shard, info.local_id, adnl_id_, zero_state_file_hash_, opts_, public_limiter_,
+                              refusal_answers_, keyring_, adnl_, overlays_, validator_manager_, client_, actor_id(this),
+                              active, enable_plumtree_broadcast, build_record_budget_, ++last_shard_actor_number_);
+    shard_actors_.insert(last_shard_actor_number_);
     if (!validator_transport_roots_.empty()) {
       td::actor::send_closure(info.actor, &FullNodeShard::update_validators, validator_transport_roots_, sign_cert_by_);
     }
@@ -392,21 +607,121 @@ void FullNodeImpl::send_ihr_message(AccountIdPrefixFull dst, td::BufferSlice dat
 }
 
 void FullNodeImpl::relay_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) {
-  if (!opts_.public_rebroadcast_enabled_ || opts_.config_.ext_messages_broadcast_disabled_) {
+  if ((!opts_.public_rebroadcast_enabled_ && !public_overlays_left_) ||
+      opts_.config_.ext_messages_broadcast_disabled_) {
     return;
   }
-  auto target = fast_sync_overlays_.choose_overlay(shard).first;
-  if (!target.empty()) {
-    td::actor::send_closure(target, &FullNodeFastSyncOverlay::send_external_message, std::move(data));
+  send_external_message_to_fast_sync(shard, std::move(data));
+}
+
+void FullNodeImpl::send_external_message_to_fast_sync(ShardIdFull shard, td::BufferSlice data) {
+  // Every member may send user messages. Blocks and finality are sent by
+  // validators only.
+  auto target = fast_sync_overlays_.choose_overlay(shard, /*require_validator=*/false).first;
+  if (target.empty()) {
+    external_message_stats_.refuse(ExternalMessageStats::Refusal::NoInternalOverlay);
+    return;
+  }
+  td::actor::send_closure(target, &FullNodeFastSyncOverlay::send_external_message, std::move(data));
+}
+
+void FullNodeImpl::internal_overlay_not_ready() {
+  external_message_stats_.refuse(ExternalMessageStats::Refusal::NoInternalOverlay);
+}
+
+void FullNodeImpl::internal_message_not_admitted() {
+  ++external_message_stats_.not_admitted;
+}
+
+void FullNodeImpl::internal_member_seen(PublicKeyHash member) {
+  if (fast_sync_overlays_.relays().contains(adnl::AdnlNodeIdShort{member})) {
+    relays_seen_at_[member] = td::Time::now();
   }
 }
 
-void FullNodeImpl::receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) {
-  if (!opts_.config_.ext_messages_broadcast_disabled_) {
-    td::actor::ask(validator_manager_, &ValidatorManagerInterface::new_external_message_broadcast, std::move(data), 0,
-                   td::optional<PublicKeyHash>{src})
-        .detach();
+std::map<PublicKeyHash, std::optional<double>> FullNodeImpl::relay_status() const {
+  std::map<PublicKeyHash, std::optional<double>> status;
+  for (const auto &id : fast_sync_overlays_.relays()) {
+    const auto relay = id.pubkey_hash();
+    auto it = relays_seen_at_.find(relay);
+    status[relay] = it == relays_seen_at_.end() ? std::nullopt : std::optional<double>{td::Time::now() - it->second};
   }
+  return status;
+}
+
+ExternalMessageDedup::Sender FullNodeImpl::external_message_sender(PublicKeyHash src) const {
+  if (fast_sync_overlays_.is_validator(src)) {
+    return ExternalMessageDedup::Sender::Validator;
+  }
+  return fast_sync_overlays_.relays().contains(adnl::AdnlNodeIdShort{src}) ? ExternalMessageDedup::Sender::ApprovedRelay
+                                                                           : ExternalMessageDedup::Sender::Other;
+}
+
+void FullNodeImpl::receive_fast_sync_external(PublicKeyHash src, td::BufferSlice data) {
+  // The overlay delivers what has just passed the check below. That is not
+  // another message.
+  if (external_message_sender(src) != ExternalMessageDedup::Sender::Validator &&
+      external_messages_.has_passed(td::sha256_bits256(data.as_slice()), td::Time::now())) {
+    return;
+  }
+  admit_external_message(src, std::move(data), [](td::Result<td::Unit>) {});
+}
+
+void FullNodeImpl::check_fast_sync_broadcast(PublicKeyHash src, td::BufferSlice broadcast,
+                                             td::Promise<td::Unit> promise) {
+  auto message = fetch_tl_object<tos_api::tosNode_externalMessageBroadcast>(std::move(broadcast), true);
+  if (message.is_error()) {
+    external_message_stats_.refuse(ExternalMessageStats::Refusal::NotUserMessage);
+    promise.set_error(td::Status::Error(ErrorCode::notready, "only validators send this kind of broadcast"));
+    return;
+  }
+  admit_external_message(src, std::move(message.move_as_ok()->message_->data_), std::move(promise));
+}
+
+void FullNodeImpl::admit_external_message(PublicKeyHash src, td::BufferSlice data, td::Promise<td::Unit> promise) {
+  const auto sender = external_message_sender(src);
+  const auto hash = td::sha256_bits256(data.as_slice());
+  VLOG(FULL_NODE_DEBUG) << "Received external message in internal overlay from " << src << ", hash=" << hash.to_hex()
+                        << ", size=" << data.size();
+  if (sender == ExternalMessageDedup::Sender::ApprovedRelay) {
+    ++external_message_stats_.from_relays;
+  }
+  if (opts_.config_.ext_messages_broadcast_disabled_) {
+    external_message_stats_.refuse(ExternalMessageStats::Refusal::Disabled);
+    promise.set_error(td::Status::Error(ErrorCode::notready, "rebroadcasting external messages is disabled"));
+    return;
+  }
+  auto [answer, token] = external_messages_.begin(hash, sender, src, td::Time::now(), promise);
+  switch (answer) {
+    case ExternalMessageDedup::Answer::Duplicate:
+      external_message_stats_.refuse(ExternalMessageStats::Refusal::Duplicate);
+      promise.set_error(td::Status::Error(ErrorCode::notready, "duplicate external message"));
+      return;
+    case ExternalMessageDedup::Answer::NoPlace:
+      external_message_stats_.refuse(ExternalMessageStats::Refusal::NoPlace);
+      promise.set_error(td::Status::Error(ErrorCode::notready, "too many external messages are being checked"));
+      return;
+    case ExternalMessageDedup::Answer::Check:
+      break;
+  }
+  // The manager answers, or drops the promise, which answers with an error. So
+  // the place is given back in every case.
+  td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::new_external_message_broadcast,
+                          std::move(data), 0, td::optional<PublicKeyHash>{src},
+                          td::PromiseCreator::lambda([SelfId = actor_id(this), token = token](td::Result<td::Unit> R) {
+                            td::actor::send_closure(SelfId, &FullNodeImpl::external_message_checked, token,
+                                                    std::move(R));
+                          }));
+}
+
+void FullNodeImpl::external_message_checked(ExternalMessageDedup::Token token, td::Result<td::Unit> result) {
+  // The message is recorded as passed before the overlay hears of it: the
+  // overlay then delivers it here.
+  auto promise = external_messages_.finish(token, result.is_ok(), td::Time::now());
+  if (result.is_error()) {
+    external_message_stats_.refuse(ExternalMessageStats::Refusal::CheckFailed);
+  }
+  promise.set_result(std::move(result));
 }
 
 void FullNodeImpl::send_ext_message(AccountIdPrefixFull dst, td::BufferSlice data) {
@@ -424,7 +739,11 @@ void FullNodeImpl::send_ext_message(AccountIdPrefixFull dst, td::BufferSlice dat
     }
   }
 
-  if (!skip_public) {
+  // A relay hands what its own clients send to the validators directly too. A
+  // node that has left the public overlays has no other way.
+  relay_external_message_to_fast_sync(dst.as_leaf_shard(), data.clone());
+
+  if (!skip_public && !public_overlays_left_) {
     auto shard = get_shard(dst);
     if (shard.empty()) {
       VLOG(FULL_NODE_WARNING) << "dropping OUT ext message to unknown shard";
@@ -446,7 +765,7 @@ void FullNodeImpl::send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_se
                               validator_set_hash, data.clone());
     }
   }
-  if (mode & broadcast_mode_public) {
+  if ((mode & broadcast_mode_public) && !public_overlays_left_) {
     auto shard = get_shard(block_id.shard_full());
     if (shard.empty()) {
       VLOG(FULL_NODE_WARNING) << "dropping OUT Plumtree block candidate message to unknown shard";
@@ -480,7 +799,7 @@ void FullNodeImpl::send_block_finality_broadcast(BlockFinalityBroadcast finality
                               finality.clone());
     }
   }
-  if (mode & broadcast_mode_public) {
+  if ((mode & broadcast_mode_public) && !public_overlays_left_) {
     auto shard = get_shard(finality.block_id.shard_full());
     if (shard.empty()) {
       VLOG(FULL_NODE_WARNING) << "dropping OUT block finality broadcast to unknown shard";
@@ -490,87 +809,89 @@ void FullNodeImpl::send_block_finality_broadcast(BlockFinalityBroadcast finality
   }
 }
 
-void FullNodeImpl::download_block(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
-                                  td::Promise<ReceivedBlock> promise) {
-  auto shard = get_shard(id.shard_full());
-  if (shard.empty()) {
-    VLOG(FULL_NODE_WARNING) << "dropping download block query to unknown shard";
-    promise.set_error(td::Status::Error(ErrorCode::notready, "shard not ready"));
-    return;
+DownloadSides FullNodeImpl::get_download_sides(ShardIdFull shard, bool historical) {
+  DownloadSides sides;
+  if (client_.empty()) {
+    std::tie(sides.own, sides.own_first) = fast_sync_overlays_.choose_download_overlay(shard);
   }
-  td::actor::send_closure(shard, &FullNodeShard::download_block, id, priority, timeout, std::move(promise));
+#ifdef TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION
+  // Test builds only: while the named file exists, downloads find no public
+  // overlay, as on a node that has left them.
+  if (const char *file = std::getenv("TOS_TEST_NO_PUBLIC_DOWNLOADS");
+      file != nullptr && td::stat(td::CSlice(file)).is_ok()) {
+    return sides;
+  }
+#endif
+  sides.shard = get_shard(shard, historical);
+  return sides;
 }
 
+void FullNodeImpl::get_internal_sources(adnl::AdnlNodeIdShort local_id,
+                                        td::Promise<std::map<ShardIdFull, std::vector<InternalSource>>> promise) {
+  fast_sync_overlays_.get_sources(local_id, std::move(promise));
+}
+
+void FullNodeImpl::download_block(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
+                                  td::Promise<ReceivedBlock> promise) {
+  download<ReceivedBlock>(get_download_sides(id.shard_full()), first_part_of(timeout), timeout, std::move(promise),
+                          [=](DownloadRoute &route, td::Timestamp timeout, auto promise) {
+                            route.download_block(id, priority, timeout, std::move(promise));
+                          });
+}
+
+// States and archives can take hours, so the first side is not cut off while it delivers. They give up by themselves
+// when their source has nothing or sends nothing for some seconds. The second side starts from the beginning.
 void FullNodeImpl::download_zero_state(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
                                        td::Promise<DownloadedPersistentState> promise) {
-  auto shard = get_shard(id.shard_full());
-  if (shard.empty()) {
-    VLOG(FULL_NODE_WARNING) << "dropping download state query to unknown shard";
-    promise.set_error(td::Status::Error(ErrorCode::notready, "shard not ready"));
-    return;
-  }
-  td::actor::send_closure(shard, &FullNodeShard::download_zero_state, id, priority, timeout, std::move(promise));
+  download<DownloadedPersistentState>(get_download_sides(id.shard_full()), timeout, timeout, std::move(promise),
+                                      [=](DownloadRoute &route, td::Timestamp timeout, auto promise) {
+                                        route.download_zero_state(id, priority, timeout, std::move(promise));
+                                      });
 }
 
 void FullNodeImpl::download_persistent_state(BlockIdExt id, BlockIdExt masterchain_block_id, PersistentStateType type,
                                              td::uint32 priority, td::Timestamp timeout,
                                              td::Promise<DownloadedPersistentState> promise) {
-  auto shard = get_shard(id.shard_full(), /* historical = */ true);
-  if (shard.empty()) {
-    VLOG(FULL_NODE_WARNING) << "dropping download state diff query to unknown shard";
-    promise.set_error(td::Status::Error(ErrorCode::notready, "shard not ready"));
-    return;
-  }
-  td::actor::send_closure(shard, &FullNodeShard::download_persistent_state, id, masterchain_block_id, type, priority,
-                          timeout, std::move(promise));
+  download<DownloadedPersistentState>(
+      get_download_sides(id.shard_full(), /* historical = */ true), timeout, timeout, std::move(promise),
+      [=](DownloadRoute &route, td::Timestamp timeout, auto promise) {
+        route.download_persistent_state(id, masterchain_block_id, type, priority, timeout, std::move(promise));
+      });
 }
 
 void FullNodeImpl::download_block_proof(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
                                         td::Promise<td::BufferSlice> promise) {
-  auto shard = get_shard(block_id.shard_full());
-  if (shard.empty()) {
-    VLOG(FULL_NODE_WARNING) << "dropping download proof query to unknown shard";
-    promise.set_error(td::Status::Error(ErrorCode::notready, "shard not ready"));
-    return;
-  }
-  td::actor::send_closure(shard, &FullNodeShard::download_block_proof, block_id, priority, timeout, std::move(promise));
+  download<td::BufferSlice>(get_download_sides(block_id.shard_full()), first_part_of(timeout), timeout,
+                            std::move(promise), [=](DownloadRoute &route, td::Timestamp timeout, auto promise) {
+                              route.download_block_proof(block_id, priority, timeout, std::move(promise));
+                            });
 }
 
 void FullNodeImpl::download_block_proof_link(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
                                              td::Promise<td::BufferSlice> promise) {
-  auto shard = get_shard(block_id.shard_full(), /* historical = */ true);
-  if (shard.empty()) {
-    VLOG(FULL_NODE_WARNING) << "dropping download proof link query to unknown shard";
-    promise.set_error(td::Status::Error(ErrorCode::notready, "shard not ready"));
-    return;
-  }
-  td::actor::send_closure(shard, &FullNodeShard::download_block_proof_link, block_id, priority, timeout,
-                          std::move(promise));
+  download<td::BufferSlice>(get_download_sides(block_id.shard_full(), /* historical = */ true), first_part_of(timeout),
+                            timeout, std::move(promise),
+                            [=](DownloadRoute &route, td::Timestamp timeout, auto promise) {
+                              route.download_block_proof_link(block_id, priority, timeout, std::move(promise));
+                            });
 }
 
 void FullNodeImpl::get_next_key_blocks(BlockIdExt block_id, td::Timestamp timeout,
                                        td::Promise<std::vector<BlockIdExt>> promise) {
-  auto shard = get_shard(block_id.shard_full());
-  if (shard.empty()) {
-    VLOG(FULL_NODE_WARNING) << "dropping download proof link query to unknown shard";
-    promise.set_error(td::Status::Error(ErrorCode::notready, "shard not ready"));
-    return;
-  }
-  td::actor::send_closure(shard, &FullNodeShard::get_next_key_blocks, block_id, timeout, std::move(promise));
+  download<std::vector<BlockIdExt>>(get_download_sides(block_id.shard_full()), first_part_of(timeout), timeout,
+                                    std::move(promise), [=](DownloadRoute &route, td::Timestamp timeout, auto promise) {
+                                      route.get_next_key_blocks(block_id, timeout, std::move(promise));
+                                    });
 }
 
 void FullNodeImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFull shard_prefix, ArchiveDownloadDir tmp_dir,
                                     td::Timestamp timeout, td::uint32 window, bool speculative,
                                     td::Promise<std::string> promise) {
-  auto shard = get_shard(shard_prefix, /* historical = */ true);
-  if (shard.empty()) {
-    VLOG(FULL_NODE_WARNING) << "dropping download archive query to unknown shard";
-    promise.set_error(td::Status::Error(ErrorCode::notready, "shard not ready"));
-    return;
-  }
-  CHECK(!shard.empty());
-  td::actor::send_closure(shard, &FullNodeShard::download_archive, masterchain_seqno, shard_prefix, std::move(tmp_dir),
-                          timeout, window, speculative, std::move(promise));
+  download<std::string>(get_download_sides(shard_prefix, /* historical = */ true), timeout, timeout, std::move(promise),
+                        [=](DownloadRoute &route, td::Timestamp timeout, auto promise) {
+                          route.download_archive(masterchain_seqno, shard_prefix, tmp_dir, timeout, window, speculative,
+                                                 std::move(promise));
+                        });
 }
 
 void FullNodeImpl::probe_next_masterchain_block(BlockIdExt prev, td::Timestamp deadline, td::uint32 probe_budget,
@@ -592,14 +913,55 @@ void FullNodeImpl::download_out_msg_queue_proof(ShardIdFull dst_shard, std::vect
     return;
   }
   // All blocks are expected to have the same minsplit shard prefix
-  auto shard = get_shard(blocks[0].shard_full());
-  if (shard.empty()) {
-    VLOG(FULL_NODE_WARNING) << "dropping download msg queue query to unknown shard";
-    promise.set_error(td::Status::Error(ErrorCode::notready, "shard not ready"));
+  auto sides = get_download_sides(blocks[0].shard_full());
+  download<std::vector<td::Ref<OutMsgQueueProof>>>(
+      sides, first_part_of(timeout), timeout, std::move(promise),
+      [=, blocks = std::move(blocks)](DownloadRoute &route, td::Timestamp timeout, auto promise) {
+        route.download_out_msg_queue_proof(dst_shard, blocks, limits, timeout, std::move(promise));
+      });
+}
+
+void FullNodeImpl::leave_public_overlays(td::Promise<td::Unit> done) {
+  if (!has_validator_registry_) {
+    done.set_error(td::Status::Error(ErrorCode::notready, "the network has no validator registry"));
     return;
   }
-  td::actor::send_closure(shard, &FullNodeShard::download_out_msg_queue_proof, dst_shard, std::move(blocks), limits,
-                          timeout, std::move(promise));
+  public_overlays_left_ = true;
+  for (auto &[_, info] : shards_) {
+    info.actor = {};
+  }
+  // An earlier caller still waiting gets an error: its promise is dropped here,
+  // at the end, because its callback may join or leave at once.
+  auto replaced = std::exchange(leave_done_, std::move(done));
+  finish_leaving();
+}
+
+void FullNodeImpl::join_public_overlays() {
+  if (!public_overlays_left_) {
+    return;
+  }
+  public_overlays_left_ = false;
+  leave_done_ = {};
+  // The masterchain is the first in the order of shards.
+  for (auto &[shard, info] : shards_) {
+    if (info.active || !sign_cert_by_.is_zero()) {
+      update_shard_actor(shard, info.active, info.enable_plumtree_broadcast);
+    }
+  }
+}
+
+void FullNodeImpl::shard_actor_gone(td::uint64 number) {
+  shard_actors_.erase(number);
+  finish_leaving();
+}
+
+void FullNodeImpl::finish_leaving() {
+  // An actor of an earlier stay may still be stopping, so it is not enough
+  // that no shard has an actor now.
+  if (leave_done_ && shard_actors_.empty()) {
+    // The callback may leave again, and then leave_done_ is that caller's.
+    leave_done_.set_value(td::Unit());
+  }
 }
 
 td::actor::ActorId<FullNodeShard> FullNodeImpl::get_shard(ShardIdFull shard, bool historical) {
@@ -729,12 +1091,31 @@ void FullNodeImpl::process_block_finality_broadcast(BlockFinalityBroadcast final
       .detach("full-node finality broadcast");
 }
 
+RebroadcasterMetrics::Source FullNodeImpl::rebroadcast_source(BroadcastSource source) {
+  return source == BroadcastSource::custom_overlay ? RebroadcasterMetrics::Source::custom
+                                                   : RebroadcasterMetrics::Source::fast_sync;
+}
+
+void FullNodeImpl::relay_verified_finality(BlockFinalityBroadcast finality, BroadcastSource source) {
+  const auto type = RebroadcasterMetrics::Type::finality;
+  const auto from = rebroadcast_source(source);
+  rebroadcaster_metrics_.arrived(finality.block_id, type, from);
+  if (public_relay_.offer_finality(finality)) {
+    rebroadcaster_metrics_.broadcast(finality.block_id, type, from, td::Clocks::system());
+  }
+}
+
 void FullNodeImpl::process_block_candidate_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno,
                                                      td::uint32 validator_set_hash, td::BufferSlice data,
                                                      BroadcastSource source, bool send_to_custom) {
   if (opts_.public_rebroadcast_enabled_ &&
       (source == BroadcastSource::fast_sync_overlay || source == BroadcastSource::custom_overlay)) {
-    public_relay_.offer_candidate(block_id, cc_seqno, validator_set_hash, data);
+    const auto type = RebroadcasterMetrics::Type::candidate;
+    const auto from = rebroadcast_source(source);
+    rebroadcaster_metrics_.arrived(block_id, type, from);
+    if (public_relay_.offer_candidate(block_id, cc_seqno, validator_set_hash, data)) {
+      rebroadcaster_metrics_.broadcast(block_id, type, from, td::Clocks::system());
+    }
   }
   if (send_to_custom) {
     custom_overlays_relay_.offer_candidate(block_id, cc_seqno, validator_set_hash, data);
@@ -797,6 +1178,23 @@ void FullNodeImpl::collect(metrics::MetricsPromise promise) {
   for (auto &family : sent.families) {
     set.families.push_back(std::move(family));
   }
+  auto relayed = rebroadcaster_metrics_.collect(opts_.public_rebroadcast_enabled_, opts_.public_rebroadcast_fanout_);
+  for (auto &family : relayed.families) {
+    set.families.push_back(std::move(family));
+  }
+  set.families.push_back(metrics::MetricFamily::make_scalar("externals_from_relays_total", "counter",
+                                                            static_cast<double>(external_message_stats_.from_relays)));
+  set.families.push_back(metrics::MetricFamily::make_scalar("internal_messages_not_admitted_total", "counter",
+                                                            static_cast<double>(external_message_stats_.not_admitted)));
+  metrics::MetricFamily refused{.name = "externals_refused", .type = "counter", .help = std::nullopt, .metrics = {}};
+  for (std::size_t i = 0; i < ExternalMessageStats::kRefusals; i++) {
+    const auto reason = static_cast<ExternalMessageStats::Refusal>(i);
+    refused.metrics.push_back(metrics::Metric{
+        .suffix = "total",
+        .label_set = {{{"reason", ExternalMessageStats::name(reason).str()}}},
+        .samples = {{.label_set = {}, .value = static_cast<double>(external_message_stats_.refused_for(reason))}}});
+  }
+  set.families.push_back(std::move(refused));
   promise.set_value(std::move(set));
 }
 
@@ -866,7 +1264,7 @@ void FullNodeImpl::start_up() {
     }
     void relay_verified_finality(const BlockFinalityBroadcast &finality, BroadcastSource source) override {
       if (relay_ && (source == BroadcastSource::fast_sync_overlay || source == BroadcastSource::custom_overlay)) {
-        td::actor::send_closure(id_, &FullNodeImpl::relay_verified_finality, finality.clone());
+        td::actor::send_closure(id_, &FullNodeImpl::relay_verified_finality, finality.clone(), source);
       }
     }
     void send_block_finality_broadcast(BlockFinalityBroadcast finality, int mode) override {
@@ -946,6 +1344,7 @@ void FullNodeImpl::start_up() {
   td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::install_callback,
                           std::make_unique<Callback>(actor_id(this), opts_.public_rebroadcast_enabled_),
                           std::move(started_promise_));
+  isolation_tick();
   arm_build_record_timer();
 }
 
@@ -953,6 +1352,7 @@ void FullNodeImpl::update_private_overlays() {
   for (auto &p : custom_overlays_) {
     update_custom_overlay(p.second);
   }
+  update_quic_endpoints();
 
   update_validator_telemetry_collector();
   if (local_validator_adnl_ids_.empty()) {
@@ -981,6 +1381,299 @@ void FullNodeImpl::update_custom_overlay(CustomOverlayInfo &overlay) {
   for (const auto &[local_id, _] : local_validator_adnl_ids_) {
     try_local_id(local_id);
   }
+}
+
+std::map<adnl::AdnlNodeIdShort, td::IPAddress> FullNodeImpl::configured_quic_endpoints() const {
+  std::map<adnl::AdnlNodeIdShort, td::IPAddress> result;
+  for (const auto &[_, overlay] : custom_overlays_) {
+    const auto &stated = overlay.params_.quic_endpoints_;
+    result.insert(stated.begin(), stated.end());
+  }
+  return result;
+}
+
+void FullNodeImpl::update_quic_endpoints() {
+  auto endpoints = configured_quic_endpoints();
+  erase_local_ids(endpoints);
+  if (endpoints == quic_endpoints_) {
+    return;
+  }
+  quic_endpoints_ = std::move(endpoints);
+  td::actor::send_closure(
+      td::actor::actor_dynamic_cast<adnl::AdnlPeerTable>(adnl_), &adnl::AdnlPeerTable::set_quic_endpoints,
+      adnl::QuicEndpointSource::custom, ++quic_endpoints_generation_, quic_endpoints_, [](td::Result<td::Unit> R) {
+        LOG_IF(ERROR, R.is_error()) << "Cannot use the QUIC addresses of custom overlays: " << R.error();
+      });
+}
+
+void FullNodeImpl::erase_local_ids(std::map<adnl::AdnlNodeIdShort, td::IPAddress> &endpoints) const {
+  endpoints.erase(adnl_id_);
+  for (const auto &[local_id, _] : local_validator_adnl_ids_) {
+    endpoints.erase(local_id);
+  }
+}
+
+const char *isolation_state_name(IsolationPolicy::State state) {
+  switch (state) {
+    case IsolationPolicy::State::open:
+      return "public";
+    case IsolationPolicy::State::leaving:
+      return "leaving";
+    case IsolationPolicy::State::isolated:
+      return "isolated";
+  }
+  return "unknown";
+}
+
+void FullNodeImpl::isolation_tick() {
+  isolation_tick_at_ = td::Timestamp::in(1.0);
+  ask_registry();
+  ask_shard_client();
+  ask_paths();
+  ask_internal_sources();
+  update_isolation();
+}
+
+void FullNodeImpl::ask_registry() {
+  // One question at a time, however long the answer takes.
+  if (!std::exchange(asking_registry_, true)) {
+    td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::get_registry_report,
+                            [SelfId = actor_id(this)](td::Result<RegistryReport> R) {
+                              td::actor::send_closure(SelfId, &FullNodeImpl::got_registry_report, std::move(R));
+                            });
+  }
+}
+
+void FullNodeImpl::got_registry_report(td::Result<RegistryReport> result) {
+  asking_registry_ = false;
+  if (result.is_error() || !result.ok().snapshot) {
+    return;  // no state was read yet
+  }
+  registry_report_ = result.move_as_ok();
+  // First the addresses to dial, then the decision that may leave the node with nothing else.
+  update_registry_endpoints();
+  update_isolation();
+}
+
+void FullNodeImpl::update_registry_endpoints() {
+  static_assert(kRegistrySets * pq::launch_limits::max_total_validators + kMaxRelays <=
+                adnl::QuicEndpointTable::MAX_REGISTRY_ENTRIES);
+  auto endpoints = registry_report_.snapshot->addresses();
+  erase_local_ids(endpoints);
+  if (endpoints == registry_endpoints_) {
+    return;
+  }
+  registry_endpoints_ = std::move(endpoints);
+  td::actor::send_closure(td::actor::actor_dynamic_cast<adnl::AdnlPeerTable>(adnl_),
+                          &adnl::AdnlPeerTable::set_quic_endpoints, adnl::QuicEndpointSource::registry,
+                          ++registry_endpoints_generation_, registry_endpoints_, [](td::Result<td::Unit> R) {
+                            LOG_IF(ERROR, R.is_error())
+                                << "Cannot use the addresses of the validator registry: " << R.error();
+                          });
+}
+
+void FullNodeImpl::ask_shard_client() {
+  if (!std::exchange(asking_shard_client_, true)) {
+    td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::get_shard_client_state_block,
+                            [SelfId = actor_id(this)](td::Result<std::pair<td::Ref<MasterchainState>, BlockIdExt>> R) {
+                              td::actor::send_closure(
+                                  SelfId, &FullNodeImpl::got_shard_client_time,
+                                  R.move_map([](auto state) { return state.first->get_unix_time(); }));
+                            });
+  }
+}
+
+void FullNodeImpl::got_shard_client_time(td::Result<UnixTime> result) {
+  asking_shard_client_ = false;
+  if (result.is_ok()) {
+    shard_client_time_ = result.ok();
+  }
+}
+
+void FullNodeImpl::ask_paths() {
+  constexpr auto current = static_cast<std::size_t>(RegistrySet::current);
+  const auto &own = registry_report_.row;
+  if (!own || !own->seats[current] || !opts_.isolation_.get_path_records_) {
+    return;
+  }
+  std::vector<adnl::AdnlNodeIdShort> peers;
+  for (const auto &row : registry_report_.snapshot->rows) {
+    if (row.seats[current] && row.validator_id != own->validator_id) {
+      peers.push_back(row.seats[current]->adnl_id);
+    }
+  }
+  for (const auto &relay : registry_report_.snapshot->relays) {
+    peers.push_back(relay.adnl_id);
+  }
+  if (!std::exchange(asking_paths_, true)) {
+    opts_.isolation_.get_path_records_(
+        own->seats[current]->adnl_id, std::move(peers),
+        [SelfId = actor_id(this)](td::Result<std::vector<quic::QuicSender::PathRecord>> R) {
+          td::actor::send_closure(SelfId, &FullNodeImpl::got_paths, std::move(R));
+        });
+  }
+}
+
+void FullNodeImpl::got_paths(td::Result<std::vector<quic::QuicSender::PathRecord>> result) {
+  asking_paths_ = false;
+  if (result.is_ok()) {
+    paths_ = result.move_as_ok();
+  }
+}
+
+void FullNodeImpl::ask_internal_sources() {
+  constexpr auto current = static_cast<std::size_t>(RegistrySet::current);
+  const auto &own = registry_report_.row;
+  if (!own || !own->seats[current] || std::exchange(asking_internal_sources_, true)) {
+    return;
+  }
+  fast_sync_overlays_.get_sources(
+      own->seats[current]->adnl_id,
+      [SelfId = actor_id(this)](td::Result<std::map<ShardIdFull, std::vector<InternalSource>>> R) {
+        std::map<ShardIdFull, std::optional<td::Timestamp>> last_answers;
+        if (R.is_ok()) {
+          for (const auto &[shard, sources] : R.ok()) {
+            auto &last = last_answers[shard];
+            for (const auto &source : sources) {
+              if (source.last_answer && (!last || *last < source.last_answer)) {
+                last = source.last_answer;
+              }
+            }
+          }
+        }
+        td::actor::send_closure(SelfId, &FullNodeImpl::got_internal_sources, std::move(last_answers));
+      });
+}
+
+void FullNodeImpl::got_internal_sources(std::map<ShardIdFull, std::optional<td::Timestamp>> last_answers) {
+  asking_internal_sources_ = false;
+  isolation_.on_internal_sources(last_answers);
+}
+
+IsolationInputs FullNodeImpl::isolation_inputs() const {
+  IsolationInputs in;
+  in.now = td::Timestamp::now();
+  in.unix_now = td::Clocks::system();
+  in.option = opts_.isolation_.enabled_ && opts_.isolation_.set_transport_;
+  in.public_forwarding = opts_.public_rebroadcast_enabled_;
+  in.external_masterchain_nodes = !client_.empty();
+  in.keeps_long_history = opts_.isolation_.keeps_long_history_;
+  in.follows_every_shard = opts_.isolation_.follows_every_shard_;
+  in.registry = registry_report_;
+  in.current_set_until = current_set_until_;
+  in.shard_client_time = shard_client_time_;
+  in.shards = shard_times_;
+  in.relays = relay_status();
+  in.custom_addresses = configured_quic_endpoints();
+  in.paths = paths_;
+  return in;
+}
+
+void FullNodeImpl::update_isolation() {
+  carry_out(isolation_.update(isolation_inputs()));
+}
+
+void FullNodeImpl::carry_out(IsolationPolicy::Action action, std::string reason) {
+  auto number = isolation_.action_number();
+  switch (action) {
+    case IsolationPolicy::Action::none:
+      return;
+    case IsolationPolicy::Action::leave:
+      LOG(WARNING) << "Isolation: every condition is met, leaving the public overlays";
+      leave_public_overlays([SelfId = actor_id(this), number](td::Result<td::Unit> R) {
+        td::actor::send_closure(SelfId, &FullNodeImpl::left_public_overlays, number, std::move(R));
+      });
+      return;
+    case IsolationPolicy::Action::restrict:
+      LOG(WARNING) << "Isolation: the transport is limited to " << isolation_.allowed().size() << " addresses";
+      opts_.isolation_.set_transport_(
+          number, isolation_.allowed(), [SelfId = actor_id(this), number](td::Result<td::Unit> R) {
+            td::actor::send_closure(SelfId, &FullNodeImpl::transport_limited, number, std::move(R));
+          });
+      return;
+    case IsolationPolicy::Action::open:
+      if (reason.empty() && !isolation_.unmet().empty()) {
+        const auto &unmet = isolation_.unmet().front();
+        reason = PSTRING() << isolation_condition_name(unmet.condition) << ": " << unmet.detail;
+      }
+      LOG(WARNING) << "Isolation: back to the public network, " << reason;
+      // First the transport: the overlays that are joined need it.
+      if (opts_.isolation_.set_transport_) {
+        opts_.isolation_.set_transport_(number, std::nullopt, [](td::Result<td::Unit> R) {
+          if (R.is_error()) {
+            LOG(WARNING) << "Isolation: the transport is not open yet: " << R.error();
+          }
+        });
+      }
+      join_public_overlays();
+      return;
+  }
+}
+
+void FullNodeImpl::left_public_overlays(td::uint64 number, td::Result<td::Unit> result) {
+  auto action = isolation_.left(number, result.is_ok(), isolation_inputs());
+  // A condition that has failed by now is the reason, whether the overlays are gone or not.
+  std::string reason;
+  if (result.is_error() && isolation_.unmet().empty()) {
+    reason = "cannot leave it: " + result.error().to_string();
+  }
+  carry_out(action, std::move(reason));
+}
+
+void FullNodeImpl::transport_limited(td::uint64 number, td::Result<td::Unit> result) {
+  if (result.is_error()) {
+    carry_out(isolation_.restrict_failed(number), "the transport cannot be limited: " + result.error().to_string());
+  }
+}
+
+namespace {
+
+// Only a file that is certainly not there means that isolation is allowed.
+bool is_there(const std::string &path) {
+  auto stat = td::stat(path);
+  return stat.is_ok() || stat.error().code() != ENOENT;
+}
+
+td::Status sync_directory(const std::string &path) {
+  TRY_RESULT(directory, td::FileFd::open(path, td::FileFd::Read));
+  return directory.sync();
+}
+
+// That the file is there is all it says.
+td::Status store_isolation_off(const std::string &directory, const std::string &path) {
+  TRY_RESULT(file, td::FileFd::open(path, td::FileFd::Write | td::FileFd::Create));
+  TRY_STATUS(file.sync());
+  return sync_directory(directory);
+}
+
+td::Status store_isolation_on(const std::string &directory, const std::string &path) {
+  if (!is_there(path)) {
+    return td::Status::OK();
+  }
+  TRY_STATUS(td::unlink(path));
+  return sync_directory(directory);
+}
+
+}  // namespace
+
+void FullNodeImpl::set_isolation(bool allowed, td::Promise<td::Unit> promise) {
+  // Off works at once and even if it cannot be stored. On has to be stored first.
+  if (allowed) {
+    TRY_STATUS_PROMISE(promise, store_isolation_on(db_root_, isolation_off_file()));
+    isolation_.turn_on();
+    update_isolation();
+  } else {
+    carry_out(isolation_.turn_off(), "turned off by command");
+    update_isolation();
+    TRY_STATUS_PROMISE_PREFIX(promise, store_isolation_off(db_root_, isolation_off_file()),
+                              "the node is open, but a restart may isolate it again: ");
+  }
+  promise.set_value(td::Unit());
+}
+
+void FullNodeImpl::get_isolation_status(td::Promise<IsolationStatus> promise) {
+  // As of the last tick or command. Asking must not make the node leave or return.
+  promise.set_value(IsolationStatus{isolation_.state(), isolation_.unmet()});
 }
 
 void FullNodeImpl::send_block_finality_broadcast_to_custom_overlays(const BlockFinalityBroadcast &finality) {
@@ -1033,7 +1726,9 @@ FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_fi
                            td::Time::now())
     , started_promise_(std::move(started_promise))
     , opts_(opts)
-    , limiter_(make_limiter(opts)) {
+    , isolation_(is_there(isolation_off_file()))
+    , public_limiter_(make_limiter(opts, true))
+    , internal_limiter_(make_limiter(opts, false)) {
 }
 
 td::actor::ActorOwn<FullNode> FullNode::create(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash,
@@ -1062,11 +1757,27 @@ bool CustomOverlayParams::send_shard(const ShardIdFull &shard) const {
                      [&](const ShardIdFull &our_shard) { return shard_intersects(shard, our_shard); });
 }
 
-CustomOverlayParams CustomOverlayParams::fetch(const tos_api::engine_validator_customOverlay &f) {
+td::Result<CustomOverlayParams> CustomOverlayParams::fetch(const tos_api::engine_validator_customOverlay &f) {
   CustomOverlayParams c;
   c.name_ = f.name_;
   for (const auto &node : f.nodes_) {
-    c.nodes_.emplace_back(node->adnl_id_);
+    adnl::AdnlNodeIdShort id{node->adnl_id_};
+    c.nodes_.push_back(id);
+    if (!node->quic_ip_.empty() || node->quic_port_ != 0) {
+      td::IPAddress address;
+      if (node->quic_ip_.find('\0') != std::string::npos) {
+        return td::Status::Error(PSTRING() << "invalid QUIC address of " << id << ": it contains a NUL");
+      }
+      TRY_STATUS_PREFIX(address.init_ipv4_port(node->quic_ip_, node->quic_port_),
+                        PSTRING() << "invalid QUIC address of " << id << ": ");
+      if (!adnl::is_single_host_ipv4(address.get_ipv4())) {
+        return td::Status::Error(PSTRING() << "QUIC address of " << id << " is not one of a single host: " << address);
+      }
+      if (auto [it, inserted] = c.quic_endpoints_.emplace(id, address); !inserted && it->second != address) {
+        return td::Status::Error(PSTRING()
+                                 << "different QUIC addresses for " << id << ": " << it->second << " and " << address);
+      }
+    }
     if (node->msg_sender_) {
       c.msg_senders_[adnl::AdnlNodeIdShort{node->adnl_id_}] = node->msg_sender_priority_;
     }
@@ -1090,13 +1801,13 @@ td::Status FullNode::check_rate_limits(const FullNodeOptions &opts) {
   return check_full_node_rate_limits(rate_limits(opts));
 }
 
-decltype(FullNodeImpl::limiter_) FullNodeImpl::make_limiter(const FullNodeOptions &opts) {
+std::shared_ptr<FullNodeRateLimiter> FullNodeImpl::make_limiter(const FullNodeOptions &opts, bool with_shares) {
   auto limits = rate_limits(opts);
   auto S = check_full_node_rate_limits(limits);
   if (S.is_error()) {
     LOG(ERROR) << "full-node rate limits refuse mandatory requests: " << S;
   }
-  return make_full_node_rate_limiter(limits);
+  return make_full_node_rate_limiter(limits, with_shares);
 }
 
 }  // namespace fullnode

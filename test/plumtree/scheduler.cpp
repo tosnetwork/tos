@@ -35,4 +35,16 @@ void pump_scheduler(td::actor::Scheduler &scheduler, std::size_t iterations) {
   }
 }
 
+void drain_scheduler(td::actor::Scheduler &scheduler) {
+  for (std::size_t i = 0; i < 512; ++i) {
+    scheduler.run_in_context([] {
+      auto &heap = td::actor::core::SchedulerContext::get().get_heap();
+      while (!heap.empty()) {
+        td::actor::core::ActorInfo::from_heap_node(heap.pop())->unpin();
+      }
+    });
+    scheduler.run(0);
+  }
+}
+
 }  // namespace tos::overlay::plumtree_sim

@@ -1,0 +1,75 @@
+library ValidatorRegistry  // The validator registry contract, its initial state and its messages
+"TosUtil.fif" include
+"PQ.fif" include  // includes Asm.fif and adds the post-quantum instructions
+
+"auto/validator-registry-code.fif" include =: registry-code
+
+0x52454731 constant registry-op::register
+0x52454733 constant registry-op::submit-relay-change
+0x52454734 constant registry-op::set-relay-address
+0x52454c31 constant registry-tag::relay-change
+2 constant registry-data-tag
+
+// ( S -- salt )
+{ parse-int dup 32 ufits not abort"the salt must be a 32-bit unsigned value" } : parse-registry-salt
+
+// The only initial data readers accept: an empty table, count 0, no rows and no relays.
+// ( salt -- c )
+{ <b registry-data-tag 8 u, swap 32 u, 0 16 u, null dict, null dict, b> } : registry-initial-data
+// ( data -- c )  The StateInit has a code and a data cell and none of the optional parts.
+{ <b b{0011} s, registry-code ref, swap ref, null dict, b> } : registry-state-init
+// ( data -- wc addr )
+{ registry-state-init hashu Masterchain swap } : registry-address-of
+// ( salt -- wc addr )
+{ registry-initial-data registry-address-of } : registry-address
+
+// ( S -- addr )  Only the 256-bit id is stored, so any other workchain is an error here.
+{ parse-smc-addr drop swap Masterchain <> abort"the account must be on the masterchain"
+} : parse-masterchain-account
+
+// ( S -- x )  Decimal digits only, so that "0x1f" or "1/2" is not taken for a number.
+{ dup $len dup 0= swap 5 > or abort"a decimal number is expected in the address"
+  0 { over $len } {
+    10 * swap 1 $| -rot (char) 48 - dup 0< over 9 > or
+    abort"a decimal number is expected in the address" +
+  } while nip
+} : parse-short-decimal
+// ( S delimiter -- head tail )
+{ over swap $pos dup 0< abort"the address must be a.b.c.d:port or none" $| 1 $| nip } : split-at
+// ( S -- x )
+{ parse-short-decimal dup 255 > abort"an IPv4 address part must be 0..255" } : parse-octet
+// ( S -- ipv4 port )  "none" stands for a row without an address: both fields are zero.
+{ dup "none" $= { drop 0 0 } {
+    ":" split-at swap
+    "." split-at swap parse-octet 256 * swap
+    "." split-at swap parse-octet rot + 256 * swap
+    "." split-at swap parse-octet rot + 256 * swap
+    parse-octet + swap
+    parse-short-decimal dup 65535 > abort"the port must be 1..65535"
+    2dup 0= swap 0= or abort"the IPv4 address and the port must not be zero"
+  } cond
+} : parse-ipv4-port
+
+// ( query-id validator-id operator ipv4 port -- c )
+{ <b registry-op::register 32 u,
+  5 roll 64 u, 4 roll 256 u, 3 roll 256 u, rot 32 u, swap 16 u, b>
+} : registry-register-body
+// ( body wc addr -- c )  A complete bounceable message, ready to be sent by the staking
+// account. It carries no value itself: the sender adds it with mode 64.
+{ <b b{011000} s, -rot Addr, 0 Tomi, 0 1 4 + 4 + 64 + 32 + 1 + u, 1 1 u, swap ref, b>
+} : registry-register-message
+
+// ( registry created-at adnl-id operator ipv4 port -- c )  What validators sign the hash of.
+// A zero operator removes the relay.
+{ <b registry-tag::relay-change 32 u,
+  6 roll 256 u, 5 roll 32 u, 4 roll 256 u, 3 roll 256 u, rot 32 u, swap 16 u, b>
+} : registry-relay-change
+// ( signed-set signed-idx signature -- b )  One entry of the dictionary of signatures, whose
+// key is the position of the validator in the current set.
+{ <b 3 roll 256 u, rot 16 u, swap ref, } : registry-relay-signature
+// ( query-id change signatures -- c )
+{ <b registry-op::submit-relay-change 32 u, 3 roll 64 u, rot ref, swap dict, b>
+} : registry-relay-submission
+// ( query-id adnl-id ipv4 port -- c )
+{ <b registry-op::set-relay-address 32 u, 4 roll 64 u, 3 roll 256 u, rot 32 u, swap 16 u, b>
+} : registry-relay-address-body

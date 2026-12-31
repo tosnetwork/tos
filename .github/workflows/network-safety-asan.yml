@@ -24,7 +24,7 @@ name: Network safety ASAN
 
 on:
   pull_request:
-    branches: [master, testnet, main]
+    branches: [master, testnet, main, feat/validator-isolation]
     types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - '.github/scripts/ubuntu-install.sh'
@@ -32,6 +32,7 @@ on:
       - 'scripts/keys/apt-llvm-org.asc'
       - 'adnl/**'
       - 'overlay/**'
+      - 'dht/**'
       - 'quic/**'
       - 'http/**'
       - 'rldp-http-proxy/**'
@@ -47,10 +48,26 @@ on:
       - 'scripts/run-boc-compression-tests.py'
       - 'test/test-adnl-peer-pair-cap.cpp'
       - 'test/test-adnl-peer-pair-hardening.cpp'
+      - 'test/test-adnl-network-manager.cpp'
+      - 'test/test-quic-endpoints.cpp'
+      - 'test/test-transport-isolation.cpp'
       - 'test/test-overlay-broadcast-capacity.cpp'
       - 'test/test-overlay-simple-broadcast-entry.cpp'
+      - 'test/test-overlay-instances.cpp'
+      - 'test/test-overlay-peer-cleanup.cpp'
+      - 'test/test-overlay-returning-peers.cpp'
+      - 'test/test-relay-externals.cpp'
+      - 'test/test-registry-snapshot.cpp'
+      - 'test/test-isolation-policy.cpp'
+      - 'test/test-isolation-mode.cpp'
+      - 'validator/isolation-policy.*'
+      - 'validator/registry-*'
+      - 'validator/full-node-fast-sync-overlays.*'
+      - 'validator/external-message-dedup.h'
+      - 'common/numbered-setting.h'
       - 'test/plumtree/**'
       - 'test/net/test-quic-sender.cpp'
+      - 'test/net/scripted-dht.h'
       - 'test/net/quic-test-ports.py'
       - 'test/test-http-server-limits.cpp'
       - 'test/test-rldp-http-tunnel.cpp'
@@ -61,11 +78,26 @@ on:
       - 'test/test-full-node-build-record-send.cpp'
       - 'validator/validator-transport-authority.h'
       - 'validator-engine/json-rpc-contract.*'
+      - 'validator-engine/transport-isolation.*'
       - 'common/global-version.h'
       - 'test/test-node-build-record-receive.cpp'
       - 'test/test-full-node-build-record.cpp'
+      - 'test/test-custom-overlay-addresses.cpp'
+      - 'test/test-full-node-downloads.cpp'
+      - 'test/test-full-node-shard-admission.cpp'
+      - 'test/test-download-refusal-answers.cpp'
+      - 'validator/full-node-shard-admission.h'
+      - 'validator/rate-limiter.h'
+      - 'validator/key-block-discovery.h'
+      - 'validator/consensus/simplex/candidate-resolver.cpp'
+      - 'test/validator/consensus/test-notarize-after-transient-resolve.cpp'
+      - 'test/validator/consensus/CMakeLists.txt'
+      - 'validator/net/**'
+      - 'validator/downloaders/**'
       - 'validator/full-node.*'
       - 'validator/full-node-shard.*'
+      - 'validator/full-node-query-handler.*'
+      - 'validator/download-route.*'
       - 'validator/manager.*'
       - 'metrics/metrics-types.*'
       - 'keys/keys.*'
@@ -115,12 +147,17 @@ jobs:
         sudo scripts/install-llvm-toolchain.sh 21 all
 
     - name: Configure with AddressSanitizer
+      # Linking one of the programs that hold the full node takes about 4 GB of
+      # memory, and ninja starts six jobs on this runner's four processors.
+      # With 16 GB of memory only two programs may link at once.
       run: |
         cmake -S . -B build-asan -G Ninja \
           -DCMAKE_C_COMPILER=clang-21 \
           -DCMAKE_CXX_COMPILER=clang++-21 \
           -DCMAKE_BUILD_TYPE=Debug \
-          -DTOS_USE_ASAN=ON
+          -DTOS_USE_ASAN=ON \
+          -DCMAKE_JOB_POOLS=link=2 \
+          -DCMAKE_JOB_POOL_LINK=link
 
     - name: Build the instrumented network-safety tests
       # These targets pull in the frozen-contract embedding, whose verify step
@@ -136,8 +173,18 @@ jobs:
           test-quic-sender \
           test-adnl-peer-pair-cap \
           test-adnl-peer-pair-hardening \
+          test-adnl-network-manager \
+          test-quic-endpoints \
+          test-transport-isolation \
           test-overlay-broadcast-capacity \
           test-overlay-simple-broadcast-entry \
+          test-overlay-instances \
+          test-overlay-peer-cleanup \
+          test-overlay-returning-peers \
+          test-relay-externals \
+          test-registry-snapshot \
+          test-isolation-policy \
+          test-isolation-mode \
           test-http-server-limits \
           test-json-rpc-transport \
           test-adnl-ext-output-backpressure \
@@ -147,7 +194,12 @@ jobs:
           test-node-build-record-send \
           test-full-node-build-record-send \
           test-node-build-record-receive \
-          test-full-node-build-record
+          test-full-node-build-record \
+          test-custom-overlay-addresses \
+          test-full-node-downloads \
+          test-full-node-shard-admission \
+          test-download-refusal-answers \
+          test-notarize-after-transient-resolve
 
     - name: Verify the expected network-safety tests are registered
       working-directory: build-asan
@@ -168,10 +220,31 @@ jobs:
             "quic-transport-budget",
             "quic-source-share",
             "quic-retry-first",
+            "quic-sender-known-peer-address",
+            "quic-sender-dialed-addresses",
+            "quic-sender-response-timeouts",
+            "quic-sender-refused-query",
+            "quic-ip-allowlist",
+            "quic-half-open-allowlist",
+            "quic-retry-first-allowlist",
+            "quic-source-share-allowlist",
+            "quic-dial",
+            "quic-replace",
+            "quic-path-record",
             "test-adnl-peer-pair-cap",
             "test-adnl-peer-pair-hardening",
+            "test-adnl-network-manager",
+            "test-quic-endpoints",
+            "test-transport-isolation",
             "test-overlay-broadcast-capacity",
             "test-overlay-simple-broadcast-entry",
+            "test-overlay-instances",
+            "test-overlay-peer-cleanup",
+            "test-overlay-returning-peers",
+            "test-relay-externals",
+            "test-registry-snapshot",
+            "test-isolation-policy",
+            "test-isolation-mode",
             "test-http-server-limits",
             "test-json-rpc-transport",
             "test-adnl-ext-output-backpressure",
@@ -182,6 +255,11 @@ jobs:
             "test-full-node-build-record-send",
             "test-node-build-record-receive",
             "test-full-node-build-record",
+            "test-custom-overlay-addresses",
+            "test-full-node-downloads",
+            "test-full-node-shard-admission",
+            "test-download-refusal-answers",
+            "c05-notarize-refused-peers",
         }
         tests = {t["name"]: t for t in json.load(open("network-safety-tests.json"))["tests"]}
         missing = expected - tests.keys()

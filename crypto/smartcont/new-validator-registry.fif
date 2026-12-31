@@ -1,0 +1,37 @@
+#!/usr/bin/fift -s
+"TosUtil.fif" include
+"validator-registry.fif" include
+
+{ ."usage: " @' $0 type ." <salt> [<filename-base>]" cr
+  ."Creates the initial state of a validator registry (validator-registry.fc) on the "
+  ."masterchain: an empty table and <salt>." cr
+  ."Readers compute the address from the salts they were released with, and take no other "
+  ."contract. The first deployment has salt 0. A salt is used once: an earlier registry still "
+  ."lists operators that have been replaced since." cr
+  ."Saves the StateInit to <filename-base>.init.boc and the address to <filename-base>.addr "
+  ."('validator-registry' by default). Deploy it by sending funds to that address in any "
+  ."internal message carrying the StateInit." cr
+  ."Saves the value of configuration parameter 46 that names this registry to "
+  ."<filename-base>.param46.boc." cr 1 halt
+} : usage
+$# dup 1 < swap 2 > or ' usage if
+
+$1 parse-registry-salt =: salt
+def? $2 { @' $2 } { "validator-registry" } cond =: file-base
+
+salt registry-initial-data =: data
+salt registry-address 2constant registry-addr
+."Validator registry, salt " salt . cr
+."Code hash: " registry-code hashu 64x. cr
+."Data hash: " data hashu 64x. cr
+."Address = " registry-addr .addr cr
+."Non-bounceable address (for init): " registry-addr 7 .Addr cr
+."Bounceable address (for later access): " registry-addr 6 .Addr cr
+registry-addr file-base +".addr" save-address-verbose
+data registry-state-init 2 boc+>B file-base +".init.boc" tuck B>file
+."(Saved the StateInit to file " type .")" cr
+// ValRegistryConfig (block.tlb): the tag 01 and the account id.
+registry-addr nip <b x{01} s, swap 256 u, b> dup =: param46
+."Value of parameter 46, hash " hashu 64x. cr
+param46 2 boc+>B file-base +".param46.boc" tuck B>file
+."(Saved the value of parameter 46 to file " type .")" cr

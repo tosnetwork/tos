@@ -22,6 +22,7 @@
 #include <any>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <set>
 #include <unordered_set>
@@ -89,9 +90,6 @@ class OverlayPeer {
     CHECK(get_id() == node.adnl_id_short());
     node_.update(std::move(node));
   }
-  void update_certificate(OverlayMemberCertificate cert) {
-    node_.update_certificate(std::move(cert));
-  }
 
   OverlayPeer(OverlayNode node) : node_(std::move(node)) {
     id_ = node_.adnl_id_short();
@@ -102,29 +100,31 @@ class OverlayPeer {
   void set_neighbour(bool value) {
     is_neighbour_ = value;
   }
-  bool is_plumtree_neighbour() const {
-    return is_plumtree_neighbour_;
-  }
-  void set_plumtree_neighbour(bool value) {
-    is_plumtree_neighbour_ = value;
-  }
   td::int32 get_version() const {
     return node_.version();
   }
-  void on_ping_result(bool success) {
+  // `answers` is how many answers this node has got from all peers of the overlay, with this one.
+  void on_ping_result(bool success, td::uint64 answers) {
     if (success) {
       missed_pings_ = 0;
+      missed_while_others_answer_ = 0;
       last_receive_at_ = td::Timestamp::now();
       is_alive_ = true;
     } else {
       ++missed_pings_;
+      missed_while_others_answer_ += answers != answers_seen;
       if (missed_pings_ >= 3 && last_receive_at_.is_in_past(td::Timestamp::in(-15.0))) {
         is_alive_ = false;
       }
     }
+    answers_seen = answers;
   }
   bool is_alive() const {
     return is_alive_;
+  }
+  // Dead, and not only because this node reaches nobody: others answered before each of three queries that it missed.
+  bool is_gone() const {
+    return !is_alive_ && missed_while_others_answer_ >= 3;
   }
 
   bool is_permanent_member() const {
@@ -133,14 +133,6 @@ class OverlayPeer {
 
   void set_permanent(bool value) {
     is_permanent_member_ = value;
-  }
-
-  void clear_certificate() {
-    node_.clear_certificate();
-  }
-
-  auto certificate() const {
-    return node_.certificate();
   }
 
   bool has_full_id() const {
@@ -157,6 +149,9 @@ class OverlayPeer {
   td::Timestamp last_out_query_at = td::Timestamp::now();
 
   td::string ip_addr_str = "undefined";
+  std::optional<td::uint32> admission_ipv4;
+  // How many answers there were from all peers when this one last answered or missed a query.
+  td::uint64 answers_seen = 0;
 
   td::Timestamp last_ping_at = td::Timestamp::never();
   double last_ping_time = -1.0;
@@ -166,8 +161,8 @@ class OverlayPeer {
   adnl::AdnlNodeIdShort id_;
 
   bool is_neighbour_ = false;
-  bool is_plumtree_neighbour_ = false;
   size_t missed_pings_ = 0;
+  size_t missed_while_others_answer_ = 0;
   bool is_alive_ = true;
   bool is_permanent_member_ = false;
   td::Timestamp last_receive_at_ = td::Timestamp::now();
@@ -199,7 +194,6 @@ struct BroadcastsLimiter {
 struct AuthorizedKeyLimiter {
   td::RateLimiterWindow certificate_check_rate_limiter_{60.0, 60};
   td::LRUCache<std::pair<PublicKeyHash, td::Bits256>, td::Unit> checked_certificates_lru_{100};
-  td::LRUCache<std::pair<adnl::AdnlNodeIdShort, td::Bits256>, td::Unit> checked_member_certificates_lru_{100};
   BroadcastsLimiter broadcasts_;
   bool broadcasts_inited_ = false;
 };
@@ -210,17 +204,15 @@ class OverlayImpl : public Overlay {
               td::actor::ActorId<adnl::AdnlSenderEx> quic, td::actor::ActorId<OverlayManager> manager,
               td::actor::ActorId<dht::Dht> dht_node, adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
               OverlayType overlay_type, std::vector<adnl::AdnlNodeIdShort> nodes,
-              std::vector<PublicKeyHash> root_public_keys, OverlayMemberCertificate cert,
               std::unique_ptr<Overlays::Callback> callback, OverlayPrivacyRules rules,
               td::string scope = "{ \"type\": \"undefined\" }", OverlayOptions opts = {});
   void update_dht_node(td::actor::ActorId<dht::Dht> dht) override {
     dht_node_ = dht;
   }
 
-  void receive_message(adnl::AdnlNodeIdShort src, tl_object_ptr<tos_api::overlay_messageExtra> extra,
-                       td::BufferSlice data) override;
-  void receive_query(adnl::AdnlNodeIdShort src, tl_object_ptr<tos_api::overlay_messageExtra> extra,
-                     td::BufferSlice data, td::Promise<adnl::AdnlQueryAnswer> promise) override;
+  void receive_message(adnl::AdnlNodeIdShort src, td::BufferSlice data) override;
+  void receive_query(adnl::AdnlNodeIdShort src, td::BufferSlice data,
+                     td::Promise<adnl::AdnlQueryAnswer> promise) override;
   void send_message_to_neighbours(td::BufferSlice data) override;
   void send_broadcast(PublicKeyHash send_as, td::uint32 flags, td::BufferSlice data) override;
   void send_broadcast_fec(PublicKeyHash send_as, td::uint32 flags, td::BufferSlice data,
@@ -251,7 +243,6 @@ class OverlayImpl : public Overlay {
   void add_certificate(PublicKeyHash key, std::shared_ptr<Certificate> cert) override {
     certs_[key] = std::move(cert);
   }
-  void update_member_certificate(OverlayMemberCertificate cert) override;
 
   void receive_dht_nodes(dht::DhtValue v);
   void dht_lookup_finished(td::Status S);
@@ -312,7 +303,9 @@ class OverlayImpl : public Overlay {
 
   void update_peer_err_ctr(adnl::AdnlNodeIdShort peer_id, bool is_fec);
   std::vector<adnl::AdnlNodeIdShort> get_neighbours(td::uint32 max_size = 0) const;
-  std::vector<adnl::AdnlNodeIdShort> get_plumtree_neighbours(td::uint32 max_size = 0) const;
+  // At most so many different ones, and all of them if there are fewer, however many others are dead.
+  std::vector<adnl::AdnlNodeIdShort> get_random_alive_peers(
+      size_t max_size, const std::function<bool(const OverlayPeer &)> &wanted = nullptr);
   bool peer_receives_broadcasts(adnl::AdnlNodeIdShort peer_id);
   bool peer_receives_plumtree_broadcasts(adnl::AdnlNodeIdShort peer_id);
   void set_plumtree_eager_mtu_peers(std::vector<adnl::AdnlNodeIdShort> peers);
@@ -344,13 +337,13 @@ class OverlayImpl : public Overlay {
 
   void update_peer_ip_str(adnl::AdnlNodeIdShort peer_id, td::string ip_str) override;
 
-  void update_root_member_list(std::vector<adnl::AdnlNodeIdShort> ids, std::vector<PublicKeyHash> root_public_keys,
-                               OverlayMemberCertificate cert) override;
-  void set_test_plumtree_neighbours(std::vector<adnl::AdnlNodeIdShort> neighbours) override;
+  void update_root_member_list(std::vector<adnl::AdnlNodeIdShort> ids, OverlayPrivacyRules rules) override;
+  void update_semiprivate_authorized_nodes(std::vector<adnl::AdnlNodeIdShort> add,
+                                           std::vector<adnl::AdnlNodeIdShort> remove) override;
   void get_plumtree_stats_records(
       td::Promise<std::vector<tl_object_ptr<tos_api::overlay_plumtreeStatsRecord>>> promise) override;
 
-  bool check_src_peer(const adnl::AdnlNodeIdShort &id, const tos_api::overlay_MemberCertificate *certificate);
+  bool check_src_peer(const adnl::AdnlNodeIdShort &id);
   bool is_persistent_node(const adnl::AdnlNodeIdShort &id);
   bool is_twostep_intermediate_node(const adnl::AdnlNodeIdShort &id);
   size_t persistent_node_count();
@@ -373,23 +366,23 @@ class OverlayImpl : public Overlay {
     return opts_.max_neighbours_;
   }
 
-  td::uint32 max_plumtree_neighbours() const {
-    return opts_.enable_plumtree_broadcast_ ? opts_.plumtree_fec_options_.active_neighbours_ : 0;
-  }
-
-  td::uint32 max_peers() const {
-    return opts_.max_peers_;
+  size_t max_peers() const {
+    // The members that are named one by one always have room.
+    return std::max<size_t>(opts_.max_peers_, peer_list_.persistent_node_count_ + authorized_semiprivate_nodes_.size());
   }
 
   td::uint32 nodes_to_send() const {
     return opts_.nodes_to_send_;
   }
 
+  td::uint32 max_unchecked_fec_broadcasts_per_peer() const {
+    return opts_.max_unchecked_fec_broadcasts_per_peer_;
+  }
   td::uint32 propagate_broadcast_to() const {
     return opts_.propagate_broadcast_to_;
   }
 
-  bool has_valid_membership_certificate();
+  bool is_local_member();
   bool has_valid_broadcast_certificate(const PublicKeyHash &source, size_t size, bool is_fec, bool is_any_sender);
 
   void forget_peer(adnl::AdnlNodeIdShort peer_id) override {
@@ -479,34 +472,33 @@ class OverlayImpl : public Overlay {
   td::actor::Task<> process_broadcast(adnl::AdnlNodeIdShort message_from,
                                       tl_object_ptr<tos_api::overlay_plumtreeStatsPush> msg);
 
-  td::Status validate_peer_certificate(const adnl::AdnlNodeIdShort &node, const OverlayMemberCertificate &cert,
-                                       bool received_from_node = false);
-  td::Status validate_peer_certificate(const adnl::AdnlNodeIdShort &node, const OverlayMemberCertificate *cert);
-  td::Status validate_peer_certificate(const adnl::AdnlNodeIdShort &node, tos_api::overlay_MemberCertificate *cert);
-  void add_peer(OverlayNode node, bool verified, bool checked_signature = false);
+  void add_peer(OverlayNode node, bool verified, bool checked_signature = false,
+                std::optional<td::uint32> admission_ipv4 = std::nullopt);
   void add_peers(std::vector<OverlayNode> nodes, bool verified, bool checked_signature = false);
   void add_peers(const tl_object_ptr<tos_api::overlay_nodes> &nodes, bool verified, bool checked_signature = false);
+  td::actor::Task<> check_pending_peer_ip(OverlayNode node);
+  void queue_pending_peer(OverlayNode node);
   void process_pending_peers();
   td::actor::Task<> process_pending_peer(OverlayNode node);
   void del_some_peers();
   void del_peer(const adnl::AdnlNodeIdShort &id);
+  void add_to_neighbour_list(OverlayPeer &peer);
   void del_from_neighbour_list(OverlayPeer *P);
   void del_from_neighbour_list(const adnl::AdnlNodeIdShort &id);
-  void del_from_plumtree_neighbour_list(OverlayPeer *P);
-  void del_from_all_neighbour_lists(OverlayPeer *P);
-  OverlayPeer *get_random_peer(bool only_alive = false);
+  bool should_remove_peer(const OverlayPeer &peer, double now) const;
+  OverlayPeer *get_random_peer();
   OverlayPeer *get_random_neighbour_peer();
-  bool is_root_public_key(const PublicKeyHash &key) const;
-  bool has_good_peers() const;
   size_t neighbours_cnt() const;
-  size_t plumtree_neighbours_cnt() const;
   void update_peers_mtu();
 
   void finish_dht_query() {
     if (!next_dht_store_query_) {
       next_dht_store_query_ = td::Timestamp::in(td::Random::fast(60.0, 100.0));
     }
-    if (frequent_dht_lookup_ && !has_good_peers()) {
+    bool has_living_peer = false;
+    peer_list_.peers_.iterate(
+        [&](const adnl::AdnlNodeIdShort &, const OverlayPeer &peer) { has_living_peer |= peer.is_alive(); });
+    if (frequent_dht_lookup_ && !has_living_peer) {
       next_dht_query_ = td::Timestamp::in(td::Random::fast(6.0, 10.0));
     } else {
       next_dht_query_ = next_dht_store_query_;
@@ -589,22 +581,17 @@ class OverlayImpl : public Overlay {
   std::map<PublicKeyHash, std::unique_ptr<CachedEncryptor>> encryptor_map_;
 
   struct PeerList {
-    struct SlaveKey {
-      td::int32 expire_at{0};
-      adnl::AdnlNodeIdShort node{};
-    };
-    using SlaveKeys = std::vector<SlaveKey>;
-    std::map<PublicKeyHash, SlaveKeys> root_public_keys_;
-    OverlayMemberCertificate cert_;
-    std::set<adnl::AdnlNodeIdShort> bad_peers_;
-    adnl::AdnlNodeIdShort next_bad_peer_ = adnl::AdnlNodeIdShort::zero();
     td::DecTree<adnl::AdnlNodeIdShort, OverlayPeer> peers_;
+    // Peers of a public overlay by the address their connection had when they were admitted. An address holds at
+    // most max_peers_per_ipv4 of them, so that one host cannot fill the peer list with identities.
+    static constexpr size_t max_peers_per_ipv4 = 10;
+    std::map<td::uint32, size_t> admitted_per_ipv4_;
     size_t persistent_node_count_ = 0;
+    // Answers of all others to the queries that tell whether they are alive.
+    td::uint64 answers_ = 0;
     std::vector<adnl::AdnlNodeIdShort> neighbours_;
-    std::vector<adnl::AdnlNodeIdShort> plumtree_neighbours_;
     td::DecTree<adnl::AdnlNodeIdShort, OverlayNode> pending_peers_;
 
-    td::Timestamp local_cert_is_valid_until_;
     td::uint32 local_member_flags_{0};
   } peer_list_;
   TrafficStats total_traffic, total_traffic_ctr;
@@ -623,6 +610,8 @@ class OverlayImpl : public Overlay {
   td::RateLimiterWindow receive_peers_rate_limiter_;
   td::RateLimiterWindow process_pending_peers_rate_limiter_{60.0, 60};
   std::set<adnl::AdnlNodeIdShort> processing_pending_peers_;
+  // The members of a semiprivate overlay besides the permanent ones.
+  std::set<adnl::AdnlNodeIdShort> authorized_semiprivate_nodes_;
 
   void cleanup_authorized_key_limiters();
 

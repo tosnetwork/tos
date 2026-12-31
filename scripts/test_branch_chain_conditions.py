@@ -98,6 +98,30 @@ class BranchConditionTests(unittest.TestCase):
             self.assertEqual(classify(proof, wrong_base=True), "formal_only=false")
             self.assertEqual(classify(proof, wrong_head=True), "formal_only=false")
 
+    def test_block_json_tests_and_their_triggers_are_kept(self):
+        path = Path(__file__).resolve().parents[1] / ".github/workflows/contract-sandboxes.yml"
+        text = path.read_text()
+        self.guard.validate_block_json_suites(text)
+        run = "        run: cargo test --manifest-path tosctl/src/Cargo.toml -p chain_block_json "
+        self.assertEqual(text.count(run), 1)
+        for mutant in ("        # " + run.strip() + " ", run.replace("cargo test", "cargo check")):
+            with self.subTest(mutant), self.assertRaises(RuntimeError):
+                self.guard.validate_block_json_suites(text.replace(run, mutant))
+        for trigger in (
+            "tosctl/src/block-json/**",
+            "tosctl/src/block/**",
+            "test/conformance/vectors/codec/fixtures/config-param-46.jsonl",
+        ):
+            line = f'      - "{trigger}"\n'
+            pieces = text.split(line)
+            self.assertEqual(len(pieces), 3, trigger)
+            for mutant in (
+                pieces[0] + pieces[1] + line + pieces[2],
+                line.join(pieces[:2]) + pieces[2],
+            ):
+                with self.subTest(trigger), self.assertRaises(RuntimeError):
+                    self.guard.validate_block_json_suites(mutant)
+
     def test_always_archive_is_accepted(self):
         self.guard.validate_unconditional_steps(self.workflow)
 

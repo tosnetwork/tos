@@ -716,7 +716,9 @@ target_link_libraries(test-adnl adnl adnltest dht tl_api)
 add_executable(test-adnl-peer-pair-cap test/test-adnl-peer-pair-cap.cpp)
 target_link_libraries(test-adnl-peer-pair-cap adnl adnltest dht tl_api)
 add_executable(test-adnl-peer-pair-hardening test/test-td-main.cpp test/test-adnl-peer-pair-hardening.cpp)
-target_link_libraries(test-adnl-peer-pair-hardening adnl dht tl_api tdutils)
+target_link_libraries(test-adnl-peer-pair-hardening adnl adnltest dht keyring tl_api tdutils)
+add_executable(test-adnl-network-manager test/test-td-main.cpp test/test-adnl-network-manager.cpp)
+target_link_libraries(test-adnl-network-manager adnl dht tl_api tdutils)
 add_executable(test-dht test/test-dht.cpp)
 target_link_libraries(test-dht adnl adnltest dht tl_api)
 add_executable(test-rldp2 test/test-rldp2.cpp)
@@ -736,6 +738,10 @@ add_executable(bench-adnl-quic-message test/net/bench-adnl-quic-message.cpp)
 target_link_libraries(bench-adnl-quic-message adnl dht tl_api quic ${JEMALLOC_LIBRARIES})
 add_executable(test-quic-sender test/net/test-quic-sender.cpp)
 target_link_libraries(test-quic-sender adnl dht tl_api quic)
+add_executable(test-transport-isolation test/test-td-main.cpp test/test-transport-isolation.cpp)
+target_link_libraries(test-transport-isolation transport-isolation keyring tl_api)
+add_executable(test-quic-endpoints test/test-td-main.cpp test/test-quic-endpoints.cpp)
+target_link_libraries(test-quic-endpoints quic dht adnl tl_api)
 add_executable(test-quorum test/test-quorum.cpp)
 target_link_libraries(test-quorum tos_block tdutils)
 add_executable(test-quorum-portable test/test-quorum.cpp)
@@ -763,6 +769,10 @@ add_executable(test-overlay-plumtree-repair test/test-td-main.cpp test/test-over
   test/plumtree/scheduler.cpp test/plumtree/transport.cpp)
 target_link_libraries(test-overlay-plumtree-repair PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
 
+add_executable(test-overlay-returning-peers test/test-td-main.cpp test/test-overlay-returning-peers.cpp
+  test/plumtree/scheduler.cpp test/plumtree/transport.cpp)
+target_link_libraries(test-overlay-returning-peers PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
+
 add_executable(test-overlay-plumtree-policy test/test-td-main.cpp test/test-overlay-plumtree-policy.cpp
   test/plumtree/transport.cpp test/plumtree/scheduler.cpp)
 target_link_libraries(test-overlay-plumtree-policy PRIVATE overlay tdutils tdactor adnl adnltest tl_api dht fec)
@@ -788,8 +798,13 @@ add_test(NAME plumtree-graph-sim-smoke COMMAND plumtree-graph-sim --smoke)
 add_test(NAME plumtree-graph-sim-simple-smoke COMMAND plumtree-graph-sim --smoke --broadcast-mode simple)
 add_test(NAME plumtree-graph-sim-loss
   COMMAND plumtree-graph-sim --smoke --packet-loss 0.10 --broadcast-count 5 --seed 17)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+# A broadcast of one part can miss a node when messages are lost, so this one counts over many seeds. The share is
+# 2.9 percent; 300 seeds vary by 0.15 around it.
 add_test(NAME plumtree-graph-sim-simple-loss
-  COMMAND plumtree-graph-sim --smoke --broadcast-mode simple --packet-loss 0.08 --broadcast-count 5 --seed 17)
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/plumtree/loss-rate.py
+          --seeds 300 --due-per-run 60 --max-missed-percent 3.9 $<TARGET_FILE:plumtree-graph-sim>
+          --smoke --broadcast-mode simple --packet-loss 0.08 --broadcast-count 5)
 add_test(NAME plumtree-graph-sim-partition-recovery
   COMMAND plumtree-graph-sim --smoke --isolate-node 11 --isolate-broadcasts 2 --broadcast-count 3 --seed 23)
 add_test(NAME plumtree-graph-sim-selective-forwarding
@@ -870,6 +885,18 @@ target_include_directories(test-rate-limiter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 
 add_executable(test-config-transition test/test-td-main.cpp test/test-config-transition.cpp)
 target_link_libraries(test-config-transition PRIVATE tos_block tos_crypto tdutils)
+
+# Runs the compiled registry contract, so it needs the generated code.
+add_executable(test-registry-snapshot test/test-td-main.cpp test/test-registry-snapshot.cpp)
+target_include_directories(test-registry-snapshot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto ${CMAKE_CURRENT_BINARY_DIR}/crypto)
+target_link_libraries(test-registry-snapshot PRIVATE validator-registry quic adnl smc-envelope tos_block tos_crypto tdactor tdutils)
+add_dependencies(test-registry-snapshot gen_fif)
+
+add_executable(test-isolation-policy test/test-td-main.cpp test/test-isolation-policy.cpp)
+target_include_directories(test-isolation-policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-isolation-policy PRIVATE validator-isolation-policy tos_block tos_crypto tdactor tdutils)
 
 add_executable(test-consensus-db-path test/test-td-main.cpp test/test-consensus-db-path.cpp)
 target_include_directories(test-consensus-db-path PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1279,6 +1306,63 @@ target_include_directories(test-full-node-build-record PRIVATE ${CMAKE_CURRENT_S
 target_link_libraries(test-full-node-build-record PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
                       tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
 target_compile_definitions(test-full-node-build-record PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+# The QUIC addresses of custom overlays, from the configuration to the peer table.
+add_executable(test-custom-overlay-addresses test/test-td-main.cpp test/test-custom-overlay-addresses.cpp)
+target_include_directories(test-custom-overlay-addresses PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-custom-overlay-addresses PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
+target_compile_definitions(test-custom-overlay-addresses PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+# What the production full node knows when it decides to leave the public network, and what it does.
+# Its masterchain states hold the compiled registry contract, so it needs the generated code.
+add_executable(test-isolation-mode test/test-td-main.cpp test/test-isolation-mode.cpp)
+target_include_directories(test-isolation-mode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto ${CMAKE_CURRENT_BINARY_DIR}/crypto)
+add_dependencies(test-isolation-mode gen_fif)
+target_link_libraries(test-isolation-mode PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git)
+target_compile_definitions(test-isolation-mode PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+if (TOS_INTERNAL_ANSWER_FAULT_INJECTION)
+  # What a test build notes about its downloads. In no ordinary build.
+  add_executable(test-noted-downloads test/test-td-main.cpp test/test-noted-downloads.cpp)
+  target_link_libraries(test-noted-downloads PRIVATE validator-test-downloads tos_crypto tdutils)
+endif()
+
+# The download queries the production shard actor serves: what each asks of the
+# validator manager, its answer, and what admission refuses.
+add_executable(test-full-node-downloads test/test-td-main.cpp test/test-full-node-downloads.cpp)
+target_include_directories(test-full-node-downloads PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-full-node-downloads PRIVATE full-node validator overlay tos_block tos_crypto tos_mldsa44
+                      tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common git quic)
+target_compile_definitions(test-full-node-downloads PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+# Numbered creation and deletion of overlays: the production overlay manager
+# over a simulated transport, called directly and through the actors of the
+# public and the internal overlays.
+add_executable(test-overlay-instances test/test-td-main.cpp test/test-overlay-instances.cpp
+  test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
+target_include_directories(test-overlay-instances PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-overlay-instances PRIVATE full-node validator overlay adnl adnltest dht tos_block tos_crypto
+                      tos_mldsa44 tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common
+                      git)
+target_compile_definitions(test-overlay-instances PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
+
+# User messages of relays in the internal overlays: production full nodes and
+# overlay actors over the production overlay manager, with messages handed over
+# in memory.
+add_executable(test-relay-externals test/test-td-main.cpp test/test-relay-externals.cpp
+  test/plumtree/transport.cpp test/plumtree/scheduler.cpp test/plumtree/util.cpp)
+target_include_directories(test-relay-externals PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+target_link_libraries(test-relay-externals PRIVATE full-node validator overlay adnl adnltest dht tos_block tos_crypto
+                      tos_mldsa44 tos_pq_consensus_signer tos_pq_consensus tl_lite_api tdutils tddb validator-common
+                      git)
+target_compile_definitions(test-relay-externals PRIVATE MLD_CONFIG_FILE="consensus-signer-config.h")
 
 # The node's own build records in the production full node and its production
 # masterchain shard actor, over a stand-in overlay manager and the test's
@@ -1907,6 +1991,9 @@ if (NOT TOS_ONLY_TOSLIB)
 tos_test(test-adnl)
 tos_test(test-adnl-peer-pair-cap)
 tos_test(test-adnl-peer-pair-hardening)
+tos_test(test-adnl-network-manager)
+tos_test(test-quic-endpoints)
+tos_test(test-transport-isolation)
 tos_test(test-dht)
 tos_test(test-rldp2)
 tos_test(test-rldp2-connection-cap)
@@ -1923,8 +2010,11 @@ tos_test(test-overlay-plumtree-policy)
 tos_test(test-overlay-twostep-relays)
 tos_test(test-current-validator-adnl-ids)
 tos_test(test-overlay-plumtree-repair)
+tos_test(test-overlay-returning-peers)
 tos_test(test-overlay-broadcast-capacity)
 tos_test(test-overlay-simple-broadcast-entry)
+tos_test(test-overlay-instances)
+tos_test(test-relay-externals)
 tos_test(test-download-state-budget)
 if (NOT USE_EMSCRIPTEN AND NOT EMSCRIPTEN)
   add_test(NAME streaming-boc-cell-bounds COMMAND test-download-state-budget --cell-bounds)
@@ -1994,7 +2084,6 @@ add_test(NAME n6-instrumentation-byte-equivalence
   COMMAND test-measurement-contract --filter InstrumentationByteEquivalence)
 add_test(NAME n6-disabled-instrumentation-cost
   COMMAND test-measurement-contract --filter DisabledTraceIdProviderIsLazy)
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
 if (TARGET tos-adnl-transport)
   # two or more real sidecars on loopback; the red controls are
   # adnl/test-adnl-transport-mutants.py, run by hand (adnl/TRANSPORT.md)
@@ -2095,6 +2184,26 @@ set_tests_properties(wallet-quantum-review-sources PROPERTIES LABELS "source-gua
 add_test(NAME wallet-quantum-review-sources-self-test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-wallet-quantum-review-sources.py --self-test)
 set_tests_properties(wallet-quantum-review-sources-self-test PROPERTIES LABELS "source-guard")
+# What makes a node misbehave for a test stays out of production builds.
+add_test(NAME test-switches
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-test-switches.py)
+set_tests_properties(test-switches PROPERTIES LABELS "source-guard")
+add_test(NAME test-switches-self-test
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-test-switches.py --self-test)
+set_tests_properties(test-switches-self-test PROPERTIES LABELS "source-guard")
+# What the rehearsal of the isolation concludes, also from a log or a counter with a hole in it.
+add_test(NAME isolation-evidence
+  COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test/integration/test_isolation_evidence.py)
+set_tests_properties(isolation-evidence PROPERTIES LABELS "source-guard")
+# The Python clients may ask a node only what the console client lets through.
+add_test(NAME console-queries-source
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-console-queries.py --self-test)
+set_tests_properties(console-queries-source PROPERTIES LABELS "source-guard")
+if (NOT TOSLIBJSON_STATIC)
+  add_test(NAME console-queries-library
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-console-queries.py
+            --library $<TARGET_FILE:toslibjson>)
+endif()
 # A bin or example that runs contract code must run it on a thread with the
 # contract execution stack.
 add_test(NAME execution-stack-callers
@@ -2341,6 +2450,9 @@ tos_test(test-msg-envelope)
 tos_test(test-rate-limiter)
 tos_test(test-full-node-shard-admission)
 tos_test(test-config-transition)
+tos_test(test-registry-snapshot)
+tos_test(test-isolation-policy)
+tos_test(test-isolation-mode)
 tos_test(test-json-rpc-explorer)
 tos_test(test-json-rpc-parse)
 tos_test(test-json-rpc-contract)
@@ -2435,9 +2547,14 @@ tos_test(test-json-rpc-production)
 tos_test(test-json-rpc-node-infos)
 tos_test(test-node-build-record)
 tos_test(test-node-build-record-send)
+tos_test(test-custom-overlay-addresses)
 tos_test(test-full-node-build-record-send)
 tos_test(test-node-build-record-receive)
 tos_test(test-full-node-build-record)
+tos_test(test-full-node-downloads)
+if (TOS_INTERNAL_ANSWER_FAULT_INJECTION)
+  tos_test(test-noted-downloads)
+endif()
 tos_test(test-rldp-http-tunnel)
 tos_test(test-http-listen-address)
 tos_test(test-reserved-tcp-port)
@@ -2650,10 +2767,31 @@ add_test(NAME quic-sender-response-timeouts COMMAND test-quic-sender
   -p 9000 -d tmp-dir-test-quic-response-timeouts -f ResponseTimeout)
 add_test(NAME quic-sender-response-size-limit COMMAND test-quic-sender
   -p 17000 -d tmp-dir-test-quic-response-size-limit -f ResponseSizeLimitIsNotATimeout)
+add_test(NAME quic-sender-refused-query COMMAND test-quic-sender
+  -p 19000 -d tmp-dir-test-quic-refused-query -f QuicRefusedQuery)
 add_test(NAME quic-sender-restart COMMAND test-quic-sender
   -p 11000 -d tmp-dir-test-quic-restart -f Test_QuicSender_Restart)
+add_test(NAME quic-sender-known-peer-address COMMAND test-quic-sender
+  -p 35000 -d tmp-dir-test-quic-known-peer-address -f KnownPeerAddress)
 add_test(NAME quic-sender-dial-backoff COMMAND test-quic-sender
   -p 13000 -d tmp-dir-test-quic-dial-backoff -f DialBackoff)
+add_test(NAME quic-sender-dialed-addresses COMMAND test-quic-sender
+  -p 13500 -d tmp-dir-test-quic-dialed-addresses -f DialedAddresses)
+add_test(NAME quic-ip-allowlist COMMAND test-quic-sender
+  -p 39000 -d tmp-dir-test-quic-ip-allowlist -f QuicIpAllowlist)
+# The admission limits hold for listed addresses too: the same cases again with an allowlist in force.
+add_test(NAME quic-half-open-allowlist COMMAND test-quic-sender
+  -p 39500 -d tmp-dir-test-quic-half-open-allowlist --with-allowlist -f QuicHalfOpen)
+add_test(NAME quic-retry-first-allowlist COMMAND test-quic-sender
+  -p 23000 -d tmp-dir-test-quic-retry-first-allowlist --with-allowlist -f QuicRetryFirst)
+add_test(NAME quic-source-share-allowlist COMMAND test-quic-sender
+  -p 25000 -d tmp-dir-test-quic-source-share-allowlist --with-allowlist -f QuicSourceShare)
+add_test(NAME quic-dial COMMAND test-quic-sender
+  -p 27000 -d tmp-dir-test-quic-dial -f Test_QuicDial_)
+add_test(NAME quic-replace COMMAND test-quic-sender
+  -p 29000 -d tmp-dir-test-quic-replace -f QuicReplace)
+add_test(NAME quic-path-record COMMAND test-quic-sender
+  -p 33000 -d tmp-dir-test-quic-path-record -f QuicPathRecord)
 set_tests_properties(quic-sender-restart PROPERTIES TIMEOUT 600)
 set_tests_properties(
   quic-test-ports
@@ -2674,27 +2812,51 @@ set_tests_properties(
   quic-half-open
   quic-retry-first
   quic-sender-basic
+  quic-sender-known-peer-address
   quic-sender-wrong-public-key
   quic-sender-default-mtu
   quic-sender-tls-key-mismatch
   quic-sender-response-timeouts
   quic-sender-response-size-limit
+  quic-sender-refused-query
   quic-sender-restart
   quic-sender-dial-backoff
+  quic-sender-dialed-addresses
+  quic-ip-allowlist
+  quic-half-open-allowlist
+  quic-retry-first-allowlist
+  quic-source-share-allowlist
+  quic-dial
+  quic-replace
+  quic-path-record
+  test-download-refusal-answers
   test-adnl-peer-pair-cap
   test-adnl-peer-pair-hardening
+  test-adnl-network-manager
+  test-quic-endpoints
+  test-transport-isolation
+  test-registry-snapshot
+  test-isolation-policy
+  test-isolation-mode
   test-overlay-broadcast-capacity
   test-overlay-simple-broadcast-entry
+  test-overlay-instances
+  test-overlay-peer-cleanup
+  test-overlay-returning-peers
+  test-relay-externals
   test-http-server-limits
   test-json-rpc-transport
   test-node-build-record
   test-node-build-record-send
+  test-custom-overlay-addresses
   test-full-node-build-record-send
   test-node-build-record-receive
   test-full-node-build-record
+  test-full-node-downloads
   test-rldp-http-tunnel
   PROPERTIES LABELS "network-safety")
-set_property(TEST test-adnl-ext-output-backpressure test-adnl-ext-refusal-close APPEND PROPERTY LABELS "network-safety")
+set_property(TEST test-adnl-ext-output-backpressure test-adnl-ext-refusal-close test-full-node-shard-admission
+             APPEND PROPERTY LABELS "network-safety")
 
 add_subdirectory(test)
 endif()

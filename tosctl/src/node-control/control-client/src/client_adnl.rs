@@ -17,7 +17,10 @@ use crate::{operator_reads::*, operator_requests::*};
 use adnl::client::{AdnlClient, AdnlClientConfig, AdnlClientConfigJson};
 use anyhow::Context;
 use chain_block::{BlockIdExt, UInt256};
-use std::time::Instant;
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    time::Instant,
+};
 use tl_api::{
     AnyBoxedSerialize, TLObject, serialize_boxed,
     tos::{self, engine::validator::ControlQueryError, rpc::engine::validator::ControlQuery},
@@ -179,6 +182,23 @@ impl ToFromTL for CreatePqStakeAuthorizationRqRs {
             public_key: answer.public_key.clone(),
             signature: answer.signature.clone(),
         })
+    }
+}
+
+struct CreateProposalVoteRqRs {}
+
+impl ToFromTL for CreateProposalVoteRqRs {
+    type Rq = [u8; 32];
+    type Rs = ([u8; 32], Vec<u8>);
+
+    fn serialize(hash: &Self::Rq) -> anyhow::Result<TLObject> {
+        let vote = format!("0x{}", hex::encode(hash)).into_bytes();
+        Ok(tos::rpc::engine::validator::CreateProposalVote { vote }.into_tl_object())
+    }
+
+    fn deserialize(rs: TLObject) -> anyhow::Result<Self::Rs> {
+        let vote = downcast::<tl_api::tos::engine::validator::ProposalVote>(rs)?.only();
+        Ok((*vote.perm_key.as_array(), vote.to_send))
     }
 }
 
@@ -557,6 +577,81 @@ impl ToFromTL for GetStatsRqRs {
     }
 }
 
+struct GetAddressStatusRqRs {}
+
+impl ToFromTL for GetAddressStatusRqRs {
+    type Rq = ();
+    type Rs = Option<SocketAddrV4>;
+
+    fn serialize(_: &Self::Rq) -> anyhow::Result<TLObject> {
+        Ok(tos::rpc::engine::validator::GetAddressStatus {}.into_tl_object())
+    }
+
+    fn deserialize(rs: TLObject) -> anyhow::Result<Self::Rs> {
+        let status = downcast::<tl_api::tos::engine::validator::AddressStatus>(rs)?;
+        if *status.configured_port() == 0 {
+            return Ok(None);
+        }
+        let port = u16::try_from(*status.configured_port())
+            .context("the node reports an address with an impossible port")?;
+        // The IP address travels as the same 32 bits.
+        let ip = Ipv4Addr::from(status.configured_ip().to_be_bytes());
+        Ok(Some(SocketAddrV4::new(ip, port)))
+    }
+}
+
+#[cfg(test)]
+mod address_status_tests {
+    use super::*;
+    use tl_api::IntoBoxed;
+
+    // The answer names relays too, with addresses of their own.
+    fn decode(ip: i32, port: i32, relays: usize) -> anyhow::Result<Option<SocketAddrV4>> {
+        let relay = tl_api::tos::engine::validator::registryrelay::RegistryRelay {
+            adnl_id: UInt256::default(),
+            ip: 0x0808_0808,
+            port: 8,
+            usable: true.into(),
+        };
+        let status = tl_api::tos::engine::validator::addressstatus::AddressStatus {
+            status: "ok".into(),
+            contract: UInt256::default(),
+            balance: 0,
+            mc_seqno: 1,
+            dial_only: Default::default(),
+            not_registered: Vec::new().into(),
+            validator_id: UInt256::default(),
+            operator: UInt256::default(),
+            // Another address, so that the two cannot be mixed up.
+            registered_ip: 0x0909_0909,
+            registered_port: 9,
+            configured_ip: ip,
+            configured_port: port,
+            reason: "mismatch".into(),
+            relays: vec![relay; relays].into(),
+        };
+        GetAddressStatusRqRs::deserialize(status.into_boxed().into_tl_object())
+    }
+
+    #[test]
+    fn advertised_address_is_read_with_the_highest_byte_first() {
+        for (ip, port, expected) in [
+            (0x0102_0304, 30303, Some("1.2.3.4:30303")),
+            // From 128.0.0.0 on, the number is negative.
+            (-0x3f57_fef8, 65535, Some("192.168.1.8:65535")),
+            (0, 0, None),
+        ] {
+            let expected = expected.map(|address| address.parse().expect("address"));
+            for relays in [0, 1, 16] {
+                assert_eq!(decode(ip, port, relays).expect("status"), expected, "{relays}");
+            }
+        }
+        for port in [-1, 65536] {
+            assert!(decode(0x0102_0304, port, 1).is_err(), "{port}");
+        }
+    }
+}
+
 struct AddQuicAddrRqRs {}
 
 impl ToFromTL for AddQuicAddrRqRs {
@@ -618,6 +713,8 @@ fn custom_overlay_config_to_tl(
             msg_sender: bool_to_tl(node.msg_sender),
             msg_sender_priority: node.msg_sender_priority,
             block_sender: bool_to_tl(node.block_sender),
+            quic_ip: node.quic_ip.clone(),
+            quic_port: node.quic_port,
         });
     }
     let sender_shards = config
@@ -646,6 +743,8 @@ fn tl_to_custom_overlay_config(
             msg_sender: tl_to_bool(&n.msg_sender),
             msg_sender_priority: n.msg_sender_priority,
             block_sender: tl_to_bool(&n.block_sender),
+            quic_ip: n.quic_ip.clone(),
+            quic_port: n.quic_port,
         })
         .collect();
     let sender_shards = tl
@@ -884,6 +983,13 @@ impl ClientAPI for ControlClientAdnl {
         .await
     }
 
+    async fn create_proposal_vote(
+        &mut self,
+        hash: &[u8; 32],
+    ) -> anyhow::Result<([u8; 32], Vec<u8>)> {
+        self.do_rq::<CreateProposalVoteRqRs>(hash).await
+    }
+
     async fn generate_key_pair(&mut self) -> anyhow::Result<Vec<u8>> {
         self.do_rq::<GenerateKeyPairRqRs>(&()).await
     }
@@ -955,6 +1061,10 @@ impl ClientAPI for ControlClientAdnl {
 
     async fn get_stats(&mut self) -> anyhow::Result<NodeStats> {
         self.do_rq::<GetStatsRqRs>(&()).await
+    }
+
+    async fn get_advertised_address(&mut self) -> anyhow::Result<Option<SocketAddrV4>> {
+        self.do_rq::<GetAddressStatusRqRs>(&()).await
     }
 
     async fn add_liteserver(&mut self, rq: &AddLiteserverRq) -> anyhow::Result<()> {

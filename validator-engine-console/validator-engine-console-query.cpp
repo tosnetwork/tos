@@ -848,6 +848,92 @@ td::Status GetPqConsensusKeysQuery::receive(td::BufferSlice data) {
   return td::Status::OK();
 }
 
+td::Status ShowRegistryQuery::run() {
+  TRY_STATUS(tokenizer_.check_endl());
+  return td::Status::OK();
+}
+
+td::Status ShowRegistryQuery::send() {
+  auto b = tos::create_serialize_tl_object<tos::tos_api::engine_validator_getAddressStatus>();
+  td::actor::send_closure(console_, &ValidatorEngineConsole::envelope_send_query, std::move(b), create_promise());
+  return td::Status::OK();
+}
+
+td::Status ShowRegistryQuery::receive(td::BufferSlice data) {
+  TRY_RESULT_PREFIX(f, tos::fetch_tl_object<tos::tos_api::engine_validator_addressStatus>(data.as_slice(), true),
+                    "received incorrect answer: ");
+  auto address = [](td::int32 ip, td::int32 port) {
+    return port == 0 ? std::string("none")
+                     : PSTRING() << td::IPAddress::ipv4_to_str(static_cast<td::uint32>(ip)) << ":" << port;
+  };
+  auto out = td::TerminalIO::out();
+  out << "status=" << f->status_ << " block=" << static_cast<td::uint32>(f->mc_seqno_)
+      << " dial_only=" << (f->dial_only_ ? "yes" : "no") << "\n";
+  out << "contract=" << (f->contract_.is_zero() ? std::string("none") : "-1:" + f->contract_.to_hex())
+      << " balance=" << f->balance_ << "\n";
+  for (const auto &id : f->not_registered_) {
+    out << "not_registered=" << id.to_hex() << "\n";
+  }
+  for (const auto &relay : f->relays_) {
+    out << "relay=" << relay->adnl_id_.to_hex() << " address=" << address(relay->ip_, relay->port_)
+        << " usable=" << (relay->usable_ ? "yes" : "no") << "\n";
+  }
+  if (f->validator_id_.is_zero()) {
+    out << "this node is not bound to a validator\n";
+    return td::Status::OK();
+  }
+  out << "validator=" << f->validator_id_.to_hex()
+      << " operator=" << (f->operator_.is_zero() ? std::string("none") : "-1:" + f->operator_.to_hex()) << "\n";
+  out << "registered=" << address(f->registered_ip_, f->registered_port_)
+      << " configured=" << address(f->configured_ip_, f->configured_port_)
+      << " reason=" << (f->reason_.empty() ? "none" : f->reason_) << "\n";
+  return td::Status::OK();
+}
+
+td::Status IsolationStatusQuery::run() {
+  return tokenizer_.check_endl();
+}
+
+td::Status IsolationStatusQuery::send() {
+  auto b = tos::create_serialize_tl_object<tos::tos_api::engine_validator_getIsolationStatus>();
+  td::actor::send_closure(console_, &ValidatorEngineConsole::envelope_send_query, std::move(b), create_promise());
+  return td::Status::OK();
+}
+
+td::Status IsolationStatusQuery::receive(td::BufferSlice data) {
+  TRY_RESULT_PREFIX(f, tos::fetch_tl_object<tos::tos_api::engine_validator_isolationStatus>(data.as_slice(), true),
+                    "received incorrect answer: ");
+  auto out = td::TerminalIO::out();
+  out << "state=" << f->state_ << "\n";
+  out << "transport=" << f->transport_ << "\n";
+  for (const auto &unmet : f->unmet_) {
+    out << "unmet=" << unmet->condition_ << ": " << unmet->detail_ << "\n";
+  }
+  return td::Status::OK();
+}
+
+td::Status SetIsolationQuery::run() {
+  TRY_RESULT(mode, tokenizer_.get_token<std::string>());
+  if (mode != "off" && mode != "auto") {
+    return td::Status::Error("expected off or auto");
+  }
+  allowed_ = mode == "auto";
+  return tokenizer_.check_endl();
+}
+
+td::Status SetIsolationQuery::send() {
+  auto b = tos::create_serialize_tl_object<tos::tos_api::engine_validator_setIsolation>(allowed_);
+  td::actor::send_closure(console_, &ValidatorEngineConsole::envelope_send_query, std::move(b), create_promise());
+  return td::Status::OK();
+}
+
+td::Status SetIsolationQuery::receive(td::BufferSlice data) {
+  TRY_RESULT_PREFIX(f, tos::fetch_tl_object<tos::tos_api::engine_validator_success>(data.as_slice(), true),
+                    "received incorrect answer: ");
+  td::TerminalIO::out() << "success\n";
+  return td::Status::OK();
+}
+
 td::Status AddPqConsensusKeyQuery::run() {
   TRY_RESULT_ASSIGN(file_, tokenizer_.get_token<std::string>());
   TRY_RESULT_ASSIGN(valid_from_, tokenizer_.get_token<td::uint32>());
@@ -1472,11 +1558,13 @@ td::Status ShowCustomOverlaysQuery::receive(td::BufferSlice data) {
   for (const auto &overlay : f->overlays_) {
     td::TerminalIO::out() << "Overlay \"" << overlay->name_ << "\": " << overlay->nodes_.size() << " nodes\n";
     for (const auto &node : overlay->nodes_) {
-      td::TerminalIO::out() << "  " << node->adnl_id_
-                            << (node->msg_sender_
-                                    ? (PSTRING() << " (msg sender, p=" << node->msg_sender_priority_ << ")")
-                                    : "")
-                            << (node->block_sender_ ? " (block sender)" : "") << "\n";
+      td::TerminalIO::out()
+          << "  " << node->adnl_id_
+          << (node->msg_sender_ ? (PSTRING() << " (msg sender, p=" << node->msg_sender_priority_ << ")") : "")
+          << (node->block_sender_ ? " (block sender)" : "")
+          << (node->quic_ip_.empty() ? ""
+                                     : (PSTRING() << " (QUIC " << node->quic_ip_ << ":" << node->quic_port_ << ")"))
+          << "\n";
     }
     if (!overlay->sender_shards_.empty()) {
       td::TerminalIO::out() << "Sender shards:\n";
@@ -2050,93 +2138,6 @@ td::Status GetCollationManagerStatsQuery::receive(td::BufferSlice data) {
       }
     }
   }
-  return td::Status::OK();
-}
-
-td::Status SignOverlayMemberCertificateQuery::run() {
-  TRY_RESULT_ASSIGN(key_hash_, tokenizer_.get_token<td::Bits256>());
-  TRY_RESULT_ASSIGN(adnl_id_, tokenizer_.get_token<td::Bits256>());
-  TRY_RESULT_ASSIGN(slot_, tokenizer_.get_token<int>());
-  TRY_RESULT_ASSIGN(expire_at_, tokenizer_.get_token<int>());
-  TRY_RESULT_ASSIGN(file_name_, tokenizer_.get_token<std::string>());
-  TRY_STATUS(tokenizer_.check_endl());
-  return td::Status::OK();
-}
-
-td::Status SignOverlayMemberCertificateQuery::send() {
-  auto b = tos::create_serialize_tl_object<tos::tos_api::engine_validator_signOverlayMemberCertificate>(
-      key_hash_, adnl_id_, slot_, expire_at_);
-  td::actor::send_closure(console_, &ValidatorEngineConsole::envelope_send_query, std::move(b), create_promise());
-  return td::Status::OK();
-}
-
-td::Status SignOverlayMemberCertificateQuery::receive(td::BufferSlice data) {
-  TRY_RESULT_PREFIX(f, tos::fetch_tl_object<tos::tos_api::overlay_MemberCertificate>(data.as_slice(), true),
-                    "received incorrect answer: ");
-  TRY_STATUS(td::write_file(file_name_, data));
-  td::TerminalIO::out() << "success\n";
-  return td::Status::OK();
-}
-
-td::Status ImportFastSyncMemberCertificateQuery::run() {
-  TRY_RESULT_ASSIGN(adnl_id_, tokenizer_.get_token<td::Bits256>());
-  TRY_RESULT_ASSIGN(file_name_, tokenizer_.get_token<std::string>());
-  TRY_STATUS(tokenizer_.check_endl());
-  return td::Status::OK();
-}
-
-td::Status ImportFastSyncMemberCertificateQuery::send() {
-  TRY_RESULT(data, td::read_file(file_name_));
-  TRY_RESULT(certificate, tos::fetch_tl_object<tos::tos_api::overlay_MemberCertificate>(data, true));
-  auto b = tos::create_serialize_tl_object<tos::tos_api::engine_validator_importFastSyncMemberCertificate>(
-      adnl_id_, std::move(certificate));
-  td::actor::send_closure(console_, &ValidatorEngineConsole::envelope_send_query, std::move(b), create_promise());
-  return td::Status::OK();
-}
-
-td::Status ImportFastSyncMemberCertificateQuery::receive(td::BufferSlice data) {
-  TRY_RESULT_PREFIX(f, tos::fetch_tl_object<tos::tos_api::engine_validator_success>(data.as_slice(), true),
-                    "received incorrect answer: ");
-  td::TerminalIO::out() << "success\n";
-  return td::Status::OK();
-}
-
-td::Status AddFastSyncOverlayClientQuery::run() {
-  TRY_RESULT_ASSIGN(adnl_id_, tokenizer_.get_token<td::Bits256>());
-  TRY_RESULT_ASSIGN(slot_, tokenizer_.get_token<td::int32>());
-  TRY_STATUS(tokenizer_.check_endl());
-  return td::Status::OK();
-}
-
-td::Status AddFastSyncOverlayClientQuery::send() {
-  auto b = tos::create_serialize_tl_object<tos::tos_api::engine_validator_addFastSyncClient>(adnl_id_, slot_);
-  td::actor::send_closure(console_, &ValidatorEngineConsole::envelope_send_query, std::move(b), create_promise());
-  return td::Status::OK();
-}
-
-td::Status AddFastSyncOverlayClientQuery::receive(td::BufferSlice data) {
-  TRY_RESULT_PREFIX(f, tos::fetch_tl_object<tos::tos_api::engine_validator_success>(data.as_slice(), true),
-                    "received incorrect answer: ");
-  td::TerminalIO::out() << "success\n";
-  return td::Status::OK();
-}
-
-td::Status DelFastSyncOverlayClientQuery::run() {
-  TRY_RESULT_ASSIGN(adnl_id_, tokenizer_.get_token<td::Bits256>());
-  TRY_STATUS(tokenizer_.check_endl());
-  return td::Status::OK();
-}
-
-td::Status DelFastSyncOverlayClientQuery::send() {
-  auto b = tos::create_serialize_tl_object<tos::tos_api::engine_validator_delFastSyncClient>(adnl_id_);
-  td::actor::send_closure(console_, &ValidatorEngineConsole::envelope_send_query, std::move(b), create_promise());
-  return td::Status::OK();
-}
-
-td::Status DelFastSyncOverlayClientQuery::receive(td::BufferSlice data) {
-  TRY_RESULT_PREFIX(f, tos::fetch_tl_object<tos::tos_api::engine_validator_success>(data.as_slice(), true),
-                    "received incorrect answer: ");
-  td::TerminalIO::out() << "success\n";
   return td::Status::OK();
 }
 

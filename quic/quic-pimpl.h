@@ -197,6 +197,9 @@ struct QuicConnectionPImpl {
       QuicStreamID sid = 0;
       td::BufferSlice data;
       bool fin = false;
+      // Where the datagram with these bytes came from. The connection's own
+      // path follows a peer that moved only after the whole datagram is read.
+      td::IPAddress from;
     };
 
     virtual void set_connection_id(QuicConnectionId cid) = 0;
@@ -246,6 +249,8 @@ struct QuicConnectionPImpl {
   [[nodiscard]] td::Result<QuicStreamID> open_stream();
   [[nodiscard]] td::Status buffer_stream(QuicStreamID sid, td::BufferSlice data, bool fin);
   [[nodiscard]] ngtcp2_conn_info get_conn_info() const;
+  // Where the transport sends now. A peer that moved is no longer at the address it connected from.
+  [[nodiscard]] td::Result<td::IPAddress> get_current_remote_address() const;
   [[nodiscard]] size_t get_last_packet_streams() const {
     return last_packet_streams_;
   }
@@ -262,6 +267,8 @@ struct QuicConnectionPImpl {
   td::IPAddress local_address_;
   td::IPAddress remote_address_;
   std::unique_ptr<Callback> callback_;
+  // Source of the datagram being read.
+  td::IPAddress reading_from_{};
   QuicConnectionOptions options_;
 
   QuicConnectionId primary_scid_{};

@@ -57,6 +57,12 @@ using BlockSignatureSetRef = td::Ref<block::BlockSignatureSet>;
 // also covers withholding, partitions, and malformed skip-only references.
 constexpr int DEFAULT_CANDIDATE_RESOLVE_MAX_ATTEMPTS = 16;
 
+// The pause after a query that the transport of a peer refused, in seconds. It doubles with each
+// refusal. Such a refusal comes at once, and without a pause a short time in which peers refuse
+// would use up all attempts.
+constexpr double FIRST_REFUSAL_PAUSE = 0.1;
+constexpr double MAX_REFUSAL_PAUSE = 1.0;
+
 int candidate_resolve_max_attempts_from_env() {
   const char* value = std::getenv("TOS_SIMPLEX_CANDIDATE_RESOLVE_MAX_ATTEMPTS");
   if (value == nullptr) {
@@ -1315,6 +1321,7 @@ class CandidateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::acto
 
     std::chrono::duration<double> timeout = params_.candidate_resolve_timeout;
     int attempts_remaining = candidate_resolve_max_attempts_from_env();
+    double refusal_pause = FIRST_REFUSAL_PAUSE;
 
     while (!state.candidate_and_cert.is_complete()) {
       if (attempts_remaining-- <= 0) {
@@ -1354,6 +1361,9 @@ class CandidateResolverImpl : public td::actor::SpawnsWith<Bus>, public td::acto
             }
           }
         }
+      } else if (maybe_response.error().code() == ErrorCode::failure) {
+        cooldown_wait = std::max(cooldown_wait, td::Timestamp::in(refusal_pause));
+        refusal_pause = std::min(refusal_pause * 2, MAX_REFUSAL_PAUSE);
       }
 
       timeout = std::min<std::chrono::duration<double>>(timeout * params_.candidate_resolve_timeout_multiplier,

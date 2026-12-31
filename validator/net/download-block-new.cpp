@@ -27,6 +27,9 @@
 #include "download-block-new.hpp"
 #include "download-deadline.h"
 #include "full-node-serializer.hpp"
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+#include "validator/test-downloads.h"
+#endif
 
 namespace tos {
 
@@ -39,7 +42,12 @@ DownloadBlockNew::DownloadBlockNew(BlockIdExt block_id, adnl::AdnlNodeIdShort lo
                                    td::uint32 priority, td::Timestamp timeout,
                                    td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                                    td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<adnl::Adnl> adnl,
-                                   td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<ReceivedBlock> promise)
+                                   td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<ReceivedBlock> promise
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+                                   ,
+                                   std::optional<bool> internal_for_test
+#endif
+                                   )
     : block_id_(block_id)
     , local_id_(local_id)
     , overlay_id_(overlay_id)
@@ -52,7 +60,11 @@ DownloadBlockNew::DownloadBlockNew(BlockIdExt block_id, adnl::AdnlNodeIdShort lo
     , client_(client)
     , promise_(std::move(promise))
     , block_{block_id_, td::BufferSlice()}
-    , allow_partial_proof_{!block_id_.is_masterchain()} {
+    , allow_partial_proof_{!block_id_.is_masterchain()}
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+    , internal_for_test_(internal_for_test)
+#endif
+{
 }
 
 void DownloadBlockNew::abort_query(td::Status reason) {
@@ -297,6 +309,11 @@ void DownloadBlockNew::got_data_from_db(td::BufferSlice data) {
 }
 
 void DownloadBlockNew::checked_block_proof() {
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+  if (internal_for_test_) {
+    note_downloaded_for_test(block_id_, *internal_for_test_, block_.data);
+  }
+#endif
   finish_query();
 }
 

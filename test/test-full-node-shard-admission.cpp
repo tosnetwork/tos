@@ -566,6 +566,17 @@ TEST(KeyBlockDiscovery, CapacityRefusalDoesNotEndDiscovery) {
               KeyBlockDiscovery::Step::Retry);
 }
 
+// The first peer refuses the query itself, and the second one has newer key blocks.
+TEST(KeyBlockDiscovery, ResetQueryIsRetriedOnce) {
+  auto refused = [] { return td::Status::Error(ErrorCode::failure, "stream closed"); };
+  KeyBlockDiscovery discovery;
+  ASSERT_TRUE(discovery.on_reply(refused()) == KeyBlockDiscovery::Step::Retry);
+  ASSERT_TRUE(discovery.on_reply(std::vector<BlockIdExt>(1)) == KeyBlockDiscovery::Step::Advance);
+  // Refusals and timeouts use the same single retry.
+  ASSERT_TRUE(discovery.on_reply(td::Status::Error(ErrorCode::timeout, "timeout")) == KeyBlockDiscovery::Step::Retry);
+  ASSERT_TRUE(discovery.on_reply(refused()) == KeyBlockDiscovery::Step::CheckTip);
+}
+
 TEST(KeyBlockDiscovery, BoundedUntilVerifiedProgress) {
   KeyBlockDiscovery discovery;
   ASSERT_TRUE(discovery.on_reply(td::Status::Error(ErrorCode::timeout, "timeout")) == KeyBlockDiscovery::Step::Retry);

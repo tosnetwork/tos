@@ -8,6 +8,7 @@
  */
 use chain_block::AccountStatus;
 use common::serde_utils;
+use std::net::SocketAddrV4;
 
 // --- Custom overlay types ---
 
@@ -20,6 +21,11 @@ pub struct CustomOverlayNode {
     pub msg_sender_priority: i32,
     #[serde(default)]
     pub block_sender: bool,
+    /// Where the node listens for QUIC. Empty and 0: it is looked up.
+    #[serde(default)]
+    pub quic_ip: String,
+    #[serde(default)]
+    pub quic_port: i32,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -267,6 +273,13 @@ pub trait ClientAPI: Send + Sync {
         adnl_addr: &[u8],
         src_addr: &[u8],
     ) -> anyhow::Result<PqStakeAuthorization>;
+    /// Lets the node sign a cell hash as its vote in the current validator set. The node cannot
+    /// tell what the hash stands for, so the caller has to have shown that. Returns the
+    /// validator's identity and the message with the vote.
+    async fn create_proposal_vote(
+        &mut self,
+        hash: &[u8; 32],
+    ) -> anyhow::Result<([u8; 32], Vec<u8>)>;
     async fn generate_key_pair(&mut self) -> anyhow::Result<Vec<u8>>;
     async fn export_key_pub(&mut self, key_hash: &[u8]) -> anyhow::Result<Vec<u8>>;
     async fn add_validator_perm_key(&mut self, rq: &AddValidatorPermKeyRq) -> anyhow::Result<()>;
@@ -290,6 +303,8 @@ pub trait ClientAPI: Send + Sync {
     ) -> anyhow::Result<()>;
     async fn collator_node_set_whitelist_enabled(&mut self, enabled: bool) -> anyhow::Result<()>;
     async fn get_stats(&mut self) -> anyhow::Result<NodeStats>;
+    /// The one QUIC address the node advertises for its validator, when there is exactly one.
+    async fn get_advertised_address(&mut self) -> anyhow::Result<Option<SocketAddrV4>>;
     async fn add_liteserver(&mut self, rq: &AddLiteserverRq) -> anyhow::Result<()>;
     async fn add_quic_addr(
         &mut self,

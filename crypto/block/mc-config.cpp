@@ -1043,6 +1043,21 @@ td::Result<tos::StdSmcAddress> Config::get_dns_root_addr() const {
   return res;
 }
 
+td::Result<td::optional<tos::StdSmcAddress>> Config::get_validator_registry_address() const {
+  auto cell = get_config_param(46);
+  if (cell.is_null()) {
+    return td::optional<tos::StdSmcAddress>{};
+  }
+  gen::ValRegistryConfig::Record rec;
+  if (!tlb::unpack_cell(std::move(cell), rec)) {
+    return td::Status::Error("configuration parameter 46 with the validator registry address is invalid");
+  }
+  if (rec.contract_address.is_zero()) {
+    return td::optional<tos::StdSmcAddress>{};
+  }
+  return td::optional<tos::StdSmcAddress>{rec.contract_address};
+}
+
 td::Result<GasLimitsPrices> Config::get_gas_limits_prices(bool is_masterchain) const {
   auto id = is_masterchain ? 20 : 21;
   auto cell = get_config_param(id);

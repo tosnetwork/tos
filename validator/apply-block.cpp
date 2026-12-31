@@ -25,6 +25,9 @@
 #include "validator/invariants.hpp"
 
 #include "apply-block.hpp"
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+#include "validator/test-downloads.h"
+#endif
 
 namespace tos {
 
@@ -125,6 +128,9 @@ void ApplyBlock::got_block_handle(BlockHandle handle) {
     });
 
     VLOG(VALIDATOR_DEBUG) << "storing block data";
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+    note_storing_for_test(id_, block_->data().as_slice());
+#endif
     td::actor::send_closure(manager_, &ValidatorManager::set_block_data, handle_, block_, std::move(P));
   } else {
     auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), handle = handle_](td::Result<td::Ref<BlockData>> R) {
@@ -276,6 +282,9 @@ void ApplyBlock::applied_prev() {
 void ApplyBlock::applied_set() {
   VLOG(VALIDATOR_DEBUG) << "applied_set";
   handle_->set_applied();
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+  note_applied_for_test(id_);
+#endif
   flush_applied();
 }
 

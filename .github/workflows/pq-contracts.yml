@@ -22,6 +22,7 @@ on:
       - 'test/auth-extensions/**'
       - 'tosctl/src/executor/real_boc/default_config.boc'
       - 'test/pq-contracts/**'
+      - 'tosctl/src/node-control/contracts/src/nominator/single_nominator.rs'
       - 'doc/pq-quorum-and-highload.md'
       - '.github/workflows/pq-contracts.yml'
       - '.github/actions/native-cache/**'
@@ -72,6 +73,14 @@ jobs:
       - name: High-volume wallet and its deployment script
         run: |
           python3 test/pq-contracts/test_pq_highload.py --build build \
+            --signer build-pq-signer/test-pq-contracts-sign
+      - name: Validator registry, through the single-nominator pool
+        run: |
+          python3 test/pq-contracts/test_validator_registry.py --build build \
+            --signer build-pq-signer/test-pq-contracts-sign
+      - name: The list of relays in the validator registry, signed by its validators
+        run: |
+          python3 test/pq-contracts/test_registry_relays.py --build build \
             --signer build-pq-signer/test-pq-contracts-sign
       - name: Wallet message policy and guard mutations at v16 and v18
         id: policy

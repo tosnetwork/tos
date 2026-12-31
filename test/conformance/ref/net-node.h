@@ -24,6 +24,8 @@ class FixedClock {
  public:
   explicit FixedClock(double now);
   ~FixedClock();
+  // Moves the clock to `now`, for a context in which time passes.
+  void set(double now);
   FixedClock(const FixedClock &) = delete;
   FixedClock &operator=(const FixedClock &) = delete;
   FixedClock(FixedClock &&) = delete;

@@ -1,0 +1,87 @@
+#!/usr/bin/fift -s
+"TosUtil.fif" include
+"validator-registry.fif" include
+
+{ ."usage: " @' $0 type ." <output.json>" cr
+  ."Writes the code hash, the addresses and one message of this build of the validator "
+  ."registry. The build runs it; validator-registry-vectors.json is the checked-in copy that "
+  ."the readers of the contract are tested against." cr 1 halt
+} : usage
+$# 1 <> ' usage if
+
+variable cell-depth-body  // a word cannot name itself while it is being defined
+// ( c -- d )
+{ <s 0 { over srefs } { swap ref@+ rot swap cell-depth-body @ execute 1+ max } while nip
+} dup cell-depth-body ! : cell-depth
+{ 34 chr swap $+ 34 chr $+ } : quoted                      // ( S -- S' )
+{ 64 (0x.) quoted } : hex64                                // ( x -- S )
+{ swap quoted +": " swap $+ } : field                      // ( name value -- S )
+{ swap +", " swap $+ } : joined                            // ( S S' -- S'' )
+{ swap +"," 10 chr $+ swap $+ } : on-new-line                  // ( S S' -- S'' )
+{ "{" swap $+ +"}" } : object                              // ( S -- S' )
+
+// ( data -- S )
+{ dup "data_hash" swap hashu hex64 field
+  over "data_depth" swap cell-depth (.) field joined
+  swap registry-address-of nip "address" swap hex64 field joined
+} : state-fields
+// ( salt -- S )
+{ dup "salt" swap (.) field swap registry-initial-data state-fields joined object } : state
+
+7 =: query-id
+0x55 248 << =: staking-account
+0x66 248 << =: operator
+"203.0.113.7:30303" =: address
+query-id staking-account operator address parse-ipv4-port registry-register-body =: body
+
+// The same code with a row written before the deployment, which no reader may accept.
+address parse-ipv4-port <b rot 32 u, swap 16 u, operator 256 u,
+staking-account dictnew 256 b>udict! not abort"cannot add the row" =: rows
+<b registry-data-tag 8 u, 0 32 u, 1 16 u, rows dict, null dict, b> =: prefilled
+
+// A relay beside that row, and the messages that change it. The signature is made up: what a
+// vector fixes is the encoding.
+0x77 248 << =: adnl-id
+0 registry-address nip =: registry
+1800000000 =: created-at
+address parse-ipv4-port <b rot 32 u, swap 16 u, operator 256 u, created-at 32 u,
+adnl-id dictnew 256 b>udict! not abort"cannot add the relay" =: relays
+<b registry-data-tag 8 u, 0 32 u, 1 16 u, rows dict, relays dict, b> =: with-relay
+registry created-at adnl-id operator address parse-ipv4-port registry-relay-change =: change
+registry created-at 1+ adnl-id 0 0 0 registry-relay-change =: removal
+0x88 248 << =: signed-set
+3 =: signed-idx
+5 =: position
+<b 1 32 u, <b 0x99 8 u, b> ref, b> =: signature  // one byte, encoded like a real one
+signed-set signed-idx signature registry-relay-signature
+position dictnew 16 b>udict! not abort"cannot add the signature" =: signatures
+query-id change signatures registry-relay-submission =: submission
+query-id adnl-id address parse-ipv4-port registry-relay-address-body =: relay-address-body
+
+"code_hash" registry-code hashu hex64 field
+"code_depth" registry-code cell-depth (.) field on-new-line
+"initial_states" "[" 0 state $+ +", " 1 state $+ +"]" field on-new-line
+"prefilled_state" prefilled state-fields object field on-new-line
+"register" "query_id" query-id (.) field
+  "validator_id" staking-account hex64 field joined
+  "operator" operator hex64 field joined
+  "address" address quoted field joined
+  "bits" body <s sbits (.) field joined
+  "body_hash" body hashu hex64 field joined
+  object field on-new-line
+"relay" "adnl_id" adnl-id hex64 field
+  "operator" operator hex64 field joined
+  "address" address quoted field joined
+  "created_at" created-at (.) field joined
+  "table_hash" with-relay hashu hex64 field joined
+  "change_hash" change hashu hex64 field joined
+  "change_bits" change <s sbits (.) field joined
+  "removal_hash" removal hashu hex64 field joined
+  "signed_set" signed-set hex64 field joined
+  "signed_idx" signed-idx (.) field joined
+  "position" position (.) field joined
+  "signature_cell" signature hashu hex64 field joined
+  "submission_hash" submission hashu hex64 field joined
+  "set_address_hash" relay-address-body hashu hex64 field joined
+  object field on-new-line
+object 10 chr $+ $>B $1 B>file

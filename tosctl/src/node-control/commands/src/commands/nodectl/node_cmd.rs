@@ -947,6 +947,17 @@ impl NodeCollationWhitelistCmd {
     }
 }
 
+fn overlay_node_line(node: &control_client::client_api::CustomOverlayNode) -> String {
+    let mut line = format!(
+        "{}  msg_sender={}  priority={}  block_sender={}",
+        node.adnl_id, node.msg_sender, node.msg_sender_priority, node.block_sender,
+    );
+    if !node.quic_ip.is_empty() {
+        line += &format!("  quic={}:{}", node.quic_ip, node.quic_port);
+    }
+    line
+}
+
 impl NodeOverlayCmd {
     pub async fn run(&self, target: &NodeTarget<'_>) -> anyhow::Result<()> {
         match &self.action {
@@ -977,13 +988,7 @@ impl NodeOverlayCmd {
                             overlay.use_quic,
                         );
                         for node in &overlay.nodes {
-                            println!(
-                                "    - {}  msg_sender={}  priority={}  block_sender={}",
-                                node.adnl_id,
-                                node.msg_sender,
-                                node.msg_sender_priority,
-                                node.block_sender,
-                            );
+                            println!("    - {}", overlay_node_line(node));
                         }
                     }
                 }
@@ -1184,5 +1189,16 @@ mod status_tests {
             "standalone status accepted recovery-only flags"
         );
         Ok(())
+    }
+
+    #[test]
+    fn overlay_line_names_the_address_of_a_node_that_has_one() {
+        let mut node: control_client::client_api::CustomOverlayNode =
+            serde_json::from_str(r#"{"adnl_id":"ab","msg_sender":true}"#).unwrap();
+        let line = "ab  msg_sender=true  priority=0  block_sender=false";
+        assert_eq!(overlay_node_line(&node), line);
+        node.quic_ip = "192.0.2.1".to_string();
+        node.quic_port = 1000;
+        assert_eq!(overlay_node_line(&node), format!("{line}  quic=192.0.2.1:1000"));
     }
 }

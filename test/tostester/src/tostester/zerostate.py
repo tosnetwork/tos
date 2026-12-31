@@ -167,6 +167,9 @@ class NetworkConfig:
     # pool orders and a restarted fourth validator fit before Elector close.
     # None preserves the ordinary Stage A 300/180/60/180 ConfigParam 15.
     validator_election_stage_a_start_before: int | None = None
+    # TEST-ONLY: closes the accelerated election earlier, so that the next set is
+    # known long before it takes office. None preserves the ordinary 60 seconds.
+    validator_election_stage_a_end_before: int | None = None
     # TEST-ONLY: an accelerated validator-election application experiment may
     # need a larger local faucet than the canonical 100,000-TOS validator
     # bootstrap.  None preserves the canonical/default zerostate exactly.
@@ -182,6 +185,9 @@ class NetworkConfig:
     # override (60 s minimum storage, one win) to rehearse governance
     # activation of ordinary parameters.
     enable_config_voting: bool = False
+    # In how many rounds a proposal has to win under that profile. A round lasts as long as one
+    # validator set, so more than one needs a set that changes.
+    config_voting_min_wins: int = 1
 
 
 @dataclass
@@ -842,6 +848,16 @@ def create_zerostate(
             raise ValueError(
                 "Stage A election start must be between close and elected-set duration"
             )
+    stage_a_end_before = config.validator_election_stage_a_end_before
+    if stage_a_end_before is not None:
+        if not config.validator_election_stage_a_profile:
+            raise ValueError("election end override requires the Stage A profile")
+        if (
+            isinstance(stage_a_end_before, bool)
+            or not isinstance(stage_a_end_before, int)
+            or not 0 < stage_a_end_before < (stage_a_start_before or 180)
+        ):
+            raise ValueError("Stage A election must end after its start and before the next set")
     bootstrap_valid_for = config.bootstrap_validator_set_valid_for
     if bootstrap_valid_for is not None:
         if config.validator_economics_profile and not config.validator_election_stage_a_profile:
@@ -970,7 +986,8 @@ def create_zerostate(
             # election timing and original validator-set lifetime. Never use
             # this profile to generate a production zerostate.
             profile["election_params"] = (
-                f"{stage_a_elected_for or 300} {stage_a_start_before or 180} 60 180"
+                f"{stage_a_elected_for or 300} {stage_a_start_before or 180} "
+                f"{stage_a_end_before or 60} 180"
             )
             profile["original_vset_valid_for"] = 600
             if bootstrap_valid_for is not None:
@@ -1065,10 +1082,14 @@ def create_zerostate(
     if config.enable_config_voting:
         # cfg_vote_setup#91 with identical normal/critical ConfigProposalSetup
         # (cfg_prop_setup#36: min_tot_rounds max_tot_rounds min_wins max_losses
-        # min_store_sec max_store_sec bit_price cell_price). min_wins = 1 lets
-        # a single validator's vote accept an ordinary proposal in one round.
+        # min_store_sec max_store_sec bit_price cell_price). min_wins = 1, the default
+        # here, lets a single validator's vote accept an ordinary proposal in one round.
+        wins = config.config_voting_min_wins
+        if isinstance(wins, bool) or not isinstance(wins, int) or not 1 <= wins <= 8:
+            raise ValueError("a proposal needs between one and eight won rounds")
         prop_setup = (
-            "<b x{36} s, 1 8 u, 8 8 u, 1 8 u, 8 8 u, 60 32 u, 31622400 32 u, 1 32 u, 500 32 u, b>"
+            f"<b x{{36}} s, {wins} 8 u, 8 8 u, {wins} 8 u, 8 8 u, "
+            "60 32 u, 31622400 32 u, 1 32 u, 500 32 u, b>"
         )
         voting_config_param = f"<b x{{91}} s, {prop_setup} ref, {prop_setup} ref, b> 11 config!\n"
     else:

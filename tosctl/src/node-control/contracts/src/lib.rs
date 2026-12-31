@@ -54,6 +54,7 @@ pub mod shielded_pool;
 pub mod smart_contract;
 pub mod stack_utils;
 pub mod task_escrow;
+pub mod validator_registry;
 pub mod wallet;
 pub mod wallet_quantum;
 pub mod wallet_quantum_fee;

@@ -72,7 +72,6 @@ FAMILY_SOURCES = {
     "overlay-node": "authored",
     "overlay-node-rtos": "migrated:rtos/overlay-node",
     "overlay-certificate": "authored",
-    "overlay-member-certificate": "authored",
     "overlay-policy": "authored",
     "fec-type": "authored",
     "fec-raptorq": "authored",
@@ -1692,15 +1691,17 @@ def add_overlay_nodes(fam: Family, ref: Reference) -> None:
         },
         refused("not_ed25519"),
     )
+    # A member certificate, as older nodes send it, is read and means nothing, whoever signed it.
+    without_certificate: Json = {"signature_check": "valid", "canonical": node(0).hex()}
     fam.add(
         "member-certificate",
         {"op": "overlay_node", "node": node(0, cert=cert(0, 1, NEVER)).hex()},
-        {"certificate": {"signature_check": "valid"}},
+        without_certificate,
     )
     fam.add(
         "member-certificate-bad-signature",
         {"op": "overlay_node", "node": node(0, cert=cert(0, 1, NEVER, flip_sig=True)).hex()},
-        {"certificate": {"signature_check": "invalid_signature"}},
+        without_certificate,
     )
     fam.add(
         "truncated", {"op": "overlay_node", "node": node(0)[:-1].hex()}, refused("tl_truncated")
@@ -1885,62 +1886,6 @@ def add_overlay_certificates(fam: Family, ref: Reference) -> None:
     fam.add("empty", ctx(ctor("overlay_emptyCertificate")), {"empty": True})
     fam.add("truncated", ctx(signed_v1[4096][:-4]), refused("tl_truncated"))
     fam.add("not-a-certificate", ctx(msg_nop()), refused("tl_unknown_constructor"))
-
-
-def add_member_certificates(fam: Family, ref: Reference) -> None:
-    root = Peer(ref, "root")
-    alice = Peer(ref, "alice")
-
-    def ctx(cert: bytes, now: int = 1700000000, node: bytes = alice.short) -> Json:
-        return {
-            "op": "overlay_member_certificate",
-            "certificate": cert.hex(),
-            "node": node.hex(),
-            "now": now,
-        }
-
-    for flags, slot in ((0, 0), (1, 4), (-1, -1), (0, 1 << 30)):
-        signature = ref.sign(root.private, member_cert_id(alice.short, flags, slot, NEVER))
-        cert = member_cert(root.public, flags, slot, NEVER, signature)
-        fam.add(
-            f"flags-{flags & 0xFFFFFFFF:x}-slot-{slot & 0xFFFFFFFF:x}",
-            ctx(cert),
-            {"certificate": {"signature_check": "valid"}, "expired": False},
-        )
-        fam.add(
-            f"flags-{flags & 0xFFFFFFFF:x}-slot-{slot & 0xFFFFFFFF:x}-other-node",
-            ctx(cert, node=root.short),
-            {"certificate": {"signature_check": "invalid_signature"}},
-        )
-    old = 999999990
-    signature = ref.sign(root.private, member_cert_id(alice.short, 0, 0, old))
-    cert = member_cert(root.public, 0, 0, old, signature)
-    for name, now, expired in (
-        ("before-expiry", old, False),
-        ("grace", old + 3, False),
-        ("expired", old + 4, True),
-    ):
-        fam.add(
-            f"expiry-{name}",
-            ctx(cert, now=now),
-            {"expired": expired, "certificate": {"signature_check": "valid"}},
-        )
-    fam.add(
-        "empty",
-        ctx(ctor(EMPTY_MEMBER_CERT_NAME)),
-        {"certificate": {"empty": True, "signature_check": None}, "expired": False},
-    )
-    fam.add(
-        "issuer-unenc",
-        ctx(member_cert(pub_unenc(b""), 0, 0, NEVER, b"")),
-        {"certificate": {"signature_check": "valid"}},
-    )
-    fam.add("truncated", ctx(cert[:-1]), refused("tl_truncated"))
-    fam.add(
-        "not-a-certificate",
-        ctx(ctor("overlay_emptyCertificate")),
-        refused("tl_unknown_constructor"),
-    )
 
 
 def add_overlay_policy(fam: Family) -> None:
@@ -2460,7 +2405,8 @@ def add_overlay_broadcasts(fam: Family, inbound: Family, ref: Reference) -> None
     """Broadcasts sent by member 0, and messages a member receives built from what the node sent.
 
     Notes: `delivered_to` lists the members whose application must receive the broadcast (each once),
-    `messages_to` those that must receive it as a plain message, `data_sha256` the digest every delivery
+    `messages_to` those that must receive it as a plain message, `checked` the data digests of the
+    broadcasts member 1's application must be asked to check, in order, `data_sha256` the digest every delivery
     must carry, `replay_of` the sender fixture whose emitted message an inbound one repeats unchanged.
     """
     members = broadcast_members(8)
@@ -2552,14 +2498,18 @@ def add_overlay_broadcasts(fam: Family, inbound: Family, ref: Reference) -> None
         times: int = 1,
         src: str | None = None,
         messages_to: list[int] | None = None,
+        checked: list[bytes] | None = None,
+        inbound_at: list[Json] | None = None,
         replay_of: str | None = None,
         **fields: Any,
     ) -> None:
         ctx = broadcast_ctx(mode, **fields)
-        ctx["inbound"] = [
+        ctx["inbound"] = inbound_at or [
             {"src": src or member0, "dst": 1, "message": message.hex()} for _ in range(times)
         ]
         extra: Json = {"delivered_to": delivered_to, "messages_to": messages_to or []}
+        if checked is not None:
+            extra["checked"] = [hashlib.sha256(data).hexdigest() for data in checked]
         if replay_of is not None:
             extra["replay_of"] = replay_of
         inbound.add(fixture_id, ctx, {"drops": drops}, **extra)
@@ -2608,6 +2558,7 @@ def add_overlay_broadcasts(fam: Family, inbound: Family, ref: Reference) -> None
     receive("fec/signature-flipped", "fec", flip_last(fec, 8), [], ["invalid_signature"])
     receive("fec/data-hash-flipped", "fec", flip(fec, 80), [], ["invalid_signature"])
     receive("fec/to-overlay-without-fec", "fec", fec, [], [], flags=0)
+    add_unchecked_fec(receive, ref)
 
     twostep = emitted_to(answers["twostep/simple"], "overlay.broadcastTwostepSimple")
     receive("twostep/replay", "twostep", twostep, [1], [], replay_of="twostep/simple")
@@ -2625,6 +2576,85 @@ def add_overlay_broadcasts(fam: Family, inbound: Family, ref: Reference) -> None
     receive("plumtree/ihave-replay", "plumtree", ihave, [], [], replay_of="plumtree/simple")
     receive("plumtree/ihave-signature-flipped", "plumtree", flip_last(ihave, 8), [], [])
     receive("plumtree/ihave-to-simple-overlay", "simple", ihave, [], ["broadcast_disabled"])
+
+
+def add_unchecked_fec(receive: Any, ref: Reference) -> None:
+    """Broadcasts whose source the application has to check, under a limit of unchecked ones per peer.
+
+    Each message is the one part of a small broadcast, as member 0 emits it at its date; the peer that
+    hands it over is a member of its own choice. A refusal for the limit is not logged: it shows as a
+    check that is not asked.
+    """
+    members = broadcast_members(3)
+    peers = [ref.short_id(ref.public_key(key)).hex() for key in members]
+    first, second, third = b"a" * 50, b"b" * 50, b"c" * 50
+
+    def part(data: bytes, peer: int = 0, at: int = 0, dated: int = 0) -> Json:
+        sent = broadcast_ctx("fec", broadcast=broadcast_send(data, fec=True))
+        sent["now"] = BROADCAST_NOW + dated
+        message = emitted_to(ref.one(sent), "overlay.broadcastFec")
+        item: Json = {"src": peers[peer], "dst": 1, "message": message.hex()}
+        if at:
+            item["at"] = at
+        return item
+
+    def case(
+        name: str,
+        parts: list[Json],
+        checked: list[bytes],
+        limit: int = 1,
+        answers: list[tuple[int, bool]] | None = None,
+        delivered_to: list[int] | None = None,
+        **fields: Any,
+    ) -> None:
+        receive(
+            f"fec/unchecked-{name}",
+            "fec",
+            b"",
+            delivered_to or [],
+            [],
+            checked=checked,
+            inbound_at=parts,
+            **{
+                "flags": 1,
+                "max_unchecked_fec": limit,
+                "checks": [{"at": at, "accept": accept} for at, accept in answers or []],
+                **fields,
+            },
+        )
+
+    a, b = part(first), part(second)
+    case("no-limit", [a, b], [first, second], limit=0)
+    case("at-limit", [a, b], [first])
+    case("below-limit-2", [a, b, part(third)], [first, second], limit=2)
+    case("other-peer", [a, b, part(third, peer=2)], [first, third], members=3)
+    # A place is given back once per broadcast, whichever answer ends its check. Member 0 gets the accepted
+    # broadcast relayed, and is asked for its own check, which stays open.
+    case(
+        "accepted-frees",
+        [a, b, part(second, at=2), part(third, at=3)],
+        [first, second],
+        answers=[(1, True)],
+        delivered_to=[1],
+    )
+    # A refused broadcast is over: the same one is not asked for again, and takes no place.
+    case(
+        "refused-frees",
+        [a, part(first, at=2), part(second, at=3), part(third, at=4)],
+        [first, second],
+        answers=[(1, False)],
+    )
+    # An unchecked broadcast is kept for 60 seconds; its place is given back then, and a late answer
+    # changes nothing.
+    case("kept-59-s", [a, part(second, at=59, dated=59)], [first])
+    case(
+        "expired-60-s-frees",
+        [a, part(second, at=60, dated=60), part(third, at=62, dated=62)],
+        [first, second],
+        answers=[(61, True)],
+    )
+    # Broadcasts of a source the rules trust need no check and are not counted.
+    case("trusted-not-counted", [a, b], [], delivered_to=[0, 0, 1, 1], flags=BROADCAST_RULE_FLAGS)
 
 
 def command_contexts(
@@ -2656,10 +2686,6 @@ def command_contexts(
             lambda: add_overlay_node_rtos(f["overlay-node-rtos"], ref, rtos_path(rtos)),
         ),
         (("overlay-certificate",), lambda: add_overlay_certificates(f["overlay-certificate"], ref)),
-        (
-            ("overlay-member-certificate",),
-            lambda: add_member_certificates(f["overlay-member-certificate"], ref),
-        ),
         (("overlay-policy",), lambda: add_overlay_policy(f["overlay-policy"])),
         (("fec-type",), lambda: add_fec_types(f["fec-type"])),
         (("fec-raptorq",), lambda: add_fec_code(f["fec-raptorq"], ref, "raptorq")),
@@ -2786,6 +2812,12 @@ def broadcast_problems(senders: dict[str, Json], inbound: dict[str, Json]) -> li
                     problems.append(
                         f"{name}/{fixture_id}: {kind} delivered to {got}, not {note[key]}"
                     )
+            if "checked" in note:
+                asked = [
+                    d["data_sha256"] for d in delivered if d["kind"] == "check" and d["member"] == 1
+                ]
+                if asked != note["checked"]:
+                    problems.append(f"{name}/{fixture_id}: checked {asked}, not {note['checked']}")
             if "data_sha256" in note and any(
                 d["data_sha256"] != note["data_sha256"]
                 for d in delivered

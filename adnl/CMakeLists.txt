@@ -29,6 +29,7 @@ set(ADNL_HEADERS
   adnl-proxy-types.hpp
   adnl-sender-ex.h
   adnl.h
+  quic-endpoints.h
   utils.hpp
 )
 set(ADNL_SOURCE
@@ -44,11 +45,13 @@ set(ADNL_SOURCE
   adnl-node-id.cpp
   adnl-packet.cpp
   adnl-peer-table.cpp
+  adnl-peer-table-quic.cpp
   adnl-peer.cpp
   adnl-query.cpp
   adnl-channel.cpp
   adnl-proxy-types.cpp
   adnl-sender-ex.cpp
+  quic-endpoints.cpp
   utils.cpp
   ${ADNL_HEADERS}
 )

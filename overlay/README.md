@@ -4,9 +4,10 @@
 
 `overlay.node` is the only node description used by peer exchange, public DHT
 discovery and the overlay discovery cache. It carries the public key, overlay
-ID, flags, timestamp, signature and membership certificate. Its signed preimage
-always includes flags, including when they are zero. Public nodes carry the
-empty membership certificate; semiprivate overlays validate their certificates.
+ID, flags, timestamp, signature and an empty membership certificate. Its signed
+preimage always includes flags, including when they are zero. Older nodes put a
+membership certificate there; a semiprivate overlay reads it and gives it no
+meaning. Its members are the validators and the relays in the validator registry.
 
 | Flag | Meaning |
 | --- | --- |
@@ -46,6 +47,22 @@ protocol 3.2 or newer. Fast-sync overlays instead require a typed
 A successful probe proves stream reachability only.
 The probe has a 1,024-byte answer limit and up to three five-second attempts
 on transport errors. A malformed reply or unsupported version ends that probe.
+A public overlay admits at most 10 peers per IPv4 address. Over QUIC the
+address is that of the connection that answered the probe, so a peer cannot
+choose it by what it announces. The storage service uses RLDP over ADNL, where
+the address comes from the address list of the peer, so the limit does not bind
+a peer that lies about it. Peers at an address already known to be full are not
+probed. A removed peer frees its place. A peer that no longer answers is removed
+once three queries to it failed while other peers answered. If nobody answers,
+the node may be cut off itself: it keeps its peers, within the same limits, and
+goes on asking them, but sends them no broadcasts. Descriptions that become
+older than ten minutes meanwhile are removed as always, and the node then
+depends on discovery. A peer whose connection has no IPv4 address is not
+admitted.
+Broadcasts are pushed only to admitted peers. With more than eleven nodes behind
+one address, or on one host, a node that joins late may be admitted by none of
+the others there. It then receives few or no broadcasts from them and follows by
+downloading blocks.
 Pinned private members keep their configured membership. The storage service
 uses a typed ping/pong exchange because it does not implement node queries.
 
@@ -60,23 +77,26 @@ shard descriptions. Custom overlays keep their sender allowlists.
 ## Optional public relay
 
 Default nodes continue to publish their own candidates and certificates.
-An operator with fast-sync membership or an authorized custom feed may run
+The operator of a relay in the validator registry or with an authorized custom
+feed may run
 `tos-validator-engine --public-rebroadcast --public-rebroadcast-fanout 4`
 alongside the usual node arguments. The role is off by default. Fanout accepts
 1 through 50 and defaults to 50 when enabled. It controls the public eager
-limit and active neighbour sample. Available neighbours and receive policies
+limit and the number of peers that are offered each part. Available neighbours and receive policies
 still limit delivery. Relays advertise the original sender flag, so ensure
 they have a working source feed before enabling this role.
 
 ### Authorize a dedicated non-validator relay
 
-Fast-sync membership or a custom feed authorizes input. Publishing to a
+A place in the validator registry or a custom feed authorizes input. Publishing to a
 public shard also requires an authorized sender key or a valid certificate
 from an authorized issuer for **each** target shard, including the masterchain.
 An unlisted relay without that certificate cannot publish candidates or
 finality, even with `AnySender` set.
 
 1. On an authorized validator, add `--auto-sign <relay-full-node-adnl-id-hex>`.
+   A relay in the validator registry needs no such option: every validator signs for it,
+   except while it is catching up with the chain: an old list may still name a removed relay.
 2. On the relay, add `--accept-certs-from <issuer-validator-adnl-id-hex>`.
    Use the issuer's validator transport ID and the relay's full-node ID.
    Keep both options configured for certificate renewal.
@@ -89,10 +109,10 @@ Candidates must match their file hash. Public relay of incoming finality waits
 for signature verification, including the proof-dependent PQ check. Public
 input is excluded from this route. A separate pair of bounded caches remembers
 candidate metadata and certificate evidence. Public external messages enter
-fast-sync only after local admission succeeds, when enabled and sent by an
-authorized fast-sync validator. Validators accept ordinary simple and FEC
+fast-sync only after local admission succeeds, when enabled and sent by a
+member of that overlay. Validators accept ordinary simple and FEC
 messages on that overlay while opting out of incoming Plumtree broadcasts.
-A public shard certificate does not grant fast-sync publishing rights.
+A public shard certificate does not admit its holder to the fast-sync overlays.
 
 ## Isolated acceptance
 
@@ -124,6 +144,9 @@ are delayed by 850 ms for 80 seconds in the isolated namespace. The test
 matches both messages by full block ID against the common feed for both
 masterchain and shard, rejects publications by the disabled control and
 checks convergence across all eight nodes after removing the delay.
+
+`python test/integration/certificate_push_over_quic.py build /tmp/certificates` checks that shard
+certificates reach their receiver over QUIC, also after the receiver has moved to another address. No workflow runs it.
 
 ## Node description compatibility
 

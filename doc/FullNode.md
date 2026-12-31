@@ -62,6 +62,10 @@ Useful flags from the current binary:
 - `--parallel-validation`: enable parallel validation across accounts
 - `--permanent-celldb`: archival-style cell retention
 - `--unsynced-liteserver`: allow liteserver queries before full sync
+- `--fullnode-ratelimit-heavy`: history served in each window, see
+  [Limiting the history that is served](Validator.md#limiting-the-history-that-is-served)
+- `--validator-isolation`: let a validator leave the public network, see
+  [Isolation](validator-registry.md#isolation)
 
 ## Database Lock
 
@@ -131,6 +135,8 @@ A slave must sign in with the key of its configured full-node ADNL id:
   master would refuse.
 - A slave whose full-node ADNL id changes must be restarted to sign in with the
   new key, and each of its masters must list the new id.
+- A slave is in no public overlay and cannot forward to it. With
+  `--public-rebroadcast` it **refuses to start** (exit code 2).
 
 ## Operational Checks
 

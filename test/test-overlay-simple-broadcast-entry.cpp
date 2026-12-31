@@ -265,11 +265,10 @@ class Fixture {
         auto actor = td::actor::create_actor<OverlayImpl>(
             "entry overlay", keyring_.get(), adnl_.get(), sender_.get(), manager_.get(), dht_.get(), ids_[i],
             OverlayIdFull{full_.clone()}, OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{},
-            std::vector<PublicKeyHash>{}, OverlayMemberCertificate{}, std::move(callback), rules,
-            "simple-broadcast-entry-test", overlay_options);
+            std::move(callback), rules, "simple-broadcast-entry-test", overlay_options);
         actors_.push_back(actor.get());
-        td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_[i], overlay_id_,
-                                OverlayMemberCertificate{}, std::move(actor));
+        td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_[i], overlay_id_, std::move(actor),
+                                td::uint64{0});
       }
     });
     pump_scheduler(scheduler_, 128);
@@ -300,6 +299,15 @@ class Fixture {
   }
 
   ~Fixture() {
+    // A ban for a bad signature may still wait for its end. With its overlay
+    // gone, the scheduler would have nowhere to take it up.
+    drain_scheduler(scheduler_);
+    // The network keeps a query that nobody has answered yet, and with it its
+    // overlay, longer than the scheduler lives. So it gives them up first.
+    while (!network_->events.empty()) {
+      scheduler_.run_in_context([&] { auto dropped = std::exchange(network_->events, {}); });
+      drain_scheduler(scheduler_);
+    }
     scheduler_.run_in_context([&] {
       owed_->clear();
       manager_.reset();
@@ -386,10 +394,10 @@ class Fixture {
       auto actor = td::actor::create_actor<OverlayImpl>(
           "silent overlay", keyring_.get(), adnl_.get(), sender_.get(), manager_.get(), dht_.get(), ids_.at(node),
           OverlayIdFull{std::move(full)}, OverlayType::Public, std::vector<adnl::AdnlNodeIdShort>{},
-          std::vector<PublicKeyHash>{}, OverlayMemberCertificate{}, std::make_unique<SilentStatsCallback>(owed_),
-          OverlayPrivacyRules{}, "simple-broadcast-entry-test", overlay_options);
-      td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_.at(node), id,
-                              OverlayMemberCertificate{}, std::move(actor));
+          std::make_unique<SilentStatsCallback>(owed_), OverlayPrivacyRules{}, "simple-broadcast-entry-test",
+          overlay_options);
+      td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_.at(node), id, std::move(actor),
+                              td::uint64{0});
     });
     pump_scheduler(scheduler_, 128);
     return id;

@@ -631,6 +631,13 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
     shard_client_handle_ = std::move(handle);
     promise.set_value(td::Unit());
   }
+  // Applies a block before the shard client has reported any.
+  void advance_without_shard_client(Snapshot snapshot, BlockSeqno height, td::Promise<td::Unit> promise) {
+    set_tip(std::move(snapshot), height, 0);
+    shard_client_handle_ = {};
+    new_masterchain_block();
+    promise.set_value(td::Unit());
+  }
   // The decision after startup advancement: complete prestart, or the legacy archive loop.
   void begin_prestart(td::Promise<td::Unit> promise) {
     begin_prestart_sync();
@@ -744,6 +751,10 @@ class StartupCatchupManagerProbe : public ValidatorManagerImpl {
     handle->flushed_upto(handle->version());
     last_known_key_block_handle_ = handle;
     promise.set_value(td::Unit());
+  }
+  // The periodic alarm. In a running node the first waiter starts it, and it then repeats itself.
+  void run_alarm() {
+    alarm();
   }
   // Applies a masterchain key block at `height`, as block application does.
   void advance_key(Snapshot snapshot, BlockSeqno height, double age, td::Promise<td::Unit> promise) {
@@ -945,6 +956,15 @@ class Fixture {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::advance, std::move(s), height, age, std::move(p));
     });
   }
+  RegistryReport registry_report() {
+    return ask<RegistryReport>([&](td::Promise<RegistryReport> p) {
+      td::actor::send_closure(manager_, &ValidatorManagerInterface::get_registry_report, std::move(p));
+    });
+  }
+  void set_registry_local(RegistryLocal local) {
+    scheduler_.step(
+        [&] { td::actor::send_closure(manager_, &ValidatorManagerInterface::set_registry_local, std::move(local)); });
+  }
   void archive_block(BlockIdExt id, UnixTime unix_time, LogicalTime lt) {
     ask<td::Unit>([&](td::Promise<td::Unit> p) {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::archive_block, id, unix_time, lt, std::move(p));
@@ -978,6 +998,12 @@ class Fixture {
   void set_shard_client(BlockSeqno seqno) {
     ask<td::Unit>([&](td::Promise<td::Unit> p) {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::set_shard_client, seqno, std::move(p));
+    });
+  }
+  void advance_without_shard_client(Snapshot s, BlockSeqno height) {
+    ask<td::Unit>([&](td::Promise<td::Unit> p) {
+      td::actor::send_closure(manager_, &StartupCatchupManagerProbe::advance_without_shard_client, std::move(s), height,
+                              std::move(p));
     });
   }
   void begin_prestart() {
@@ -1083,6 +1109,9 @@ class Fixture {
     ask<td::Unit>([&](td::Promise<td::Unit> p) {
       td::actor::send_closure(manager_, &StartupCatchupManagerProbe::key_block, seqno, std::move(p));
     });
+  }
+  void run_alarm() {
+    scheduler_.step([&] { td::actor::send_closure(manager_, &StartupCatchupManagerProbe::run_alarm); });
   }
   void known_key_block(BlockSeqno seqno) {
     ask<td::Unit>([&](td::Promise<td::Unit> p) {
@@ -1352,6 +1381,62 @@ TEST(StartupCatchupManager, PrestartCompletesOnce) {
   f.complete_prestart();
   f.run_for(1.0);
   ASSERT_EQ(1u, f.journal->count("shard client start"));
+}
+
+// Every applied state reaches the registry watcher, and so does the end of the catch-up, which can
+// come without a new block. The states of this test have no registry.
+TEST(StartupCatchupManager, RegistryWatcherFollowsTheLastState) {
+  Fixture f;
+  f.hold(f.current, 0);
+  auto snapshot = f.snapshot(f.current, 1);
+  // Without a block of the shard client nothing says that the node is in sync.
+  f.advance_without_shard_client(snapshot, 999);
+  auto first = f.registry_report().snapshot;
+  ASSERT_EQ(999u, first->mc_block.seqno());
+  ASSERT_TRUE(first->dial_only);
+  f.set_tip(snapshot, 1000, kStale);
+  f.known_key_block(1005);
+  f.advance(snapshot, 1000, kStale);
+  auto behind = f.registry_report().snapshot;
+  ASSERT_EQ(1000u, behind->mc_block.seqno());
+  ASSERT_TRUE(behind->dial_only);
+  ASSERT_TRUE(!behind->registry_address);
+  f.advance_key(snapshot, 1005, kFresh);
+  auto fresh = f.registry_report().snapshot;
+  ASSERT_EQ(1005u, fresh->mc_block.seqno());
+  ASSERT_TRUE(!fresh->dial_only);
+  // The chain stands still: that is not falling behind.
+  f.advance(snapshot, 1006, kStale);
+  ASSERT_TRUE(!f.registry_report().snapshot->dial_only);
+
+  // A key block is known before it is applied. That is normal for a while, also beside a fresh block
+  // and with a shard client that lags.
+  for (bool shard_client_lags : {false, true}) {
+    const BlockSeqno height = shard_client_lags ? 1100 : 1007;
+    f.advance(snapshot, height, kFresh);
+    ASSERT_TRUE(!f.registry_report().snapshot->dial_only);
+    if (shard_client_lags) {
+      f.set_shard_client(height - startup_catchup::kMaxShardClientGapAfterCatchup - 1);
+    }
+    f.known_key_block(height + 5);
+    f.run_alarm();
+    f.run_for(RegistryCatchUp::kKeyBlockSeconds - 5);
+    ASSERT_TRUE(!f.registry_report().snapshot->dial_only);
+    f.run_for(10.0);
+    auto again = f.registry_report().snapshot;
+    ASSERT_EQ(height, again->mc_block.seqno());
+    ASSERT_TRUE(again->dial_only);
+    f.advance_key(snapshot, height + 5, kFresh);
+    ASSERT_TRUE(!f.registry_report().snapshot->dial_only);
+  }
+
+  // What the engine says about the node arrives at the same watcher.
+  RegistryLocal local;
+  local.validator_id = ValidatorId{td::Bits256::ones()};
+  f.set_registry_local(local);
+  auto report = f.registry_report();
+  ASSERT_EQ(1105u, report.snapshot->mc_block.seqno());
+  ASSERT_TRUE(report.validator_id == local.validator_id);
 }
 
 // T15 (without the cleanup checkpoint). The group predicate is the fence alone while

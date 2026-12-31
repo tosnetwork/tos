@@ -1,5 +1,6 @@
 /* Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: LGPL-2.0-or-later */
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
@@ -206,12 +207,20 @@ bool decode(std::string text, tos::tos_api::engine_validator_config& config, std
   return true;
 }
 
+// Two lists of the engine's own that have no meaning any more. Every configuration that an
+// earlier engine wrote with an extra configuration names them, mostly empty, so dropping
+// them is no loss.
+bool is_retired_list(const std::string& at, td::Slice name) {
+  return at == "$.extraconfig" && (name == "fast_sync_member_certificates" || name == "fast_sync_overlay_clients");
+}
+
 // Whether everything `original` says is still said by `rewritten`, and if not, where it
 // first stops. Fields the encoder adds with their default values are not a loss; a field
 // it drops, or a value it changes, is. An integer the engine accepts either as a number
 // or as a string is the same value in both forms.
+// `retired` gets the names of the retired lists that have something in them.
 bool says_everything(const td::JsonValue& original, const td::JsonValue& rewritten, const std::string& at,
-                     std::string& lost) {
+                     std::string& lost, std::vector<std::string>& retired) {
   using Type = td::JsonValue::Type;
   const auto scalar = [](const td::JsonValue& v) { return v.type() == Type::Number || v.type() == Type::String; };
   if (scalar(original) && scalar(rewritten)) {
@@ -244,7 +253,7 @@ bool says_everything(const td::JsonValue& original, const td::JsonValue& rewritt
         return false;
       }
       for (std::size_t i = 0; i < a.size(); i++) {
-        if (!says_everything(a[i], b[i], at + "[" + std::to_string(i) + "]", lost)) {
+        if (!says_everything(a[i], b[i], at + "[" + std::to_string(i) + "]", lost, retired)) {
           return false;
         }
       }
@@ -260,11 +269,17 @@ bool says_everything(const td::JsonValue& original, const td::JsonValue& rewritt
           }
         }
         const std::string here = at + "." + name.str();
+        if (match == nullptr && is_retired_list(at, name) && value.type() == Type::Array) {
+          if (!value.get_array().empty()) {
+            retired.push_back(name.str());
+          }
+          continue;
+        }
         if (match == nullptr) {
           lost = here;
           return false;
         }
-        if (!says_everything(value, *match, here, lost)) {
+        if (!says_everything(value, *match, here, lost, retired)) {
           return false;
         }
       }
@@ -293,10 +308,18 @@ bool schema_keeps_everything(const std::string& original, const tos::tos_api::en
     return false;
   }
   std::string lost;
-  if (!says_everything(a.ok(), b.ok(), "$", lost)) {
+  std::vector<std::string> retired;
+  if (!says_everything(a.ok(), b.ok(), "$", lost, retired)) {
     why = "the configuration has content the engine's schema does not keep, at " + lost +
           "; the engine would drop it on its next write. Remove it or move it elsewhere first";
     return false;
+  }
+  if (!retired.empty()) {
+    std::string names;
+    for (const auto& name : retired) {
+      names += (names.empty() ? "" : " and ") + name;
+    }
+    std::fprintf(stderr, "ignored: %s; left out at the next write of the configuration\n", names.c_str());
   }
   return true;
 }

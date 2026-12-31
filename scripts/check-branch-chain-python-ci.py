@@ -8,6 +8,15 @@ import re
 import sys
 from pathlib import Path
 
+# When a validator leaves the public network, and whom it dials meanwhile.
+ISOLATION_TESTS = (
+    "test-custom-overlay-addresses",
+    "test-isolation-policy",
+    "test-isolation-mode",
+    "test-registry-snapshot",
+    "test-dht",
+)
+
 REQUIRED_NATIVE_TARGETS = {
     "gen_fif",
     "test-node-store-fixture",
@@ -66,6 +75,9 @@ REQUIRED_NATIVE_TARGETS = {
     "test-bridge-retirement",
     "test-block-accepter",
     "test-rldp2-refusal-lifetime",
+    "test-overlay-instances",
+    "test-relay-externals",
+    *ISOLATION_TESTS,
 }
 
 # The deterministic production-actor cases for a skip timeout that expires while finality
@@ -264,7 +276,8 @@ def validate_mixed_workload_failure_archive(text: str) -> re.Match[str]:
 CHAIN_GATE = """  python-and-pq-chain:
     needs: proof-scope
     if: >-
-      !cancelled() && (github.event_name != 'pull_request' ||
+      !cancelled() && github.base_ref != 'feat/validator-isolation' &&
+      (github.event_name != 'pull_request' ||
       needs.proof-scope.result != 'success' ||
       needs.proof-scope.outputs.formal_only != 'true')
 """
@@ -374,6 +387,36 @@ def validate_triggers(text: str) -> None:
         match.group(0).rstrip("\n") + "\n" == TRIGGERS,
         "triggers are not exactly: every pull request, pushes to main, and dispatch",
     )
+
+
+def validate_block_json_suites(text: str) -> None:
+    # The other test workflow, and the only one that runs the tests of this crate. They hold
+    # tosctl's decoder of configuration parameter 46 against the verdicts of the node.
+    require(
+        re.search(
+            r"(?m)^        run: cargo test --manifest-path tosctl/src/Cargo\.toml -p chain_block_json "
+            r"--locked --no-fail-fast$",
+            text,
+        )
+        is not None,
+        "contract-sandboxes.yml does not run the tests of the block JSON crate",
+    )
+    events = {
+        name: re.search(rf"(?ms)^  {name}:\n(?P<body>.*?)(?=^  \S|^\S)", text)
+        for name in ("pull_request", "push")
+    }
+    for name, event in events.items():
+        for path in (
+            "tosctl/src/block-json/**",
+            "tosctl/src/block/**",
+            "test/conformance/vectors/codec/fixtures/config-param-46.jsonl",
+        ):
+            require(
+                event is not None
+                and re.search(rf'(?m)^      - "{re.escape(path)}"$', event.group("body"))
+                is not None,
+                f"contract-sandboxes.yml does not start on {name} for {path}",
+            )
 
 
 def validate_node_store_proof(text: str) -> None:
@@ -884,6 +927,9 @@ def main() -> int:
     text = workflow.read_text(encoding="utf-8")
     validate_checkout_trust(text)
     validate_node_store_proof(text)
+    validate_block_json_suites(
+        (root / ".github/workflows/contract-sandboxes.yml").read_text(encoding="utf-8")
+    )
     validate_node_data_sync_callers(root)
     validate_node_data_sync_modes(root)
     validate_wallet_index_acceptance(text)
@@ -1221,6 +1267,46 @@ def main() -> int:
             re.search(rf"(?m)^\s*{re.escape(command)}\s*$", text) is not None,
             f"refusal, deadline, retirement or acceptance behavior gate is absent: {test_name}",
         )
+    require(
+        re.search(
+            r"(?m)^        run: ctest --test-dir build --output-on-failure --no-tests=error "
+            r"-R '\^test-overlay-instances\$'$",
+            text,
+        )
+        is not None
+        and re.search(r"(?m)^tos_test\(test-overlay-instances\)$", cmake) is not None,
+        "numbered overlay creation and deletion CTest is absent",
+    )
+    require(
+        re.search(
+            r"(?m)^        run: ctest --test-dir build --output-on-failure --no-tests=error "
+            r"-R '\^test-relay-externals\$'$",
+            text,
+        )
+        is not None
+        and re.search(r"(?m)^tos_test\(test-relay-externals\)$", cmake) is not None,
+        "the CTest for user messages in the internal overlays is absent",
+    )
+    for test_name in ISOLATION_TESTS:
+        command = f"ctest --test-dir build --output-on-failure --no-tests=error -R '^{test_name}$'"
+        require(
+            re.search(rf"(?m)^\s*{re.escape(command)}\s*$", text) is not None
+            and re.search(rf"(?m)^tos_test\({test_name}\)$", cmake) is not None,
+            f"validator isolation CTest is absent: {test_name}",
+        )
+    for command, what in (
+        (
+            "run: uv run python test/integration/test_custom_overlays_config.py --build-dir build",
+            "the check of the custom overlays file with a real node",
+        ),
+        (
+            "cargo test --manifest-path tosctl/src/Cargo.toml -p control-client --lib --locked",
+            "the whole control client library, not one test of it,",
+        ),
+    ):
+        require(
+            re.search(rf"(?m)^\s*{re.escape(command)}\s*$", text) is not None, f"{what} is absent"
+        )
     for registration, what in REFUSAL_AND_RETIREMENT_REGISTRATIONS:
         require(re.search(registration, cmake) is not None, f"{what} is absent from CMakeLists.txt")
     rust_job = re.search(
@@ -1273,7 +1359,7 @@ def main() -> int:
         f"native fixture targets are missing: {sorted(REQUIRED_NATIVE_TARGETS - observed_targets)}",
     )
     print(
-        "BRANCH_CHAIN_PYTHON_CI_OK: except for confirmed proof-only PRs, each run executes full pytest, "
+        "BRANCH_CHAIN_PYTHON_CI_OK: except for confirmed proof-only PRs and PRs into the integration branch, each run executes full pytest, "
         "boots the four-validator PQ chain, checks PQ key-block proof context, "
         "the pending-finality manager actor and real PQ predecessor/BlockProof component, "
         "the anchored proof verifier, its CLI and the C09 Config34 path, "

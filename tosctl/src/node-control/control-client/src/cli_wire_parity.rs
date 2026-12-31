@@ -92,6 +92,13 @@ fn production_request_serializers_match_cpp_and_have_complete_coverage() {
             src_addr: q.src_addr.as_slice().to_vec()
         }
     );
+    // The request is the text of the hash; the adapter takes the hash itself.
+    case!(
+        CreateProposalVoteRqRs,
+        "engine.validator.createProposalVote",
+        q = make_tos_api_engine_validator_createproposalvote(16),
+        <[u8; 32]>::try_from(hex::decode(&q.vote[2..]).expect("hash")).expect("32 bytes")
+    );
     unit!(GenerateKeyPairRqRs, "engine.validator.generateKeyPair");
     case!(
         ExportKeyPubRqRs,
@@ -185,6 +192,7 @@ fn production_request_serializers_match_cpp_and_have_complete_coverage() {
         tl_to_bool(&q.enabled)
     );
     unit!(GetStatsRqRs, "engine.validator.getStats");
+    unit!(GetAddressStatusRqRs, "engine.validator.getAddressStatus");
     case!(
         AddQuicAddrRqRs,
         "engine.validator.addQuicAddr",

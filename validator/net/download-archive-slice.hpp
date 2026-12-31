@@ -76,8 +76,10 @@ class DownloadArchiveSlice : public td::actor::Actor {
   void probe_sources();
   void source_info(size_t i, td::Result<td::BufferSlice> data);
   void slice_failed(td::Status reason);
+  void retry_slice(td::Status reason);
   Plan plan_;
   size_t pending_ = 0;
+  unsigned slice_retries_ = 0;
   BlockSeqno masterchain_seqno_;
   ShardIdFull shard_prefix_;
   ArchiveDownloadDir tmp_dir_;

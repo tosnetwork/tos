@@ -59,9 +59,9 @@ CI step fail at metadata resolution; restoring the fix makes it pass, including
 all four codegen tests and six API tests. Local macOS runs require GNU `date`
 on `PATH`, as the inherited build scripts use its epoch syntax.
 
-The 98 frozen byte sequences are produced by `fixtures.cpp`, not by Rust or by a
+The 102 frozen byte sequences are produced by `fixtures.cpp`, not by Rust or by a
 handwritten byte encoder. Native generated classes and store/fetch utilities cover
-all 31 control/lite request adapters, their control envelopes, changed records,
+all 33 control/lite request adapters, their control envelopes, changed records,
 optional fields and byte-string boundaries. The JSON-only public API record uses
 its generated native ID/fields and native primitive TL codecs. `values.rs` supplies
 independent typed expected fields. The Rust test checks those fields and full
@@ -87,8 +87,8 @@ negative controls. The loopback overlay test executes both refusal and Fast
 positive delivery; the inherited skipped propagation leg is not evidence.
 
 The verifier reads at most 1 MiB plus one probe byte before parsing, even if its
-input grows concurrently. Its case/name maps have a fixed 98-entry ceiling;
-unknown and duplicate names are refused. Parsed lines are at most the bounded
+input grows concurrently. Its name map starts with the 102
+expected cases and only shrinks; unknown and duplicate names are refused. Parsed lines are at most the bounded
 input, with an additional 32-KiB format limit. All buffers/maps and the one input
 file descriptor are scoped to one process invocation; there are no background
 threads, sockets or retained node state in the native producer/verifier.
@@ -103,5 +103,6 @@ release targets. Repairing or retiring them needs a separate packaging decision.
 
 The implementation report and bounded raw receipts are retained in the operator
 workspace's `tos-testnet-deploy/tl-unify/` directory through at least 2026-11-22.
-`fixtures-index.json` identifies the native producer, inputs and frozen bytes;
+`fixtures-index.json` identifies the native producer, inputs and frozen bytes of the
+first 98 cases as they were first made; later additions are not entered there;
 the final result index records exact-head checks and any environmental failures.

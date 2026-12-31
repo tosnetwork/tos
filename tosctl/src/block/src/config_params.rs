@@ -639,6 +639,7 @@ pub enum ConfigParamEnum {
     ConfigParam43(SizeLimitsConfig),
     ConfigParam44(SuspendedAddressList),
     ConfigParam45(PrecompiledContractsList),
+    ConfigParam46(ValidatorRegistryConfig),
     ConfigParam49(ConsensusSuitePolicy),
     ConfigParam50(ConsensusSuiteRetirement),
     ConfigParam63(AcceleratedConsensusConfig),
@@ -708,6 +709,7 @@ impl ConfigParamEnum {
             43 => read_config!(ConfigParam43, SizeLimitsConfig,             cell),
             44 => read_config!(ConfigParam44, SuspendedAddressList,         cell),
             45 => read_config!(ConfigParam45, PrecompiledContractsList,     cell),
+            46 => read_config!(ConfigParam46, ValidatorRegistryConfig,      cell),
             49 => read_config!(ConfigParam49, ConsensusSuitePolicy,        cell),
             50 => read_config!(ConfigParam50, ConsensusSuiteRetirement,    cell),
             63 => read_config!(ConfigParam63, AcceleratedConsensusConfig,   cell),
@@ -772,6 +774,7 @@ impl ConfigParamEnum {
             ConfigParamEnum::ConfigParam43(ref c) => serialize(builder, c, 43),
             ConfigParamEnum::ConfigParam44(ref c) => serialize(builder, c, 44),
             ConfigParamEnum::ConfigParam45(ref c) => serialize(builder, c, 45),
+            ConfigParamEnum::ConfigParam46(ref c) => serialize(builder, c, 46),
             ConfigParamEnum::ConfigParam49(ref c) => serialize(builder, c, 49),
             ConfigParamEnum::ConfigParam50(ref c) => serialize(builder, c, 50),
             ConfigParamEnum::ConfigParam63(ref c) => serialize(builder, c, 63),
@@ -787,6 +790,41 @@ impl ConfigParamEnum {
                 Ok(*index)
             }
         }
+    }
+}
+
+/// The configuration parameter that holds the validator registry's address.
+pub const VALIDATOR_REGISTRY_CONFIG_PARAM: u32 = 46;
+const VALIDATOR_REGISTRY_TAG: u8 = 0x01;
+
+/// The masterchain account id of the contract in which validators register their network
+/// addresses. The zero id is a valid value and means that no registry is set.
+/// `val_registry_config_v1#01 contract_address:bits256 = ValRegistryConfig;`
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValidatorRegistryConfig {
+    pub contract_address: UInt256,
+}
+
+impl Serializable for ValidatorRegistryConfig {
+    fn write_to(&self, cell: &mut BuilderData) -> Result<()> {
+        cell.append_u8(VALIDATOR_REGISTRY_TAG)?;
+        self.contract_address.write_to(cell)?;
+        Ok(())
+    }
+}
+
+impl Deserializable for ValidatorRegistryConfig {
+    // As strict as the node: one ordinary cell that holds nothing else.
+    fn read_from(&mut self, cell: &mut SliceData) -> Result<()> {
+        if cell.cell_type() != crate::CellType::Ordinary
+            || cell.remaining_bits() != 8 + 256
+            || cell.remaining_references() != 0
+            || cell.get_next_byte()? != VALIDATOR_REGISTRY_TAG
+        {
+            fail!("invalid validator registry cell")
+        }
+        self.contract_address.read_from(cell)?;
+        Ok(())
     }
 }
 

@@ -109,40 +109,12 @@ void AdnlPeerPairImpl::discover() {
     return;
   }
 
-  auto P = td::PromiseCreator::lambda([SelfId = actor_id(this),
-                                       peer_id = peer_id_short_](td::Result<dht::DhtValue> kv) {
-    if (kv.is_error()) {
-      td::actor::send_closure(SelfId, &AdnlPeerPairImpl::got_data_from_dht,
-                              kv.move_as_error_prefix("failed to get from dht: "));
-      return;
-    }
-    auto k = kv.move_as_ok();
-    auto pub = AdnlNodeIdFull{k.key().public_key()};
-    if (pub.compute_short_id() != peer_id) {
-      td::actor::send_closure(SelfId, &AdnlPeerPairImpl::got_data_from_dht, td::Status::Error("peer id mismatch"));
-      return;
-    }
-    if (!pub.pubkey().is_ed25519()) {
-      td::actor::send_closure(SelfId, &AdnlPeerPairImpl::got_data_from_dht, td::Status::Error("bad public key"));
-      return;
-    }
-
-    auto addr_list = fetch_tl_object<tos_api::adnl_addressList>(k.value().clone(), true);
-    if (addr_list.is_error()) {
-      td::actor::send_closure(SelfId, &AdnlPeerPairImpl::got_data_from_dht,
-                              addr_list.move_as_error_prefix("bad dht value: "));
-      return;
-    }
-
-    auto F = AdnlAddressList::create(addr_list.move_as_ok());
-    if (F.is_error()) {
-      td::actor::send_closure(SelfId, &AdnlPeerPairImpl::got_data_from_dht, F.move_as_error_prefix("bad dht value: "));
-      return;
-    }
-
-    AdnlNode node{pub, F.move_as_ok()};
-    td::actor::send_closure(SelfId, &AdnlPeerPairImpl::got_data_from_dht, std::move(node));
-  });
+  auto P =
+      td::PromiseCreator::lambda([SelfId = actor_id(this), peer_id = peer_id_short_](td::Result<dht::DhtValue> kv) {
+        auto node = kv.is_ok() ? parse_node_from_dht(peer_id, kv.ok())
+                               : td::Result<AdnlNode>(kv.move_as_error_prefix("failed to get from dht: "));
+        td::actor::send_closure(SelfId, &AdnlPeerPairImpl::got_data_from_dht, std::move(node));
+      });
 
   td::actor::send_closure(dht_node_, &dht::Dht::get_value, dht::DhtKey{peer_id_short_.pubkey_hash(), "address", 0},
                           std::move(P));
@@ -561,10 +533,16 @@ void AdnlPeerPairImpl::reset_channel(td::Promise<td::Unit> promise) {
   promise.set_value(td::Unit());
 }
 
-void AdnlPeerPairImpl::get_peer_node(td::Promise<AdnlNode> promise) {
-  set_idle_mark(false);
+void AdnlPeerPairImpl::get_peer_node(bool cached_only, td::Promise<AdnlNode> promise) {
+  if (!cached_only) {
+    set_idle_mark(false);
+  }
   if (!peer_id_.empty() && !addr_list_.empty()) {
     promise.set_value(AdnlNode{peer_id_, addr_list_});
+    return;
+  }
+  if (cached_only) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "address is not known yet"));
     return;
   }
   disable_dht_query_ = false;
@@ -1004,7 +982,7 @@ void AdnlPeerPairImpl::Conn::create_conn(td::actor::ActorId<AdnlPeerPairImpl> pe
 
 void AdnlPeerPairImpl::conn_change_state(AdnlConnectionIdShort id, bool ready) {
   if (ready) {
-    if (out_messages_queue_.empty()) {
+    if (!out_messages_queue_.empty()) {
       send_messages_from_queue();
     }
   }

@@ -58,8 +58,7 @@ class OverlayManager : public Overlays {
                                 std::unique_ptr<Callback> callback, OverlayPrivacyRules rules, td::string scope,
                                 OverlayOptions opts) override;
   void create_semiprivate_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
-                                  std::vector<adnl::AdnlNodeIdShort> nodes, std::vector<PublicKeyHash> root_public_keys,
-                                  OverlayMemberCertificate certificate, std::unique_ptr<Callback> callback,
+                                  std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
                                   OverlayPrivacyRules rules, td::string scope, OverlayOptions opts) override;
   void create_private_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
                               std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
@@ -68,6 +67,8 @@ class OverlayManager : public Overlays {
                                  std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
                                  OverlayPrivacyRules rules, std::string scope, OverlayOptions opts) override;
   void delete_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id) override;
+  void delete_numbered_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
+                               td::uint64 owner_number) override;
   void send_query(adnl::AdnlNodeIdShort dst, adnl::AdnlNodeIdShort src, OverlayIdShort overlay_id, std::string name,
                   td::Promise<td::BufferSlice> promise, td::Timestamp timeout, td::BufferSlice query,
                   td::uint64 max_answer_size) override;
@@ -90,17 +91,16 @@ class OverlayManager : public Overlays {
       adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
       td::Promise<std::vector<tl_object_ptr<tos_api::overlay_plumtreeStatsRecord>>> promise) override;
 
-  void set_privacy_rules(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, OverlayPrivacyRules rules) override;
+  void set_privacy_rules(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, OverlayPrivacyRules rules,
+                         td::uint64 owner_number) override;
   void update_certificate(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, PublicKeyHash key,
                           std::shared_ptr<Certificate> cert) override;
-  void update_member_certificate(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                 OverlayMemberCertificate certificate) override;
   void update_root_member_list(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                               std::vector<adnl::AdnlNodeIdShort> nodes, std::vector<PublicKeyHash> root_public_keys,
-                               OverlayMemberCertificate certificate) override;
-  void set_test_plumtree_neighbours(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
-                                    std::vector<adnl::AdnlNodeIdShort> neighbours);
-
+                               std::vector<adnl::AdnlNodeIdShort> nodes, OverlayPrivacyRules rules,
+                               td::uint64 owner_number) override;
+  void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
+                                           std::vector<adnl::AdnlNodeIdShort> add,
+                                           std::vector<adnl::AdnlNodeIdShort> remove, td::uint64 owner_number) override;
   void get_overlay_random_peers(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, td::uint32 max_peers,
                                 td::Promise<std::vector<adnl::AdnlNodeIdShort>> promise) override;
   void get_overlay_neighbours_count(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay,
@@ -112,8 +112,8 @@ class OverlayManager : public Overlays {
                         td::Promise<adnl::AdnlQueryAnswer> promise);
   void receive_message(adnl::AdnlNodeIdShort src, adnl::AdnlNodeIdShort dst, td::BufferSlice data);
 
-  void register_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, OverlayMemberCertificate cert,
-                        td::actor::ActorOwn<Overlay> overlay);
+  void register_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id, td::actor::ActorOwn<Overlay> overlay,
+                        td::uint64 owner_number = 0);
   void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override;
 
   void forget_peer(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, adnl::AdnlNodeIdShort peer_id) override;
@@ -136,8 +136,12 @@ class OverlayManager : public Overlays {
  private:
   struct OverlayDescription {
     td::actor::ActorOwn<Overlay> overlay;
-    OverlayMemberCertificate member_certificate;
+    td::uint64 owner_number = 0;
   };
+  OverlayDescription *find_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id);
+  // Nothing if another owner has the overlay by now.
+  OverlayDescription *find_overlay_of(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
+                                      td::uint64 owner_number);
   std::map<adnl::AdnlNodeIdShort, std::map<OverlayIdShort, OverlayDescription>> overlays_;
 
   metrics::TlTrafficBucket broadcasts_in_;

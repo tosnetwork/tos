@@ -163,15 +163,15 @@ class Fixture {
           options.twostep_intermediate_nodes_ = selected;
         auto actor = td::actor::create_actor<RelayOverlay>(
             "relay overlay", keyring_.get(), adnl_.get(), sender_.get(), manager_.get(), td::actor::ActorId<dht::Dht>{},
-            ids_[i], OverlayIdFull{full_.clone()}, OverlayType::FixedMemberList, peers, std::vector<PublicKeyHash>{},
-            OverlayMemberCertificate{}, std::make_unique<Callback>(received_, i),
+            ids_[i], OverlayIdFull{full_.clone()}, OverlayType::FixedMemberList, peers,
+            std::make_unique<Callback>(received_, i),
             OverlayPrivacyRules{0, 0,
                                 authorize ? std::map<PublicKeyHash, td::uint32>{{ids_[0].pubkey_hash(), 1 << 20}}
                                           : std::map<PublicKeyHash, td::uint32>{}},
             "relay-test", options);
         actors_.push_back(actor.get());
-        td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_[i], overlay_id_,
-                                OverlayMemberCertificate{}, std::move(actor));
+        td::actor::send_closure(manager_, &OverlayManager::register_overlay, ids_[i], overlay_id_, std::move(actor),
+                                td::uint64{0});
       }
     });
     pump_scheduler(scheduler_, 128);

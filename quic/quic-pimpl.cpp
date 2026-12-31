@@ -735,6 +735,7 @@ void QuicConnectionPImpl::write_connection_close(UdpMessageBuffer& close_out, in
 }
 
 td::Status QuicConnectionPImpl::handle_ingress(const UdpMessageBuffer& msg_in, UdpMessageBuffer& close_out) {
+  reading_from_ = msg_in.address;
   ngtcp2_path path = make_path(msg_in.address);
   ngtcp2_pkt_info pi{};
   int rv = ngtcp2_conn_read_pkt(conn(), &path, &pi, reinterpret_cast<uint8_t*>(msg_in.storage.data()),
@@ -757,6 +758,13 @@ ngtcp2_conn_info QuicConnectionPImpl::get_conn_info() const {
   ngtcp2_conn_info info{};
   ngtcp2_conn_get_conn_info(conn(), &info);
   return info;
+}
+
+td::Result<td::IPAddress> QuicConnectionPImpl::get_current_remote_address() const {
+  const ngtcp2_path* path = ngtcp2_conn_get_path(conn());
+  td::IPAddress address;
+  TRY_STATUS(address.init_sockaddr(reinterpret_cast<sockaddr*>(path->remote.addr), path->remote.addrlen));
+  return address;
 }
 
 td::Result<QuicConnectionPImpl::InitialCidState> QuicConnectionPImpl::take_initial_cid_state() {
@@ -929,8 +937,10 @@ int QuicConnectionPImpl::on_handshake_completed() {
 }
 
 int QuicConnectionPImpl::on_recv_stream_data(uint32_t flags, int64_t stream_id, td::Slice data) {
-  Callback::StreamDataEvent event{
-      .sid = stream_id, .data = td::BufferSlice{data}, .fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0};
+  Callback::StreamDataEvent event{.sid = stream_id,
+                                  .data = td::BufferSlice{data},
+                                  .fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0,
+                                  .from = reading_from_};
 
   ngtcp2_conn_extend_max_offset(conn(), data.size());
 

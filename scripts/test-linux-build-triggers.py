@@ -30,7 +30,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
-BRANCHES = {"main"}
+# The validator isolation work is collected on its own branch before it goes to main. Its pull requests
+# need the same checks; the name goes when that branch is merged.
+INTEGRATION_BRANCH = "feat/validator-isolation"
+BRANCHES = {"main", INTEGRATION_BRANCH}
 SHARED_BUILDS = ("build-tos-linux-x86-64-shared.yml", "build-tos-linux-arm64-shared.yml")
 # The macOS full build also runs on pull requests, so its triggers are not pinned
 # to the Linux shared builds' exact set; it must still run on every push to main.
@@ -140,7 +143,7 @@ def problems(name: str, on: dict) -> list[str]:
                 found.append(
                     f"{name}: {event} names branches this repository does not have: {unknown}"
                 )
-            if set(branches) & BRANCHES:
+            if "main" in branches:
                 automatic = True
         elif event == "pull_request" or "tags" not in spec:
             automatic = True
@@ -213,11 +216,12 @@ class TreeTest(unittest.TestCase):
             "build-tos-linux-node-binaries.yml": {
                 "push": {"tags": ["v*"]},
                 "pull_request": {
-                    "branches": ["main"],
+                    "branches": ["main", INTEGRATION_BRANCH],
                     "types": ["opened", "reopened", "synchronize", "ready_for_review"],
                     "paths": [
                         ".github/workflows/build-tos-linux-node-binaries.yml",
                         "assembly/native/build-node-binaries.sh",
+                        "scripts/check-test-switches.py",
                         "assembly/native/build-quantum-wallet-tools.sh",
                         "scripts/quantum-wallet-tools-package.py",
                         "CMakeLists.txt",
@@ -261,7 +265,7 @@ class TreeTest(unittest.TestCase):
             "build-tos-macos-15-arm64-release.yml": {
                 "push": {"tags": ["v*"]},
                 "pull_request": {
-                    "branches": ["main"],
+                    "branches": ["main", INTEGRATION_BRANCH],
                     "types": ["opened", "reopened", "synchronize", "ready_for_review"],
                     "paths": [
                         ".github/workflows/build-tos-macos-15-arm64-release.yml",
@@ -297,7 +301,7 @@ class TreeTest(unittest.TestCase):
             },
             MACOS_SHARED_BUILD: {
                 "pull_request": {
-                    "branches": ["main"],
+                    "branches": ["main", INTEGRATION_BRANCH],
                     "types": ["opened", "reopened", "synchronize", "ready_for_review"],
                 },
                 "push": {"branches": ["main"]},
@@ -307,7 +311,7 @@ class TreeTest(unittest.TestCase):
             "build-tos-linux-x86-64-werror.yml": {
                 "push": {"branches": ["main"]},
                 "pull_request": {
-                    "branches": ["main"],
+                    "branches": ["main", INTEGRATION_BRANCH],
                     "types": ["opened", "reopened", "synchronize", "ready_for_review"],
                 },
                 "workflow_dispatch": None,

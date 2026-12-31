@@ -316,3 +316,22 @@ async fn offer_upgrade_errors_never_fall_back_to_public_proposals() -> anyhow::R
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn offer_check_without_an_answer_fails_and_needs_no_key() -> anyhow::Result<()> {
+    let _network_time = super::super::poll_clock::testing::freeze_network_time().await;
+    let fixture = Fixture::new(false).await?;
+    let hash = hex::encode(super::offer_list_tests::live_proposals()?[0].hash);
+    #[derive(clap::Parser)]
+    struct Line {
+        #[command(flatten)]
+        offer: VoteOfferCmd,
+    }
+    let line = ["offer", "check", "--hash", &hash, "--global-id", "1", "--format", "json"];
+    let line = <Line as clap::Parser>::try_parse_from(line)?;
+    let error = line.offer.run(&fixture.path()?).await.err().context("passed without an answer")?;
+    assert!(error.to_string().contains("do not vote"), "{error:#}");
+    fixture.no_public_proposals()?;
+    fixture.stop().await;
+    Ok(())
+}
