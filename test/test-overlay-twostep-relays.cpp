@@ -374,11 +374,15 @@ TEST(Twostep, OverlayIdSigningFormIsVerified) {
     }
     {  // A legacy signature is rejected once the verifier binds the overlay id.
       Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/true);
-      ASSERT_TRUE(target.replay(signed_v1.clone()).is_error());
+      auto result = target.replay(signed_v1.clone());
+      ASSERT_TRUE(result.is_error());
+      ASSERT_TRUE(result.message().str().find("Wrong signature") != std::string::npos);
     }
     {  // An overlay-id-bound signature is rejected by a verifier that does not reconstruct it.
       Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/false);
-      ASSERT_TRUE(target.replay(signed_v2.clone()).is_error());
+      auto result = target.replay(signed_v2.clone());
+      ASSERT_TRUE(result.is_error());
+      ASSERT_TRUE(result.message().str().find("Wrong signature") != std::string::npos);
     }
   }
 }
@@ -392,7 +396,9 @@ TEST(Twostep, OverlayIdBindingRejectsAnotherOverlay) {
     source.send();
     td::BufferSlice signed_elsewhere = source.captured();
     Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/true);
-    ASSERT_TRUE(target.replay(signed_elsewhere.clone()).is_error());
+    auto result = target.replay(signed_elsewhere.clone());
+    ASSERT_TRUE(result.is_error());
+    ASSERT_TRUE(result.message().str().find("Wrong signature") != std::string::npos);
   }
 }
 TEST(Twostep, SimpleRelayCountFallback) {
