@@ -116,6 +116,7 @@ jobs:
         run: |
           python3 scripts/check-branch-chain-python-ci.py
           python3 scripts/test_branch_chain_conditions.py
+          python3 scripts/test_chain_programs.py
           python3 scripts/test_wallet_index_review_controls.py
 
       - name: Configure the minimal native fixture build
