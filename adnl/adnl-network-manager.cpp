@@ -70,6 +70,14 @@ bool AdnlNetworkManagerImpl::suppress_packet(bool inbound) {
   return true;
 }
 
+void AdnlNetworkManager::set_enabled(td::uint64, bool, td::Promise<td::Unit> done) {
+  done.set_error(td::Status::Error("this network manager cannot turn its traffic off"));
+}
+
+void AdnlNetworkManager::get_port_status(td::Promise<std::vector<PortStatus>> promise) {
+  promise.set_error(td::Status::Error("this network manager does not report its ports"));
+}
+
 td::actor::ActorOwn<AdnlNetworkManager> AdnlNetworkManager::create(td::uint16 port) {
   return td::actor::create_actor<AdnlNetworkManagerImpl>("NetworkManager", port);
 }
@@ -96,27 +104,135 @@ size_t AdnlNetworkManagerImpl::add_listening_udp_port(td::uint16 port) {
   if (it != port_2_socket_.end()) {
     return it->second;
   }
+  auto idx = udp_sockets_.size();
+  udp_sockets_.emplace_back(port);
+  port_2_socket_[port] = idx;
+  if (enabled_.value()) {
+    // A configured port that cannot be opened is a configuration error the operator must see.
+    open_socket(idx).ensure();
+  }
+  return idx;
+}
+
+td::Status AdnlNetworkManagerImpl::open_socket(size_t idx) {
   class Callback : public td::UdpServer::Callback {
    public:
-    Callback(td::actor::ActorShared<AdnlNetworkManagerImpl> manager, size_t idx)
-        : manager_(std::move(manager)), idx_(idx) {
+    Callback(td::actor::ActorShared<AdnlNetworkManagerImpl> manager, size_t idx, td::uint64 instance)
+        : manager_(std::move(manager)), idx_(idx), instance_(instance) {
     }
 
    private:
     td::actor::ActorShared<AdnlNetworkManagerImpl> manager_;
     size_t idx_;
+    td::uint64 instance_;
     void on_udp_message(td::UdpMessage udp_message) override {
       td::actor::send_closure_later(manager_, &AdnlNetworkManagerImpl::receive_udp_message, std::move(udp_message),
-                                    idx_);
+                                    idx_, instance_);
+    }
+    void on_udp_socket_closed() override {
+      td::actor::send_closure_later(manager_, &AdnlNetworkManagerImpl::on_udp_socket_closed, idx_);
     }
   };
 
-  auto idx = udp_sockets_.size();
-  auto X = td::UdpServer::create("udp server", port, std::make_unique<Callback>(actor_shared(this), idx));
-  X.ensure();
-  port_2_socket_[port] = idx;
-  udp_sockets_.push_back(UdpSocketDesc{port, X.move_as_ok()});
-  return idx;
+  auto &socket = udp_sockets_[idx];
+  CHECK(socket.server.empty() && !socket.closing);
+  auto instance = ++last_instance_;
+  TRY_RESULT_ASSIGN(
+      socket.server,
+      td::UdpServer::create("udp server", socket.port, std::make_unique<Callback>(actor_shared(this), idx, instance)));
+  socket.instance = instance;
+  return td::Status::OK();
+}
+
+void AdnlNetworkManagerImpl::close_socket(size_t idx) {
+  auto &socket = udp_sockets_[idx];
+  socket.instance = 0;
+  socket.closing = true;
+  socket.server.reset();
+}
+
+void AdnlNetworkManagerImpl::on_udp_socket_closed(size_t idx) {
+  udp_sockets_[idx].closing = false;
+  update_sockets();
+}
+
+void AdnlNetworkManagerImpl::reopen_socket(size_t idx) {
+  auto &socket = udp_sockets_[idx];
+  if (auto status = open_socket(idx); status.is_error()) {
+    socket.failed_attempts++;
+    socket.retry_at = td::Timestamp::in(1.0);
+    if (!socket.log_failure_at || socket.log_failure_at.is_in_past()) {
+      LOG(ERROR) << this << ": cannot open UDP port " << socket.port << " again after " << socket.failed_attempts
+                 << " attempt(s), still trying: " << status;
+      socket.log_failure_at = td::Timestamp::in(60.0);
+    }
+    return;
+  }
+  LOG(INFO) << this << ": UDP port " << socket.port << " is open again";
+  socket.failed_attempts = 0;
+  socket.retry_at = {};
+  socket.log_failure_at = {};
+  // A proxy forwards packets only to a port that has registered with it.
+  for (auto &[_, descs] : out_desc_) {
+    for (auto &desc : descs) {
+      if (desc.is_proxy() && desc.socket_idx == idx) {
+        proxy_register(desc);
+      }
+    }
+  }
+}
+
+void AdnlNetworkManagerImpl::update_sockets() {
+  bool done = true;
+  for (size_t idx = 0; idx < udp_sockets_.size(); idx++) {
+    auto &socket = udp_sockets_[idx];
+    if (enabled_.value()) {
+      if (socket.server.empty() && !socket.closing && (!socket.retry_at || socket.retry_at.is_in_past())) {
+        reopen_socket(idx);
+      }
+      if (socket.retry_at) {
+        alarm_timestamp().relax(socket.retry_at);
+      }
+      done &= !socket.server.empty();
+    } else {
+      if (!socket.server.empty()) {
+        close_socket(idx);
+      }
+      socket.failed_attempts = 0;
+      socket.retry_at = {};
+      socket.log_failure_at = {};
+      done &= !socket.closing;
+    }
+  }
+  if (done) {
+    enabled_waiters_.finish();
+  }
+}
+
+void AdnlNetworkManagerImpl::set_enabled(td::uint64 generation, bool enabled, td::Promise<td::Unit> done) {
+  TRY_RESULT_PROMISE(done, is_new, enabled_.request(generation, enabled));
+  if (is_new) {
+    LOG(WARNING) << this << ": native ADNL traffic is turned " << (enabled ? "on" : "off");
+    enabled_waiters_.cancel();
+  }
+  enabled_waiters_.add(std::move(done));
+  update_sockets();
+}
+
+void AdnlNetworkManagerImpl::get_port_status(td::Promise<std::vector<PortStatus>> promise) {
+  std::vector<PortStatus> result;
+  for (const auto &socket : udp_sockets_) {
+    auto state = PortStatus::State::closed;
+    if (!socket.server.empty()) {
+      state = PortStatus::State::open;
+    } else if (socket.closing) {
+      state = PortStatus::State::closing;
+    } else if (enabled_.value()) {
+      state = PortStatus::State::retrying;
+    }
+    result.push_back(PortStatus{socket.port, state});
+  }
+  promise.set_value(std::move(result));
 }
 
 void AdnlNetworkManagerImpl::add_self_addr(td::IPAddress addr, AdnlCategoryMask cat_mask, td::uint32 priority) {
@@ -151,7 +267,10 @@ void AdnlNetworkManagerImpl::add_proxy_addr(td::IPAddress addr, td::uint16 local
   out_desc_[priority].push_back(std::move(d));
 }
 
-void AdnlNetworkManagerImpl::receive_udp_message(td::UdpMessage message, size_t idx) {
+void AdnlNetworkManagerImpl::receive_udp_message(td::UdpMessage message, size_t idx, td::uint64 instance) {
+  if (idx < udp_sockets_.size() && udp_sockets_[idx].instance != instance) {
+    return;  // read before its socket was closed
+  }
   if (!callback_) {
     LOG(ERROR) << this << ": dropping IN message [?->?]: peer table unitialized";
     return;
@@ -288,6 +407,9 @@ void AdnlNetworkManagerImpl::send_udp_packet(AdnlNodeIdShort src_id, AdnlNodeIdS
 
   auto &v = *out;
   auto &socket = udp_sockets_[v.socket_idx];
+  if (socket.server.empty()) {
+    return;
+  }
 
   if (suppress_packet(false)) {
     return;
@@ -325,6 +447,10 @@ void AdnlNetworkManagerImpl::send_udp_packet(AdnlNodeIdShort src_id, AdnlNodeIdS
 }
 
 void AdnlNetworkManagerImpl::proxy_register(OutDesc &desc) {
+  auto &socket = udp_sockets_[desc.socket_idx];
+  if (socket.server.empty()) {
+    return;  // registered as soon as the port opens
+  }
   auto data = create_serialize_tl_object<tos_api::adnl_proxyControlPacketRegister>(0, 0);
   AdnlProxy::Packet p;
   p.flags = 6 | (1 << 17);
@@ -340,7 +466,6 @@ void AdnlNetworkManagerImpl::proxy_register(OutDesc &desc) {
   M.address = desc.proxy_addr;
   M.data = std::move(enc);
 
-  auto &socket = udp_sockets_[desc.socket_idx];
   td::actor::send_closure(socket.server, &td::UdpServer::send, std::move(M));
 }
 
@@ -348,17 +473,21 @@ void AdnlNetworkManagerImpl::alarm() {
   if (packet_suppression_promise_ && packet_suppression_until_.is_in_past()) {
     finish_packet_suppression();
   }
-  alarm_timestamp() = td::Timestamp::in(60.0);
-  if (packet_suppression_promise_) {
-    alarm_timestamp().relax(packet_suppression_until_);
-  }
-  for (auto &vec : out_desc_) {
-    for (auto &desc : vec.second) {
-      if (desc.is_proxy()) {
-        proxy_register(desc);
+  if (register_proxies_at_.is_in_past()) {
+    register_proxies_at_ = td::Timestamp::in(60.0);
+    for (auto &vec : out_desc_) {
+      for (auto &desc : vec.second) {
+        if (desc.is_proxy()) {
+          proxy_register(desc);
+        }
       }
     }
   }
+  alarm_timestamp() = register_proxies_at_;
+  if (packet_suppression_promise_) {
+    alarm_timestamp().relax(packet_suppression_until_);
+  }
+  update_sockets();
 }
 
 }  // namespace adnl

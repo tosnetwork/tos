@@ -118,9 +118,15 @@ def measure(build: Path, source: Path, out: Path) -> None:
             [cov_tool, "report", *objects, "-object", str(celldb),
              f"-instr-profile={merged}", boc_path], cwd=source
         ).stdout  # fmt: skip
-        # Only peer management and overlay dispatch include the actor tests.
-        # Keep the original profile for all other source files.
-        overlay_paths = ("overlay/overlay-peers.cpp", "overlay/overlay.cpp")
+        # Only peer management, the sender interface it asks for addresses, overlay dispatch
+        # and the FEC broadcasts include the actor tests. Keep the original profile for all other source files.
+        overlay_paths = (
+            "adnl/adnl-sender-ex.h",
+            "overlay/broadcast-fec.cpp",
+            "overlay/overlay-peers.cpp",
+            "overlay/overlay.cpp",
+            "overlay/overlay.hpp",
+        )
         actor_env = {**os.environ, "LLVM_PROFILE_FILE": str(work / "actors" / "%p-%m.profraw")}
         for binary in overlay_tests:
             run([str(binary)], env=actor_env, cwd=work)

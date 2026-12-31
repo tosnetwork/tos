@@ -140,6 +140,9 @@ void ValidatorEngineConsole::run() {
   add_query_runner(std::make_unique<QueryRunnerImpl<CreatePqStakeAuthorizationQuery>>());
   add_query_runner(std::make_unique<QueryRunnerImpl<CreatePqStakeAuthorizationWithKeyQuery>>());
   add_query_runner(std::make_unique<QueryRunnerImpl<GetPqConsensusKeysQuery>>());
+  add_query_runner(std::make_unique<QueryRunnerImpl<ShowRegistryQuery>>());
+  add_query_runner(std::make_unique<QueryRunnerImpl<IsolationStatusQuery>>());
+  add_query_runner(std::make_unique<QueryRunnerImpl<SetIsolationQuery>>());
   add_query_runner(std::make_unique<QueryRunnerImpl<AddPqConsensusKeyQuery>>());
   add_query_runner(std::make_unique<QueryRunnerImpl<DelPqConsensusKeyQuery>>());
   add_query_runner(std::make_unique<QueryRunnerImpl<CreateProposalVoteQuery>>());
@@ -176,10 +179,6 @@ void ValidatorEngineConsole::run() {
   add_query_runner(std::make_unique<QueryRunnerImpl<ClearCollatorsListQuery>>());
   add_query_runner(std::make_unique<QueryRunnerImpl<ShowCollatorsListQuery>>());
   add_query_runner(std::make_unique<QueryRunnerImpl<GetCollationManagerStatsQuery>>());
-  add_query_runner(std::make_unique<QueryRunnerImpl<SignOverlayMemberCertificateQuery>>());
-  add_query_runner(std::make_unique<QueryRunnerImpl<ImportFastSyncMemberCertificateQuery>>());
-  add_query_runner(std::make_unique<QueryRunnerImpl<AddFastSyncOverlayClientQuery>>());
-  add_query_runner(std::make_unique<QueryRunnerImpl<DelFastSyncOverlayClientQuery>>());
   add_query_runner(std::make_unique<QueryRunnerImpl<SetShardBlockVerifierConfigQuery>>());
   add_query_runner(std::make_unique<QueryRunnerImpl<ClearShardBlockVerifierConfigQuery>>());
   add_query_runner(std::make_unique<QueryRunnerImpl<ShowShardBlockVerifierConfigQuery>>());

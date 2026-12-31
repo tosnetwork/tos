@@ -147,6 +147,10 @@ set(FULL_NODE_SOURCE
   full-node.h
   full-node.hpp
   full-node.cpp
+  download-route.h
+  download-route.cpp
+  full-node-query-handler.h
+  full-node-query-handler.cpp
   full-node-shard.h
   full-node-shard-admission.h
   full-node-shard.hpp
@@ -239,6 +243,31 @@ add_library(validator-nodeinfo-lite STATIC
 )
 target_link_libraries(validator-nodeinfo-lite PUBLIC validator-nodeinfo tl_lite_api tl-lite-utils)
 
+# The validator registry as one masterchain state shows it, and the actor that reads
+# it from every applied state. It needs no manager, so its rules can be tested alone.
+add_library(validator-registry STATIC
+  latest-only.h
+  registry-snapshot.cpp
+  registry-snapshot.h
+  registry-status.cpp
+  registry-status.h
+  registry-watcher.cpp
+  registry-watcher.hpp
+)
+target_include_directories(validator-registry PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/..
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/../crypto
+)
+target_link_libraries(validator-registry PUBLIC adnl tos_block keys tl_api metrics-core tdactor tdutils)
+
+# When a validator leaves the public network and when it returns. It decides only and has no actor.
+add_library(validator-isolation-policy STATIC
+  isolation-policy.cpp
+  isolation-policy.h
+)
+target_link_libraries(validator-isolation-policy PUBLIC validator-registry adnl quic)
+
 # Which seats this node reports its build for, and when: the eligibility of
 # the node's own seats and the schedule of its records. No actor, no clock.
 add_library(validator-nodeinfo-sender STATIC
@@ -272,7 +301,53 @@ add_library(validator STATIC ${VALIDATOR_SOURCE})
 # Test builds only: deterministic archive download faults for import benchmarks.
 option(TOS_ARCHIVE_IMPORT_FAULT_INJECTION "Inject archive import faults (test builds only)" OFF)
 if (TOS_ARCHIVE_IMPORT_FAULT_INJECTION)
+  message(WARNING "TOS_ARCHIVE_IMPORT_FAULT_INJECTION: this build is for tests only and must not be released")
   set_source_files_properties(import-db-slice.cpp PROPERTIES COMPILE_DEFINITIONS TOS_ARCHIVE_IMPORT_FAULT_INJECTION)
+endif()
+# Test builds only: downloads find no public overlay while a file named by the test exists.
+option(TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION "Let a test take the public overlays away from downloads (test builds only)" OFF)
+if (TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION)
+  message(WARNING "TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION: this build is for tests only and must not be released")
+  set_source_files_properties(full-node.cpp PROPERTIES COMPILE_DEFINITIONS TOS_PUBLIC_DOWNLOAD_FAULT_INJECTION)
+endif()
+# Test builds only: while a file named by the test exists, only the members it lists count as sources.
+option(TOS_INTERNAL_SOURCE_FAULT_INJECTION "Let a test silence the internal download sources (test builds only)" OFF)
+if (TOS_INTERNAL_SOURCE_FAULT_INJECTION)
+  message(WARNING "TOS_INTERNAL_SOURCE_FAULT_INJECTION: this build is for tests only and must not be released")
+  set_property(SOURCE full-node-fast-sync-overlays.cpp APPEND PROPERTY
+               COMPILE_DEFINITIONS TOS_INTERNAL_SOURCE_FAULT_INJECTION)
+endif()
+# Test builds only: beside each internal overlay runs a client that asks one member for archives.
+option(TOS_ARCHIVE_LOAD_CLIENT "Let a test ask one validator for archives at a given rate (test builds only)" OFF)
+if (TOS_ARCHIVE_LOAD_CLIENT)
+  message(WARNING "TOS_ARCHIVE_LOAD_CLIENT: this build is for tests only and must not be released")
+  list(APPEND FULL_NODE_SOURCE test-archive-load.cpp)
+  set_property(SOURCE full-node-fast-sync-overlays.cpp APPEND PROPERTY
+               COMPILE_DEFINITIONS TOS_ARCHIVE_LOAD_CLIENT)
+endif()
+# Test builds only: while a file named by the test exists, one member gets no data or bad data from this node.
+option(TOS_INTERNAL_ANSWER_FAULT_INJECTION "Let a test spoil the answers to one member (test builds only)" OFF)
+if (TOS_INTERNAL_ANSWER_FAULT_INJECTION)
+  message(WARNING "TOS_INTERNAL_ANSWER_FAULT_INJECTION: this build is for tests only and must not be released")
+  list(APPEND FULL_NODE_SOURCE test-internal-answers.cpp)
+  # Which of its downloads the node applied. Noted in the downloads and where blocks are stored.
+  add_library(validator-test-downloads STATIC test-downloads.cpp)
+  target_include_directories(validator-test-downloads PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>)
+  target_link_libraries(validator-test-downloads PUBLIC tdutils tos_crypto)
+  # The download actors have a member more with it, so whoever includes them needs it as well.
+  target_compile_definitions(validator-test-downloads PUBLIC TOS_INTERNAL_ANSWER_FAULT_INJECTION)
+  target_link_libraries(validator-common PUBLIC validator-test-downloads)
+endif()
+# Test builds only: a test can shorten the long waits of the isolation, and the life of an address in the DHT.
+option(TOS_SHORT_WAITS "Let a test shorten waits of the node (test builds only)" OFF)
+if (TOS_SHORT_WAITS)
+  message(WARNING "TOS_SHORT_WAITS: this build is for tests only and must not be released")
+  add_library(node-test-waits STATIC test-waits.cpp)
+  target_include_directories(node-test-waits PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>)
+  target_link_libraries(node-test-waits PUBLIC tdutils)
+  # The code that reads the waits is compiled in whatever is linked with this.
+  target_compile_definitions(node-test-waits PUBLIC TOS_SHORT_WAITS)
+  target_link_libraries(adnl PUBLIC node-test-waits)
 endif()
 add_library(validator-disk STATIC ${DISK_VALIDATOR_SOURCE})
 add_library(validator-hardfork STATIC ${HARDFORK_VALIDATOR_SOURCE})
@@ -326,6 +401,7 @@ target_link_libraries(validator PRIVATE validator-common validator-db tos_valida
 # verifies with them, so consumers linking `validator` need these transitively.
 target_link_libraries(validator PUBLIC tos_pq_consensus_signer tos_pq_consensus tos_mldsa44)
 target_link_libraries(validator PUBLIC validator-measurement)
+target_link_libraries(validator PUBLIC validator-registry)
 
 # The own-decision log, a library of its own so that the operator key tool can write the
 # genesis ceremony's ledger with the same code the node reads it with.
@@ -348,4 +424,8 @@ target_link_libraries(full-node PUBLIC validator-state-download-budget)
 target_link_libraries(full-node PUBLIC validator-nodeinfo-receiver)
 target_link_libraries(full-node PUBLIC validator-nodeinfo-sender)
 target_link_libraries(full-node PUBLIC validator-measurement)
+target_link_libraries(full-node PUBLIC validator-isolation-policy)
 target_link_libraries(full-node PRIVATE tdactor adnl tl_api dht tdfec overlay tos_db)
+if (TOS_INTERNAL_ANSWER_FAULT_INJECTION)
+  target_link_libraries(full-node PUBLIC validator-test-downloads)
+endif()

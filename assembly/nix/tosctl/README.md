@@ -71,8 +71,12 @@ from it. Two checks hold it in place:
 
 - `check-inputs.py` requires the workflow's trigger paths to equal what
   `inputs.json` implies, every `include_str!`/`include_bytes!` target of the
-  packaged and tested crates to lie inside the fileset, and `material.sha256` to
-  list exactly the committed material files with their digests. A test-only
+  packaged and tested crates and every repository path that their build scripts
+  name in a string literal to lie inside the fileset, and `material.sha256` to
+  list exactly the committed material files with their digests. A path that a
+  build script puts together from several literals is not seen. Its
+  `--red-control` takes such a directory out of the list and requires the check
+  to refuse that. A test-only
   include of a crate whose tests the package does not run is listed in
   `test_only_includes` and must sit in `#[cfg(test)]` code; anything else fails.
 - `check-store.py`, after a build, requires Nix 2.35 or newer, the package source

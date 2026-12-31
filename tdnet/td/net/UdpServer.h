@@ -31,6 +31,10 @@ class UdpServer : public td::actor::Actor {
    public:
     virtual ~Callback() = default;
     virtual void on_udp_message(td::UdpMessage udp_message) = 0;
+    // A server made by create() has stopped and closed its socket: its port is free again. No message
+    // follows.
+    virtual void on_udp_socket_closed() {
+    }
   };
   virtual void send(td::UdpMessage &&message) = 0;
 

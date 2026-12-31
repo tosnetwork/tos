@@ -21,6 +21,7 @@
 
 #include "adnl/adnl.h"
 #include "auto/tl/tos_api.hpp"
+#include "common/numbered-setting.h"
 #include "td/actor/PromiseFuture.h"
 #include "td/actor/actor.h"
 #include "td/utils/int_types.h"
@@ -38,15 +39,24 @@ class Dht : public td::actor::Actor {
   static td::Result<td::actor::ActorOwn<Dht>> create(adnl::AdnlNodeIdShort id, std::string db_root,
                                                      std::shared_ptr<DhtGlobalConfig> conf,
                                                      td::actor::ActorId<keyring::Keyring> keyring,
-                                                     td::actor::ActorId<adnl::Adnl> adnl);
-  static td::Result<td::actor::ActorOwn<Dht>> create_client(adnl::AdnlNodeIdShort id, std::string db_root,
-                                                            std::shared_ptr<DhtGlobalConfig> conf,
-                                                            td::actor::ActorId<keyring::Keyring> keyring,
-                                                            td::actor::ActorId<adnl::Adnl> adnl);
+                                                     td::actor::ActorId<adnl::Adnl> adnl,
+                                                     NumberedSetting<bool> enabled = NumberedSetting<bool>(true));
+  static td::Result<td::actor::ActorOwn<Dht>> create_client(
+      adnl::AdnlNodeIdShort id, std::string db_root, std::shared_ptr<DhtGlobalConfig> conf,
+      td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
+      NumberedSetting<bool> enabled = NumberedSetting<bool>(true));
   static td::Result<std::shared_ptr<DhtGlobalConfig>> create_global_config(
       tl_object_ptr<tos_api::dht_config_Global> conf);
 
   virtual adnl::AdnlNodeIdShort get_id() const = 0;
+
+  // Turns the DHT off or on, see NumberedSetting for the generation. While it is off it does no
+  // periodic work, ignores messages and fails every request, local or from the network, with
+  // ErrorCode::notready. A lookup that is already running ends by its own timeouts. What the node
+  // holds is kept, and what it publishes is published again when it is turned on.
+  virtual void set_enabled(td::uint64 generation, bool enabled, td::Promise<td::Unit> done) {
+    done.set_error(td::Status::Error("this DHT cannot be turned off"));
+  }
 
   virtual void set_value(DhtValue key_value, td::Promise<td::Unit> result) = 0;
   virtual void get_value(DhtKey key, td::Promise<DhtValue> result) = 0;

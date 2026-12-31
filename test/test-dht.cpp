@@ -445,6 +445,20 @@ int main() {
     CHECK(stale_store_rejected);
     LOG(ERROR) << "aged overlay republish refused without terminating DHT actor";
 
+    // This member knows no other node, as one that nobody has answered for some minutes. The caller hears that nothing
+    // was stored: an overlay waits for that before it asks the DHT again.
+    std::atomic<bool> lonely_store_done{false};
+    bool lonely_store_failed = false;
+    scheduler.run_in_context([&] {
+      td::actor::send_closure(retry_dht, &tos::dht::DhtMember::set_value, dht_value.clone(),
+                              [&](td::Result<td::Unit> result) {
+                                lonely_store_failed = result.is_error();
+                                lonely_store_done = true;
+                              });
+    });
+    wait_for(lonely_store_done, "the result of a store without other nodes");
+    CHECK(lonely_store_failed);
+
     obj->nodes_[0]->flags_ = 2;
     auto policy_sign = tos::create_serialize_tl_object<tos::tos_api::overlay_node_toSign>(
         tos::adnl::AdnlNodeIdShort{pub.compute_short_id()}.tl(), overlay_short_id.tl(), 2, date);
@@ -620,6 +634,86 @@ int main() {
       LOG(FATAL) << "failed: remaining = " << remaining;
     }
   }
+  LOG(ERROR) << "success";
+
+  // A disabled member fails every request, from this process and from the network, and serves both
+  // again once it is enabled, with what it held before.
+  LOG(ERROR) << "disable and resume";
+  auto wait_remaining = [&](td::Slice operation) {
+    auto timeout = td::Timestamp::in(60.0);
+    while (remaining) {
+      scheduler.run(0.1);
+      if (timeout.is_in_past()) {
+        LOG(FATAL) << "Timed out waiting for " << operation << ": remaining = " << remaining;
+      }
+    }
+  };
+  auto get_first = [&](std::function<void(td::Result<tos::dht::DhtValue>)> check) {
+    remaining++;
+    td::actor::send_closure(dht[0], &tos::dht::Dht::get_value, tos::dht::DhtKey{key_short_id, "test-0", 0},
+                            [&, check = std::move(check)](td::Result<tos::dht::DhtValue> result) {
+                              check(std::move(result));
+                              remaining--;
+                            });
+  };
+  auto ping_first = [&](double timeout, bool expect_answer) {
+    remaining++;
+    td::actor::send_closure(
+        adnl, &tos::adnl::Adnl::send_query, dht_ids[1].compute_short_id(), dht_ids[0].compute_short_id(),
+        std::string("ping"),
+        [&, expect_answer](td::Result<td::BufferSlice> result) {
+          LOG_CHECK(result.is_ok() == expect_answer) << "unexpected answer to a DHT ping";
+          remaining--;
+        },
+        td::Timestamp::in(timeout), tos::create_serialize_tl_object<tos::tos_api::dht_ping>(1));
+  };
+  auto is_disabled = [](const auto &result) {
+    return result.is_error() && result.error().code() == tos::ErrorCode::notready &&
+           result.error().message() == "DHT is disabled";
+  };
+
+  scheduler.run_in_context([&] { ping_first(10.0, true); });
+  wait_remaining("a ping before the DHT is disabled");
+
+  scheduler.run_in_context([&] {
+    td::actor::send_closure(dht[0], &tos::dht::Dht::set_enabled, 1, false, [](td::Result<td::Unit> r) { r.ensure(); });
+    td::actor::send_closure(dht[0], &tos::dht::Dht::set_enabled, 1, true, [](td::Result<td::Unit> r) {
+      CHECK(r.is_error() && r.error().message() == tos::kGenerationConflict);
+    });
+    get_first([&](auto result) { CHECK(is_disabled(result)); });
+    remaining += 4;
+    auto expect_disabled = [&](td::Result<td::Unit> result) {
+      CHECK(is_disabled(result));
+      remaining--;
+    };
+    td::actor::send_closure(
+        dht[0], &tos::dht::Dht::get_value_many, tos::dht::DhtKey{key_short_id, "test-0", 0},
+        [](tos::dht::DhtValue) { LOG(FATAL) << "a disabled DHT returned a value"; }, expect_disabled);
+    tos::dht::DhtKeyDescription description{tos::dht::DhtKey{key_short_id, "test-disabled", 0}, key_pub,
+                                            tos::dht::DhtUpdateRuleSignature::create().move_as_ok(), td::BufferSlice()};
+    description.update_signature(key_dec->sign(description.to_sign()).move_as_ok());
+    tos::dht::DhtValue value{std::move(description), td::BufferSlice("x"),
+                             static_cast<td::uint32>(td::Clocks::system() + 3600), td::BufferSlice("")};
+    value.update_signature(key_dec->sign(value.to_sign()).move_as_ok());
+    td::actor::send_closure(dht[0], &tos::dht::Dht::set_value, std::move(value), expect_disabled);
+    td::actor::send_closure(dht[0], &tos::dht::Dht::register_reverse_connection, dht_ids[1], expect_disabled);
+    td::actor::send_closure(
+        dht[0], &tos::dht::Dht::request_reverse_ping,
+        tos::adnl::AdnlNode{dht_ids[1], tos::adnl::TestLoopbackNetworkManager::generate_dummy_addr_list()},
+        dht_ids[2].compute_short_id(), expect_disabled);
+    ping_first(1.0, false);
+  });
+  wait_remaining("the requests to a disabled DHT");
+
+  scheduler.run_in_context([&] {
+    td::actor::send_closure(dht[0], &tos::dht::Dht::set_enabled, 2, true, [](td::Result<td::Unit> r) { r.ensure(); });
+    td::actor::send_closure(dht[0], &tos::dht::Dht::set_enabled, 1, false, [](td::Result<td::Unit> r) {
+      CHECK(r.is_error() && r.error().message() == tos::kStaleGeneration);
+    });
+    get_first([](auto result) { result.ensure(); });
+    ping_first(10.0, true);
+  });
+  wait_remaining("the requests to a resumed DHT");
   LOG(ERROR) << "success";
 
   td::rmrf(db_root_).ensure();

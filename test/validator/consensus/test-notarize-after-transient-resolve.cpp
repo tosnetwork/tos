@@ -24,6 +24,9 @@
 //                     parent is notarized but its data is not held locally and every peer
 //                     refuses it, so the candidate resolver gives up with `notready` and
 //                     ResolveState(parent) fails; the parent data then arrives.
+//   refused-peers     the transport of the peers refuses the candidate requests: the resolver
+//                     pauses, so that its attempts outlast a short time of refusals, and a
+//                     stop ends the wait at once.
 //
 // Permanent/cancelled, a SkipVote cast before recovery and a second signed proposal
 // during retry are negative controls. The candidate remains pending for V-019 proof.
@@ -33,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -120,6 +124,7 @@ enum class Mode {
   ConflictDuringRetry,
   ConflictingCertDuringRetry,
   ExhaustedNotready,
+  RefusedPeers,
 };
 
 // ===== What the test observes =====
@@ -144,6 +149,8 @@ Observations observations;
 std::atomic<int> faults_remaining{0};
 std::atomic<int> fault_code{ErrorCode::notready};
 std::atomic<bool> refuse_overlay_requests{false};
+// Answers candidate requests at once when set. Everything runs on one thread.
+std::function<td::Result<td::BufferSlice>(const CandidateId&)> answer_overlay_request;
 
 size_t count_of(const std::vector<CandidateId>& list, const CandidateId& id) {
   size_t n = 0;
@@ -299,8 +306,13 @@ class OverlayStub : public td::actor::SpawnsWith<simplex::Bus>, public td::actor
     if (request.is_ok()) {
       auto id = CandidateId::from_tl(request.ok()->id_);
       emit(PSTRING() << "C09_OVERLAY_REQUEST id=" << id_str(id));
-      std::scoped_lock lock(observations.mutex);
-      observations.overlay_requests.push_back(id);
+      {
+        std::scoped_lock lock(observations.mutex);
+        observations.overlay_requests.push_back(id);
+      }
+      if (answer_overlay_request) {
+        co_return ProtocolMessage{co_await answer_overlay_request(id)};
+      }
     }
     if (refuse_overlay_requests.load()) {
       co_return ProtocolMessage{create_serialize_tl_object<tos_api::consensus_requestError>()};
@@ -492,14 +504,12 @@ class Driver : public td::actor::Actor {
   }
 
   // A notarization certificate signed by the three validators other than the node under test.
-  void deliver_notar_cert(const CandidateId& id) {
+  simplex::NotarCertRef make_notar_cert(const CandidateId& id) {
     simplex::NotarizeVote vote{id};
     auto inner = serialize_tl_object(vote.to_tl(), true);
     std::vector<simplex::tl::VoteSignatureRef> signatures;
-    std::vector<size_t> signers;
     for (size_t i = 0; i < VALIDATORS; ++i) {
       if (i != target_) {
-        signers.push_back(i);
         signatures.push_back(
             create_tl_object<simplex::tl::voteSignature>(static_cast<td::int32>(i), sign(i, inner.as_slice())));
       }
@@ -507,8 +517,12 @@ class Driver : public td::actor::Actor {
     auto set = create_tl_object<simplex::tl::voteSignatureSet>(std::move(signatures));
     auto cert = simplex::Certificate<simplex::NotarizeVote>::from_tl(std::move(*set), vote, *bus_ptr_);
     CHECK(cert.is_ok());
-    const auto& peer = bus_ptr_->validator_set.at(signers.front());
-    bus_.publish<IncomingProtocolMessage>(peer.idx, peer.adnl_id, ProtocolMessage{cert.ok()->serialize()});
+    return cert.move_as_ok();
+  }
+
+  void deliver_notar_cert(const CandidateId& id) {
+    const auto& peer = bus_ptr_->validator_set.at(target_ == 0 ? 1 : 0);
+    bus_.publish<IncomingProtocolMessage>(peer.idx, peer.adnl_id, ProtocolMessage{make_notar_cert(id)->serialize()});
   }
 
   CandidateRef make_candidate(BlockSeqno seqno, const BlockIdExt& prev, ParentId parent, td::uint32 slot) {
@@ -642,6 +656,8 @@ class Driver : public td::actor::Actor {
         co_return co_await run_exhausted_notready(X);
       case Mode::AncestorNotready:
         co_return co_await run_ancestor_fault(X, Y, Z);
+      case Mode::RefusedPeers:
+        co_return co_await run_refused_peers(X, X_alt, Y, Z);
     }
     co_return td::Unit{};
   }
@@ -800,6 +816,69 @@ class Driver : public td::actor::Actor {
     finish(bounded ? 0 : 4, bounded ? "C05_EXHAUSTION_BOUNDARY_OK" : "C05_EXHAUSTION_FAILED");
   }
 
+  // Resolves `candidate` while the peers refuse `refusals` requests and all requests before
+  // `recovery`, and returns the time that took.
+  td::actor::Task<double> resolve_from(CandidateRef candidate, size_t refusals, double recovery) {
+    auto start = td::Time::now();
+    answer_overlay_request = [this, candidate, refusals, recovery,
+                              start](const CandidateId& id) -> td::Result<td::BufferSlice> {
+      if (overlay_requests_for(id) <= refusals || td::Time::now() < start + recovery) {
+        return td::Status::Error(ErrorCode::failure, "stream closed");
+      }
+      return create_serialize_tl_object<tos_api::consensus_simplex_candidateAndCert>(
+          candidate->serialize(), serialize_tl_object(make_notar_cert(id)->to_tl_vote_signature_set(), true));
+    };
+    auto resolved = co_await bus_.publish<simplex::ResolveCandidate>(candidate->id).wrap();
+    if (resolved.is_error()) {
+      emit("C05_RESOLVE " + resolved.error().to_string());
+      co_return resolved.move_as_error();
+    }
+    co_return td::Time::now() - start;
+  }
+
+  td::actor::Task<> run_refused_peers(CandidateRef single, CandidateRef recovering, CandidateRef never,
+                                      CandidateRef stopped) {
+    // All peers refuse for half a second.
+    double took = co_await resolve_from(recovering, 0, 0.5);
+    emit(PSTRING() << "C05_REFUSED recovering took=" << took);
+    if (took < 0.5 || took > 1.0) {
+      finish(4, "C05_REFUSED_FAILED: the candidate must come soon after the peers recover");
+    }
+
+    // One refusing peer among good ones costs the first pause.
+    took = co_await resolve_from(single, 1, 0.0);
+    emit(PSTRING() << "C05_REFUSED single took=" << took);
+    if (overlay_requests_for(single->id) != 2 || took < 0.099 || took > 0.12) {
+      finish(4, "C05_REFUSED_FAILED: one refusal must cost one short pause");
+    }
+
+    // Peers that go on refusing are given up after the same number of attempts.
+    auto start = td::Time::now();
+    auto given_up = co_await resolve_from(never, 1000, 0.0).wrap();
+    took = td::Time::now() - start;
+    emit(PSTRING() << "C05_REFUSED never took=" << took << " requests=" << overlay_requests_for(never->id));
+    if (given_up.is_ok() || given_up.error().code() != ErrorCode::notready || overlay_requests_for(never->id) != 16 ||
+        took < 12.0 || took > 15.0) {
+      finish(4, "C05_REFUSED_FAILED: the attempts must end after some 13 seconds");
+    }
+
+    // A stop in the middle of a long pause.
+    start = td::Time::now();
+    auto pending = resolve_from(stopped, 1000, 0.0).start();
+    co_await td::actor::coro_sleep(td::Timestamp::in(2.0));
+    size_t requests = overlay_requests_for(stopped->id);
+    bus_.publish<StopRequested>();
+    auto cancelled = co_await std::move(pending).wrap();
+    took = td::Time::now() - start;
+    co_await settle(5.0);
+    emit(PSTRING() << "C05_REFUSED stopped took=" << took << " requests=" << requests);
+    if (cancelled.is_ok() || cancelled.error().code() != ErrorCode::cancelled || took > 2.1 || requests == 0 ||
+        overlay_requests_for(stopped->id) != requests) {
+      finish(4, "C05_REFUSED_FAILED: a stop must end the wait at once");
+    }
+    finish(0, "C05_REFUSED_OK");
+  }
+
   td::actor::Task<> run_ancestor_fault(CandidateRef X, CandidateRef Y, CandidateRef Z) {
     // Before the fault: X is voted normally.
     deliver_candidate(X, "pre-fault");
@@ -857,7 +936,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: %s "
                  "control|genesis-notready|genesis-timeout|ancestor-notready|permanent|cancelled|skip-before-recovery|"
-                 "conflict-during-retry|conflicting-cert-during-retry|exhausted-notready\n",
+                 "conflict-during-retry|conflicting-cert-during-retry|exhausted-notready|refused-peers\n",
                  argv[0]);
     return 2;
   }
@@ -883,6 +962,8 @@ int main(int argc, char** argv) {
     mode = Mode::ConflictingCertDuringRetry;
   } else if (mode_name == "exhausted-notready") {
     mode = Mode::ExhaustedNotready;
+  } else if (mode_name == "refused-peers") {
+    mode = Mode::RefusedPeers;
   } else {
     std::fprintf(stderr, "unknown mode %s\n", argv[1]);
     return 2;

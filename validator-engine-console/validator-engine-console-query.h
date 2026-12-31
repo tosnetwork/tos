@@ -1017,6 +1017,70 @@ class GetPqConsensusKeysQuery : public Query {
   }
 };
 
+/// What the validator registry says about the validators and about this node. Changes nothing.
+class ShowRegistryQuery : public Query {
+ public:
+  ShowRegistryQuery(td::actor::ActorId<ValidatorEngineConsole> console, Tokenizer tokenizer)
+      : Query(console, std::move(tokenizer)) {
+  }
+  td::Status run() override;
+  td::Status send() override;
+  td::Status receive(td::BufferSlice data) override;
+  static std::string get_name() {
+    return "show-registry";
+  }
+  static std::string get_help() {
+    return "show-registry\tshow the registered validators and relays as this node reads them, and its own address";
+  }
+  std::string name() const override {
+    return get_name();
+  }
+};
+
+/// Whether the node has left the public network, and what keeps it there. Changes nothing.
+class IsolationStatusQuery : public Query {
+ public:
+  IsolationStatusQuery(td::actor::ActorId<ValidatorEngineConsole> console, Tokenizer tokenizer)
+      : Query(console, std::move(tokenizer)) {
+  }
+  td::Status run() override;
+  td::Status send() override;
+  td::Status receive(td::BufferSlice data) override;
+  static std::string get_name() {
+    return "isolation-status";
+  }
+  static std::string get_help() {
+    return "isolation-status\tshow whether this node has left the public network and every condition that is not met";
+  }
+  std::string name() const override {
+    return get_name();
+  }
+};
+
+/// Turns isolation off at once, or allows it again. Both hold after a restart.
+class SetIsolationQuery : public Query {
+ public:
+  SetIsolationQuery(td::actor::ActorId<ValidatorEngineConsole> console, Tokenizer tokenizer)
+      : Query(console, std::move(tokenizer)) {
+  }
+  td::Status run() override;
+  td::Status send() override;
+  td::Status receive(td::BufferSlice data) override;
+  static std::string get_name() {
+    return "set-isolation";
+  }
+  static std::string get_help() {
+    return "set-isolation off|auto\toff: return to the public network and stay there; auto: leave it once every "
+           "condition is met";
+  }
+  std::string name() const override {
+    return get_name();
+  }
+
+ private:
+  bool allowed_ = false;
+};
+
 /// Hold one more consensus key while running, for a rotation without downtime.
 class AddPqConsensusKeyQuery : public Query {
  public:
@@ -1831,104 +1895,6 @@ class GetCollationManagerStatsQuery : public Query {
   std::string name() const override {
     return get_name();
   }
-};
-
-class SignOverlayMemberCertificateQuery : public Query {
- public:
-  SignOverlayMemberCertificateQuery(td::actor::ActorId<ValidatorEngineConsole> console, Tokenizer tokenizer)
-      : Query(console, std::move(tokenizer)) {
-  }
-  td::Status run() override;
-  td::Status send() override;
-  td::Status receive(td::BufferSlice data) override;
-  static std::string get_name() {
-    return "sign-overlay-member-certificate";
-  }
-  static std::string get_help() {
-    return "sign-overlay-member-certificate <key_hash> <adnl_id> <slot> <expire_at> <filename>\tsign overlay member "
-           "certificate for <adnl_id> (hex) with <key_hash> (hex) in slot <slot>, valid until <expire_at>, "
-           "save to <filename>";
-  }
-  std::string name() const override {
-    return get_name();
-  }
-
- private:
-  td::Bits256 key_hash_;
-  td::Bits256 adnl_id_;
-  int slot_;
-  tos::UnixTime expire_at_;
-  std::string file_name_;
-};
-
-class ImportFastSyncMemberCertificateQuery : public Query {
- public:
-  ImportFastSyncMemberCertificateQuery(td::actor::ActorId<ValidatorEngineConsole> console, Tokenizer tokenizer)
-      : Query(console, std::move(tokenizer)) {
-  }
-  td::Status run() override;
-  td::Status send() override;
-  td::Status receive(td::BufferSlice data) override;
-  static std::string get_name() {
-    return "import-fast-sync-member-certificate";
-  }
-  static std::string get_help() {
-    return "import-fast-sync-membe-rcertificate <adnl_id> <filename>\timport member certificate for fast sync overlay "
-           "for <adnl_id> (hex) from <filename>";
-  }
-  std::string name() const override {
-    return get_name();
-  }
-
- private:
-  td::Bits256 adnl_id_;
-  std::string file_name_;
-};
-
-class AddFastSyncOverlayClientQuery : public Query {
- public:
-  AddFastSyncOverlayClientQuery(td::actor::ActorId<ValidatorEngineConsole> console, Tokenizer tokenizer)
-      : Query(console, std::move(tokenizer)) {
-  }
-  td::Status run() override;
-  td::Status send() override;
-  td::Status receive(td::BufferSlice data) override;
-  static std::string get_name() {
-    return "add-fast-sync-overlay-client";
-  }
-  static std::string get_help() {
-    return "add-fast-sync-overlay-client <adnl_id> <slot>\tstarts issuing member certificates to <adnl_id> (hex) on "
-           "slot (int)";
-  }
-  std::string name() const override {
-    return get_name();
-  }
-
- private:
-  td::Bits256 adnl_id_;
-  td::int32 slot_;
-};
-
-class DelFastSyncOverlayClientQuery : public Query {
- public:
-  DelFastSyncOverlayClientQuery(td::actor::ActorId<ValidatorEngineConsole> console, Tokenizer tokenizer)
-      : Query(console, std::move(tokenizer)) {
-  }
-  td::Status run() override;
-  td::Status send() override;
-  td::Status receive(td::BufferSlice data) override;
-  static std::string get_name() {
-    return "del-fast-sync-overlay-client";
-  }
-  static std::string get_help() {
-    return "del-fast-sync-overlay-client <adnl_id> <slot>\tstops issuing member certificates to <adnl_id> (hex)";
-  }
-  std::string name() const override {
-    return get_name();
-  }
-
- private:
-  td::Bits256 adnl_id_;
 };
 
 class SetShardBlockVerifierConfigQuery : public Query {

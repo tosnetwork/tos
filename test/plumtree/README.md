@@ -31,7 +31,10 @@ metrics count outgoing application-content attempts and incoming deliveries (als
 local-origin deliveries); they do not count transport frames or IHAVE bytes.
 
 The graph simulator covers loss, partitions, selective forwarding and rotating
-outages. The QUIC sender tests cover serialized response limits and absolute
+outages. The peers that are offered a part are drawn at random, so `--seed` does
+not repeat a run. With lost messages a node can miss a broadcast of one part;
+`plumtree-graph-sim-simple-loss` therefore holds the share of missed deliveries
+over 300 seeds under a limit (`loss-rate.py`). The QUIC sender tests cover serialized response limits and absolute
 query deadlines. These checks do not replace the separate multi-process validator
 and observer network acceptance. Running these tests does not install or start
 local chain services.

@@ -36,6 +36,8 @@ struct FastSyncSelectionTest {
     b.is_validator_ = true;
     ASSERT_TRUE(routes.choose_overlay(shard).second == second);
     b.is_validator_ = false;
+    // Candidates and finality need a validator. For user messages, which take
+    // the second call, membership is enough.
     ASSERT_TRUE(routes.choose_overlay(shard).second.is_zero());
     ASSERT_TRUE(routes.choose_overlay(shard, /*require_validator=*/false).second == first);
     a.is_validator_ = true;

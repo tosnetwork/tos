@@ -29,6 +29,16 @@ nc: Any = importlib.import_module("net_contexts")
 ROOT = HERE.parent
 VECTORS = ROOT / "vectors" / "net"
 ID = "ab" * 32
+BROADCAST: dict[str, Any] = {
+    "op": "overlay_broadcast",
+    "now": 1,
+    "name": "00",
+    "members": ["00", "01"],
+    "mode": "fec",
+    "max_unauth_size": 0,
+    "flags": 1,
+    "authorized_keys": [],
+}
 
 
 def walk_strings(value: object) -> list[str]:
@@ -57,13 +67,19 @@ class ValidatorTests(unittest.TestCase):
         )
         c.validate_context(
             "net",
-            {"op": "overlay_member_certificate", "certificate": "00", "node": ID, "now": -1},
-        )
-        c.validate_context(
-            "net",
             {"op": "rldp2_budget", "data_size": "0", "symbol_size": "1", "symbols_count": "2"},
         )
         c.validate_context("net", {"op": "rldp2_receive", "packets": []})
+        c.validate_context("net", BROADCAST)
+        c.validate_context(
+            "net",
+            {
+                **BROADCAST,
+                "inbound": [{"src": ID, "dst": 0, "message": "", "at": 3600}],
+                "checks": [{"at": 0, "accept": False}],
+                "max_unchecked_fec": 1,
+            },
+        )
 
     def test_bad_contexts(self) -> None:
         good = {"op": "verify", "public_key": "00", "message": "", "signature": ""}
@@ -76,7 +92,6 @@ class ValidatorTests(unittest.TestCase):
             {"op": "adnl_id"},
             {"op": "adnl_id", "id": ID, "text": "X"},
             {"op": "adnl_id", "id": ID.upper()},
-            {"op": "overlay_member_certificate", "certificate": "00", "node": "00", "now": 0},
             {"op": "rldp2_budget", "data_size": 0, "symbol_size": "1", "symbols_count": "2"},
             {
                 "op": "rldp2_budget",
@@ -99,6 +114,10 @@ class ValidatorTests(unittest.TestCase):
                 "symbol_ids": [1 << 24],
             },
             {"op": "preauth_source", "address": {"ip": "192.0.2.1", "port": 0}},
+            {**BROADCAST, "checks": [{"at": 3601, "accept": True}]},
+            {**BROADCAST, "checks": [{"at": 0}]},
+            {**BROADCAST, "inbound": [{"src": ID, "dst": 0, "message": "", "at": -1}]},
+            {**BROADCAST, "max_unchecked_fec": -1},
         ):
             with self.subTest(context=bad), self.assertRaises(t.FixtureError):
                 c.validate_context("net", bad)
@@ -232,6 +251,13 @@ class CrossCheckControlTests(unittest.TestCase):
             record["effects"]["delivered"] = record["effects"]["delivered"][:1]
 
         self.edit("overlay-broadcast", "twostep/fec-6", change)
+        self.assertTrue(nc.command_check(self.copy))
+
+    def test_broadcast_check_difference_fails(self) -> None:
+        def change(record: dict[str, Any]) -> None:
+            record["effects"]["delivered"] = []
+
+        self.edit("overlay-broadcast-inbound", "fec/unchecked-at-limit", change)
         self.assertTrue(nc.command_check(self.copy))
 
     def test_broadcast_replay_difference_fails(self) -> None:

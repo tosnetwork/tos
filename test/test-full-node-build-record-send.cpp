@@ -20,6 +20,7 @@
 // does, with post-quantum descriptors, and the node's own seats are derived
 // from them by the function the engine calls.
 
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -30,6 +31,8 @@
 
 #include "adnl/adnl-ext-client.h"
 #include "auto/tl/tos_api.hpp"
+#include "block/block-db.h"
+#include "block/signature-set.h"
 #include "block/validator-set.h"
 #include "common/global-version.h"
 #include "keyring/keyring.h"
@@ -38,6 +41,7 @@
 #include "overlay/overlays.h"
 #include "td/actor/actor.h"
 #include "td/utils/crypto.h"
+#include "td/utils/filesystem.h"
 #include "td/utils/port/Clocks.h"
 #include "td/utils/port/path.h"
 #include "td/utils/tests.h"
@@ -47,8 +51,10 @@
 #include "validator/full-node.hpp"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
 #include "validator/impl/ext-message-pool.hpp"
+#include "validator/impl/shard.hpp"
 #include "validator/manager.hpp"
 #include "validator/nodeinfo/build-record-sender.h"
+#include "vm/boc.h"
 
 #include "git.h"
 
@@ -263,11 +269,10 @@ class Overlays final : public overlay::Overlays {
           td::actor::ActorId<keyring::Keyring>{}, td::actor::ActorId<adnl::Adnl>{},
           td::actor::ActorId<adnl::AdnlSenderEx>{}, td::actor::ActorId<overlay::OverlayManager>{},
           td::actor::ActorId<dht::Dht>{}, kLocal, entry.full_id.clone(), overlay::OverlayType::Public,
-          std::vector<adnl::AdnlNodeIdShort>{}, std::vector<PublicKeyHash>{}, overlay::OverlayMemberCertificate{},
-          std::make_unique<Forward>(entry.callback.get()), entry.rules, "full-node-build-record-send-test",
-          std::move(options));
+          std::vector<adnl::AdnlNodeIdShort>{}, std::make_unique<Forward>(entry.callback.get()), entry.rules,
+          "full-node-build-record-send-test", std::move(options));
     }
-    entry.overlay->receive_message(kPeer, nullptr, std::move(data));
+    entry.overlay->receive_message(kPeer, std::move(data));
   }
 
   void create_public_overlay_ex(adnl::AdnlNodeIdShort local, overlay::OverlayIdFull id,
@@ -281,8 +286,8 @@ class Overlays final : public overlay::Overlays {
   void delete_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id) override {
     registered_.erase(id);
   }
-  void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id,
-                         overlay::OverlayPrivacyRules rules) override {
+  void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort id, overlay::OverlayPrivacyRules rules,
+                         td::uint64) override {
     auto it = registered_.find(id);
     if (it == registered_.end()) {
       return;
@@ -348,7 +353,6 @@ class Overlays final : public overlay::Overlays {
                              overlay::OverlayPrivacyRules, td::string) override {
   }
   void create_semiprivate_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
-                                  std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                   std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, td::string,
                                   overlay::OverlayOptions) override {
   }
@@ -385,11 +389,12 @@ class Overlays final : public overlay::Overlays {
   void update_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash,
                           std::shared_ptr<overlay::Certificate>) override {
   }
-  void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
-                                 overlay::OverlayMemberCertificate) override {
+  void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                           std::vector<adnl::AdnlNodeIdShort>, std::vector<adnl::AdnlNodeIdShort>,
+                                           td::uint64) override {
   }
   void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate) override {
+                               overlay::OverlayPrivacyRules, td::uint64) override {
   }
   void forget_peer(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, adnl::AdnlNodeIdShort) override {
   }
@@ -416,6 +421,10 @@ class Manager final : public ValidatorManagerImpl {
   }
   void unregister_stats_provider(td::uint64) override {
   }
+  // The node's callback, called as the manager calls it.
+  void verified_finality(BlockFinalityBroadcast finality, BroadcastSource source) {
+    callback_->relay_verified_finality(finality, source);
+  }
 
  private:
   std::unique_ptr<Callback> callback_;
@@ -431,7 +440,7 @@ class Harness {
  public:
   const overlay::OverlayIdShort masterchain = shard_overlay_id(ShardIdFull{masterchainId});
 
-  Harness()
+  explicit Harness(FullNodeOptions options = {})
       : directory_(td::mkdtemp(td::get_temporary_dir(), "full-node-build-record-send").move_as_ok())
       , scheduler_({0}, true) {
     const BlockIdExt zero{masterchainId, shardIdAll, 0, bits(0x01, 0), kZeroStateFileHash};
@@ -441,7 +450,7 @@ class Harness {
       overlays_ = td::actor::create_actor<Overlays>("overlays");
       manager_ = td::actor::create_actor<Manager>("manager", zero, directory_ + "/db");
       node_ = td::actor::create_actor<FullNodeImpl>(
-          "full node", kLocal, kZeroStateFileHash, FullNodeOptions{}, keyring_.get(), td::actor::ActorId<adnl::Adnl>{},
+          "full node", kLocal, kZeroStateFileHash, options, keyring_.get(), td::actor::ActorId<adnl::Adnl>{},
           td::actor::ActorId<dht::Dht>{}, overlays_.get(), manager_.get(), td::actor::ActorId<adnl::AdnlExtClient>{},
           directory_, td::PromiseCreator::lambda([&started](td::Result<td::Unit> result) {
             result.ensure();
@@ -543,6 +552,33 @@ class Harness {
     });
     settle();
   }
+  // The masterchain's state at genesis, of a node that follows no other shard.
+  void genesis() {
+    auto file =
+        td::read_file((std::filesystem::path(__FILE__).parent_path() / "pq-native/data/c04-pq-genesis.boc").string());
+    auto root = vm::std_boc_deserialize(file.move_as_ok()).move_as_ok();
+    const BlockIdExt id{masterchainId, shardIdAll, 0, root->get_hash().bits(), FileHash::zero()};
+    td::Ref<MasterchainState> state = MasterchainStateQ::fetch(id, td::BufferSlice{}, root).move_as_ok();
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNodeImpl::on_new_masterchain_block, std::move(state),
+                              std::set<ShardIdFull>{ShardIdFull{masterchainId}});
+    });
+    settle();
+  }
+  // The answer to a request for a certificate that lets `signed_key` publish
+  // in the public overlay of a shard.
+  td::Result<td::BufferSlice> sign_certificate(ShardIdFull shard, PublicKeyHash signed_key, td::uint32 expire_at,
+                                               td::uint32 max_size) {
+    std::optional<td::Result<td::BufferSlice>> answer;
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(
+          node_, &FullNode::sign_shard_overlay_certificate, shard, signed_key, expire_at, max_size,
+          td::PromiseCreator::lambda([&answer](td::Result<td::BufferSlice> result) { answer = std::move(result); }));
+    });
+    settle();
+    CHECK(answer.has_value());
+    return std::move(*answer);
+  }
   // The seats given to the node directly, whatever the sets say: what a
   // faulty derivation might hand over.
   void force_local_seats(std::vector<ni::MemberPair> seats) {
@@ -601,7 +637,7 @@ class Harness {
   }
 
   // What the node's metric collector reports.
-  std::map<std::string, td::uint64> metrics() {
+  metrics::MetricSet collect() {
     std::optional<metrics::MetricSet> set;
     scheduler_.run_in_context([&] {
       td::actor::send_closure(
@@ -610,8 +646,15 @@ class Harness {
     });
     settle();
     CHECK(set.has_value());
+    return std::move(*set);
+  }
+  // The families of the build records, by their first label.
+  std::map<std::string, td::uint64> metrics() {
     std::map<std::string, td::uint64> values;
-    for (const auto &family : set->families) {
+    for (const auto &family : collect().families) {
+      if (family.name.starts_with("rebroadcaster_")) {
+        continue;
+      }
       for (const auto &metric : family.metrics) {
         auto name = family.name;
         if (!metric.label_set.labels.empty()) {
@@ -620,7 +663,9 @@ class Harness {
         CHECK(values.emplace(name, static_cast<td::uint64>(metric.samples.at(0).value)).second);
       }
     }
-    CHECK(values.size() == ni::kMetricResults + ni::kMetricFamilies - 1 + ni::kSendResultCount + 1);
+    // The last terms are the counters of user messages and of messages not admitted.
+    CHECK(values.size() == ni::kMetricResults + ni::kMetricFamilies - 1 + ni::kSendResultCount + 1 +
+                               ExternalMessageStats::kRefusals + 2);
     return values;
   }
   td::uint64 sent_count(const std::string &result) {
@@ -628,6 +673,50 @@ class Harness {
   }
   td::uint64 received_count(const std::string &result) {
     return metrics().at("build_record_received:" + result);
+  }
+  // The rebroadcaster's families, one entry for each metric, with every label.
+  std::map<std::string, double> rebroadcaster_metrics() {
+    std::map<std::string, double> values;
+    std::size_t families = 0;
+    for (const auto &family : collect().families) {
+      if (!family.name.starts_with("rebroadcaster_")) {
+        continue;
+      }
+      families++;
+      auto name = family.name.substr(std::string("rebroadcaster_").size());
+      for (const auto &metric : family.metrics) {
+        auto key = name;
+        CHECK(metric.label_set.labels.size() <= RebroadcasterMetrics::kMaxLabels);
+        for (const auto &label : metric.label_set.labels) {
+          key += ":" + label.val;
+        }
+        CHECK(values.emplace(key, metric.samples.at(0).value).second);
+      }
+    }
+    // What the node reserved for them.
+    CHECK(families == RebroadcasterMetrics::kFamilies);
+    CHECK(values.size() == RebroadcasterMetrics::kMetrics);
+    return values;
+  }
+  void candidate(const BlockIdExt &id, td::Slice data, BroadcastSource source) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node_, &FullNodeImpl::process_block_candidate_broadcast, id, 1, 1, td::BufferSlice(data),
+                              source, false);
+    });
+    settle();
+  }
+  // Finality the manager has verified.
+  void finality(const BlockIdExt &id, BroadcastSource source) {
+    std::vector<block::PQBlockSignature> signatures;
+    signatures.push_back({ValidatorId{bits(0x71, 1)}, pq::PQAlgorithmId::mldsa87,
+                          td::BufferSlice(std::string(pq::mldsa87_signature_bytes, 's'))});
+    auto candidate = create_tl_object<tos_api::consensus_candidateHashDataEmpty>(
+        create_tl_block_id(id), create_tl_object<tos_api::consensus_candidateId>(1, id.root_hash));
+    auto set = block::BlockSignatureSet::create_simplex_pq_final(std::move(signatures), 7, 1, id.root_hash, 2,
+                                                                 std::move(candidate));
+    BlockFinalityBroadcast finality{id, set.move_as_ok(), 0};
+    scheduler_.run_in_context([&] { manager_.get_actor_unsafe().verified_finality(std::move(finality), source); });
+    settle();
   }
   // The record the node's cache holds for a seat, if any. One scheduler
   // thread: the actor can be read between the scheduler's turns.
@@ -1365,4 +1454,101 @@ TEST(FullNodeBuildRecordSend, TheNodesTimerDrivesTheSchedule) {
   ASSERT_EQ(6u, h.overlays().asked);
   ASSERT_EQ(1u, h.overlays().unanswered.size());
   ASSERT_TRUE(h.take_sent().empty());
+}
+
+// What a relay's operator reads: how much arrived from which side, how much of
+// it went on to the public overlays and when the last one did.
+TEST(FullNodeRebroadcaster, CountsWhatArrivesAndWhatIsPassedOn) {
+  FullNodeOptions options;
+  options.public_rebroadcast_enabled_ = true;
+  options.public_rebroadcast_fanout_ = 77;
+  Harness h(options);
+  const std::string data = "block data";
+  const auto block = [&](WorkchainId workchain, BlockSeqno seqno) {
+    return BlockIdExt{workchain, shardIdAll, seqno, bits(0x02, 1), block::compute_file_hash(td::Slice(data))};
+  };
+  auto before = h.rebroadcaster_metrics();
+  ASSERT_EQ(1.0, before.at("enabled"));
+  ASSERT_EQ(77.0, before.at("configured_fanout"));
+  ASSERT_EQ(0.0, before.at("last_broadcast_timestamp_seconds:master:candidate"));
+
+  // The same candidate from both sides arrives twice and is passed on once.
+  const double start = td::Clocks::system();
+  h.candidate(block(masterchainId, 1), data, BroadcastSource::fast_sync_overlay);
+  h.candidate(block(masterchainId, 1), data, BroadcastSource::custom_overlay);
+  // One whose data is not the block it names arrives and is not passed on.
+  h.candidate(block(basechainId, 1), "other data", BroadcastSource::fast_sync_overlay);
+  // One from the public overlay is not for the relay.
+  h.candidate(block(masterchainId, 2), data, BroadcastSource::public_overlay);
+  h.finality(block(basechainId, 1), BroadcastSource::custom_overlay);
+  h.finality(block(basechainId, 1), BroadcastSource::fast_sync_overlay);
+
+  auto after = h.rebroadcaster_metrics();
+  ASSERT_EQ(1.0, after.at("arrivals:master:candidate:fast_sync"));
+  ASSERT_EQ(1.0, after.at("arrivals:master:candidate:custom"));
+  ASSERT_EQ(1.0, after.at("broadcasts:master:candidate:fast_sync"));
+  ASSERT_EQ(0.0, after.at("broadcasts:master:candidate:custom"));
+  ASSERT_EQ(1.0, after.at("arrivals:shard:candidate:fast_sync"));
+  ASSERT_EQ(0.0, after.at("broadcasts:shard:candidate:fast_sync"));
+  ASSERT_EQ(1.0, after.at("arrivals:shard:finality:custom"));
+  ASSERT_EQ(1.0, after.at("arrivals:shard:finality:fast_sync"));
+  ASSERT_EQ(1.0, after.at("broadcasts:shard:finality:custom"));
+  ASSERT_EQ(0.0, after.at("broadcasts:shard:finality:fast_sync"));
+  ASSERT_TRUE(after.at("last_broadcast_timestamp_seconds:master:candidate") >= start);
+  ASSERT_TRUE(after.at("last_broadcast_timestamp_seconds:shard:finality") >= start);
+  ASSERT_EQ(0.0, after.at("last_broadcast_timestamp_seconds:shard:candidate"));
+  ASSERT_EQ(0.0, after.at("last_broadcast_timestamp_seconds:master:finality"));
+}
+
+// A node that is no relay counts nothing and says so.
+TEST(FullNodeRebroadcaster, ANodeThatIsNoRelayCountsNothing) {
+  Harness h;
+  const std::string data = "block data";
+  const BlockIdExt id{masterchainId, shardIdAll, 1, bits(0x02, 1), block::compute_file_hash(td::Slice(data))};
+  h.candidate(id, data, BroadcastSource::fast_sync_overlay);
+  h.finality(id, BroadcastSource::fast_sync_overlay);
+  for (const auto &[name, value] : h.rebroadcaster_metrics()) {
+    ASSERT_EQ(name == "configured_fanout" ? 50.0 : 0.0, value);
+  }
+}
+
+// A certificate to publish in a shard's public overlay is signed with the
+// transport key of a validator, whether or not this node has joined that
+// overlay. Without such a key, or for a shard the chain does not have, there
+// is none.
+TEST(RelayCertificates, SignedWithoutShardActor) {
+  Harness h;
+  const auto relay = transport_key(9).compute_public_key().compute_short_id();
+  const auto now = static_cast<td::int32>(td::Clocks::system());
+  const auto expire_at = static_cast<td::uint32>(now + 3600);
+  const td::uint32 max_size = 1 << 20;
+  const ShardIdFull masterchain{masterchainId};
+  const ShardIdFull not_joined{basechainId};
+  h.genesis();
+  ASSERT_TRUE(h.sign_certificate(masterchain, relay, expire_at, max_size).is_error());
+
+  const Seat a = seat(1, 1);
+  const Seat b = seat(2, 2);
+  h.register_key(a.transport);
+  h.key_block({}, {a, b});
+  ASSERT_TRUE(h.overlays().has(shard_overlay_id(masterchain)));
+  ASSERT_TRUE(!h.overlays().has(shard_overlay_id(not_joined)));
+  for (const auto &shard : {masterchain, not_joined}) {
+    auto parsed = fetch_tl_object<tos_api::overlay_Certificate>(
+        h.sign_certificate(shard, relay, expire_at, max_size).move_as_ok(), true);
+    auto certificate = overlay::Certificate::create(parsed.move_as_ok()).move_as_ok();
+    ASSERT_TRUE(certificate->issuer_hash() == a.transport_id());
+    const auto check = [&](PublicKeyHash key, ShardIdFull where, td::uint32 size) {
+      return certificate->check(key, shard_overlay_id(where), now, size, /* is_fec = */ true,
+                                /* skip_check_signature = */ false) == overlay::BroadcastCheckResult::Allowed;
+    };
+    ASSERT_TRUE(check(relay, shard, max_size));
+    ASSERT_TRUE(!check(relay, shard, max_size + 1));
+    ASSERT_TRUE(!check(b.transport_id(), shard, max_size));
+    ASSERT_TRUE(!check(relay, shard == masterchain ? not_joined : masterchain, max_size));
+  }
+  ASSERT_TRUE(h.sign_certificate(ShardIdFull{basechainId + 7}, relay, expire_at, max_size).is_error());
+
+  h.unregister_key(a.transport);
+  ASSERT_TRUE(h.sign_certificate(masterchain, relay, expire_at, max_size).is_error());
 }

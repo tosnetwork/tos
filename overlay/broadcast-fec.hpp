@@ -55,9 +55,12 @@ class BroadcastsFec {
 
  private:
   td::Status process(OverlayImpl *overlay, BroadcastFecPart &part, bool is_ours);
+  void release_unchecked(BroadcastFec &bcast);
 
   std::map<Overlay::BroadcastHash, std::unique_ptr<BroadcastFec>> broadcasts_;
   td::ListNode lru_;
+  // Unchecked broadcasts of each peer that has any, while they are limited.
+  std::map<adnl::AdnlNodeIdShort, td::uint32> unchecked_;
 };
 
 }  // namespace overlay

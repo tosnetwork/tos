@@ -310,6 +310,7 @@ class BroadcastsPlumtree::Impl {
   td::Timestamp next_alarm_at();
   void gc(OverlayImpl *overlay);
   void remove_peer(OverlayImpl *overlay, adnl::AdnlNodeIdShort peer);
+  bool is_eager_peer(adnl::AdnlNodeIdShort peer) const;
   void add_peer_state_for_test(adnl::AdnlNodeIdShort peer);
   void remove_peer_state_for_test(adnl::AdnlNodeIdShort peer);
   bool has_peer_state_for_test(adnl::AdnlNodeIdShort peer) const;
@@ -713,6 +714,10 @@ void BroadcastsPlumtree::Impl::remove_peer(OverlayImpl *overlay, adnl::AdnlNodeI
   }
 }
 
+bool BroadcastsPlumtree::Impl::is_eager_peer(adnl::AdnlNodeIdShort peer) const {
+  return eager_peer_refcnt_.contains(peer);
+}
+
 bool BroadcastsPlumtree::Impl::remove_peer_state(adnl::AdnlNodeIdShort peer) {
   bool mtu_peers_changed = false;
   for (auto &slot : slots_) {
@@ -959,7 +964,7 @@ void BroadcastsPlumtree::Impl::send_repair_requests(OverlayImpl *overlay, const 
     auto &target = missing.repair_targets[missing.sent_repair_targets++];
     const auto &dst = target.peer;
     // Membership and source permissions may expire or change after the IHAVE.
-    bool authorized = overlay->check_src_peer(dst, nullptr) &&
+    bool authorized = overlay->check_src_peer(dst) &&
                       overlay->check_source_eligible(target.source, target.certificate.get(), target.data_size, true,
                                                      false, dst) == BroadcastCheckResult::Allowed;
     if (authorized && !target.signature_verified) {
@@ -1138,21 +1143,19 @@ void BroadcastsPlumtree::Impl::forward_payload(OverlayImpl *overlay, const td::B
     return;
   }
 
-  auto active = overlay->get_plumtree_neighbours(options_.active_neighbours_);
-  active.erase(std::remove_if(active.begin(), active.end(),
-                              [&](const auto &peer) { return peer == overlay->local_id() || peer == from; }),
-               active.end());
-  std::set<adnl::AdnlNodeIdShort> full_sent;
   remove_inactive_eager_peers(overlay, *s);
   trim_eager_to_capacity(overlay, *s);
   for (const auto &peer : s->eager) {
-    if (peer != from && send_payload_to(overlay, broadcast_id, part, peer)) {
-      full_sent.insert(peer);
+    if (peer != from) {
+      send_payload_to(overlay, broadcast_id, part, peer);
     }
   }
 
-  for (const auto &peer : active) {
-    if (peer != from && !full_sent.contains(peer) && !s->eager.contains(peer)) {
+  // Drawn anew for every part from all peers that are alive, so that each of them, also one that has just come back,
+  // is offered some parts of every broadcast. Peers that do not receive Plumtree broadcasts take their share of the
+  // draws, which keeps the offers from concentrating on the others. The offer itself is not sent to them.
+  for (const auto &peer : overlay->get_random_alive_peers(options_.ihave_fanout_)) {
+    if (peer != from && !s->eager.contains(peer)) {
       send_ihave_to(overlay, part, broadcast_id, peer);
     }
   }
@@ -2271,6 +2274,10 @@ void BroadcastsPlumtree::gc(OverlayImpl *overlay) {
 
 void BroadcastsPlumtree::remove_peer(OverlayImpl *overlay, adnl::AdnlNodeIdShort peer) {
   impl_->remove_peer(overlay, peer);
+}
+
+bool BroadcastsPlumtree::is_eager_peer(adnl::AdnlNodeIdShort peer) const {
+  return impl_->is_eager_peer(peer);
 }
 
 void BroadcastsPlumtree::add_peer_state_for_test(adnl::AdnlNodeIdShort peer) {

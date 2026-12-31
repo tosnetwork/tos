@@ -18,6 +18,7 @@ RUN mkdir build && \
     generate-random-id dht-server lite-client tol rldp-http-proxy dht-server proxy-liteserver create-state \
     blockchain-explorer emulator toslibjson http-proxy dht-ping-servers dht-resolve \
     tos-pq-consensus-key tos-pq-vote tos-rpc tos-wallet-index && \
+        python3 /tos/scripts/check-test-switches.py --build /tos/build validator-engine/validator-engine && \
         cmake -S /tos/crypto/pq/tools -B /tos/build-pq-key -GNinja -DCMAKE_BUILD_TYPE=Release \
         -DOPENSSL_ROOT_DIR=/tos/build/third-party/openssl -DOPENSSL_USE_STATIC_LIBS=TRUE && \
         ninja -C /tos/build-pq-key tos-pq-key

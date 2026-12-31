@@ -5,6 +5,10 @@ name: Branch PQ chain and Python tests
 # complete Python suite on pushes to main, manual runs and all PRs except
 # confirmed proof-only changes. Keep the required job visible on every PR.
 #
+# Pull requests into the integration branch feat/validator-isolation skip the long
+# job. The open pull request from that branch to main runs it on every merge, so
+# the steps are tested together. The exception goes when that branch is merged.
+#
 # Pushes to other branches do not trigger it: with an open pull request they
 # would run it a second time on the same change, since the two events fall in
 # different concurrency groups. A pull request run tests the synthetic merge
@@ -42,7 +46,8 @@ jobs:
   python-and-pq-chain:
     needs: proof-scope
     if: >-
-      !cancelled() && (github.event_name != 'pull_request' ||
+      !cancelled() && github.base_ref != 'feat/validator-isolation' &&
+      (github.event_name != 'pull_request' ||
       needs.proof-scope.result != 'success' ||
       needs.proof-scope.outputs.formal_only != 'true')
     runs-on: ubuntu-24.04
@@ -147,7 +152,9 @@ jobs:
             test-rate-limiter test-security-boundaries test-full-node-shard-admission test-full-node-master-admission \
             test-rldp2-inbound-budget test-rldp2-inbound-transfer-bound test-rldp2-decoder-heap \
             test-download-refusal-answers test-archive-prefetch test-consensus-retry-backoff test-bridge-retirement \
-            test-block-accepter test-rldp2-refusal-lifetime \
+            test-block-accepter test-rldp2-refusal-lifetime test-overlay-instances \
+            test-relay-externals test-custom-overlay-addresses test-isolation-policy test-isolation-mode \
+            test-registry-snapshot test-dht \
             test-startup-catchup-policy test-startup-catchup-importer test-startup-catchup-driver \
             test-startup-catchup-probe test-startup-catchup-manager test-startup-orphan-reconcile \
             test-liteserver-cache test-tl-cli-fixtures test-signing-ledger test-decision-log-restart
@@ -167,6 +174,28 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error -R '^test-bridge-retirement-nonzero$'
           ctest --test-dir build --output-on-failure --no-tests=error -R '^test-block-accepter$'
           ctest --test-dir build --output-on-failure --no-tests=error -R '^test-rldp2-refusal-lifetime$'
+
+      # A create or a delete of an overlay that comes late must not touch the
+      # overlay that has taken its place.
+      - name: Verify numbered creation and deletion of overlays
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^test-overlay-instances$'
+
+      # User messages that relays send into the internal overlays are checked
+      # once, never trusted, and one relay takes no place from another.
+      - name: Verify user messages in the internal overlays
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^test-relay-externals$'
+
+      # A validator leaves the public network only while every condition holds,
+      # returns when one fails or at the operator's word, and is dialled at its
+      # registered address meanwhile. The node's reader of the registry decides
+      # whether that address counts, and the DHT is off while the node is away.
+      - name: Verify validator isolation
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-custom-overlay-addresses$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-isolation-policy$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-isolation-mode$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-registry-snapshot$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-dht$'
 
       # The lite-server query cache bounds the memory it owns: entry count,
       # private copies instead of slab views, idle expiry, oversized bypass.
@@ -202,7 +231,7 @@ jobs:
           cargo test --manifest-path tosctl/src/Cargo.toml -p tl_codegen --lib --locked
           TL_CLI_REVERSE_OUTPUT="$RUNNER_TEMP/tl-reverse.tsv" cargo test --manifest-path tosctl/src/Cargo.toml -p tl_api --test cli_wire_parity --locked
           build/test-tl-cli-fixtures --verify "$RUNNER_TEMP/tl-reverse.tsv"
-          cargo test --manifest-path tosctl/src/Cargo.toml -p control-client --lib production_request_serializers_match_cpp_and_have_complete_coverage --locked
+          cargo test --manifest-path tosctl/src/Cargo.toml -p control-client --lib --locked
           python3 scripts/check-tl-single-source.py . --self-test
           python3 test/tl-cli/check_controls.py --checkout . --target-dir tosctl/src/target --native-tool build/test-tl-cli-fixtures --output-dir build/tl-controls
 
@@ -440,6 +469,12 @@ jobs:
         run: |
           uv sync --no-dev
           uv run test/tostester/generate_tl.py
+
+      # The file of custom overlays gives an isolated validator the address of
+      # its relays. Only a real node with its console shows what survives.
+      - name: Keep custom overlays over commands and restarts
+        timeout-minutes: 10
+        run: uv run python test/integration/test_custom_overlays_config.py --build-dir build
 
       - name: Exercise retained observer churn on seven validators
         timeout-minutes: 8
@@ -1100,7 +1135,7 @@ jobs:
         shell: bash
         run: |
           df -h "$GITHUB_WORKSPACE"
-          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | head -40
+          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | awk 'NR <= 40'
 
       - name: Build the Quantum wallet CLI
         env:
@@ -1181,7 +1216,7 @@ jobs:
         shell: bash
         run: |
           df -h "$GITHUB_WORKSPACE"
-          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | head -40
+          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | awk 'NR <= 40'
 
       - name: Collect disposable node failure logs
         if: failure()

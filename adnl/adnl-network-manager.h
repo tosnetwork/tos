@@ -20,6 +20,7 @@
 #pragma once
 
 #include <bitset>
+#include <vector>
 
 #include "td/actor/PromiseFuture.h"
 #include "td/actor/actor.h"
@@ -78,6 +79,25 @@ class AdnlNetworkManager : public td::actor::Actor {
   virtual ~AdnlNetworkManager() = default;
 
   virtual void install_callback(std::unique_ptr<Callback> callback) = 0;
+
+  struct PortStatus {
+    enum class State {
+      open,
+      closing,   // told to close, the port is not free yet
+      closed,    // native ADNL traffic is off
+      retrying,  // should be open, but the port could not be opened; tried again every second
+    };
+    td::uint16 port;
+    State state;
+  };
+
+  // Turns native ADNL traffic off or on, see NumberedSetting for the generation. It is on from the
+  // start. While it is off nothing is sent or received and every UDP port is closed; ports, addresses
+  // and proxies stay configured, and one added meanwhile is only remembered. `done` is answered once
+  // every port is closed, or open; a port that cannot be opened again is retried for as long as it
+  // takes, and the node lives on without it.
+  virtual void set_enabled(td::uint64 generation, bool enabled, td::Promise<td::Unit> done);
+  virtual void get_port_status(td::Promise<std::vector<PortStatus>> promise);
 
   virtual void add_self_addr(td::IPAddress addr, AdnlCategoryMask cat_mask, td::uint32 priority) = 0;
   virtual void add_proxy_addr(td::IPAddress addr, td::uint16 local_port, std::shared_ptr<AdnlProxy> proxy,

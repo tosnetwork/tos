@@ -157,9 +157,11 @@ struct World {
   bool attempt_active = false;
   bool overlap_seen = false;
   int mc_checks = 0;
-  std::vector<double> mc_check_timeout_seconds;
+  std::vector<double> mc_check_requested_at;
+  std::vector<double> mc_check_timeout_at;
   std::vector<std::string> delivered_files;
-  double clock_offset = 0;
+  // When set, the importer's clock stands still at this time.
+  std::optional<double> clock_stands_at;
   int mc_archive_requests = 0;
   int shard_archive_requests = 0;
   std::vector<BlockSeqno> prefetch_hints;
@@ -253,7 +255,7 @@ class TestImporter : public ArchiveImporter {
  protected:
   double clock_now() const override {
     WorldLock lock(world_->mu);
-    return td::Time::now() + world_->clock_offset;
+    return world_->clock_stands_at.value_or(td::Time::now());
   }
   void request_prefetch(BlockSeqno masterchain_seqno) override {
     WorldLock lock(world_->mu);
@@ -298,7 +300,8 @@ class TestImporter : public ArchiveImporter {
     {
       WorldLock lock(world_->mu);
       world_->mc_checks++;
-      world_->mc_check_timeout_seconds.push_back(timeout.at() - td::Time::now());
+      world_->mc_check_requested_at.push_back(td::Time::now());
+      world_->mc_check_timeout_at.push_back(timeout.at());
       handle = make_handle(*world_, id);
     }
     p.set_value(std::move(handle));
@@ -401,10 +404,16 @@ class Harness {
     td::rmrf(world->tmp).ignore();
   }
 
-  void start_bounded(double deadline_in) {
+  // With `left_on_still_clock` the importer's clock stands still that long before the deadline.
+  void start_bounded(double deadline_in, std::optional<double> left_on_still_clock = {}) {
     {
       std::lock_guard<std::mutex> lock(mu_);
       published_.reset();
+    }
+    auto deadline = td::Timestamp::in(deadline_in);
+    if (left_on_still_clock) {
+      WorldLock lock(world->mu);
+      world->clock_stands_at = deadline.at() - *left_on_still_clock;
     }
     scheduler_.run_in_context([&] {
       auto opts = ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{});
@@ -435,8 +444,7 @@ class Harness {
       importer_ = td::actor::create_actor<TestImporter>(
           "bounded-import", world, world->tmp,
           td::Ref<MasterchainState>{td::make_ref<FakeMcState>(kLocal, world->layout)}, kLocal, opts,
-          td::actor::ActorId<ValidatorManager>{}, td::Timestamp::in(deadline_in),
-          td::Promise<ImportOutcome>(std::move(promise)));
+          td::actor::ActorId<ValidatorManager>{}, deadline, td::Promise<ImportOutcome>(std::move(promise)));
     });
   }
 
@@ -738,25 +746,23 @@ TEST(StartupCatchupImporter, T25_SiblingDownloadOutlivesDeadlineFailure) {
 TEST(StartupCatchupImporter, T26_ProofCheckCappedAtDeadline) {
   {
     Harness t;
-    t.world->clock_offset = 100.0 - 0.5;  // the importer sees a clock 0.5 s before its deadline
-    t.start_bounded(100.0);
+    auto started_at = td::Time::now();
+    t.start_bounded(100.0, 0.5);
     ASSERT_TRUE(t.wait(
         [&] {
           WorldLock lock(t.world->mu);
           return t.world->mc_checks > 0;
         },
         10.0));
-    double first;
-    {
-      WorldLock lock(t.world->mu);
-      first = t.world->mc_check_timeout_seconds.at(0);
-    }
-    ASSERT_TRUE(first > 0.3 && first < 0.7);
+    // The timeout was set 0.5 s ahead at some time between the start and the request, however
+    // long the machine took for that.
+    WorldLock lock(t.world->mu);
+    ASSERT_TRUE(t.world->mc_check_timeout_at.at(0) >= started_at + 0.5 - 1e-6);
+    ASSERT_TRUE(t.world->mc_check_timeout_at.at(0) <= t.world->mc_check_requested_at.at(0) + 0.5 + 1e-6);
   }
   {
     Harness t;
-    t.world->clock_offset = 100.0 + 0.1;  // past the deadline as the importer sees it
-    t.start_bounded(100.0);
+    t.start_bounded(100.0, -0.1);  // past the deadline as the importer sees it
     ASSERT_TRUE(t.wait_published(10.0));
     auto p = *t.published();
     ASSERT_TRUE(p.error);

@@ -25,6 +25,9 @@
 
 #include "download-next-blocks.hpp"
 #include "full-node-serializer.hpp"
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+#include "validator/test-downloads.h"
+#endif
 
 namespace tos {
 
@@ -50,7 +53,12 @@ DownloadNextBlocks::DownloadNextBlocks(adnl::AdnlNodeIdShort local_id, overlay::
                                        bool allow_many, td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                                        td::actor::ActorId<overlay::Overlays> overlays,
                                        td::actor::ActorId<adnl::AdnlExtClient> client, td::Promise<BlockHandle> promise,
-                                       td::Promise<NextBlocksReply> reply)
+                                       td::Promise<NextBlocksReply> reply
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+                                       ,
+                                       std::optional<bool> internal_for_test
+#endif
+                                       )
     : local_id_(local_id)
     , overlay_id_(overlay_id)
     , handle_(handle)
@@ -62,7 +70,11 @@ DownloadNextBlocks::DownloadNextBlocks(adnl::AdnlNodeIdShort local_id, overlay::
     , overlays_(overlays)
     , client_(client)
     , promise_(std::move(promise))
-    , reply_(std::move(reply)) {
+    , reply_(std::move(reply))
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+    , internal_for_test_(internal_for_test)
+#endif
+{
 }
 
 void DownloadNextBlocks::start_up() {
@@ -227,6 +239,11 @@ td::actor::Task<> DownloadNextBlocks::process_block(tl_object_ptr<tos_api::tosNo
   }
   co_await td::actor::ask(validator_manager_, &ValidatorManagerInterface::validate_block_is_next_proof, handle_->id(),
                           id, std::move(proof));
+#ifdef TOS_INTERNAL_ANSWER_FAULT_INJECTION
+  if (internal_for_test_) {
+    note_downloaded_for_test(id, *internal_for_test_, block_data);
+  }
+#endif
   ReceivedBlock result{.id = id, .data = std::move(block_data)};
   handle_ = co_await td::actor::ask(validator_manager_, &ValidatorManagerInterface::validate_block, std::move(result));
   success_ = true;

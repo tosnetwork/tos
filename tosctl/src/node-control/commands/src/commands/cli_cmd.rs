@@ -23,6 +23,7 @@ use crate::commands::{
         node_cmd::NodeCmd,
         observe_cmd::ObserveCmd,
         pool_cmd::PoolCmd,
+        registry_cmd::RegistryCmd,
         service_api_cmd::ApiCmd,
         service_cmd::{ExplorerCmd, ServiceCmd},
         tx_cmd::TxCmd,
@@ -86,6 +87,9 @@ pub enum Commands {
     /// Validator governance: voting, elections, complaints
     #[command(name = "vote", visible_alias = "v")]
     Vote(VoteCmd),
+    /// The on-chain registry: this validator's address, and the relays
+    #[command(name = "registry")]
+    Registry(RegistryCmd),
     /// Live node control, collators, overlays
     #[command(name = "node", visible_alias = "n")]
     Node(NodeCmd),

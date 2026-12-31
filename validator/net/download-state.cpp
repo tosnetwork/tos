@@ -613,9 +613,12 @@ void DownloadState::got_block_state_part(td::BufferSlice data, td::uint32 reques
 }
 
 void DownloadState::slice_failed(td::Status error) {
-  // A query may time out when the serving peer temporarily exhausts its heavy
-  // request window. Only a validated reply advances sum_ or writes the file.
-  if (error.code() != ErrorCode::timeout || slice_retries_ >= 2) {
+  // The serving peer refuses a query, or lets it time out, when its heavy
+  // request window is temporarily exhausted. Only a validated reply advances
+  // sum_ or writes the file. A refusal comes at once and a timeout after 20 s,
+  // so both numbers of retries give the peer about a minute.
+  const unsigned max_retries = error.code() == ErrorCode::failure ? 10 : error.code() == ErrorCode::timeout ? 2 : 0;
+  if (slice_retries_ >= max_retries) {
     abort_query(std::move(error));
     return;
   }

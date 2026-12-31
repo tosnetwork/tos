@@ -322,6 +322,9 @@ class FocusedMasterchainState final : public MasterchainState {
   block::WorkchainSet get_workchain_list() const override {
     return {};
   }
+  td::Result<td::optional<StdSmcAddress>> get_validator_registry_address() const override {
+    return td::optional<StdSmcAddress>{};
+  }
   block::SizeLimitsConfig::ExtMsgLimits get_ext_msg_limits() const override {
     return {};
   }

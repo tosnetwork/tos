@@ -73,7 +73,9 @@ inline size_t full_node_request_cost(tos_api::Function &function) {
 }
 
 // Default admission limits of the full node: the window and the global,
-// heavy and medium allowances per window.
+// heavy and medium allowances per window. The public overlays and the internal
+// ones have separate allowances of this size, so a node that serves both can
+// send up to twice as much. doc/Validator.md says how to go lower.
 constexpr double k_default_ratelimit_window_size = 1.0;
 constexpr size_t k_default_ratelimit_global = 96;
 constexpr size_t k_default_ratelimit_heavy = 64;
@@ -102,7 +104,8 @@ inline td::Status check_full_node_rate_limits(const FullNodeRateLimits &limits) 
   return td::Status::OK();
 }
 
-inline std::shared_ptr<FullNodeRateLimiter> make_full_node_rate_limiter(const FullNodeRateLimits &limits) {
+inline std::shared_ptr<FullNodeRateLimiter> make_full_node_rate_limiter(const FullNodeRateLimits &limits,
+                                                                        bool with_shares = true) {
   return std::make_shared<FullNodeRateLimiter>(
       limits.global, limits.heavy,
       std::set{tos_api::tosNode_getArchiveSlice::ID, tos_api::tosNode_downloadPersistentStateSliceV2::ID,
@@ -118,7 +121,8 @@ inline std::shared_ptr<FullNodeRateLimiter> make_full_node_rate_limiter(const Fu
                tos_api::tosNode_prepareBlockProof::ID, tos_api::tosNode_prepareBlock::ID,
                tos_api::tosNode_prepareZeroState::ID, tos_api::tosNode_getNextKeyBlockIds::ID,
                tos_api::tosNode_getArchiveInfo::ID, tos_api::tosNode_getShardArchiveInfo::ID,
-               tos_api::tosNode_preparePersistentState::ID, tos_api::tosNode_getPersistentStateSizeV2::ID});
+               tos_api::tosNode_preparePersistentState::ID, tos_api::tosNode_getPersistentStateSizeV2::ID},
+      with_shares);
 }
 
 // The reply a query refused for capacity may carry: for each query type
@@ -126,7 +130,7 @@ inline std::shared_ptr<FullNodeRateLimiter> make_full_node_rate_limiter(const Fu
 // which every requester of that type takes as "not ready, ask again". Only
 // types with a served handler and such an empty reply are listed. Raw block
 // and proof downloads have no empty reply and prepareBlocks has no handler,
-// so they and every other type keep the silent refusal. The reply is fixed
+// so they and every other type keep the refusal itself. The reply is fixed
 // and built here without any lookup.
 inline std::optional<td::BufferSlice> capacity_refusal_answer(td::int32 function_id) {
   switch (function_id) {
@@ -217,7 +221,7 @@ inline RefusalAnswerLimits default_refusal_answer_limits() {
 
 // The budget for answering capacity refusals, shared by every shard actor
 // that shares the node's limiter. Each answer is charged once to the global
-// bucket and once to its source's; past either, the refusal stays silent.
+// bucket and once to its source's; past either, the refusal itself is passed on.
 // Sources are kept in order of their latest charge and dropped once their
 // bucket is full again, when they are indistinguishable from a new source.
 // Only aggregate counts are kept; with a sink, they are also added to it,
@@ -416,8 +420,9 @@ class ShardQueryAdmission {
   }
 
   // The reply to a query refused for capacity: its type's empty answer while
-  // the refusal-answer budget lasts, otherwise the refusal error, which leaves
-  // the requester to its own timeout as before. An answer may stay in the
+  // the refusal-answer budget lasts, otherwise the refusal error, which QUIC
+  // passes on by resetting the stream; over the other transports the requester
+  // is left to its own timeout. An answer may stay in the
   // transport for k_refusal_answer_lifetime from `now`, an absolute deadline
   // set here once and never restarted on the way to the transport.
   td::Result<adnl::AdnlQueryAnswer> answer_capacity_refusal(adnl::AdnlNodeIdShort src,

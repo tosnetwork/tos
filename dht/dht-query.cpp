@@ -334,6 +334,12 @@ void DhtQueryStore::send_stores(td::Result<DhtNodesList> R) {
   }
 
   remaining_ = static_cast<td::uint32>(list.size());
+  if (remaining_ == 0) {
+    VLOG(DHT_NOTICE) << this << ": failed to store " << value_.key_id() << ": no nodes";
+    promise_.set_error(td::Status::Error("no dht nodes"));
+    stop();
+    return;
+  }
 
   for (auto &node : list.list()) {
     auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::BufferSlice> R) {

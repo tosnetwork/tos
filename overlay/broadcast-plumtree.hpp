@@ -121,6 +121,7 @@ class BroadcastsPlumtree {
   td::Timestamp next_alarm_at();
   void gc(OverlayImpl *overlay);
   void remove_peer(OverlayImpl *overlay, adnl::AdnlNodeIdShort peer);
+  bool is_eager_peer(adnl::AdnlNodeIdShort peer) const;
 
   // Deterministic state setup/inspection for the peer-removal regression test.
   void add_peer_state_for_test(adnl::AdnlNodeIdShort peer);

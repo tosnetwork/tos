@@ -89,6 +89,49 @@ which is authoritative for that campaign. It was written before the
 measurement in [Storage](#storage); a host prepared for that campaign from
 2026-12-10 on must use NVMe.
 
+#### Limiting the history that is served
+
+A node also sends archives, states and blocks to other nodes that ask for them. This shares
+the line with its votes, and votes have no priority. When the line is full they wait in it.
+The limits are launch parameters, so no rebuild is needed; a change takes effect at the next
+start:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `--fullnode-ratelimit-heavy <N>` | 64 | slices of up to 2 MiB, of archives and states, in each window |
+| `--fullnode-ratelimit-medium <N>` | 72 | blocks and proofs in each window |
+| `--fullnode-ratelimit-global <N>` | 96 | heavy and medium requests together in each window |
+| `--fullnode-ratelimit-window-size <seconds>` | 1.0 | length of the window for all of these |
+
+The public network and the internal networks of the validators are counted separately, each with
+these limits, so a validator that serves both can send up to twice as much. While it is isolated
+only the internal ones are left.
+
+Heavy requests can take up to `N * 16.8 / window` Mbit/s: about 1,070 Mbit/s with the defaults,
+if somebody really asks for that much. In a test that filled a line of 1 Gbit/s in this way, the
+final certificates of the blocks of that validator came later. On a small line, lower `N` first.
+The smallest `N` that the node accepts is 29, about 490 Mbit/s; with less, one peer could not load
+the largest piece that it needs, and the node refuses to start and says so (a window of 0 turns all
+of these limits off). To go below that, make the window longer: `N = 29` with a window of 4 seconds
+is about 120 Mbit/s on average. The slices of a window may still leave in one burst, and a longer
+window slows down blocks and proofs in the same way.
+
+For example, for a line of 1 Gbit/s that should keep half of it free of history. This is right for
+a validator that serves on one side only, as while it is isolated:
+
+```
+--fullnode-ratelimit-heavy 29
+```
+
+If it serves the public network and the internal ones, both together need half of that each:
+
+```
+--fullnode-ratelimit-heavy 29 --fullnode-ratelimit-window-size 2
+```
+
+A lower limit shortens the wait of the votes, but does not remove it as long as somebody asks for
+all that the node gives.
+
 ### Storage
 
 The database must be on NVMe, on a testnet as well as in production. A
@@ -759,6 +802,8 @@ These parameters are required for the node to accept external connections (lite-
 - `--celldb-cache-min-size <bytes>`: explicit CellDB RocksDB block-cache floor
 - `--celldb-cell-cache-max-size <N>`: maximum V2 Cell-object cache entries (default: 1,000,000)
 - `--parallel-validation`: enable account-level parallel validation
+- `--fullnode-ratelimit-heavy <N>`: history served in each window, see
+  [Limiting the history that is served](#limiting-the-history-that-is-served)
 - `--collect-validator-telemetry`: export validator telemetry
 - `--db-event-fifo`: publish DB events
 - `--exporter-address`: bind metrics exporter
@@ -860,7 +905,10 @@ lite-client -C /data/tos-global.json -v 0 -c "last" -c "quit"
 
 Wait for the old process to exit before starting the new one: while it still
 holds `<db>/config.json.lock`, the new engine exits with status 2. Check the
-release notes for changed defaults before restarting; for example, retired
+release notes for changed defaults before restarting. Upgrade nodes that are
+still catching up first, or let them finish: a release from before queries were
+refused at once gives up a saved state at the first refusal of an upgraded node,
+loses the part it has and starts again. As another example, retired
 consensus databases are now deleted unless
 `--disable-validator-consensus-cleanup` is given.
 

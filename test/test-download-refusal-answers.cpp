@@ -30,10 +30,10 @@
 // version is unknown and falls back to single blocks for that peer.
 //
 // One persistent-state download runs over two real QUIC nodes instead of the
-// stand-in transport, with the production limits: the peer leaves the slice
-// past its heavy window unanswered, and the download must ask for that slice
+// stand-in transport, with the production limits: the peer refuses the slice
+// past its heavy window three times, and the download must ask for that slice
 // again and finish with the bytes it already had. Only the transport decides
-// what error an unanswered query ends with, so a stand-in cannot show this.
+// what error a refused query ends with, so a stand-in cannot show this.
 
 #include <atomic>
 #include <cstdio>
@@ -61,10 +61,12 @@
 #include "td/actor/actor.h"
 #include "td/utils/Time.h"
 #include "td/utils/crypto.h"
+#include "td/utils/filesystem.h"
 #include "td/utils/logging.h"
 #include "td/utils/port/path.h"
 #include "tl-utils/tl-utils.hpp"
 #include "tos/tos-tl.hpp"
+#include "validator/downloaders/wait-block-state.hpp"
 #include "validator/fabric.h"
 #include "validator/full-node-shard-admission.h"
 #include "validator/full-node-shard.hpp"
@@ -354,7 +356,6 @@ class FakeOverlays : public overlay::Overlays {
                                 overlay::OverlayPrivacyRules, td::string, overlay::OverlayOptions) override {
   }
   void create_semiprivate_overlay(adnl::AdnlNodeIdShort, overlay::OverlayIdFull, std::vector<adnl::AdnlNodeIdShort>,
-                                  std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate,
                                   std::unique_ptr<Callback>, overlay::OverlayPrivacyRules, td::string,
                                   overlay::OverlayOptions) override {
   }
@@ -393,16 +394,18 @@ class FakeOverlays : public overlay::Overlays {
       td::Promise<std::vector<tl_object_ptr<tos_api::overlay_plumtreeStatsRecord>>> promise) override {
     promise.set_value({});
   }
-  void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, overlay::OverlayPrivacyRules) override {
+  void set_privacy_rules(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, overlay::OverlayPrivacyRules,
+                         td::uint64) override {
   }
   void update_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, PublicKeyHash,
                           std::shared_ptr<overlay::Certificate>) override {
   }
-  void update_member_certificate(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
-                                 overlay::OverlayMemberCertificate) override {
+  void update_semiprivate_authorized_nodes(adnl::AdnlNodeIdShort, overlay::OverlayIdShort,
+                                           std::vector<adnl::AdnlNodeIdShort>, std::vector<adnl::AdnlNodeIdShort>,
+                                           td::uint64) override {
   }
   void update_root_member_list(adnl::AdnlNodeIdShort, overlay::OverlayIdShort, std::vector<adnl::AdnlNodeIdShort>,
-                               std::vector<PublicKeyHash>, overlay::OverlayMemberCertificate) override {
+                               overlay::OverlayPrivacyRules, td::uint64) override {
   }
   void get_stats(td::Promise<tl_object_ptr<tos_api::engine_validator_overlaysStats>> promise) override {
     promise.set_error(td::Status::Error("no stats"));
@@ -468,6 +471,16 @@ class Manager : public ValidatorManagerImpl {
                             td::Promise<td::BufferSlice> promise) override {
     promise.set_error(td::Status::Error(ErrorCode::notready, "not stored"));
   }
+  void try_get_static_file(FileHash, td::Promise<td::BufferSlice> promise) override {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "no such file"));
+  }
+  // Every peer refuses.
+  void send_get_zero_state_request(BlockIdExt, td::uint32, td::Promise<DownloadedPersistentState> promise) override {
+    zero_state_requests++;
+    promise.set_error(td::Status::Error(ErrorCode::failure, "stream closed"));
+  }
+  std::atomic<int> zero_state_requests{0};
+
   void register_stats_provider(
       td::uint64, std::string,
       std::function<void(td::Promise<std::vector<std::pair<std::string, std::string>>>)>) override {
@@ -579,6 +592,12 @@ class Harness {
 
   td::actor::ActorId<ValidatorManagerInterface> manager() {
     return manager_.get();
+  }
+  td::actor::ActorId<ValidatorManager> validator_manager() {
+    return manager_.get();
+  }
+  Manager &manager_unsafe() {
+    return manager_.get_actor_unsafe();
   }
   // A directory downloads may write their temporary files into.
   const std::string &root() const {
@@ -721,13 +740,18 @@ class ArchiveShard : public FullNodeShardImpl {
                           {}, {}, false, false) {
   }
 
+  void download_archive(BlockSeqno seqno, ShardIdFull shard, ArchiveDownloadDir dir, td::Timestamp timeout,
+                        td::uint32 window, bool speculative, td::Promise<std::string> promise) {
+    download_route().download_archive(seqno, shard, std::move(dir), timeout, window, speculative, std::move(promise));
+  }
+
   void start_up() override {
     const auto alternate = node_id(0x33);
-    got_neighbours({k_server, alternate});
+    download_route().got_neighbours({k_server, alternate});
     // Only k_server can win the normal weighted draw, even on the second
     // call: a notready answer is a transport success, not a rank penalty.
     for (int i = 0; i < 100; ++i) {
-      update_neighbour_stats(alternate, 0, false);
+      download_route().update_neighbour_stats(alternate, 0, false);
     }
   }
 };
@@ -773,8 +797,8 @@ void parallel_archive(Harness &h, bool all_missing, bool failed_primary, bool di
   auto start = td::Timestamp::now();
   h.run([&] {
     shard = td::actor::create_actor<ColdArchiveShard>("parallel-archive", overlays, h.manager());
-    td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100, ShardIdFull{masterchainId},
-                            h.root(), td::Timestamp::in(10), 4u, true, outcome->promise(outcome));
+    td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 100, ShardIdFull{masterchainId}, h.root(),
+                            td::Timestamp::in(10), 4u, true, outcome->promise(outcome));
   });
   if (all_missing) {
     require_refusal_is_retryable(h, outcome, start, 10, "both archive peers missing");
@@ -785,7 +809,8 @@ void parallel_archive(Harness &h, bool all_missing, bool failed_primary, bool di
     h.wait_until([&] { return outcome->done(); }, "parallel transfer did not finish");
     std::unique_lock lock(outcome->mutex);
     if (interrupted) {
-      require(outcome->result->is_error() && first->sent().size() == 3 && second->sent().size() == 1,
+      // The query for the archive, its first slice, and the second slice with its two retries.
+      require(outcome->result->is_error() && first->sent().size() == 5 && second->sent().size() == 1,
               "resumed a partial download from another package");
     } else {
       require(outcome->result->is_ok(), "single-source recovery failed");
@@ -818,7 +843,7 @@ void retry_archive_provider(Harness &h, bool unreadable, bool predicted = false)
     second->next_window();
     auto result = std::make_shared<Outcome<std::string>>();
     h.run([&] {
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100,
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 100,
                               predicted ? ShardIdFull{basechainId, shardIdAll} : ShardIdFull{masterchainId}, h.root(),
                               td::Timestamp::in(10), 4u, predicted, result->promise(result));
     });
@@ -851,7 +876,7 @@ void live_archive_shutdown(Harness &h) {
   td::actor::ActorOwn<ColdArchiveShard> shard;
   h.run([&] {
     shard = td::actor::create_actor<ColdArchiveShard>("live-archive", overlays, h.manager());
-    td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 200, ShardIdFull{masterchainId},
+    td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 200, ShardIdFull{masterchainId},
                             ArchiveDownloadDir{path, owner}, td::Timestamp::in(10), 4u, true, result->promise(result));
   });
   h.wait_until([&] { return server->held() == 1; }, "did not hold second archive read");
@@ -896,7 +921,7 @@ void exhausted_archive_probes(Harness &h, bool base, bool primary_responds = fal
     }
     auto result = std::make_shared<Outcome<std::string>>();
     h.run([&] {
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, height,
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, height,
                               base ? ShardIdFull{basechainId, shardIdAll} : ShardIdFull{masterchainId}, h.root(),
                               td::Timestamp::in(10), 4u, speculative, result->promise(result));
     });
@@ -947,9 +972,8 @@ void promoted_archive_provider(Harness &h, bool late) {
     }
     auto result = std::make_shared<Outcome<std::string>>();
     h.run([&] {
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100,
-                              ShardIdFull{basechainId, shardIdAll}, h.root(), td::Timestamp::in(10), 4u, false,
-                              result->promise(result));
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 100, ShardIdFull{basechainId, shardIdAll},
+                              h.root(), td::Timestamp::in(10), 4u, false, result->promise(result));
     });
     return result;
   };
@@ -998,7 +1022,7 @@ void four_split_archives(Harness &h) {
     auto result = results.emplace_back(std::make_shared<Outcome<std::string>>());
     h.run([&] {
       auto prefix = ShardIdFull{basechainId, (2ULL * i + 1) << 61};
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100, prefix, h.root(),
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 100, prefix, h.root(),
                               td::Timestamp::in(10), 4u, false, result->promise(result));
     });
     h.wait_until([&] { return server->held() > i || result->done(); }, "missing split probe");
@@ -1032,7 +1056,7 @@ void cold_archive_history(Harness &h) {
     second->next_window();
     auto result = std::make_shared<Outcome<std::string>>();
     h.run([&] {
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, seqno, prefix, h.root(),
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, seqno, prefix, h.root(),
                               td::Timestamp::in(10), 4u, false, result->promise(result));
     });
     h.wait_until([&] { return result->done(); }, "cold archive request stalled");
@@ -1060,8 +1084,8 @@ void archive_retry_round_trip(Harness &h) {
     auto outcome = std::make_shared<Outcome<std::string>>();
     auto start = td::Timestamp::now();
     h.run([&] {
-      td::actor::send_closure(shard.get(), &FullNodeShardImpl::download_archive, 100, ShardIdFull{masterchainId},
-                              h.root(), td::Timestamp::in(10), 0u, false, outcome->promise(outcome));
+      td::actor::send_closure(shard.get(), &ArchiveShard::download_archive, 100, ShardIdFull{masterchainId}, h.root(),
+                              td::Timestamp::in(10), 0u, false, outcome->promise(outcome));
     });
     require_refusal_is_retryable(h, outcome, start, 10, "archive round trip");
   };
@@ -1088,8 +1112,8 @@ void archive_retry_selection() {
   // deterministically selects the peer that just reported the gap.
   archive.unreliability = 100;
   auto pick = [&](BlockSeqno seq, ShardIdFull prefix, td::Timestamp when) {
-    FullNodeShardImpl::ArchiveRequest request{prefix, seq, when};
-    return FullNodeShardImpl::select_neighbour(peers, 0, 0, &request).adnl_id;
+    DownloadRoute::ArchiveRequest request{prefix, seq, when};
+    return DownloadRoute::select_neighbour(peers, 0, 0, &request).adnl_id;
   };
   require(pick(100, shard, now) == other, "archive retry chose the peer reporting a missing package");
   require(pick(101, shard, now) == other, "next legacy slice forgot the recent retention gap");
@@ -1097,7 +1121,7 @@ void archive_retry_selection() {
   require(pick(4196, shard, now) == k_server, "distant archives must be selectable");
   require(pick(100, ShardIdFull{0}, now) == k_server, "unrelated shard suppressed");
   require(pick(100, shard, until) == k_server, "expired gap still suppressed");
-  require(FullNodeShardImpl::select_neighbour(peers, 0, 0, nullptr).adnl_id == k_server,
+  require(DownloadRoute::select_neighbour(peers, 0, 0, nullptr).adnl_id == k_server,
           "archive miss affects live traffic");
   archive.archive_miss = short_lived.archive_miss;
   require(pick(100, shard, now) == k_server, "all-missing fallback lost the normal peer set");
@@ -1209,8 +1233,9 @@ void next_blocks_from_external_master(Harness &h) {
     shard = FullNodeShard::create(ShardIdFull{masterchainId, shardIdAll}, PublicKeyHash::zero(), k_local, fill(0),
                                   FullNodeOptions{}, {}, {}, {}, {}, overlays, h.manager(), client, {}, true, false);
     auto impl = td::actor::actor_dynamic_cast<FullNodeShardImpl>(shard.get());
-    td::actor::send_closure(impl, &FullNodeShardImpl::download_next_blocks, create_empty_block_handle(prev),
-                            downloaded->promise(downloaded));
+    td::actor::send_closure(impl, &FullNodeShardImpl::with_route, [=](td::Result<DownloadRoute *> route) {
+      route.move_as_ok()->download_next_blocks(create_empty_block_handle(prev), downloaded->promise(downloaded));
+    });
   });
   h.wait_until([&] { return downloaded->done(); }, "external master download did not finish");
   auto sent = server->sent();
@@ -1811,11 +1836,11 @@ struct QuicNode {
 // Marks the test's queries for the serving node's ADNL subscription.
 constexpr char k_quic_prefix = 'D';
 
-// Serves one persistent state through the production admission. Its clock
-// stands still until a slice is refused, so that slice is the one past the
+// Serves one persistent state or archive through the production admission. Its
+// clock stands still until a slice is refused, so that slice is the one past the
 // window on a host of any speed, and then moves into the next window.
-struct StateServer {
-  std::string state;
+struct SliceServer {
+  std::string data;
   ShardQueryAdmission admission{
       make_full_node_rate_limiter(full_node_rate_limits(k_default_ratelimit_window_size, k_default_ratelimit_global,
                                                         k_default_ratelimit_heavy, k_default_ratelimit_medium)),
@@ -1826,9 +1851,9 @@ struct StateServer {
   std::vector<td::int64> refused;
 };
 
-class StateServerCallback : public adnl::Adnl::Callback {
+class SliceServerCallback : public adnl::Adnl::Callback {
  public:
-  explicit StateServerCallback(std::shared_ptr<StateServer> server) : server_(std::move(server)) {
+  explicit SliceServerCallback(std::shared_ptr<SliceServer> server) : server_(std::move(server)) {
   }
   void receive_message(adnl::AdnlNodeIdShort, adnl::AdnlNodeIdShort, td::BufferSlice) override {
   }
@@ -1841,16 +1866,21 @@ class StateServerCallback : public adnl::Adnl::Callback {
       return;
     }
     auto parsed = fetch_tl_object<tos_api::Function>(data.clone(), true);
-    require_ok(parsed, "state query");
+    require_ok(parsed, "slice server query");
     td::int64 offset = -1;
     if (parsed.ok()->get_id() == tos_api::tosNode_downloadPersistentStateSliceV2::ID) {
       offset = static_cast<const tos_api::tosNode_downloadPersistentStateSliceV2 &>(*parsed.ok()).offset_;
+    } else if (parsed.ok()->get_id() == tos_api::tosNode_getArchiveSlice::ID) {
+      offset = static_cast<const tos_api::tosNode_getArchiveSlice &>(*parsed.ok()).offset_;
     }
     auto answer = adnl::ignore_answer_metadata(std::move(promise));
     auto function = server_->admission.admit_or_answer(src, std::move(data), answer, td::Timestamp::at(server_->clock));
     if (!function) {
       server_->refused.push_back(offset);
-      server_->clock += 2.0 * k_default_ratelimit_window_size;
+      // The window stays full for more retries than a download allows a silent peer.
+      if (server_->refused.size() == 3) {
+        server_->clock += 2.0 * k_default_ratelimit_window_size;
+      }
       return;
     }
     promise = adnl::drop_answer_metadata(std::move(answer));
@@ -1860,22 +1890,31 @@ class StateServerCallback : public adnl::Adnl::Callback {
         return;
       case tos_api::tosNode_getPersistentStateSizeV2::ID:
         promise.set_value(create_serialize_tl_object<tos_api::tosNode_persistentStateSize>(
-            static_cast<td::int64>(server_->state.size())));
+            static_cast<td::int64>(server_->data.size())));
         return;
-      case tos_api::tosNode_downloadPersistentStateSliceV2::ID: {
-        const auto &slice = static_cast<const tos_api::tosNode_downloadPersistentStateSliceV2 &>(*function);
-        server_->served.push_back(offset);
-        promise.set_value(td::BufferSlice(
-            server_->state.substr(static_cast<size_t>(slice.offset_), static_cast<size_t>(slice.max_size_))));
+      case tos_api::tosNode_getArchiveInfo::ID:
+        promise.set_value(create_serialize_tl_object<tos_api::tosNode_archiveInfo>(7));
         return;
-      }
+      case tos_api::tosNode_downloadPersistentStateSliceV2::ID:
+        serve(static_cast<const tos_api::tosNode_downloadPersistentStateSliceV2 &>(*function), std::move(promise));
+        return;
+      case tos_api::tosNode_getArchiveSlice::ID:
+        serve(static_cast<const tos_api::tosNode_getArchiveSlice &>(*function), std::move(promise));
+        return;
       default:
-        fail("unexpected query to the state server");
+        fail("unexpected query to the slice server");
     }
   }
 
  private:
-  std::shared_ptr<StateServer> server_;
+  template <class Slice>
+  void serve(const Slice &slice, td::Promise<td::BufferSlice> promise) {
+    server_->served.push_back(slice.offset_);
+    promise.set_value(td::BufferSlice(
+        server_->data.substr(static_cast<size_t>(slice.offset_), static_cast<size_t>(slice.max_size_))));
+  }
+
+  std::shared_ptr<SliceServer> server_;
 };
 
 // Hands overlay queries to the node's QUIC sender, as the overlay manager does.
@@ -1950,15 +1989,17 @@ struct ReservedQuicPorts {
   }
 };
 
-void resumed_state_over_quic(Harness &h) {
+void resumed_download_over_quic(Harness &h, bool archive) {
+  const std::string what = archive ? "archive" : "state";
   // The heavy window admits 16 slices of 2 MiB from one source.
   constexpr td::int64 k_slice = 1 << 21;
   constexpr td::int64 k_window_slices = 16;
-  constexpr td::int64 k_slices = k_window_slices + 3;
-  auto server = std::make_shared<StateServer>();
-  server->state.resize(static_cast<size_t>(k_slices * k_slice));
-  for (size_t i = 0; i < server->state.size(); i++) {
-    server->state[i] = static_cast<char>((i * 31) ^ (i >> 21) ^ (i >> 9));
+  const td::int64 slices = k_window_slices + (archive ? 1 : 3);
+  auto server = std::make_shared<SliceServer>();
+  // The end of an archive is known by a slice that is not full.
+  server->data.resize(static_cast<size_t>(slices * k_slice - (archive ? k_slice / 2 : 0)));
+  for (size_t i = 0; i < server->data.size(); i++) {
+    server->data[i] = static_cast<char>((i * 31) ^ (i >> 21) ^ (i >> 9));
   }
 
   ReservedQuicPorts ports;
@@ -1971,7 +2012,7 @@ void resumed_state_over_quic(Harness &h) {
     provider->add_peer(*requester);
     server->admission.start();
     td::actor::send_closure(provider->adnl, &adnl::Adnl::subscribe, provider->id, std::string(1, k_quic_prefix),
-                            std::make_unique<StateServerCallback>(server));
+                            std::make_unique<SliceServerCallback>(server));
     overlays = td::actor::create_actor<QuicOverlays>("quic overlays", requester->quic.get());
   });
 
@@ -1996,28 +2037,48 @@ void resumed_state_over_quic(Harness &h) {
   BlockIdExt id{basechainId, shardIdAll, 30, fill(0x56), fill(0x57)};
   BlockIdExt masterchain_id{masterchainId, shardIdAll, 40, fill(0x58), fill(0x59)};
   auto outcome = std::make_shared<Outcome<DownloadedPersistentState>>();
+  auto file = std::make_shared<Outcome<std::string>>();
   h.run([&] {
+    if (archive) {
+      td::actor::create_actor<DownloadArchiveSlice>(
+          "archive", 100, ShardIdFull{masterchainId}, h.root(), requester->id, k_overlay, provider->id,
+          td::Timestamp::in(120.0), h.manager(), overlays.get(), td::actor::ActorId<adnl::Adnl>{},
+          td::actor::ActorId<adnl::AdnlExtClient>{}, file->promise(file), nullptr, DownloadArchiveSlice::Plan{})
+          .release();
+      return;
+    }
     td::actor::create_actor<DownloadState>("state", id, masterchain_id, UnsplitStateType{}, requester->id, k_overlay,
                                            provider->id, 1, td::Timestamp::in(120.0), h.manager(), overlays.get(),
                                            td::actor::ActorId<adnl::Adnl>{}, td::actor::ActorId<adnl::AdnlExtClient>{},
                                            outcome->promise(outcome))
         .release();
   });
-  h.wait_until([&] { return outcome->done(); }, "state download over QUIC did not end", 125.0);
-  require_ok(*outcome->result, "state download over QUIC after an unanswered slice");
+  h.wait_until([&] { return outcome->done() || file->done(); }, what + " download over QUIC did not end", 125.0);
+  if (archive) {
+    require_ok(*file->result, "archive download over QUIC after a refused slice");
+  } else {
+    require_ok(*outcome->result, "state download over QUIC after a refused slice");
+  }
   {
     std::unique_lock lock(server->mutex);
-    require(server->refused == std::vector<td::int64>{k_window_slices * k_slice},
-            "the slice past the window was not refused exactly once");
+    require(server->refused == std::vector<td::int64>(3, k_window_slices * k_slice),
+            "the slice past the window was not refused exactly three times");
     std::vector<td::int64> once;
-    for (td::int64 i = 0; i < k_slices; i++) {
+    for (td::int64 i = 0; i < slices; i++) {
       once.push_back(i * k_slice);
     }
     require(server->served == once, "the download did not resume at the refused slice");
   }
-  auto state = outcome->result->move_as_ok();
-  require(state.is_memory() && state.memory().data.as_slice() == td::Slice(server->state),
-          "the resumed download has different bytes");
+  if (archive) {
+    auto path = file->result->move_as_ok();
+    auto bytes = td::read_file_str(path);
+    require(bytes.is_ok() && bytes.ok() == server->data, "the resumed archive has different bytes");
+    td::unlink(path).ensure();
+  } else {
+    auto state = outcome->result->move_as_ok();
+    require(state.is_memory() && state.memory().data.as_slice() == td::Slice(server->data),
+            "the resumed download has different bytes");
+  }
 
   h.run([&] {
     overlays.reset();
@@ -2029,7 +2090,24 @@ void resumed_state_over_quic(Harness &h) {
     }
   });
   h.settle(0.2);
-  std::printf("  ok: a state download over QUIC resumes after an unanswered slice\n");
+  std::printf("  ok: an interrupted %s download over QUIC resumes at the refused slice\n", what.c_str());
+}
+
+// A node without its zero state asks again after a pause when a peer refuses.
+void refused_zero_state(Harness &h) {
+  BlockIdExt id{masterchainId, shardIdAll, 0, fill(0x61), fill(0x62)};
+  auto outcome = std::make_shared<Outcome<td::Ref<ShardState>>>();
+  h.run([&] {
+    td::actor::create_actor<WaitBlockState>(
+        "waitstate", create_empty_block_handle(id), 0, td::Ref<ValidatorManagerOptions>{}, td::Ref<MasterchainState>{},
+        h.validator_manager(), td::Timestamp::in(1.0), td::Promise<td::Ref<ShardState>>{}, outcome->promise(outcome))
+        .release();
+  });
+  h.wait_until([&] { return outcome->done(); }, "the wait for a refused zero state did not end");
+  require_error(*outcome->result, ErrorCode::timeout, "refused zero state");
+  int requests = h.manager_unsafe().zero_state_requests;
+  require(requests >= 2 && requests <= 11, "a refused zero state was requested " + std::to_string(requests) + " times");
+  std::printf("  ok: a refused zero state is requested again after a pause\n");
 }
 
 }  // namespace
@@ -2041,7 +2119,9 @@ int main() {
   next_blocks_request_size();
   late_capabilities_reply();
   Harness harness;
-  resumed_state_over_quic(harness);
+  resumed_download_over_quic(harness, false);
+  resumed_download_over_quic(harness, true);
+  refused_zero_state(harness);
   archive_retry_round_trip(harness);
   exhausted_archive_probes(harness, true, true);
   exhausted_archive_probes(harness, false, true);

@@ -60,7 +60,8 @@ class AdnlLocalId : public td::actor::Actor {
   void deliver_query(AdnlNodeIdShort src, td::BufferSlice data, td::Promise<td::BufferSlice> promise);
   void deliver_query_ex(AdnlNodeIdShort src, td::BufferSlice data, td::Promise<AdnlQueryAnswer> promise);
   void receive(td::IPAddress addr, td::BufferSlice data);
-  td::actor::Task<> receive_coro(td::IPAddress addr, td::BufferSlice data);
+  void receive_decrypted(td::uint64 packet_number, td::IPAddress addr, td::Result<td::BufferSlice> data,
+                         size_t data_size);
 
   void subscribe(std::string prefix, std::unique_ptr<AdnlPeerTable::Callback> callback);
   void unsubscribe(std::string prefix);
@@ -115,6 +116,11 @@ class AdnlLocalId : public td::actor::Actor {
     std::set<AdnlNodeIdShort> recent_inbound_peers;
   };
   PreauthGate<InboundSourceState> inbound_sources_{MAX_PREAUTH_SOURCES, 75, 0.33};
+  // Of the packets that are being decrypted. After the gate and the budget, which they refer to.
+  std::map<td::uint64, PreauthGate<InboundSourceState>::Ticket> decrypting_packets_;
+  td::uint64 last_decrypting_packet_ = 0;
+  td::Status process_decrypted_packet(InboundSourceState &source, td::IPAddress addr,
+                                      td::Result<td::BufferSlice> result, size_t data_size);
   struct PacketStats {
     double ts_start = 0.0, ts_end = 0.0;
 
