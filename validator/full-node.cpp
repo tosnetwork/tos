@@ -558,8 +558,12 @@ void FullNodeImpl::update_internal_overlays() {
   // cached from the masterchain state here; a custom overlay reads it when it is (re-)created. It is
   // not re-applied to a live overlay: that would have to tear the old actor down while its replacement
   // shares the same overlay id, and the late teardown would delete the replacement's registration.
-  // Overlays created after the gate turns on sign with the new form; existing ones take it on their
-  // next recreation (an adnl-id or config change, or a restart at the protocol-3 flag day).
+  // This cache is false until the first masterchain state is seen, and a saved custom overlay can be
+  // constructed before then (startup loads it without waiting for the first state), freezing the
+  // legacy form on that actor even if protocol 3 is already active. A restart does not reliably fix
+  // this because the same ordering can recur. Protocol 0-2 are unaffected (the gate is false either
+  // way); before protocol 3 is activated the format must instead be initialized once from the first
+  // masterchain state, before two-step traffic starts, while keeping the no-replacement behavior.
   auto new_consensus_config = last_masterchain_state_->get_new_consensus_config(masterchainId);
   custom_overlay_twostep_sign_overlay_id_ =
       new_consensus_config && new_consensus_config.value().twostep_sign_overlay_id();
