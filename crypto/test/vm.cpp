@@ -97,6 +97,43 @@ TEST(VM, simple) {
   test_run_vm("ABCBABABABA");
 }
 
+// The size a copy will have is asked for before the copy is made, to charge for it. A request
+// the copy refuses must have size zero, so that nothing is charged and the refusal is reported.
+TEST(VM, size_of_a_refused_stack_copy_is_zero) {
+  vm::Stack from, to;
+  for (int i = 0; i < 5; i++) {
+    from.push_smallint(i);
+  }
+  to.push_smallint(7);
+
+  ASSERT_EQ(0u, from.split_top_result_size(6));
+  ASSERT_EQ(0u, from.split_top_result_size(3, 3));
+  ASSERT_TRUE(from.split_top(6).is_null());
+  ASSERT_TRUE(from.split_top(3, 3).is_null());
+  ASSERT_EQ(5, from.depth());
+
+  ASSERT_EQ(0u, to.move_from_stack_result_size(from, 6));
+  bool refused = false;
+  try {
+    to.move_from_stack(from, 6);
+  } catch (vm::VmError &error) {
+    refused = error.get_errno() == static_cast<int>(vm::Excno::stk_und);
+  }
+  ASSERT_TRUE(refused);
+  ASSERT_EQ(5, from.depth());
+  ASSERT_EQ(1, to.depth());
+
+  ASSERT_EQ(3u, from.split_top_result_size(3, 2));
+  ASSERT_EQ(3, from.split_top(3, 2)->depth());
+  ASSERT_EQ(0, from.depth());
+
+  from.push_smallint(1);
+  from.push_smallint(2);
+  ASSERT_EQ(3u, to.move_from_stack_result_size(from, 2));
+  to.move_from_stack(from, 2);
+  ASSERT_EQ(3, to.depth());
+}
+
 TEST(VM, sha256_canonical_snake) {
   vm::init_vm().ensure();
   std::string first(120, 'a');

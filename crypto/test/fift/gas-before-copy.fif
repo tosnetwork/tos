@@ -1,0 +1,61 @@
+"Asm.fif" include
+// Each operation that charges gas for copying a stack or a tuple is run under every gas limit
+// from zero to the limit it needs, and one more. Each line is: the limit, the exit code, the gas
+// reported and the number of values left. A charge made before its copy and one made after it
+// must give the same lines. The lines hold what is charged and when the gas runs out; they do
+// not hold the values left, and a check that never fails here is not placed by them.
+variable Code  variable Limit  variable Exit  variable Gas  variable Left  variable Last
+// The machine takes the whole stack as its own, so nothing else is kept on it.
+{ Limit ! Code @ Limit @ 8 runvmx Gas ! Exit ! depth Left ! { depth 0> } { drop } while } : run-under
+{ Limit @ . Exit @ . Gas @ . Left @ . cr } : show
+{ Code ! type cr
+  1000000 run-under Gas @ 1+ Last !
+  0 Limit !
+  { Limit @ Last @ <= } { Limit @ run-under show Limit @ 1+ Limit ! } while
+} : sweep
+
+"RUNVM"
+<{ 1 INT { DUP } 39 times 39 INT <{ }>s PUSHSLICE 0 RUNVM }>s sweep
+"SETCONTVARARGS twice, then CALLXVARARGS into the continuation's own stack"
+<{ 1 INT { DUP } 39 times CONT:<{ }> 20 INT -1 INT SETCONTVARARGS 18 INT -1 INT SETCONTVARARGS
+   2 INT -1 INT CALLXVARARGS }>s sweep
+"CALLXVARARGS"
+<{ 1 INT { DUP } 39 times CONT:<{ }> 38 INT -1 INT CALLXVARARGS }>s sweep
+"JMPXVARARGS"
+<{ 1 INT { DUP } 39 times CONT:<{ }> 38 INT JMPXVARARGS }>s sweep
+"CALLXVARARGS to a continuation that keeps no stack or registers of its own"
+<{ 1 INT { DUP } 39 times c0 PUSH 38 INT -1 INT CALLXVARARGS }>s sweep
+"JMPXVARARGS to a continuation that keeps no stack or registers of its own"
+<{ 1 INT { DUP } 39 times c0 PUSH 38 INT JMPXVARARGS }>s sweep
+"SETCONTVARARGS, then JMPXVARARGS into the continuation's own stack"
+<{ 1 INT { DUP } 39 times CONT:<{ }> 36 INT -1 INT SETCONTVARARGS 2 INT JMPXVARARGS }>s sweep
+"RETURNVARARGS twice"
+<{ 1 INT { DUP } 39 times 5 INT RETURNVARARGS 3 INT RETURNVARARGS }>s sweep
+"BLESSVARARGS"
+<{ 1 INT { DUP } 39 times <{ }>s PUSHSLICE 38 INT -1 INT BLESSVARARGS }>s sweep
+"CALLCCVARARGS"
+<{ 1 INT { DUP } 39 times CONT:<{ }> 38 INT -1 INT CALLCCVARARGS }>s sweep
+"TUPLEVAR and UNTUPLEVAR"
+<{ 1 INT { DUP } 39 times 40 INT TUPLEVAR 40 INT UNTUPLEVAR }>s sweep
+"TUPLE, SETINDEX, TPUSH, TPOP, SETINDEXQ on a tuple and on null"
+<{ 1 INT { DUP } 14 times 15 TUPLE 7 INT 3 SETINDEX 7 INT TPUSH TPOP DROP
+   7 INT 14 SETINDEXQ 7 INT 5 SETINDEXQ PUSHNULL 7 INT 9 SETINDEXQ }>s sweep
+"SETGLOB: a new index, an index that is there, a longer one"
+<{ 7 INT 20 SETGLOB 8 INT 3 SETGLOB 9 INT 30 SETGLOB }>s sweep
+"RANDU256, SETRAND, ADDRAND, RAND"
+<{ 1 INT { DUP } 9 times 10 TUPLE SINGLE c7 POP
+   RANDU256 DROP 5 INT SETRAND 6 INT ADDRAND 10 INT RAND DROP }>s sweep
+"SETRAND and ADDRAND while another reference holds the context"
+<{ 1 INT { DUP } 9 times 10 TUPLE SINGLE c7 POP
+   c7 PUSH 5 INT SETRAND c7 PUSH 6 INT ADDRAND c7 PUSH RANDU256 DROP }>s sweep
+// A request for more values than there are ends in an underflow at every limit that reaches it.
+// An earlier check of each operation refuses these; the sizes the copies themselves refuse are
+// tested in vm.cpp.
+"CALLXVARARGS asks for more than the stack holds"
+<{ 1 INT { DUP } 39 times CONT:<{ }> 60 INT -1 INT CALLXVARARGS }>s sweep
+"SETCONTVARARGS asks for more than the stack holds"
+<{ 1 INT { DUP } 39 times CONT:<{ }> 60 INT -1 INT SETCONTVARARGS }>s sweep
+"BLESSVARARGS asks for more than the stack holds"
+<{ 1 INT { DUP } 39 times <{ }>s PUSHSLICE 60 INT -1 INT BLESSVARARGS }>s sweep
+"JMPXVARARGS asks for more than the stack holds"
+<{ 1 INT { DUP } 39 times CONT:<{ }> 60 INT JMPXVARARGS }>s sweep
