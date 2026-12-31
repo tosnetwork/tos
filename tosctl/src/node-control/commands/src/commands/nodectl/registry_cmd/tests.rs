@@ -1087,6 +1087,29 @@ async fn a_refusal_keeps_what_has_been_seen() {
     }
 }
 
+/// The same when the older state shows just what is wanted, or an address where none is wanted.
+#[tokio::test]
+async fn an_older_state_does_not_match_after_a_run_without_a_message() {
+    for (older, now, then, outcome, sent) in [
+        (Some(NEW), Some(OLD), Some(NEW), Outcome::Done, 1),
+        (Some(OLD), None, None, Outcome::NothingToDo, 0),
+        (None, Some(OLD), None, Outcome::Done, 1),
+    ] {
+        let chain = FakeChain::new(row(WALLET, older));
+        let before = chain.registry_now();
+        chain.change(|state| {
+            state.row = row(WALLET, now);
+            append(&mut state.registry_steps, 2000, id(3), vec![], None);
+        });
+        let mut desk = Desk::new();
+        assert_eq!(desk.run(&chain, &pooled(), now).await.unwrap(), Outcome::NothingToDo);
+        chain.show_later(0, 1, &before);
+        let what = format!("{older:?} before, {now:?} now, {then:?} wanted");
+        assert_eq!(desk.run(&chain, &pooled(), then).await.unwrap(), outcome, "{what}");
+        assert_eq!(chain.sent(), sent, "{what}");
+    }
+}
+
 /// A run that sends nothing has no message to record, but what it has seen counts as well.
 #[tokio::test]
 async fn what_a_run_without_a_message_has_seen_counts() {

@@ -103,6 +103,7 @@ in rustPlatform.buildRustPackage ({
     "commands::nodectl::registry_cmd::tests::an_endpoint_that_lags_does_not_make_it_pay_again"
     "commands::nodectl::registry_cmd::tests::an_incomplete_history_decides_nothing"
     "commands::nodectl::registry_cmd::tests::an_older_state_decides_nothing"
+    "commands::nodectl::registry_cmd::tests::an_older_state_does_not_match_after_a_run_without_a_message"
     "commands::nodectl::registry_cmd::tests::an_older_state_is_no_success"
     "commands::nodectl::registry_cmd::tests::an_older_state_of_the_wallet_makes_no_message"
     "commands::nodectl::registry_cmd::tests::an_unknown_message_stops_the_next_one_until_it_cannot_arrive"
