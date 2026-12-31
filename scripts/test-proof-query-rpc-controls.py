@@ -35,7 +35,17 @@ def main():
             raise RuntimeError("Expected exactly one proof RPC route")
         source.write_text(baseline.replace(needle, '{"getProofQueryRemoved", G,', 1))
         subprocess.run(compile_command, check=True)
-        result = subprocess.run(target, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # The failing run emits verbose binary-tagged logs that are not valid
+        # UTF-8, so decode leniently: we only inspect the returncode and the
+        # ASCII test name, never the raw bytes.
+        result = subprocess.run(
+            target,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
         (build / "proof-query-route-control.log").write_text(result.stdout)
         if result.returncode == 0:
             raise RuntimeError("Proof route removal was not detected")
