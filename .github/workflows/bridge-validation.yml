@@ -7,7 +7,6 @@ on:
   pull_request:
     branches:
       - main
-      - feat/validator-isolation
     types: [opened, reopened, synchronize]
   workflow_dispatch:
 

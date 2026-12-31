@@ -9,7 +9,7 @@ name: Windows TOS build (x86-64)
 
 on:
   pull_request:
-    branches: [main, feat/validator-isolation]
+    branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
   push:
     branches: [main]

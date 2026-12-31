@@ -14,7 +14,7 @@ on:
   # Recipe changes exercise the build on pull requests. All runs upload a
   # workflow artifact using a read-only repository token.
   pull_request:
-    branches: [main, feat/validator-isolation]
+    branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - '.github/workflows/build-tos-macos-15-arm64-release.yml'

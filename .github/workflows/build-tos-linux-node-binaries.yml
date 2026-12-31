@@ -16,7 +16,7 @@ on:
   # artifacts with a read-only token; the release collects push and dispatch
   # runs of the tag commit only (scripts/release-artifacts.py).
   pull_request:
-    branches: [main, feat/validator-isolation]
+    branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - '.github/workflows/build-tos-linux-node-binaries.yml'
