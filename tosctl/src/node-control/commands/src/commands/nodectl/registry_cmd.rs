@@ -458,6 +458,10 @@ impl Journal {
     /// before is refused. A newer one takes its place, also when it then shows something else than
     /// what is wanted, and it is in the file when this returns.
     fn see(&mut self, account: &MsgAddressInt, shown: u64) -> anyhow::Result<()> {
+        // A time that could not be written comes first, whatever is shown now.
+        if self.unwritten {
+            self.save(self.record.clone())?;
+        }
         let name = account.to_string();
         let known = self.known(&name);
         ensure!(
@@ -481,9 +485,9 @@ impl Journal {
             self.path().display()
         );
         let seen = self.record.seen.entry(name).or_default();
-        if *seen < shown || self.unwritten {
-            *seen = shown.max(*seen);
-            // Should that fail, the time counts all the same, and the next state writes it.
+        if *seen < shown {
+            *seen = shown;
+            // Should that fail, the time counts all the same, and the next look writes it.
             self.unwritten = true;
             self.save(self.record.clone())?;
         }
