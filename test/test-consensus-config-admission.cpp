@@ -222,6 +222,26 @@ TEST(ConsensusConfigAdmission, missing_workchain_entry_fails_closed) {
   ASSERT_TRUE(!admissible(only_mc, tos::basechainId));
 }
 
+TEST(ConsensusConfigAdmission, twostep_sign_overlay_id_gate_turns_on_at_protocol_3) {
+  // The overlay-id-bound two-step signing form turns on exactly at protocol
+  // version 3, read here through the real ConfigParam 30 parser. Versions 0-2
+  // keep the legacy form; version 3 (the 2-bit field maximum) binds the overlay
+  // id. Admissibility is a separate predicate -- this build does not yet run
+  // version 3 -- so the parsed config is read directly, not through admissible().
+  for (unsigned v = 0; v <= 2; ++v) {
+    auto config = make_config(make_param30(make_simplex_v2(0, v), make_simplex_v2(0, v)));
+    auto parsed = config->get_new_consensus_config(tos::masterchainId);
+    ASSERT_TRUE(static_cast<bool>(parsed));
+    ASSERT_EQ(parsed.value().protocol_version, v);
+    ASSERT_TRUE(!parsed.value().twostep_sign_overlay_id());
+  }
+  auto config = make_config(make_param30(make_simplex_v2(0, 3), make_simplex_v2(0, 3)));
+  auto parsed = config->get_new_consensus_config(tos::masterchainId);
+  ASSERT_TRUE(static_cast<bool>(parsed));
+  ASSERT_EQ(parsed.value().protocol_version, 3u);
+  ASSERT_TRUE(parsed.value().twostep_sign_overlay_id());
+}
+
 TEST(ConsensusConfigAdmission, newer_protocol_version_fails_closed) {
   // The load-bearing case: governance activates a version this build does not
   // implement. protocol_version is a 2-bit field, so MAX_SUPPORTED + 1 is a

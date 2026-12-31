@@ -113,7 +113,8 @@ struct FirstHop {
 class Fixture {
  public:
   Fixture(size_t members, size_t online, std::vector<size_t> selection, bool receiver_default = false,
-          bool sender_default = false, bool authorize = true, bool twostep_sign = false)
+          bool sender_default = false, bool authorize = true, bool twostep_sign = false,
+          td::Slice overlay_tag = "twostep-relay-test")
       : directory_(td::mkdtemp("/tmp", "twostep-relays").move_as_ok())
       , network_(std::make_shared<SimNetwork>())
       , received_(online)
@@ -138,7 +139,7 @@ class Fixture {
     std::set<adnl::AdnlNodeIdShort> selected;
     for (auto i : selection)
       selected.insert(ids_.at(i));
-    full_ = create_serialize_tl_object<tos_api::pub_overlay>(td::BufferSlice("twostep-relay-test"));
+    full_ = create_serialize_tl_object<tos_api::pub_overlay>(td::BufferSlice(overlay_tag));
     overlay_id_ = OverlayIdFull{full_.clone()}.compute_short_id();
     scheduler_.run_in_context([&] {
       errorlog::ErrorLog::create(directory_);
@@ -379,6 +380,19 @@ TEST(Twostep, OverlayIdSigningFormIsVerified) {
       Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/false);
       ASSERT_TRUE(target.replay(signed_v2.clone()).is_error());
     }
+  }
+}
+// The binding is to the overlay id itself, not merely to the fact that signing is on: with the bound
+// form on both sides, a signature made in one overlay is rejected by a peer in another. Keys are
+// shared across fixtures, so only the overlay descriptor (hence the signed overlay id) differs.
+TEST(Twostep, OverlayIdBindingRejectsAnotherOverlay) {
+  for (const std::vector<size_t>& selection : {std::vector<size_t>{0, 1, 2, 3}, std::vector<size_t>{}}) {
+    Fixture source(7, 7, selection, false, false, /*authorize=*/true, /*twostep_sign=*/true,
+                   /*overlay_tag=*/"twostep-relay-other");
+    source.send();
+    td::BufferSlice signed_elsewhere = source.captured();
+    Fixture target(7, 7, {}, false, false, /*authorize=*/true, /*twostep_sign=*/true);
+    ASSERT_TRUE(target.replay(signed_elsewhere.clone()).is_error());
   }
 }
 TEST(Twostep, SimpleRelayCountFallback) {
