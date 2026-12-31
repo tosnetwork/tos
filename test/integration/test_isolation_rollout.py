@@ -999,6 +999,12 @@ class Rows(unittest.IsolatedAsyncioTestCase):
         process = await asyncio.create_subprocess_exec("sleep", "60")
         try:
             cast(Any, town.machines["v1"].node).process_id = process.pid
+            # /proc/<pid>/cmdline is empty in the window between fork and exec, so a read
+            # that races the spawn sees Path(""); wait for the exec to land before asserting.
+            for _ in range(200):
+                if catch_up.CatchUp.program_of(cast(Any, town), "v1") == Path("sleep"):
+                    break
+                await asyncio.sleep(0.01)
             self.assertEqual(catch_up.CatchUp.program_of(cast(Any, town), "v1"), Path("sleep"))
         finally:
             process.kill()
