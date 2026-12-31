@@ -63,7 +63,12 @@ class ChainProgramsTests(unittest.TestCase):
         }
         self.assertEqual(
             found,
-            {*self.programs.REQUIRED, "crypto/smartcont/auto/a.fif", "toslib/libtoslibjson.so.0.5"},
+            {
+                *self.programs.REQUIRED,
+                "crypto/smartcont/auto/a.fif",
+                "toslib/libtoslibjson.so.0.5",
+                "chain-programs.json",
+            },
         )
         self.assertTrue(library.is_symlink())
         self.assertTrue(os.access(self.root / "build/crypto/func", os.X_OK))
@@ -81,6 +86,21 @@ class ChainProgramsTests(unittest.TestCase):
         self.engine("0" * 40)
         with self.assertRaisesRegex(SystemExit, "not built from"):
             self.programs.pack(self.root, self.archive)
+
+    def test_a_program_changed_after_unpacking_is_refused(self):
+        self.programs.pack(self.root, self.archive)
+        (self.root / "build").rename(self.root / "whole")
+        self.programs.unpack(self.root, self.archive)
+        self.programs.verify(self.root)
+        contract = self.root / "build/slice1-gas-parity/token-minter-func.boc"
+        contract.write_text("other")
+        with self.assertRaisesRegex(SystemExit, "token-minter-func"):
+            self.programs.verify(self.root)
+        contract.write_text("x")
+        manifest = self.root / self.programs.MANIFEST
+        manifest.write_text(manifest.read_text().replace(self.head, "0" * 40))
+        with self.assertRaisesRegex(SystemExit, "are from 0"):
+            self.programs.verify(self.root)
 
     def test_an_existing_build_tree_is_not_mixed_with_the_archive(self):
         self.programs.pack(self.root, self.archive)

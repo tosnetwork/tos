@@ -134,6 +134,10 @@ def record_provenance() -> None:
         "--target",
         "slice1_gas_parity_contracts",
     ]
+    if (REPO / "build/chain-programs.json").exists():
+        # The programs came from the job that built them. This tree has no objects to build
+        # from, so the contracts are checked against the manifest of that build instead.
+        build_command = [sys.executable, "scripts/chain-programs.py", "verify"]
     build = subprocess.run(build_command, cwd=REPO, capture_output=True)
     (WORKDIR / "boc-build.json").write_text(
         json.dumps(

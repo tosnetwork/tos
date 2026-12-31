@@ -315,6 +315,35 @@ CHAIN_PARTS = {
 # The building job starts no network, so it has no node logs to retain.
 NETWORK_JOBS = tuple(name for name in CHAIN_PARTS if name != "chain-programs")
 
+# Each job prepares what its own steps use; what another job prepared does not count.
+PYTHON_SETUP = """      - name: Prepare generated Python API and dependencies
+        run: |
+          uv sync --no-dev
+          uv run test/tostester/generate_tl.py
+
+"""
+RUST_SETUP = """      - name: Install repository-pinned Rust toolchain for engine integration
+        run: scripts/install-rust-toolchain.sh
+
+"""
+PROGRAMS_SETUP = """      - name: Download the chain programs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: chain-programs-${{ github.sha }}
+
+      - name: Unpack the chain programs of this commit
+        run: python3 scripts/chain-programs.py unpack chain-programs.tar.gz
+
+"""
+JOB_SETUP = {
+    # The native job needs the Python setup only from this step on.
+    "native-and-node-data": PYTHON_SETUP
+    + "      - name: Reopen reconstructed StateDb in the production engine\n",
+    "nominator-pool": PROGRAMS_SETUP + RUST_SETUP + PYTHON_SETUP,
+    "application-routes": PROGRAMS_SETUP + PYTHON_SETUP,
+    "chain-networks": PROGRAMS_SETUP + RUST_SETUP + PYTHON_SETUP,
+}
+
 # A skipped required check counts as passed. The joining job therefore runs even when
 # the run is cancelled, and names each part whose result it demands.
 JOINING_JOB = (
@@ -386,6 +415,25 @@ FAILURE_LOGS = """      - name: Collect disposable node failure logs
           retention-days: 14
 
 """
+
+
+def validate_job_setup(text: str) -> None:
+    jobs = job_bodies(text)
+    for name, setup in JOB_SETUP.items():
+        require(jobs.get(name, "").count(setup) == 1, f"job {name} lost its setup")
+        first_network = re.search(
+            r"uv run (?:--frozen )?python (?:-\S+ )*(?:scripts|test/integration)/", jobs[name]
+        )
+        require(
+            first_network is not None and jobs[name].index(setup) < first_network.start(),
+            f"job {name} starts its networks before its setup",
+        )
+    for name in ("native-and-node-data", "chain-programs"):
+        body = jobs.get(name, "")
+        require(
+            RUST_SETUP in body and body.index(RUST_SETUP) < body.index("cargo "),
+            f"job {name} uses Rust before it installs the pinned toolchain",
+        )
 
 
 def validate_unconditional_steps(text: str) -> None:
@@ -1016,6 +1064,7 @@ def main() -> int:
     )
     validate_triggers(text)
     validate_unconditional_steps(text)
+    validate_job_setup(text)
     validate_mixed_workload_archive(text)
     require("uv sync --no-dev" in text, "workflow does not install repository Python dependencies")
     require(

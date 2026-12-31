@@ -683,7 +683,7 @@ jobs:
             generate-random-id tos-pq-consensus-key tos-pq-vote blockchain-explorer slice1_gas_parity_contracts \
             dht-server lite-client validator-engine-console validator-engine tos-rpc \
             tos-wallet-index tos-wallet-index-snapshot tos-wallet-index-dump wallet-index-source-fixture \
-            tos-proof-verify tos-proof-embedded
+            tos-proof-verify tos-proof-embedded test-fsync-dir-failure-shim
 
       - name: Install repository-pinned Rust toolchain for engine integration
         run: scripts/install-rust-toolchain.sh

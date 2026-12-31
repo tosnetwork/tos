@@ -104,6 +104,20 @@ class BranchConditionTests(unittest.TestCase):
             with self.subTest(job=job), self.assertRaises(RuntimeError):
                 self.guard.validate_unconditional_steps(self.workflow.replace(logs, "", 1))
 
+    def test_every_job_keeps_its_own_setup(self):
+        self.guard.validate_job_setup(self.workflow)
+        for setup in (
+            self.guard.PYTHON_SETUP,
+            self.guard.RUST_SETUP,
+            self.guard.PROGRAMS_SETUP,
+        ):
+            pieces = self.workflow.split(setup)
+            self.assertGreater(len(pieces), 3)
+            for index in range(1, len(pieces)):
+                changed = setup.join(pieces[:index]) + setup.join(pieces[index:])
+                with self.subTest(setup=setup[:60], index=index), self.assertRaises(RuntimeError):
+                    self.guard.validate_job_setup(changed)
+
     def test_proof_scope_on_merge_trees(self):
         # Use actual Git trees so a rename cannot hide the production deletion,
         # even when a path contains a newline.
