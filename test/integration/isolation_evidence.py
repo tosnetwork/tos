@@ -218,7 +218,8 @@ SUITES["ab"] = {
     "b-everywhere": Group("b", ("B0", "B5")),
     # A set lasts long enough for all that comes after the change.
     "b-relay": Group("b", ("B0", "B6", "B9", "B11", "B10"), Elections(660, 1800, 300, 120)),
-    "b-sets": Group("b", ("B0", "B6", "B9", "B11", "B7", "B8"), Elections(660, 420, 300, 120)),
+    # B8 registers an address again. That has to be done before the next election opens.
+    "b-sets": Group("b", ("B0", "B6", "B9", "B11", "B7", "B8"), Elections(660, 480, 300, 120)),
 }
 # Whether the loaded validator loses its signatures at all, and whether it still does if it gives
 # only as much as the design allows at the least. They are no acceptance.

@@ -31,6 +31,7 @@ import isolation_campaign as campaigns  # noqa: E402
 import isolation_evidence as evidence  # noqa: E402
 import isolation_rehearsal as rehearsal  # noqa: E402
 from isolation_evidence import NoEvidence, Stopped  # noqa: E402
+from isolation_rollout import BEFORE_AN_ELECTION  # noqa: E402
 from pytosiq_core import begin_cell  # noqa: E402
 from tosapi import toslib_api  # noqa: E402
 from toslib.toslibjson import ToslibError  # noqa: E402
@@ -2135,6 +2136,18 @@ class Stages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parts, whole | {"A0"})
         more = {row for group in evidence.SUITES["more"].values() for row in group.rows}
         self.assertEqual(more & parts, {"A0", "A1"})
+
+    async def test_an_order_to_the_registry_goes_out_before_the_next_election_opens(self):
+        """While an election is open the command refuses, as nobody has staked in it yet. B8 begins
+        with such an order, right after B7. B7 begins with one, and before that B6 waits until the new
+        member is isolated, which may take 90 s more than the wait of the node."""
+        groups = [group for group in evidence.GROUPS.values() if "B8" in group.rows]
+        self.assertEqual([group.rows[-2:] for group in groups], [("B7", "B8")])
+        times = [(group.elections, group.waits) for group in groups]
+        for elections, waits in [*times, (rehearsal.ELECTIONS["b"], evidence.USUAL)]:
+            opens = elections.later - elections.opens
+            self.assertGreaterEqual(opens - rehearsal.AFTER_THE_CHANGE, BEFORE_AN_ELECTION)
+            self.assertGreaterEqual(opens - (waits.settle + 90), 0)
 
     async def test_the_program_that_begins_the_waves(self):
         """Once the campaign, and each wave once. After the last one it has nothing more to say."""

@@ -283,6 +283,8 @@ ELECTIONS = {
 }
 # How long a message that is sent once may take.
 SINGLE = 60
+# So long after a change of the set row B7 ends, and B8 begins with an order to the registry.
+AFTER_THE_CHANGE = 120
 # The longest single question, to the public node or to the chain.
 LOOK = 10
 # How long the validators may need until they have a change of the registry, and a relay until all of
@@ -4339,7 +4341,7 @@ class IsolationRehearsal(Rehearsal):
         reasons = {name: back[1] if back else "none" for name, back in backs.items()}
         gone = self.leavers(members, begun, ends - 2)
         row.check("returns before the new set", gone, "none", gone.none)
-        await self.until(ends + 120)
+        await self.until(ends + AFTER_THE_CHANGE)
         interval = self.chain.interval(begun, time.time())
         row.at_most("longest time without a new block", interval, INTERVAL)
         self.row("B6").red("a new member without an address", reasons, self.returned_all(backs))
