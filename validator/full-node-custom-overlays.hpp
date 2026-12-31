@@ -53,8 +53,9 @@ class FullNodeCustomOverlay : public td::actor::Actor {
   void tear_down() override;
 
   FullNodeCustomOverlay(adnl::AdnlNodeIdShort local_id, CustomOverlayParams params, FileHash zero_state_file_hash,
-                        FullNodeOptions opts, td::actor::ActorId<keyring::Keyring> keyring,
-                        td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
+                        FullNodeOptions opts, bool twostep_sign_overlay_id,
+                        td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
+                        td::actor::ActorId<overlay::Overlays> overlays,
                         td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                         td::actor::ActorId<FullNode> full_node)
       : local_id_(local_id)
@@ -64,6 +65,7 @@ class FullNodeCustomOverlay : public td::actor::Actor {
       , block_senders_(std::move(params.block_senders_))
       , zero_state_file_hash_(zero_state_file_hash)
       , opts_(opts)
+      , twostep_sign_overlay_id_(twostep_sign_overlay_id)
       , keyring_(keyring)
       , adnl_(adnl)
       , overlays_(overlays)
@@ -79,6 +81,7 @@ class FullNodeCustomOverlay : public td::actor::Actor {
   std::set<adnl::AdnlNodeIdShort> block_senders_;
   FileHash zero_state_file_hash_;
   FullNodeOptions opts_;
+  bool twostep_sign_overlay_id_;
 
   td::actor::ActorId<keyring::Keyring> keyring_;
   td::actor::ActorId<adnl::Adnl> adnl_;

@@ -113,7 +113,7 @@ struct FirstHop {
 class Fixture {
  public:
   Fixture(size_t members, size_t online, std::vector<size_t> selection, bool receiver_default = false,
-          bool sender_default = false, bool authorize = true)
+          bool sender_default = false, bool authorize = true, bool twostep_sign = false)
       : directory_(td::mkdtemp("/tmp", "twostep-relays").move_as_ok())
       , network_(std::make_shared<SimNetwork>())
       , received_(online)
@@ -158,6 +158,7 @@ class Fixture {
       for (size_t i = 0; i < online_; ++i) {
         OverlayOptions options;
         options.send_twostep_broadcast_ = true;
+        options.twostep_sign_overlay_id_ = twostep_sign;
         options.allow_old_broadcasts_ = false;
         if (!(i == 0 ? sender_default : receiver_default))
           options.twostep_intermediate_nodes_ = selected;
@@ -326,6 +327,24 @@ TEST(Twostep, CurrentRelaysAndObserverDelivery) {
   Fixture f(9, 9, {0, 1, 2, 3, 4, 5, 6, 9});
   f.send();
   f.expect_hops({1, 2, 3, 4, 5, 6}, true);
+  f.expect_delivery(true);
+}
+
+// With the overlay-id-bound signing form on (as it is once the consensus protocol reaches 3),
+// a two-step broadcast still signs, relays and delivers end to end for both carriers. The
+// protocol-admission tests reject version 3, so without this the V2 sign-and-verify path is unrun.
+TEST(Twostep, OverlayIdSignedDeliveryFec) {
+  Fixture f(9, 9, {0, 1, 2, 3, 4, 5, 6, 9}, /*receiver_default=*/false, /*sender_default=*/false,
+            /*authorize=*/true, /*twostep_sign=*/true);
+  f.send();
+  f.expect_hops({1, 2, 3, 4, 5, 6}, true);
+  f.expect_delivery(true);
+}
+TEST(Twostep, OverlayIdSignedDeliverySimple) {
+  Fixture f(7, 7, {0, 1, 2, 3}, /*receiver_default=*/false, /*sender_default=*/false,
+            /*authorize=*/true, /*twostep_sign=*/true);
+  f.send();
+  f.expect_hops({1, 2, 3}, false);
   f.expect_delivery(true);
 }
 TEST(Twostep, SimpleRelayCountFallback) {

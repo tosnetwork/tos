@@ -23,10 +23,12 @@
 #include "common/bigint.hpp"
 #include "fift/utils.h"
 #include "td/utils/ScopeGuard.h"
+#include "td/utils/SipHash.h"
 #include "td/utils/StringBuilder.h"
 #include "td/utils/base64.h"
 #include "td/utils/crypto.h"
 #include "td/utils/tests.h"
+#include "vm/cells/CellHash.h"
 #include "vm/cp0.h"
 #include "vm/dict.h"
 #include "vm/vm.h"
@@ -132,6 +134,20 @@ TEST(VM, size_of_a_refused_stack_copy_is_zero) {
   ASSERT_EQ(3u, to.move_from_stack_result_size(from, 2));
   to.move_from_stack(from, 2);
   ASSERT_EQ(3, to.depth());
+}
+
+// Pin that the CellHash hash-table function routes through keyed SipHash of the hash bytes.
+// The explicit-key sip_hash13 vector test does not exercise this wrapper, so it would stay green
+// if the wrapper reverted to a raw slice of the hash; this comparison catches that.
+TEST(VM, cell_hash_uses_keyed_siphash) {
+  for (td::uint8 b : {td::uint8{0}, td::uint8{1}, td::uint8{0x7f}, td::uint8{0xff}}) {
+    std::array<td::uint8, vm::CellTraits::hash_bytes> bytes;
+    bytes.fill(b);
+    auto h = vm::CellHash::from_slice(td::Slice(bytes.data(), bytes.size()));
+    auto expected = static_cast<size_t>(td::sip_hash13(h.as_slice()));
+    ASSERT_EQ(expected, std::hash<vm::CellHash>()(h));
+    ASSERT_EQ(expected, cell_hash_slice_hash(h.as_slice()));
+  }
 }
 
 TEST(VM, sha256_canonical_snake) {

@@ -326,6 +326,9 @@ class FullNodeImpl : public FullNode {
     std::map<adnl::AdnlNodeIdShort, td::actor::ActorOwn<FullNodeCustomOverlay>> actors_;  // our local id -> actor
   };
   std::map<std::string, CustomOverlayInfo> custom_overlays_;
+  // Protocol version >= 3 binds the overlay id into two-step broadcast signatures; cached from the
+  // latest masterchain state so custom overlays set the same gate as the consensus and fast-sync ones.
+  bool custom_overlay_twostep_sign_overlay_id_ = false;
   void relay_verified_finality(BlockFinalityBroadcast finality, BroadcastSource source);
   static RebroadcasterMetrics::Source rebroadcast_source(BroadcastSource source);
   RebroadcasterMetrics rebroadcaster_metrics_;
@@ -333,7 +336,7 @@ class FullNodeImpl : public FullNode {
   CustomOverlayRelay custom_overlays_relay_{10000};
 
   void update_private_overlays();
-  void update_custom_overlay(CustomOverlayInfo& overlay);
+  void update_custom_overlay(CustomOverlayInfo& overlay, bool force_recreate = false);
 
   // The configured addresses of all custom overlays together.
   std::map<adnl::AdnlNodeIdShort, td::IPAddress> configured_quic_endpoints() const;
