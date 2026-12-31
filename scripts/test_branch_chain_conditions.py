@@ -30,13 +30,79 @@ class BranchConditionTests(unittest.TestCase):
             ("steps.scope.outputs.formal_only", "'true'"),
             ("if git diff --quiet HEAD^1 HEAD -- scripts/branch_chain_scope.py", "if true"),
             ("BASE_SHA: ${{ github.event.pull_request.base.sha }}", "BASE_SHA: ${{ github.sha }}"),
-            ("  rust-workspace-tests-compile:", "  rust-workspace-tests-compile:\n    if: false"),
+            (
+                "\n  rust-workspace-tests-compile:",
+                "\n  rust-workspace-tests-compile:\n    if: false",
+            ),
         ):
             with self.subTest(old=old):
                 changed = self.workflow.replace(old, new, 1)
                 self.assertTrue(changed != self.workflow, old)
                 with self.assertRaises(RuntimeError):
                     self.guard.validate_unconditional_steps(changed)
+
+    def test_the_required_check_demands_every_part(self):
+        parts = list(self.guard.CHAIN_PARTS)
+        self.assertEqual(len(parts), 5)
+        joining = self.guard.JOINING_JOB
+        changes = [
+            ("always() &&", "!cancelled() &&"),
+            ("!= success", "== failure"),
+            ('test "$failed" -eq 0', "true"),
+            ("              failed=1\n", "              failed=0\n"),
+        ]
+        for part in parts:
+            changes.append((f"      - {part}\n", ""))
+            changes.append((f"            {part}=${{{{ needs.{part}.result }}}}\n", ""))
+        for before, after in changes:
+            with self.subTest(before=before), self.assertRaises(RuntimeError):
+                self.assertIn(before, joining)
+                self.guard.validate_unconditional_steps(
+                    self.workflow.replace(joining, joining.replace(before, after, 1), 1)
+                )
+        extra = "  unjoined:\n    runs-on: ubuntu-24.04\n    steps: []\n\n"
+        with self.assertRaisesRegex(RuntimeError, "not joined"):
+            self.guard.validate_unconditional_steps(
+                self.workflow.replace("  proof-scope:\n    if:", extra + "  proof-scope:\n    if:")
+            )
+        for part, gate in self.guard.CHAIN_PARTS.items():
+            header = f"\n  {part}:\n"
+            self.assertEqual(self.workflow.count(header + gate), 1, part)
+            for other in ("", gate.replace("!cancelled() && ", ""), "    if: false\n" + gate):
+                with self.subTest(part=part, gate=other), self.assertRaises(RuntimeError):
+                    self.guard.validate_unconditional_steps(
+                        self.workflow.replace(header + gate, header + other, 1)
+                    )
+
+    def test_the_joining_script_passes_only_when_every_part_succeeded(self):
+        step = self.guard.JOINING_JOB.split("        run: |\n", 1)[1]
+        script = "\n".join(line[10:] for line in step.splitlines())
+        parts = list(self.guard.CHAIN_PARTS)
+
+        def join(results):
+            words = " ".join(f"{part}={result}" for part, result in zip(parts, results))
+            return subprocess.run(
+                ["bash", "--noprofile", "--norc", "-c", script],
+                env={**os.environ, "PARTS": words},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).returncode
+
+        self.assertEqual(join(["success"] * len(parts)), 0)
+        for index in range(len(parts)):
+            for result in ("failure", "cancelled", "skipped", ""):
+                results = ["success"] * len(parts)
+                results[index] = result
+                with self.subTest(part=parts[index], result=result):
+                    self.assertNotEqual(join(results), 0)
+
+    def test_every_job_keeps_its_own_node_logs(self):
+        for job in self.guard.NETWORK_JOBS:
+            logs = self.guard.FAILURE_LOGS.format(job=job)
+            self.assertEqual(self.workflow.count(logs), 1, job)
+            with self.subTest(job=job), self.assertRaises(RuntimeError):
+                self.guard.validate_unconditional_steps(self.workflow.replace(logs, "", 1))
 
     def test_proof_scope_on_merge_trees(self):
         # Use actual Git trees so a rename cannot hide the production deletion,
@@ -184,6 +250,12 @@ class BranchConditionTests(unittest.TestCase):
             ("set -euo pipefail", "set +e"),
         ):
             mutants[after] = self.workflow.replace(step, step.replace(before, after), 1)
+        pieces = self.workflow.split(step)
+        self.assertEqual(len(pieces), len(self.guard.CHAIN_PARTS) + 1)
+        for index, part in enumerate(self.guard.CHAIN_PARTS, 1):
+            mutants[f"omitted in {part}"] = (
+                step.join(pieces[:index]) + step.join(["", *pieces[index:]])[len(step) :]
+            )
         for name, workflow in mutants.items():
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "checkout trust"):
                 self.guard.validate_checkout_trust(workflow)

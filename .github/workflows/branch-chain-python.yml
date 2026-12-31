@@ -39,7 +39,10 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  python-and-pq-chain:
+  # The checks of this workflow run side by side in several jobs; python-and-pq-chain
+  # below joins them. This job has the whole native build tree: the unit tests, the
+  # controls that rebuild native code, the StateDb and init-block chain and full pytest.
+  native-and-node-data:
     needs: proof-scope
     if: >-
       !cancelled() && (github.event_name != 'pull_request' ||
@@ -389,7 +392,6 @@ jobs:
       - name: Check N5 cold continuation through a second FinalCert
         run: ctest --test-dir build --output-on-failure -R '^test-n5-cold-continuation$'
 
-
       # C05: one transient parent-state miss must not cost a slot its local
       # notarize vote; permanent/cancelled errors and an already cast SkipVote
       # must never be retried into an unsafe late vote.
@@ -459,6 +461,541 @@ jobs:
           ctest --test-dir build --output-on-failure -R '^test-consensus-simplex2-pq-restart-transient-anchor-zerostate-control$'
           ctest --test-dir build --output-on-failure -R '^test-consensus-simplex2-pq-restart-transient-origin$'
           ctest --test-dir build --output-on-failure -R '^test-consensus-simplex2-pq-restart-permanent-origin$'
+
+      - name: Prepare generated Python API and dependencies
+        run: |
+          uv sync --no-dev
+          uv run test/tostester/generate_tl.py
+
+      - name: Reopen reconstructed StateDb in the production engine
+        timeout-minutes: 10
+        run: uv run python test/integration/node_store_native_reopen.py --root build/node-store-native-reopen --build build --reconstruct build/operator-rust-target/debug/examples/reconstruct_fixture --validate-generation build/operator-rust-target/debug/examples/capture_and_validate
+
+      - name: Join a native dump source at a persistent init block
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run python test/integration/node_sync_init_block.py --root build/node-sync-init-block --build build --capture build/operator-rust-target/debug/examples/capture_and_validate --wallet-index-fixtures | tee build/node-sync-init-block.log
+          grep -Fx 'NATIVE_SERIALIZER_NONLOCAL_REFUSAL_OK' build/node-sync-init-block.log
+          grep -Fx 'NATIVE_INIT_BLOCK_JOIN_OK' build/node-sync-init-block.log
+
+      - name: Verify native restore preservation and forward-only exchange
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          set -euo pipefail
+          started=$SECONDS
+          trap 'result=$?; elapsed=$((SECONDS - started)); printf "Native restore verification duration: %ss (exit %s)\n" "$elapsed" "$result"; printf "Native restore verification: **%ss**, exit **%s** (25-minute limit).\n" "$elapsed" "$result" >> "$GITHUB_STEP_SUMMARY"; exit "$result"' EXIT
+          export NODE_STORE_NATIVE_DIR="$GITHUB_WORKSPACE/build/third-party/rocksdb"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/build/operator-rust-target"
+          export NODE_SYNC_NATIVE_FIXTURE="$GITHUB_WORKSPACE/build/node-store-native-reopen/checked-generation"
+          export NODE_SYNC_NATIVE_SOURCE="$GITHUB_WORKSPACE/build/node-store-native-reopen/network/node5"
+          export NODE_SYNC_NATIVE_INIT_ROOT="$GITHUB_WORKSPACE/build/node-sync-init-block"
+          export NODE_SYNC_NATIVE_ENGINE="$GITHUB_WORKSPACE/build/validator-engine/validator-engine"
+          export NODE_SYNC_NATIVE_WORKER="$GITHUB_WORKSPACE/build/operator-rust-target/debug/node-data-sync-worker"
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p node-data-sync --features native --lib operations::tests::native_stage_preserves_own_context_and_never_overlays_recovery_material -- --ignored --exact --nocapture | tee build/node-sync-native-preservation.log
+          grep -Fx 'NATIVE_STAGE_PRESERVATION_OK' build/node-sync-native-preservation.log
+          # The job runs as root: the private StateDb capture must resist a uid-65534 swap
+          # of the service tree and refuse a foreign mount. The tokens prove both ran.
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p node-data-sync --features native --lib -- --ignored --exact --nocapture operations::tests::root_capture_resists_a_service_account_swap operations::tests::foreign_mount_on_state_refuses_and_leaves_the_mounted_tree | tee build/node-sync-capture-controls.log
+          grep -Fx 'ROOT_SERVICE_ACCOUNT_SWAP_OK' build/node-sync-capture-controls.log
+          grep -Fx 'FOREIGN_MOUNT_REFUSAL_OK' build/node-sync-capture-controls.log
+          rustc --edition=2024 tosctl/src/node-control/node-data-sync/build.rs -o build/node-sync-profile-check
+          if env CARGO_FEATURE_NATIVE_LIFECYCLE_TESTS=1 PROFILE=release build/node-sync-profile-check > build/node-sync-profile-refusal.log 2>&1; then
+            echo 'Release profile accepted lifecycle test feature'
+            exit 1
+          fi
+          grep -Fx 'native-lifecycle-tests is forbidden in the release build profile' build/node-sync-profile-refusal.log
+          env -u CARGO_FEATURE_NATIVE_LIFECYCLE_TESTS PROFILE=release build/node-sync-profile-check
+          env CARGO_FEATURE_NATIVE_LIFECYCLE_TESTS=1 PROFILE=debug build/node-sync-profile-check
+          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p node-data-sync --features native-lifecycle-tests --lib native_lifecycle:: -- --test-threads=1 --nocapture | tee build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_COMPLETE_RETRY_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_RESTORE_STOP_CUT_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_RESTORE_PROCESS_EXIT_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_LIFECYCLE_MODES_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_RESTORE_INDEX_BOUNDARIES_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'RESTORE_DISK_BOUNDARIES_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'STAGED_DISK_RECOVERY_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_CREATE_WITHOUT_STATIC_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_CREATE_RESTART_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_BOOTSTRAP_INSTALL_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_BOOTSTRAP_REFUSALS_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_BOOTSTRAP_RECOVERY_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_BOOTSTRAP_ANCHOR_REFUSAL_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_CREATE_WITHOUT_ZERO_STATE_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_VALIDATION_REQUIRED_ANCESTOR_OK' build/node-sync-native-lifecycle.log
+          grep -Fx 'PRODUCTION_INIT_BLOCK_PUBLISH_BOOTSTRAP_OK' build/node-sync-native-lifecycle.log
+
+      # Red before green: the same init-block lifecycle must fail on the validation path that
+      # read the held zero state as a state and looked anchors up by height, then pass again.
+      - name: Refuse init-block publication on the pre-anchor-proof validation path
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check-init-block-pre-anchor-control.py --build-dir build --target-dir build/operator-rust-target --init-root build/node-sync-init-block --output-dir build/init-block-pre-anchor-control | tee build/init-block-pre-anchor-control.log
+          grep -Fx 'INIT_BLOCK_PRE_ANCHOR_CONTROL_OK' build/init-block-pre-anchor-control.log
+
+      - name: Retain native init-block publisher evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-init-block-publisher-${{ github.sha }}
+          path: |
+            build/node-sync-init-block/init-block-receipt.json
+            build/node-sync-init-block/checked-generation/checked/validation.json
+            build/node-sync-init-block.log
+            build/node-sync-writer-control.log
+            build/node-sync-native-lifecycle.log
+            build/init-block-pre-anchor-control/pre-anchor-proof-control.json
+            build/init-block-pre-anchor-control/pre-anchor-proof-red.txt
+            build/init-block-pre-anchor-control/pre-anchor-proof-green.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Verify every native wallet-index import and build scenario
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run python test/integration/wallet_index_verify_native.py --init-root build/node-sync-init-block --build build --root build/wallet-index-verify-native --source-commit "$(git rev-parse HEAD)" | tee build/wallet-index-verify-native.log
+          grep -Fx 'NATIVE_WALLET_INDEX_VERIFY_OK' build/wallet-index-verify-native.log
+
+      - name: Retain native wallet-index verification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-wallet-index-verification-${{ github.sha }}
+          path: |
+            build/node-sync-init-block/wallet-index-fixtures.json
+            build/node-sync-init-block/wallet-traffic/*.boc
+            build/wallet-index-verify-native/receipt.json
+            build/wallet-index-verify-native/*/receipt.json
+            build/wallet-index-verify-native.log
+            build/wallet-index-review-controls/receipt.json
+            build/wallet-index-review-controls/*.log
+            build/wallet-index-review-controls.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Run the complete Python suite
+        run: uv run pytest
+
+      - name: Exercise explorer proof verifier configuration
+        run: uv run pytest -q scripts/test_e03_localnet_route.py
+
+      # The e2e harnesses keep tosctl's configuration and vault outside the
+      # checkout, which tosctl refuses when it is group-writable.
+      - name: Check e2e harness private directories
+        run: uv run python scripts/test-e2e-private-dirs.py
+
+      # C09: X02 Config34 is accepted only through the anchored verifier built
+      # above. These production-path tests need that binary and fail without it.
+      - name: Check X02 Config34 authentication through the anchored verifier
+        env:
+          PYTHONPATH: scripts
+          TOS_PROOF_VERIFY: build/lite-client/proof-verify/tos-proof-verify
+        run: uv run pytest -q -p no:cacheprovider test/pq-native/test_x02_config34_verifier.py test/pq-native/test_x02_stage_a_capture.py
+
+      # E04's negative controls are fast source-bound tests, not a replacement
+      # for the retained single-node real-chain lifecycle run.
+      - name: Check E04 exact cancellation and expiry controls
+        run: uv run pytest -q test/pq-native/test_e04_negative_windows.py
+
+      - name: Report disk use at the end
+        shell: bash
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | awk 'NR <= 40'
+
+      - name: Collect disposable node failure logs
+        if: failure()
+        run: python3 scripts/collect-disposable-node-logs.py
+
+      - name: Retain disposable node failure logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: disposable-node-failure-native-and-node-data-${{ github.sha }}
+          path: build/disposable-node-logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Builds once what the jobs with node networks run.
+  chain-programs:
+    needs: proof-scope
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' ||
+      needs.proof-scope.result != 'success' ||
+      needs.proof-scope.outputs.formal_only != 'true')
+    runs-on: ubuntu-24.04
+    container:
+      options: --security-opt seccomp=unconfined --security-opt apparmor=unconfined --cap-add SYS_ADMIN --cap-add SYS_PTRACE
+      image: ghcr.io/${{ github.repository }}-builder:ubuntu-24.04
+      credentials:
+        username: ${{ github.repository_owner }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Trust the checkout for container steps
+        # Checkout writes its trust entry under a temporary HOME. Later
+        # container steps need the exact workspace in their own Git config.
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse HEAD
+
+      - name: Report the runner's free disk
+        run: df -h "$GITHUB_WORKSPACE"
+
+      - name: Set up repository Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+
+      # The other build of this workflow saves the cache; two saves of one key
+      # would only refuse each other.
+      - name: Restore native object cache without saving it
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: /root/.ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-branch-pq-chain-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-branch-pq-chain-
+
+      - name: Configure the minimal native fixture build
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_C_COMPILER=clang-21
+          -DCMAKE_CXX_COMPILER=clang++-21
+          -DCMAKE_BUILD_TYPE=Release
+          -DTOS_ARCH=x86-64
+          -DTOS_USE_JEMALLOC=ON
+
+      - name: Build the programs of the chain networks
+        run: |
+          cmake --build build --parallel 4 --target \
+            gen_fif create-state toslibjson func fift emulator \
+            generate-random-id tos-pq-consensus-key tos-pq-vote blockchain-explorer slice1_gas_parity_contracts \
+            dht-server lite-client validator-engine-console validator-engine tos-rpc \
+            tos-wallet-index tos-wallet-index-snapshot tos-wallet-index-dump wallet-index-source-fixture \
+            tos-proof-verify tos-proof-embedded
+
+      - name: Install repository-pinned Rust toolchain for engine integration
+        run: scripts/install-rust-toolchain.sh
+
+      - name: Build the operator tools of the chain networks
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: 4
+        run: |
+          set -euo pipefail
+          export NODE_STORE_NATIVE_DIR="$GITHUB_WORKSPACE/build/third-party/rocksdb"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/build/operator-rust-target"
+          cargo build --manifest-path tosctl/src/Cargo.toml --locked -p tosctl --features node-data-sync-native
+          cargo build --manifest-path tosctl/src/Cargo.toml --locked -p contracts --example pq_pool_stake_order
+
+      - name: Pack the chain programs
+        run: python3 scripts/chain-programs.py pack chain-programs.tar.gz
+
+      - name: Hand the chain programs to the network jobs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chain-programs-${{ github.sha }}
+          path: chain-programs.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+
+  nominator-pool:
+    needs: chain-programs
+    if: ${{ !cancelled() && needs.chain-programs.result == 'success' }}
+    runs-on: ubuntu-24.04
+    container:
+      options: --security-opt seccomp=unconfined --security-opt apparmor=unconfined --cap-add SYS_ADMIN --cap-add SYS_PTRACE
+      image: ghcr.io/${{ github.repository }}-builder:ubuntu-24.04
+      credentials:
+        username: ${{ github.repository_owner }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Trust the checkout for container steps
+        # Checkout writes its trust entry under a temporary HOME. Later
+        # container steps need the exact workspace in their own Git config.
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse HEAD
+
+      - name: Report the runner's free disk
+        run: df -h "$GITHUB_WORKSPACE"
+
+      - name: Set up repository Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+
+      - name: Download the chain programs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: chain-programs-${{ github.sha }}
+
+      - name: Unpack the chain programs of this commit
+        run: python3 scripts/chain-programs.py unpack chain-programs.tar.gz
+
+      - name: Install repository-pinned Rust toolchain for engine integration
+        run: scripts/install-rust-toolchain.sh
+
+      - name: Prepare generated Python API and dependencies
+        run: |
+          uv sync --no-dev
+          uv run test/tostester/generate_tl.py
+
+      - name: Exercise the isolated v17 ML-DSA-65 Nominator Pool lifecycle
+        shell: bash
+        timeout-minutes: 60
+        env:
+          CARGO_BUILD_JOBS: 4
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/operator-rust-target
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          build/validator-engine/validator-engine --version | tee build/nominator-replay-engine.txt
+          grep -F "Commit: $GITHUB_SHA" build/nominator-replay-engine.txt
+          scripts/build-nominator-pool-v1.sh
+          cargo build --manifest-path tosctl/src/Cargo.toml --locked -p contracts --example pq_pool_stake_order
+          export TOS_PQ_POOL_STAKE_ORDER="$CARGO_TARGET_DIR/debug/examples/pq_pool_stake_order"
+          test -x "$TOS_PQ_POOL_STAKE_ORDER"
+          uv run --frozen pytest -q test/tostester/tests/tostester/test_nominator_pool_encoding.py \
+            test/tostester/tests/tostester/test_pq_election_fixture.py
+          uv run --frozen python -u scripts/nominator-pool-lifecycle-e2e.py \
+            --consensus-algorithm mldsa65 --fixture-agents --campaign-run-id ci-mldsa65-nominator \
+            --build-dir build --run-dir build/retained-nominator-pool
+          uv run --frozen python scripts/verify_retained_chain_evidence.py nominator-pool \
+            build/retained-nominator-pool/*/report.json
+
+      - name: Retain public isolated pool evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: n6-e16-isolated-replay-${{ github.sha }}
+          path: |
+            build/nominator-replay-engine.txt
+            build/retained-nominator-pool/*/report.json
+          if-no-files-found: error
+          retention-days: 14
+
+      # A failed step stops the job before these removals, so a failing network
+      # always stays for the log collector.
+      - name: Remove the finished pool network
+        run: rm -rf build/retained-nominator-pool
+
+      - name: Report disk use at the end
+        shell: bash
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | awk 'NR <= 40'
+
+      - name: Collect disposable node failure logs
+        if: failure()
+        run: python3 scripts/collect-disposable-node-logs.py
+
+      - name: Retain disposable node failure logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: disposable-node-failure-nominator-pool-${{ github.sha }}
+          path: build/disposable-node-logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The elections verify the evidence of the routes, so both stay in one job.
+  application-routes:
+    needs: chain-programs
+    if: ${{ !cancelled() && needs.chain-programs.result == 'success' }}
+    runs-on: ubuntu-24.04
+    container:
+      options: --security-opt seccomp=unconfined --security-opt apparmor=unconfined --cap-add SYS_ADMIN --cap-add SYS_PTRACE
+      image: ghcr.io/${{ github.repository }}-builder:ubuntu-24.04
+      credentials:
+        username: ${{ github.repository_owner }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Trust the checkout for container steps
+        # Checkout writes its trust entry under a temporary HOME. Later
+        # container steps need the exact workspace in their own Git config.
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse HEAD
+
+      - name: Report the runner's free disk
+        run: df -h "$GITHUB_WORKSPACE"
+
+      - name: Set up repository Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+
+      - name: Download the chain programs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: chain-programs-${{ github.sha }}
+
+      - name: Unpack the chain programs of this commit
+        run: python3 scripts/chain-programs.py unpack chain-programs.tar.gz
+
+      - name: Prepare generated Python API and dependencies
+        run: |
+          uv sync --no-dev
+          uv run test/tostester/generate_tl.py
+
+      - name: Replay ten application routes
+        shell: bash
+        timeout-minutes: 60
+        env:
+          TOS_E2E_CONSENSUS_ALGORITHM: mldsa65
+          TOS_BUILD_DIR: ${{ github.workspace }}/build
+          TOSCTL: ${{ github.workspace }}/build/operator-rust-target/debug/tosctl
+        run: |
+          set -euo pipefail
+          mkdir -p build/retained-v17-evidence
+          git rev-parse HEAD > build/retained-v17-evidence/source-commit.txt
+          test "$(cat build/retained-v17-evidence/source-commit.txt)" = "$GITHUB_SHA"
+          sha256sum build/{crypto/create-state,crypto/func,crypto/fift,crypto/pq/tos-pq-consensus-key,crypto/tos-pq-vote} \
+            build/{dht-server/dht-server,validator-engine/validator-engine,validator-engine-console/validator-engine-console} \
+            build/{utils/generate-random-id,blockchain-explorer/blockchain-explorer} \
+            build/{lite-client/lite-client,lite-client/proof-verify/tos-proof-verify,toslib/libtoslibjson.so} \
+            build/services/{tos-rpc,tos-wallet-index} \
+            build/operator-rust-target/debug/{tosctl,examples/pq_pool_stake_order} \
+            > build/retained-v17-evidence/binaries.sha256
+          for route in agent-wallet-account agent-query-api agent-chain-index agent-task-escrow \
+            proof-attestation capability-registry agent-economy-composed dispute service-actor wc0-token-index; do
+            uv run --frozen python -u "scripts/${route}-e2e.py"
+          done
+
+      - name: Replay the three Stage A elections
+        shell: bash
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          uv run --frozen python -u scripts/validator-election-stage-a.py \
+            --mode pq-launch-gate --stage a --consensus-algorithm mldsa65 \
+            --build-dir build --output-root build/retained-stage-a \
+            --pq-pool-stake-order-binary build/operator-rust-target/debug/examples/pq_pool_stake_order
+          uv run --frozen python scripts/verify-retained-v17-replay.py \
+            --harness-commit "$GITHUB_SHA" \
+            --validator-sha256 "$(sha256sum build/validator-engine/validator-engine | cut -d' ' -f1)"
+          sha256sum --check build/retained-v17-evidence/binaries.sha256
+          uv run --frozen pytest -q scripts/test_retained_stage_a_replay.py
+
+      - name: Retain public receipts, stake orders and exact binary identities
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: retained-v17-e04-e14-${{ github.sha }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            build/retained-v17-evidence/
+            test/integration/.agent-wallet-account-e2e/process-map.json
+            test/integration/.agent-wallet-account-e2e/consensus-receipt.json
+            test/integration/.task-escrow-e2e/process-map.json
+            test/integration/.task-escrow-e2e/consensus-receipt.json
+            test/integration/.task-escrow-e2e/e07-premature-timeout-receipts.json
+            test/integration/.agent-economy-composed-e2e/manifest.json
+            test/integration/.agent-economy-composed-e2e/process-map.json
+            test/integration/.agent-economy-composed-e2e/consensus-receipt.json
+            test/integration/.agent-economy-composed-e2e/chain-evidence.jsonl
+            test/integration/.agent-query-api-e2e/manifest.json
+            test/integration/.agent-query-api-e2e/consensus-receipt.json
+            test/integration/.agent-chain-index-e2e/manifest.json
+            test/integration/.agent-chain-index-e2e/consensus-receipt.json
+            test/integration/.proof-attestation-e2e/manifest.json
+            test/integration/.proof-attestation-e2e/consensus-receipt.json
+            test/integration/.capability-registry-e2e/manifest.json
+            test/integration/.capability-registry-e2e/consensus-receipt.json
+            test/integration/.dispute-e2e/manifest.json
+            test/integration/.dispute-e2e/consensus-receipt.json
+            test/integration/.service-actor-e2e/provenance.json
+            test/integration/.service-actor-e2e/consensus-receipt.json
+            test/integration/.wc0-token-index-e2e/provenance.json
+            test/integration/.wc0-token-index-e2e/consensus-receipt.json
+            build/retained-stage-a/*/report.json
+            build/retained-stage-a/*/artifacts/f01-finality/capture-manifest.json
+            build/retained-stage-a/*/artifacts/pq-round-*-validator-*-elector-input-transaction.boc
+            build/retained-stage-a/*/artifacts/pq-round-*-validator-*-pool-order.boc
+
+      - name: Report disk use at the end
+        shell: bash
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          { du -xh --max-depth=2 build test/integration 2>/dev/null || true; } | sort -rh | awk 'NR <= 40'
+
+      - name: Collect disposable node failure logs
+        if: failure()
+        run: python3 scripts/collect-disposable-node-logs.py
+
+      - name: Retain disposable node failure logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: disposable-node-failure-application-routes-${{ github.sha }}
+          path: build/disposable-node-logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  chain-networks:
+    needs: chain-programs
+    if: ${{ !cancelled() && needs.chain-programs.result == 'success' }}
+    runs-on: ubuntu-24.04
+    container:
+      options: --security-opt seccomp=unconfined --security-opt apparmor=unconfined --cap-add SYS_ADMIN --cap-add SYS_PTRACE
+      image: ghcr.io/${{ github.repository }}-builder:ubuntu-24.04
+      credentials:
+        username: ${{ github.repository_owner }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Trust the checkout for container steps
+        # Checkout writes its trust entry under a temporary HOME. Later
+        # container steps need the exact workspace in their own Git config.
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse HEAD
+
+      - name: Report the runner's free disk
+        run: df -h "$GITHUB_WORKSPACE"
+
+      - name: Set up repository Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+
+      - name: Download the chain programs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: chain-programs-${{ github.sha }}
+
+      - name: Unpack the chain programs of this commit
+        run: python3 scripts/chain-programs.py unpack chain-programs.tar.gz
+
+      - name: Install repository-pinned Rust toolchain for engine integration
+        run: scripts/install-rust-toolchain.sh
 
       - name: Prepare generated Python API and dependencies
         run: |
@@ -544,44 +1081,6 @@ jobs:
             build/simplex2-release/ci-observer-churn/observer-logs/*.log
           if-no-files-found: ignore
           retention-days: 14
-
-      - name: Exercise the isolated v17 ML-DSA-65 Nominator Pool lifecycle
-        shell: bash
-        timeout-minutes: 60
-        env:
-          CARGO_BUILD_JOBS: 4
-          CARGO_TARGET_DIR: ${{ github.workspace }}/build/operator-rust-target
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          build/validator-engine/validator-engine --version | tee build/nominator-replay-engine.txt
-          grep -F "Commit: $GITHUB_SHA" build/nominator-replay-engine.txt
-          scripts/build-nominator-pool-v1.sh
-          cargo build --manifest-path tosctl/src/Cargo.toml --locked -p contracts --example pq_pool_stake_order
-          export TOS_PQ_POOL_STAKE_ORDER="$CARGO_TARGET_DIR/debug/examples/pq_pool_stake_order"
-          test -x "$TOS_PQ_POOL_STAKE_ORDER"
-          uv run --frozen pytest -q test/tostester/tests/tostester/test_nominator_pool_encoding.py \
-            test/tostester/tests/tostester/test_pq_election_fixture.py
-          uv run --frozen python -u scripts/nominator-pool-lifecycle-e2e.py \
-            --consensus-algorithm mldsa65 --fixture-agents --campaign-run-id ci-mldsa65-nominator \
-            --build-dir build --run-dir build/retained-nominator-pool
-          uv run --frozen python scripts/verify_retained_chain_evidence.py nominator-pool \
-            build/retained-nominator-pool/*/report.json
-
-      - name: Retain public isolated pool evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: n6-e16-isolated-replay-${{ github.sha }}
-          path: |
-            build/nominator-replay-engine.txt
-            build/retained-nominator-pool/*/report.json
-          if-no-files-found: error
-          retention-days: 14
-
-      # A failed step stops the job before these removals, so a failing network
-      # always stays for the log collector.
-      - name: Remove the finished pool network
-        run: rm -rf build/retained-nominator-pool
 
       - name: Exercise local bench signing and delivery on four validators
         timeout-minutes: 12
@@ -819,124 +1318,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Reopen reconstructed StateDb in the production engine
-        timeout-minutes: 10
-        run: uv run python test/integration/node_store_native_reopen.py --root build/node-store-native-reopen --build build --reconstruct build/operator-rust-target/debug/examples/reconstruct_fixture --validate-generation build/operator-rust-target/debug/examples/capture_and_validate
-
-      - name: Join a native dump source at a persistent init block
-        timeout-minutes: 15
-        shell: bash
-        run: |
-          set -euo pipefail
-          uv run python test/integration/node_sync_init_block.py --root build/node-sync-init-block --build build --capture build/operator-rust-target/debug/examples/capture_and_validate --wallet-index-fixtures | tee build/node-sync-init-block.log
-          grep -Fx 'NATIVE_SERIALIZER_NONLOCAL_REFUSAL_OK' build/node-sync-init-block.log
-          grep -Fx 'NATIVE_INIT_BLOCK_JOIN_OK' build/node-sync-init-block.log
-
-      - name: Verify native restore preservation and forward-only exchange
-        timeout-minutes: 25
-        shell: bash
-        run: |
-          set -euo pipefail
-          started=$SECONDS
-          trap 'result=$?; elapsed=$((SECONDS - started)); printf "Native restore verification duration: %ss (exit %s)\n" "$elapsed" "$result"; printf "Native restore verification: **%ss**, exit **%s** (25-minute limit).\n" "$elapsed" "$result" >> "$GITHUB_STEP_SUMMARY"; exit "$result"' EXIT
-          export NODE_STORE_NATIVE_DIR="$GITHUB_WORKSPACE/build/third-party/rocksdb"
-          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/build/operator-rust-target"
-          export NODE_SYNC_NATIVE_FIXTURE="$GITHUB_WORKSPACE/build/node-store-native-reopen/checked-generation"
-          export NODE_SYNC_NATIVE_SOURCE="$GITHUB_WORKSPACE/build/node-store-native-reopen/network/node5"
-          export NODE_SYNC_NATIVE_INIT_ROOT="$GITHUB_WORKSPACE/build/node-sync-init-block"
-          export NODE_SYNC_NATIVE_ENGINE="$GITHUB_WORKSPACE/build/validator-engine/validator-engine"
-          export NODE_SYNC_NATIVE_WORKER="$GITHUB_WORKSPACE/build/operator-rust-target/debug/node-data-sync-worker"
-          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p node-data-sync --features native --lib operations::tests::native_stage_preserves_own_context_and_never_overlays_recovery_material -- --ignored --exact --nocapture | tee build/node-sync-native-preservation.log
-          grep -Fx 'NATIVE_STAGE_PRESERVATION_OK' build/node-sync-native-preservation.log
-          # The job runs as root: the private StateDb capture must resist a uid-65534 swap
-          # of the service tree and refuse a foreign mount. The tokens prove both ran.
-          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p node-data-sync --features native --lib -- --ignored --exact --nocapture operations::tests::root_capture_resists_a_service_account_swap operations::tests::foreign_mount_on_state_refuses_and_leaves_the_mounted_tree | tee build/node-sync-capture-controls.log
-          grep -Fx 'ROOT_SERVICE_ACCOUNT_SWAP_OK' build/node-sync-capture-controls.log
-          grep -Fx 'FOREIGN_MOUNT_REFUSAL_OK' build/node-sync-capture-controls.log
-          rustc --edition=2024 tosctl/src/node-control/node-data-sync/build.rs -o build/node-sync-profile-check
-          if env CARGO_FEATURE_NATIVE_LIFECYCLE_TESTS=1 PROFILE=release build/node-sync-profile-check > build/node-sync-profile-refusal.log 2>&1; then
-            echo 'Release profile accepted lifecycle test feature'
-            exit 1
-          fi
-          grep -Fx 'native-lifecycle-tests is forbidden in the release build profile' build/node-sync-profile-refusal.log
-          env -u CARGO_FEATURE_NATIVE_LIFECYCLE_TESTS PROFILE=release build/node-sync-profile-check
-          env CARGO_FEATURE_NATIVE_LIFECYCLE_TESTS=1 PROFILE=debug build/node-sync-profile-check
-          cargo test --manifest-path tosctl/src/Cargo.toml --locked -p node-data-sync --features native-lifecycle-tests --lib native_lifecycle:: -- --test-threads=1 --nocapture | tee build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_COMPLETE_RETRY_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_RESTORE_STOP_CUT_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_RESTORE_PROCESS_EXIT_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_LIFECYCLE_MODES_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_RESTORE_INDEX_BOUNDARIES_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'RESTORE_DISK_BOUNDARIES_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'STAGED_DISK_RECOVERY_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_CREATE_WITHOUT_STATIC_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_CREATE_RESTART_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_BOOTSTRAP_INSTALL_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_BOOTSTRAP_REFUSALS_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_BOOTSTRAP_RECOVERY_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_BOOTSTRAP_ANCHOR_REFUSAL_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_CREATE_WITHOUT_ZERO_STATE_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_VALIDATION_REQUIRED_ANCESTOR_OK' build/node-sync-native-lifecycle.log
-          grep -Fx 'PRODUCTION_INIT_BLOCK_PUBLISH_BOOTSTRAP_OK' build/node-sync-native-lifecycle.log
-
-      # Red before green: the same init-block lifecycle must fail on the validation path that
-      # read the held zero state as a state and looked anchors up by height, then pass again.
-      - name: Refuse init-block publication on the pre-anchor-proof validation path
-        timeout-minutes: 20
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/check-init-block-pre-anchor-control.py --build-dir build --target-dir build/operator-rust-target --init-root build/node-sync-init-block --output-dir build/init-block-pre-anchor-control | tee build/init-block-pre-anchor-control.log
-          grep -Fx 'INIT_BLOCK_PRE_ANCHOR_CONTROL_OK' build/init-block-pre-anchor-control.log
-
-      - name: Retain native init-block publisher evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: native-init-block-publisher-${{ github.sha }}
-          path: |
-            build/node-sync-init-block/init-block-receipt.json
-            build/node-sync-init-block/checked-generation/checked/validation.json
-            build/node-sync-init-block.log
-            build/node-sync-writer-control.log
-            build/node-sync-native-lifecycle.log
-            build/init-block-pre-anchor-control/pre-anchor-proof-control.json
-            build/init-block-pre-anchor-control/pre-anchor-proof-red.txt
-            build/init-block-pre-anchor-control/pre-anchor-proof-green.txt
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Verify every native wallet-index import and build scenario
-        timeout-minutes: 30
-        shell: bash
-        run: |
-          set -euo pipefail
-          uv run python test/integration/wallet_index_verify_native.py --init-root build/node-sync-init-block --build build --root build/wallet-index-verify-native --source-commit "$(git rev-parse HEAD)" | tee build/wallet-index-verify-native.log
-          grep -Fx 'NATIVE_WALLET_INDEX_VERIFY_OK' build/wallet-index-verify-native.log
-
-      - name: Retain native wallet-index verification evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: native-wallet-index-verification-${{ github.sha }}
-          path: |
-            build/node-sync-init-block/wallet-index-fixtures.json
-            build/node-sync-init-block/wallet-traffic/*.boc
-            build/wallet-index-verify-native/receipt.json
-            build/wallet-index-verify-native/*/receipt.json
-            build/wallet-index-verify-native.log
-            build/wallet-index-review-controls/receipt.json
-            build/wallet-index-review-controls/*.log
-            build/wallet-index-review-controls.log
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Run the complete Python suite
-        run: uv run pytest
-
-      - name: Exercise explorer proof verifier configuration
-        run: uv run pytest -q scripts/test_e03_localnet_route.py
-
       - name: Read back the disposable Quantum admission candidate
         timeout-minutes: 5
         run: |
@@ -1000,23 +1381,6 @@ jobs:
             build/quantum-candidate-ci/funded-accounts/accounts.json
           if-no-files-found: ignore
           retention-days: 14
-      # The e2e harnesses keep tosctl's configuration and vault outside the
-      # checkout, which tosctl refuses when it is group-writable.
-      - name: Check e2e harness private directories
-        run: uv run python scripts/test-e2e-private-dirs.py
-
-      # C09: X02 Config34 is accepted only through the anchored verifier built
-      # above. These production-path tests need that binary and fail without it.
-      - name: Check X02 Config34 authentication through the anchored verifier
-        env:
-          PYTHONPATH: scripts
-          TOS_PROOF_VERIFY: build/lite-client/proof-verify/tos-proof-verify
-        run: uv run pytest -q -p no:cacheprovider test/pq-native/test_x02_config34_verifier.py test/pq-native/test_x02_stage_a_capture.py
-
-      # E04's negative controls are fast source-bound tests, not a replacement
-      # for the retained single-node real-chain lifecycle run.
-      - name: Check E04 exact cancellation and expiry controls
-        run: uv run pytest -q test/pq-native/test_e04_negative_windows.py
 
       - name: Boot a four-validator PQ chain and exercise a transfer
         run: uv run python test/integration/test_basic.py
@@ -1042,82 +1406,6 @@ jobs:
         run: >-
           uv run python test/integration/test_pq_consensus_key_rotation.py
           --build-dir build --artifact-dir test/integration/.pq-consensus-key-rotation-ci
-
-      - name: Replay ten application routes
-        shell: bash
-        timeout-minutes: 60
-        env:
-          TOS_E2E_CONSENSUS_ALGORITHM: mldsa65
-          TOS_BUILD_DIR: ${{ github.workspace }}/build
-          TOSCTL: ${{ github.workspace }}/build/operator-rust-target/debug/tosctl
-        run: |
-          set -euo pipefail
-          mkdir -p build/retained-v17-evidence
-          git rev-parse HEAD > build/retained-v17-evidence/source-commit.txt
-          test "$(cat build/retained-v17-evidence/source-commit.txt)" = "$GITHUB_SHA"
-          sha256sum build/{crypto/create-state,crypto/func,crypto/fift,crypto/pq/tos-pq-consensus-key,crypto/tos-pq-vote} \
-            build/{dht-server/dht-server,validator-engine/validator-engine,validator-engine-console/validator-engine-console} \
-            build/{utils/generate-random-id,blockchain-explorer/blockchain-explorer} \
-            build/{lite-client/lite-client,lite-client/proof-verify/tos-proof-verify,toslib/libtoslibjson.so} \
-            build/services/{tos-rpc,tos-wallet-index} \
-            build/operator-rust-target/debug/{tosctl,examples/pq_pool_stake_order} \
-            > build/retained-v17-evidence/binaries.sha256
-          for route in agent-wallet-account agent-query-api agent-chain-index agent-task-escrow \
-            proof-attestation capability-registry agent-economy-composed dispute service-actor wc0-token-index; do
-            uv run --frozen python -u "scripts/${route}-e2e.py"
-          done
-
-      - name: Replay the three Stage A elections
-        shell: bash
-        timeout-minutes: 45
-        run: |
-          set -euo pipefail
-          uv run --frozen python -u scripts/validator-election-stage-a.py \
-            --mode pq-launch-gate --stage a --consensus-algorithm mldsa65 \
-            --build-dir build --output-root build/retained-stage-a \
-            --pq-pool-stake-order-binary build/operator-rust-target/debug/examples/pq_pool_stake_order
-          uv run --frozen python scripts/verify-retained-v17-replay.py \
-            --harness-commit "$GITHUB_SHA" \
-            --validator-sha256 "$(sha256sum build/validator-engine/validator-engine | cut -d' ' -f1)"
-          sha256sum --check build/retained-v17-evidence/binaries.sha256
-          uv run --frozen pytest -q scripts/test_retained_stage_a_replay.py
-
-      - name: Retain public receipts, stake orders and exact binary identities
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: retained-v17-e04-e14-${{ github.sha }}
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 14
-          path: |
-            build/retained-v17-evidence/
-            test/integration/.agent-wallet-account-e2e/process-map.json
-            test/integration/.agent-wallet-account-e2e/consensus-receipt.json
-            test/integration/.task-escrow-e2e/process-map.json
-            test/integration/.task-escrow-e2e/consensus-receipt.json
-            test/integration/.task-escrow-e2e/e07-premature-timeout-receipts.json
-            test/integration/.agent-economy-composed-e2e/manifest.json
-            test/integration/.agent-economy-composed-e2e/process-map.json
-            test/integration/.agent-economy-composed-e2e/consensus-receipt.json
-            test/integration/.agent-economy-composed-e2e/chain-evidence.jsonl
-            test/integration/.agent-query-api-e2e/manifest.json
-            test/integration/.agent-query-api-e2e/consensus-receipt.json
-            test/integration/.agent-chain-index-e2e/manifest.json
-            test/integration/.agent-chain-index-e2e/consensus-receipt.json
-            test/integration/.proof-attestation-e2e/manifest.json
-            test/integration/.proof-attestation-e2e/consensus-receipt.json
-            test/integration/.capability-registry-e2e/manifest.json
-            test/integration/.capability-registry-e2e/consensus-receipt.json
-            test/integration/.dispute-e2e/manifest.json
-            test/integration/.dispute-e2e/consensus-receipt.json
-            test/integration/.service-actor-e2e/provenance.json
-            test/integration/.service-actor-e2e/consensus-receipt.json
-            test/integration/.wc0-token-index-e2e/provenance.json
-            test/integration/.wc0-token-index-e2e/consensus-receipt.json
-            build/retained-stage-a/*/report.json
-            build/retained-stage-a/*/artifacts/f01-finality/capture-manifest.json
-            build/retained-stage-a/*/artifacts/pq-round-*-validator-*-elector-input-transaction.boc
-            build/retained-stage-a/*/artifacts/pq-round-*-validator-*-pool-order.boc
 
       - name: Remove the finished networks
         run: |
@@ -1221,10 +1509,47 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: disposable-node-failure-${{ github.sha }}
+          name: disposable-node-failure-chain-networks-${{ github.sha }}
           path: build/disposable-node-logs/
           if-no-files-found: warn
           retention-days: 14
+
+  # The check that branch protection requires. It runs even when a part failed, was
+  # skipped or was cancelled, because a skipped check would count as passed, and it
+  # succeeds only when every part did. Only a confirmed proof-only pull request skips it.
+  python-and-pq-chain:
+    needs:
+      - proof-scope
+      - native-and-node-data
+      - chain-programs
+      - nominator-pool
+      - application-routes
+      - chain-networks
+    if: >-
+      always() && (github.event_name != 'pull_request' ||
+      needs.proof-scope.result != 'success' ||
+      needs.proof-scope.outputs.formal_only != 'true')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every part to have succeeded
+        shell: bash
+        env:
+          PARTS: >-
+            native-and-node-data=${{ needs.native-and-node-data.result }}
+            chain-programs=${{ needs.chain-programs.result }}
+            nominator-pool=${{ needs.nominator-pool.result }}
+            application-routes=${{ needs.application-routes.result }}
+            chain-networks=${{ needs.chain-networks.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for part in $PARTS; do
+            echo "$part"
+            if [[ "${part#*=}" != success ]]; then
+              failed=1
+            fi
+          done
+          test "$failed" -eq 0
 
   # Package allowlists left chain_block_json's test target uncompilable for two
   # days. Compile every workspace test target on every workflow run, separately

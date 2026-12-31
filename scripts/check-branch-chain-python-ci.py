@@ -179,7 +179,28 @@ def require(condition: bool, message: str) -> None:
         raise RuntimeError(f"BRANCH_CHAIN_PYTHON_CI_FAILURE: {message}")
 
 
+def job_bodies(text: str) -> dict[str, str]:
+    jobs = text.split("\njobs:\n", 1)
+    require(len(jobs) == 2, "workflow has no job map")
+    return {
+        match.group("name"): match.group("body")
+        for match in re.finditer(
+            r"(?ms)^  (?P<name>[\w-]+):\n(?P<body>.*?)(?=^  [\w-]+:\n|\Z)", jobs[1]
+        )
+    }
+
+
 def validate_checkout_trust(text: str) -> None:
+    jobs = job_bodies(text)
+    for name in CHAIN_PARTS:
+        require(
+            name in jobs and "\n    container:\n" in jobs[name],
+            f"container checkout trust: no container job {name}",
+        )
+        validate_job_checkout_trust(jobs[name])
+
+
+def validate_job_checkout_trust(text: str) -> None:
     steps = list(
         re.finditer(r"(?ms)^      - name: (?P<name>[^\n]+)\n(?P<body>.*?)(?=^      - |\Z)", text)
     )
@@ -273,13 +294,59 @@ def validate_mixed_workload_failure_archive(text: str) -> re.Match[str]:
     return upload
 
 
-CHAIN_GATE = """  python-and-pq-chain:
-    needs: proof-scope
+# The checks run side by side in these jobs. Branch protection requires only the
+# joining job, so every part has to be one of its needs.
+CHAIN_GATE = """    needs: proof-scope
     if: >-
       !cancelled() && (github.event_name != 'pull_request' ||
       needs.proof-scope.result != 'success' ||
       needs.proof-scope.outputs.formal_only != 'true')
 """
+PROGRAMS_GATE = """    needs: chain-programs
+    if: ${{ !cancelled() && needs.chain-programs.result == 'success' }}
+"""
+CHAIN_PARTS = {
+    "native-and-node-data": CHAIN_GATE,
+    "chain-programs": CHAIN_GATE,
+    "nominator-pool": PROGRAMS_GATE,
+    "application-routes": PROGRAMS_GATE,
+    "chain-networks": PROGRAMS_GATE,
+}
+# The building job starts no network, so it has no node logs to retain.
+NETWORK_JOBS = tuple(name for name in CHAIN_PARTS if name != "chain-programs")
+
+# A skipped required check counts as passed. The joining job therefore runs even when
+# the run is cancelled, and names each part whose result it demands.
+JOINING_JOB = (
+    """  python-and-pq-chain:
+    needs:
+      - proof-scope
+"""
+    + "".join(f"      - {name}\n" for name in CHAIN_PARTS)
+    + """    if: >-
+      always() && (github.event_name != 'pull_request' ||
+      needs.proof-scope.result != 'success' ||
+      needs.proof-scope.outputs.formal_only != 'true')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every part to have succeeded
+        shell: bash
+        env:
+          PARTS: >-
+"""
+    + "".join(f"            {name}=${{{{ needs.{name}.result }}}}\n" for name in CHAIN_PARTS)
+    + """        run: |
+          set -euo pipefail
+          failed=0
+          for part in $PARTS; do
+            echo "$part"
+            if [[ "${part#*=}" != success ]]; then
+              failed=1
+            fi
+          done
+          test "$failed" -eq 0
+"""
+)
 
 PROOF_SCOPE = """  proof-scope:
     if: github.event_name == 'pull_request'
@@ -305,12 +372,40 @@ PROOF_SCOPE = """  proof-scope:
 """
 
 
+FAILURE_LOGS = """      - name: Collect disposable node failure logs
+        if: failure()
+        run: python3 scripts/collect-disposable-node-logs.py
+
+      - name: Retain disposable node failure logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: disposable-node-failure-{job}-${{{{ github.sha }}}}
+          path: build/disposable-node-logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+"""
+
+
 def validate_unconditional_steps(text: str) -> None:
     # Permit exactly one scope decision. Missing or failed classification,
     # pushes and dispatches must still run every runtime gate.
-    require(text.count("\n" + CHAIN_GATE) == 1, "chain job lost its proof-only gate")
     require(text.endswith("\n" + PROOF_SCOPE), "proof scope job changed")
-    text = text.removesuffix(PROOF_SCOPE).replace(CHAIN_GATE, "  python-and-pq-chain:\n", 1)
+    require(
+        text.count("\n" + JOINING_JOB + "\n") == 1,
+        "the required joining job does not demand the success of every part",
+    )
+    require(
+        set(job_bodies(text))
+        == {*CHAIN_PARTS, "python-and-pq-chain", "rust-workspace-tests-compile", "proof-scope"},
+        "a job is missing or is not joined into the required check",
+    )
+    text = text.removesuffix(PROOF_SCOPE).replace(JOINING_JOB, "", 1)
+    for name, gate in CHAIN_PARTS.items():
+        header = f"\n  {name}:\n"
+        require(text.count(header + gate) == 1, f"chain job {name} lost its exact gate")
+        text = text.replace(header + gate, header, 1)
     for archive_name in (
         "Retain Quantum candidate configuration and boot evidence",
         "Retain DNS governance vote and resolution receipts",
@@ -345,31 +440,15 @@ def validate_unconditional_steps(text: str) -> None:
             )
     failure_archive = validate_mixed_workload_failure_archive(text)
     text = text[: failure_archive.start()] + text[failure_archive.end() :]
-    for name, command in (
-        ("Collect disposable node failure logs", "python3 scripts/collect-disposable-node-logs.py"),
-        ("Retain disposable node failure logs", None),
-    ):
-        step = re.search(
-            rf"(?ms)^      - name: {re.escape(name)}\n(?P<body>.*?)(?=^      - |^  #|\Z)",
-            text,
+    logs = r"(?ms)^      - name: Collect disposable node failure logs\n.*?(?=^  \S|\Z)"
+    for name in NETWORK_JOBS:
+        step = re.search(logs, job_bodies(text)[name] + "  end\n")
+        require(step is not None, f"disposable node failure diagnostics are absent: {name}")
+        require(
+            step.group(0) == FAILURE_LOGS.format(job=name),
+            f"node logs must be collected and retained by the pinned steps on failure: {name}",
         )
-        require(step is not None, "disposable node failure diagnostics are absent")
-        body = step.group("body")
-        require(body.count("        if: failure()\n") == 1, "node logs must be retained on failure")
-        if command is not None:
-            require(
-                body == f"        if: failure()\n        run: {command}\n\n",
-                "node log collector may only run its diagnostic command",
-            )
-        else:
-            require(
-                "run:" not in body
-                and "uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4"
-                in body
-                and "path: build/disposable-node-logs/" in body,
-                "node logs must use the pinned diagnostic archive",
-            )
-        text = text.replace(step.group(0), step.group(0).replace("        if: failure()\n", ""), 1)
+        text = text.replace(step.group(0), "\n", 1)
     require("if:" not in text, "workflow makes a job or step conditional")
 
 
@@ -419,7 +498,7 @@ def validate_block_json_suites(text: str) -> None:
 
 
 def validate_node_store_proof(text: str) -> None:
-    job = re.search(r"(?ms)^  python-and-pq-chain:\n(?P<body>.*?)(?=^  [\w-]+:\s*$|\Z)", text)
+    job = re.search(r"(?ms)^  native-and-node-data:\n(?P<body>.*?)(?=^  [\w-]+:\s*$|\Z)", text)
     require(job is not None, "native StateDb proof job is absent")
     container = re.search(
         r"(?ms)^    container:\n(?P<body>.*?)(?=^    [\w-]+:|\Z)", job.group("body")
