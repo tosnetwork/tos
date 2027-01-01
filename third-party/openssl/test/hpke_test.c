@@ -1,5 +1,5 @@
 /*
- * Copyright 2022-2024 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright 2022-2026 The OpenSSL Project Authors. All Rights Reserved.
  *
  * Licensed under the Apache License 2.0 (the "License").  You may not use
  * this file except in compliance with the License.  You can obtain a copy
@@ -287,38 +287,10 @@ static const unsigned char first_ikmr[] = {
     0xb7, 0xac, 0xcf, 0xaf, 0xf8, 0x99, 0x50, 0x98
 };
 static const unsigned char first_ikmepub[] = {
-    0x0a,
-    0xd0,
-    0x95,
-    0x0d,
-    0x9f,
-    0xb9,
-    0x58,
-    0x8e,
-    0x59,
-    0x69,
-    0x0b,
-    0x74,
-    0xf1,
-    0x23,
-    0x7e,
-    0xcd,
-    0xf1,
-    0xd7,
-    0x75,
-    0xcd,
-    0x60,
-    0xbe,
-    0x2e,
-    0xca,
-    0x57,
-    0xaf,
-    0x5a,
-    0x4b,
-    0x04,
-    0x71,
-    0xc9,
-    0x1b,
+    0x0a, 0xd0, 0x95, 0x0d, 0x9f, 0xb9, 0x58, 0x8e, 0x59, 0x69,
+    0x0b, 0x74, 0xf1, 0x23, 0x7e, 0xcd, 0xf1, 0xd7, 0x75, 0xcd,
+    0x60, 0xbe, 0x2e, 0xca, 0x57, 0xaf, 0x5a, 0x4b, 0x04, 0x71,
+    0xc9, 0x1b
 };
 static const unsigned char first_ikmrpub[] = {
     0x9f, 0xed, 0x7e, 0x8c, 0x17, 0x38, 0x75, 0x60,
@@ -445,38 +417,10 @@ static const unsigned char second_ikme[] = {
     0x98, 0x12, 0xe6, 0x67, 0x06, 0xdf, 0x32, 0x34
 };
 static const unsigned char second_ikmepub[] = {
-    0x37,
-    0xfd,
-    0xa3,
-    0x56,
-    0x7b,
-    0xdb,
-    0xd6,
-    0x28,
-    0xe8,
-    0x86,
-    0x68,
-    0xc3,
-    0xc8,
-    0xd7,
-    0xe9,
-    0x7d,
-    0x1d,
-    0x12,
-    0x53,
-    0xb6,
-    0xd4,
-    0xea,
-    0x6d,
-    0x44,
-    0xc1,
-    0x50,
-    0xf7,
-    0x41,
-    0xf1,
-    0xbf,
-    0x44,
-    0x31,
+    0x37, 0xfd, 0xa3, 0x56, 0x7b, 0xdb, 0xd6, 0x28, 0xe8, 0x86,
+    0x68, 0xc3, 0xc8, 0xd7, 0xe9, 0x7d, 0x1d, 0x12, 0x53, 0xb6,
+    0xd4, 0xea, 0x6d, 0x44, 0xc1, 0x50, 0xf7, 0x41, 0xf1, 0xbf,
+    0x44, 0x31
 };
 static const unsigned char second_ikmr[] = {
     0x6d, 0xb9, 0xdf, 0x30, 0xaa, 0x07, 0xdd, 0x42,
@@ -594,71 +538,13 @@ static const unsigned char third_ikme[] = {
     0x1f, 0x5a, 0xa2, 0x28, 0x16, 0xce, 0x86, 0x0e
 };
 static const unsigned char third_ikmepub[] = {
-    0x04,
-    0xa9,
-    0x27,
-    0x19,
-    0xc6,
-    0x19,
-    0x5d,
-    0x50,
-    0x85,
-    0x10,
-    0x4f,
-    0x46,
-    0x9a,
-    0x8b,
-    0x98,
-    0x14,
-    0xd5,
-    0x83,
-    0x8f,
-    0xf7,
-    0x2b,
-    0x60,
-    0x50,
-    0x1e,
-    0x2c,
-    0x44,
-    0x66,
-    0xe5,
-    0xe6,
-    0x7b,
-    0x32,
-    0x5a,
-    0xc9,
-    0x85,
-    0x36,
-    0xd7,
-    0xb6,
-    0x1a,
-    0x1a,
-    0xf4,
-    0xb7,
-    0x8e,
-    0x5b,
-    0x7f,
-    0x95,
-    0x1c,
-    0x09,
-    0x00,
-    0xbe,
-    0x86,
-    0x3c,
-    0x40,
-    0x3c,
-    0xe6,
-    0x5c,
-    0x9b,
-    0xfc,
-    0xb9,
-    0x38,
-    0x26,
-    0x57,
-    0x22,
-    0x2d,
-    0x18,
-    0xc4,
+    0x04, 0xa9, 0x27, 0x19, 0xc6, 0x19, 0x5d, 0x50, 0x85, 0x10,
+    0x4f, 0x46, 0x9a, 0x8b, 0x98, 0x14, 0xd5, 0x83, 0x8f, 0xf7,
+    0x2b, 0x60, 0x50, 0x1e, 0x2c, 0x44, 0x66, 0xe5, 0xe6, 0x7b,
+    0x32, 0x5a, 0xc9, 0x85, 0x36, 0xd7, 0xb6, 0x1a, 0x1a, 0xf4,
+    0xb7, 0x8e, 0x5b, 0x7f, 0x95, 0x1c, 0x09, 0x00, 0xbe, 0x86,
+    0x3c, 0x40, 0x3c, 0xe6, 0x5c, 0x9b, 0xfc, 0xb9, 0x38, 0x26,
+    0x57, 0x22, 0x2d, 0x18, 0xc4
 };
 static const unsigned char third_ikmr[] = {
     0x66, 0x8b, 0x37, 0x17, 0x1f, 0x10, 0x72, 0xf3,
@@ -1063,10 +949,9 @@ static int test_hpke_modes_suites(void)
             hpke_suite.kem_id = kem_id;
             if (hpke_mode == OSSL_HPKE_MODE_AUTH
                 || hpke_mode == OSSL_HPKE_MODE_PSKAUTH) {
-                if (TEST_true(OSSL_HPKE_keygen(hpke_suite, authpub, &authpublen,
+                if (!TEST_true(OSSL_HPKE_keygen(hpke_suite, authpub, &authpublen,
                         &authpriv, NULL, 0,
-                        testctx, NULL))
-                    != 1) {
+                        testctx, NULL))) {
                     overallresult = 0;
                 }
                 authpubp = authpub;
@@ -1309,7 +1194,7 @@ static int test_hpke_suite_strs(void)
             for (aeadind = 0; aeadind != OSSL_NELEM(aead_str_list); aeadind++) {
                 BIO_snprintf(sstr, 128, "%s,%s,%s", kem_str_list[kemind],
                     kdf_str_list[kdfind], aead_str_list[aeadind]);
-                if (TEST_true(OSSL_HPKE_str2suite(sstr, &stirred)) != 1) {
+                if (!TEST_true(OSSL_HPKE_str2suite(sstr, &stirred))) {
                     if (verbose)
                         TEST_note("Unexpected str2suite fail for :%s",
                             bogus_suite_strs[sind]);
@@ -1319,9 +1204,8 @@ static int test_hpke_suite_strs(void)
         }
     }
     for (sind = 0; sind != OSSL_NELEM(bogus_suite_strs); sind++) {
-        if (TEST_false(OSSL_HPKE_str2suite(bogus_suite_strs[sind],
-                &stirred))
-            != 1) {
+        if (!TEST_false(OSSL_HPKE_str2suite(bogus_suite_strs[sind],
+                &stirred))) {
             if (verbose)
                 TEST_note("OSSL_HPKE_str2suite didn't fail for bogus[%d]:%s",
                     sind, bogus_suite_strs[sind]);
@@ -1364,20 +1248,18 @@ static int test_hpke_grease(void)
     /* GREASEing */
     /* check too short for public value */
     g_pub_len = 10;
-    if (TEST_false(OSSL_HPKE_get_grease_value(NULL, &g_suite,
+    if (!TEST_false(OSSL_HPKE_get_grease_value(NULL, &g_suite,
             g_pub, &g_pub_len,
             g_cipher, g_cipher_len,
-            testctx, NULL))
-        != 1) {
+            testctx, NULL))) {
         overallresult = 0;
     }
     /* reset to work */
     g_pub_len = OSSL_HPKE_TSTSIZE;
-    if (TEST_true(OSSL_HPKE_get_grease_value(NULL, &g_suite,
+    if (!TEST_true(OSSL_HPKE_get_grease_value(NULL, &g_suite,
             g_pub, &g_pub_len,
             g_cipher, g_cipher_len,
-            testctx, NULL))
-        != 1) {
+            testctx, NULL))) {
         overallresult = 0;
     }
     /* expansion */
@@ -1580,9 +1462,15 @@ static int test_hpke_oddcalls(void)
     /* second encap fail */
     if (!TEST_false(OSSL_HPKE_encap(ctx, enc, &enclen, pub, publen, NULL, 0)))
         goto end;
-    plainlen = 0;
-    /* should fail for no plaintext */
-    if (!TEST_false(OSSL_HPKE_seal(ctx, cipher, &cipherlen, NULL, 0,
+    /* seal with NULL pt and non-zero ptlen */
+    if (!TEST_false(OSSL_HPKE_seal(ctx, cipher, &cipherlen, NULL, 0, NULL, 1)))
+        goto end;
+    /* seal with NULL output buffer */
+    if (!TEST_false(OSSL_HPKE_seal(ctx, NULL, &cipherlen, NULL, 0,
+            plain, plainlen)))
+        goto end;
+    /* seal with NULL ctlen */
+    if (!TEST_false(OSSL_HPKE_seal(ctx, cipher, NULL, NULL, 0,
             plain, plainlen)))
         goto end;
     plainlen = sizeof(plain);
@@ -1626,6 +1514,14 @@ static int test_hpke_oddcalls(void)
             cipher, cipherlen)))
         goto end;
     clearlen = OSSL_HPKE_TSTSIZE;
+    /* open with non-empty NULL output buffer */
+    if (!TEST_false(OSSL_HPKE_open(rctx, NULL, &clearlen, NULL, 0,
+            cipher, cipherlen)))
+        goto end;
+    /* open with NULL ptlen */
+    if (!TEST_false(OSSL_HPKE_open(rctx, clear, NULL, NULL, 0,
+            cipher, cipherlen)))
+        goto end;
     /* seq wrap around test */
     if (!TEST_true(OSSL_HPKE_CTX_set_seq(rctx, -1)))
         goto end;
@@ -1639,6 +1535,49 @@ static int test_hpke_oddcalls(void)
         goto end;
     if (!TEST_mem_eq(plain, plainlen, clear, clearlen))
         goto end;
+    /* the zero-length plaintext is a valid input */
+    plainlen = 0;
+    if (!TEST_true(OSSL_HPKE_seal(ctx, cipher, &cipherlen, NULL, 0,
+            plain, plainlen)))
+        goto end;
+    if (!TEST_true(OSSL_HPKE_open(rctx, clear, &clearlen, NULL, 0,
+            cipher, cipherlen)))
+        goto end;
+    if (!TEST_mem_eq(plain, plainlen, clear, clearlen))
+        goto end;
+    /* repeat the test now that cipherlen and clearlen are tightly bounded */
+    if (!TEST_true(OSSL_HPKE_seal(ctx, cipher, &cipherlen, NULL, 0,
+            plain, plainlen)))
+        goto end;
+    if (!TEST_true(OSSL_HPKE_open(rctx, clear, &clearlen, NULL, 0,
+            cipher, cipherlen)))
+        goto end;
+    if (!TEST_mem_eq(plain, plainlen, clear, clearlen))
+        goto end;
+    /* NULL is a valid way to express both the empty plaintext and the empty
+     * output buffer */
+    if (!TEST_true(OSSL_HPKE_seal(ctx, cipher, &cipherlen, NULL, 0,
+            NULL, 0)))
+        goto end;
+    clearlen = 0;
+    if (!TEST_true(OSSL_HPKE_open(rctx, NULL, &clearlen, NULL, 0,
+            cipher, cipherlen)))
+        goto end;
+    if (!TEST_size_t_eq(clearlen, 0))
+        goto end;
+    /* corrupt the tag of an encryption of the empty string */
+    if (!TEST_true(OSSL_HPKE_seal(ctx, cipher, &cipherlen, NULL, 0,
+            plain, plainlen)))
+        goto end;
+    cipher[cipherlen - 1] ^= 1;
+    if (!TEST_false(OSSL_HPKE_open(rctx, clear, &clearlen, NULL, 0,
+            cipher, cipherlen)))
+        goto end;
+    /* same as above, but with a NULL output buffer */
+    if (!TEST_false(OSSL_HPKE_open(rctx, NULL, &clearlen, NULL, 0,
+            cipher, cipherlen)))
+        goto end;
+
     erv = 1;
 end:
     OSSL_HPKE_CTX_free(ctx);

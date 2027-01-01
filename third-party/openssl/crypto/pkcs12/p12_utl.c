@@ -1,5 +1,5 @@
 /*
- * Copyright 1999-2023 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright 1999-2026 The OpenSSL Project Authors. All Rights Reserved.
  *
  * Licensed under the Apache License 2.0 (the "License").  You may not use
  * this file except in compliance with the License.  You can obtain a copy
@@ -8,24 +8,36 @@
  */
 
 #include <stdio.h>
+#include <limits.h>
 #include "internal/cryptlib.h"
+#include "internal/safe_math.h"
 #include <openssl/pkcs12.h>
 #include "p12_local.h"
 #include "crypto/pkcs7/pk7_local.h"
+
+OSSL_SAFE_MATH_SIGNED(int, int)
 
 /* Cheap and nasty Unicode stuff */
 
 unsigned char *OPENSSL_asc2uni(const char *asc, int asclen,
     unsigned char **uni, int *unilen)
 {
-    int ulen, i;
+    int ulen, i, err = 0;
     unsigned char *unitmp;
 
-    if (asclen == -1)
-        asclen = strlen(asc);
+    if (asclen == -1) {
+        size_t len = strlen(asc);
+
+        if (len > INT_MAX)
+            return NULL;
+        asclen = (int)len;
+    }
     if (asclen < 0)
         return NULL;
-    ulen = asclen * 2 + 2;
+    /* If this changes, revisit test_safe_math_asc2uni_boundary() */
+    ulen = safe_add_int(safe_mul_int(asclen, 2, &err), 2, &err);
+    if (err)
+        return NULL;
     if ((unitmp = OPENSSL_malloc(ulen)) == NULL)
         return NULL;
     for (i = 0; i < ulen - 2; i += 2) {
@@ -175,7 +187,7 @@ static int bmp_to_utf8(char *str, const unsigned char *utf16, int len)
         utf32chr += 0x10000;
     }
 
-    return UTF8_putc((unsigned char *)str, len > 4 ? 4 : len, utf32chr);
+    return UTF8_putc((unsigned char *)str, 4, utf32chr);
 }
 
 char *OPENSSL_uni2utf8(const unsigned char *uni, int unilen)
@@ -185,6 +197,8 @@ char *OPENSSL_uni2utf8(const unsigned char *uni, int unilen)
 
     /* string must contain an even number of bytes */
     if (unilen & 1)
+        return NULL;
+    if (unilen < 0)
         return NULL;
 
     for (asclen = 0, i = 0; i < unilen;) {

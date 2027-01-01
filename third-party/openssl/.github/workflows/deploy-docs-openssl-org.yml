@@ -3,7 +3,9 @@ name: "Trigger docs.openssl.org deployment"
 on:
   push:
     branches:
-      - "openssl-3.[0-9]+"
+      - "openssl-3.5"
+      - "openssl-4.0"
+      - "openssl-4.1"
       - "master"
     paths:
       - "doc/man*/**"

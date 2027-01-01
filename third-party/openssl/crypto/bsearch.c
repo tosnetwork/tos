@@ -1,5 +1,5 @@
 /*
- * Copyright 2019 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
  *
  * Licensed under the Apache License 2.0 (the "License").  You may not use
  * this file except in compliance with the License.  You can obtain a copy
@@ -8,6 +8,7 @@
  */
 
 #include <stddef.h>
+#include <limits.h>
 #include "internal/cryptlib.h"
 
 const void *ossl_bsearch(const void *key, const void *base, int num,
@@ -18,12 +19,12 @@ const void *ossl_bsearch(const void *key, const void *base, int num,
     int l, h, i = 0, c = 0;
     const char *p = NULL;
 
-    if (num == 0)
+    if (num <= 0 || size <= 0 || num > INT_MAX / size)
         return NULL;
     l = 0;
     h = num;
     while (l < h) {
-        i = (l + h) / 2;
+        i = l + (h - l) / 2;
         p = &(base_[i * size]);
         c = (*cmp)(key, p);
         if (c < 0)

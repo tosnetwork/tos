@@ -1,5 +1,5 @@
 /*
- * Copyright 2019-2025 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
  *
  * Licensed under the Apache License 2.0 (the "License").  You may not use
  * this file except in compliance with the License.  You can obtain a copy
@@ -356,6 +356,12 @@ static void *rsa_dupctx(void *vprsactx)
         RSA_free(dstctx->rsa);
         EVP_MD_free(dstctx->oaep_md);
         OPENSSL_free(dstctx);
+        return NULL;
+    }
+
+    if (dstctx->oaep_label != NULL
+        && (dstctx->oaep_label = OPENSSL_memdup(dstctx->oaep_label, dstctx->oaep_labellen)) == NULL) {
+        rsa_freectx(dstctx);
         return NULL;
     }
 

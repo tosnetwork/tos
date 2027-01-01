@@ -1,5 +1,5 @@
 #! /usr/bin/env perl
-# Copyright 2015-2025 The OpenSSL Project Authors. All Rights Reserved.
+# Copyright 2015-2026 The OpenSSL Project Authors. All Rights Reserved.
 #
 # Licensed under the Apache License 2.0 (the "License").  You may not use
 # this file except in compliance with the License.  You can obtain a copy
@@ -16,7 +16,7 @@ use OpenSSL::Test qw/:DEFAULT srctop_file/;
 
 setup("test_x509");
 
-plan tests => 138;
+plan tests => 142;
 
 # Prevent MSys2 filename munging for arguments that look like file paths but
 # aren't
@@ -241,6 +241,14 @@ cert_contains($sda_cert,
               "localityName",
               1, 'X.509 Subject Directory Attributes');
 
+my $sda_int_cert = srctop_file(@certs, "ext-subjectDirectoryAttributes-integer.pem");
+cert_contains($sda_int_cert,
+              '1\.2\.3\.4: 42 ',
+              1, 'X.509 Subject Directory Attributes INTEGER');
+cert_contains($sda_int_cert,
+              '1\.2\.3\.5: -1 ',
+              1, 'X.509 Subject Directory Attributes negative INTEGER');
+
 my $ass_info_cert = srctop_file(@certs, "ext-associatedInformation.pem");
 cert_contains($ass_info_cert,
               "Steve Brule",
@@ -413,6 +421,12 @@ cert_contains($time_spec_per_cert,
               "Years: 2023, 2024",
               1, 'X.509 Time Specification (Periodic)');
 
+my $time_spec_per_no_second_cert =
+    srctop_file(@certs, "ext-timeSpecification-periodic-no-second.pem");
+cert_contains($time_spec_per_no_second_cert,
+              "05:43:00 - 12:34:56",
+              1, 'X.509 Time Specification (Periodic, no second)');
+
 my $attr_map_cert = srctop_file(@certs, "ext-attributeMappings.pem");
 cert_contains($attr_map_cert,
               "commonName == localityName",
@@ -420,7 +434,7 @@ cert_contains($attr_map_cert,
 # localityName has an INTEGER value here, which was intentional to test the
 # display of non-string values.
 cert_contains($attr_map_cert,
-              "commonName:asdf == localityName:03:3E",
+              "commonName:asdf == localityName:830",
               1, 'X.509 Attribute Mappings');
 
 my $aaa_cert = srctop_file(@certs, "ext-allowedAttributeAssignments.pem");
@@ -525,8 +539,21 @@ my $in_key = srctop_file('test', 'certs', 'x509-check-key.pem');
 my $invextfile = srctop_file('test', 'invalid-x509.cnf');
 # Test that invalid extensions settings fail
 ok(!run(app(["openssl", "x509", "-req", "-in", $in_csr, "-signkey", $in_key,
-            "-out", "/dev/null", "-days", "3650" , "-extensions", "ext",
+            "-out", File::Spec->devnull(), "-days", "3650" , "-extensions", "ext",
             "-extfile", $invextfile])));
+
+subtest "signing output detection with -key" => sub {
+    plan tests => 2;
+
+    my $v1_cert = srctop_file("test", "testx509.pem");
+    my $request_der = "x509-to-request.der";
+
+    ok(run(app(["openssl", "x509", "-in", $v1_cert, "-x509toreq",
+                "-key", $in_key, "-outform", "DER", "-out", $request_der])),
+       "generate DER-encoded certificate request with -x509toreq");
+    ok(run(app(["openssl", "req", "-in", $request_der, "-inform", "DER", "-noout"])),
+       "verify generated DER certificate request");
+};
 
 # Tests for issue #16080 (fixed in 1.1.1o)
 my $b_key = "b-key.pem";
