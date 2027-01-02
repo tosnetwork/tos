@@ -316,8 +316,8 @@ class Fixture {
     const bool validator = i <= kOtherValidator;
     auto actor = td::actor::create_actor<FullNodeFastSyncOverlay>(
         "internal", ids_[i], ShardIdFull{masterchainId}, kZeroStateFileHash, validators(), listed_, !validator, true,
-        /*send_twostep_sign_overlay_id=*/false, false, 1.0, keyring_.get(), adnl_.get(), manager_.get(),
-        checkers_[i].get(), nodes_[i].get(), validator ? receiver_limit_ : kMaxUserMessage, ++last_overlay_,
+        false, 1.0, keyring_.get(), adnl_.get(), manager_.get(), checkers_[i].get(), nodes_[i].get(),
+        validator ? receiver_limit_ : kMaxUserMessage, ++last_overlay_,
         make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
                                                           k_default_ratelimit_medium)),
         std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},
