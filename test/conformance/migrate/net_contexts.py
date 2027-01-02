@@ -81,6 +81,7 @@ FAMILY_SOURCES = {
     "rldp2": "authored",
     "overlay-broadcast": "authored",
     "overlay-broadcast-inbound": "authored",
+    "overlay-broadcast-v2-signing": "authored",
 }
 
 
@@ -2327,6 +2328,22 @@ def broadcast_send(data: bytes, flags: int = 0, fec: bool = False) -> Json:
     return {"data": data.hex(), "flags": flags, "fec": fec}
 
 
+def add_overlay_bound_broadcasts(family: Family) -> None:
+    for name, count, data in (("simple", 2, b"hello, overlay"), ("fec", 6, b"t" * 600)):
+        family.add(
+            name,
+            broadcast_ctx(
+                "twostep",
+                members=count,
+                sign_overlay_id=True,
+                broadcast=broadcast_send(data, fec=True),
+            ),
+            None,
+            delivered_to=list(range(count)),
+            data_sha256=hashlib.sha256(data).hexdigest(),
+        )
+
+
 def overlay_message_prefix() -> bytes:
     """overlay.message for the broadcast overlay: the bytes before every broadcast object."""
     overlay_short = hashlib.sha256(pub_overlay_full(BROADCAST_NAME)).digest()
@@ -2687,6 +2704,10 @@ def command_contexts(
         ),
         (("overlay-certificate",), lambda: add_overlay_certificates(f["overlay-certificate"], ref)),
         (("overlay-policy",), lambda: add_overlay_policy(f["overlay-policy"])),
+        (
+            ("overlay-broadcast-v2-signing",),
+            lambda: add_overlay_bound_broadcasts(f["overlay-broadcast-v2-signing"]),
+        ),
         (("fec-type",), lambda: add_fec_types(f["fec-type"])),
         (("fec-raptorq",), lambda: add_fec_code(f["fec-raptorq"], ref, "raptorq")),
         (
@@ -2898,6 +2919,23 @@ def command_check(directory: Path) -> list[str]:
         if len(delivered) != 1 or delivered[0]["data_sha256"] != note.get("data_sha256"):
             problems.append(f"rldp2/{fixture_id}: the transfer was not delivered intact")
     problems += broadcast_problems(fams["overlay-broadcast"], fams["overlay-broadcast-inbound"])
+    signed = fams["overlay-broadcast-v2-signing"]
+    problems += broadcast_problems(signed, {})
+    constructors = load_tl_ids(TL_HEADER)
+    for name, record in signed.items():
+        emitted = record["effects"]["emitted"]
+        kind = "Simple" if name == "simple" else "Fec"
+        prefix = constructors[f"overlay_broadcastTwostep{kind}_toSignV2"].to_bytes(4, "little")
+        overlay_id = hashlib.sha256(
+            pub_overlay_full(bytes.fromhex(record["context"]["name"]))
+        ).digest()
+        if not emitted or any(
+            not bytes.fromhex(message.get("to_sign", "")).startswith(prefix + overlay_id)
+            for message in emitted
+        ):
+            problems.append(
+                f"overlay-broadcast-v2-signing/{name}: missing V2 signed bytes or wrong overlay"
+            )
     for fam_name in ("fec-raptorq", "fec-online", "fec-round-robin"):
         fam = fams[fam_name]
         for fixture_id, record in fam.items():
