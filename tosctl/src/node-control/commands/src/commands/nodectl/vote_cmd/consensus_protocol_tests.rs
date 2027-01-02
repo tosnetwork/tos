@@ -98,6 +98,15 @@ struct Fixture {
 
 impl Fixture {
     async fn new(current: chain_block::Cell, cmd: &VoteOfferCreateCmd, fail_read: bool) -> Self {
+        Self::sequence(vec![current], cmd, fail_read).await
+    }
+
+    async fn sequence(
+        currents: Vec<chain_block::Cell>,
+        cmd: &VoteOfferCreateCmd,
+        fail_read: bool,
+    ) -> Self {
+        let current = currents[0].clone();
         let listener =
             tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -130,6 +139,7 @@ impl Fixture {
             (30, current),
         ]);
         let server = tokio::spawn(async move {
+            let mut current_reads = 0;
             while let Ok((mut socket, _)) = listener.accept().await {
                 let Ok(Some(query)) =
                     tokio::time::timeout(std::time::Duration::from_secs(5), request(&mut socket))
@@ -153,7 +163,13 @@ impl Fixture {
                             socket.write_all(response.as_bytes()).await.unwrap();
                             continue;
                         }
-                        config_response(configs.get(&id).unwrap())
+                        if id == 30 {
+                            let cell = &currents[current_reads.min(currents.len() - 1)];
+                            current_reads += 1;
+                            config_response(cell)
+                        } else {
+                            config_response(configs.get(&id).unwrap())
+                        }
                     }
                     Some("runGetMethodStd") => {
                         assert_eq!(query["params"]["method"], "proposal_storage_price");
@@ -252,8 +268,50 @@ async fn protocol_command_lowering_and_binding_preserve_the_old_behavior() {
         let cmd = command(&value(2), &flags);
         let fixture = Fixture::new(value(3), &cmd, false).await;
         cmd.run(&fixture.path()).await.unwrap();
-        assert_eq!(fixture.reads(30), if bind { 3 } else { 1 });
+        assert_eq!(fixture.reads(30), 1);
         assert_eq!(fixture.quotes(), 1);
+    }
+}
+
+#[tokio::test]
+async fn protocol_command_binding_and_rollout_share_one_changing_read() {
+    use chain_block::{Deserializable, SliceData, UInt256};
+    for (first, second, third, acknowledged) in
+        [(3, 2, 1, false), (2, 3, 0, false), (2, 3, 0, true)]
+    {
+        let cells = vec![value(first), value(second), value(third)];
+        let expected = cells[0].repr_hash();
+        let mut flags = vec!["--bind-current"];
+        if acknowledged {
+            flags.push("--assume-all-validators-upgraded");
+        }
+        let cmd = command(&value(3), &flags);
+        let fixture = Fixture::sequence(cells, &cmd, false).await;
+        let mut binding = None;
+        let result = cmd
+            .run_with_proposal_observer(&fixture.path(), |prepared| {
+                let mut proposal =
+                    SliceData::load_cell(prepared.body.reference(0).unwrap()).unwrap();
+                assert_eq!(proposal.get_next_byte().unwrap(), 0xf3);
+                assert_eq!(proposal.get_next_i32().unwrap(), 30);
+                assert!(proposal.get_next_bit().unwrap());
+                proposal.checked_drain_reference().unwrap();
+                assert!(proposal.get_next_bit().unwrap());
+                binding = Some(UInt256::construct_from(&mut proposal).unwrap());
+            })
+            .await;
+        if first < 3 && !acknowledged {
+            assert!(result.unwrap_err().to_string().contains("--assume-all-validators-upgraded"));
+            assert!(binding.is_none());
+        } else {
+            result.unwrap();
+            assert_eq!(
+                binding,
+                Some(expected),
+                "binding differs from the value checked for rollout"
+            );
+        }
+        assert_eq!(fixture.reads(30), 1);
     }
 }
 

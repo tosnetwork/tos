@@ -387,6 +387,14 @@ impl VoteOfferCreateCmd {
     }
 
     pub async fn run(&self, config_path: &str) -> anyhow::Result<()> {
+        self.run_with_proposal_observer(config_path, |_| {}).await
+    }
+
+    async fn run_with_proposal_observer(
+        &self,
+        config_path: &str,
+        observe: impl FnOnce(&PreparedProposal),
+    ) -> anyhow::Result<()> {
         use super::utils::{
             SEND_TIMEOUT, get_wallet_config, load_config_vault_rpc_client, make_wallet,
             try_create_rpc_client, wait_for_seqno_change, wallet_info,
@@ -422,14 +430,31 @@ impl VoteOfferCreateCmd {
         let rpc_client = try_create_rpc_client(&config).await?;
         let chain = DefaultChainProvider::new(rpc_client.clone());
 
-        if self.param == 30 {
+        let consensus_binding = if self.param == 30 && self.bind_current {
+            let current = chain
+                .get_config_param_cell(30)
+                .await
+                .context("cannot read current ConfigParam 30 for rollout and binding")?;
+            let decoded = ConfigParamEnum::construct_from_cell_and_number(current.clone(), 30)
+                .context("cannot decode current ConfigParam 30 for rollout and binding")?;
             check_consensus_protocol_rollout(
-                chain.get_optional_config_param(30),
+                async { Ok(Some(decoded)) },
                 value.as_ref(),
                 self.assume_all_validators_upgraded,
             )
             .await?;
-        }
+            Some(*current.repr_hash().as_slice())
+        } else {
+            if self.param == 30 {
+                check_consensus_protocol_rollout(
+                    chain.get_optional_config_param(30),
+                    value.as_ref(),
+                    self.assume_all_validators_upgraded,
+                )
+                .await?;
+            }
+            None
+        };
 
         let config_address = match chain.get_config_param(0).await? {
             ConfigParamEnum::ConfigParam0(param) => {
@@ -465,7 +490,9 @@ impl VoteOfferCreateCmd {
             }
             other => anyhow::bail!("live ConfigParam 11 has unexpected representation: {other:?}"),
         };
-        let if_hash_equal = if self.bind_current {
+        let if_hash_equal = if let Some(hash) = consensus_binding {
+            Some(hash)
+        } else if self.bind_current {
             let index = u32::try_from(self.param).map_err(|_| {
                 anyhow::anyhow!(
                     "--bind-current reads only non-negative parameters; pass --if-hash-equal"
@@ -496,6 +523,7 @@ impl VoteOfferCreateCmd {
             },
             &ParameterRules { critical: critical_param, mandatory, setup },
         )?;
+        observe(&prepared);
 
         // The contract's own price for the same inputs: a disagreement means this
         // tool and the deployed contract read the configuration differently.
