@@ -1208,10 +1208,22 @@ pub(super) async fn enroll_fixture(
     vault_url: &str,
     identity_path: &Path,
     profile: Profile,
-    (global_id, network): (i32, [u8; 32]),
+    network: (i32, [u8; 32]),
     pools: Vec<PoolRecord>,
 ) -> anyhow::Result<()> {
-    let master = [0x5a; 32];
+    enroll_master_fixture(vault_url, identity_path, profile, network, pools, [0x5a; 32]).await
+}
+
+/// The same from the master key of chosen words.
+#[cfg(all(test, feature = "owner-order-tests"))]
+pub(super) async fn enroll_master_fixture(
+    vault_url: &str,
+    identity_path: &Path,
+    profile: Profile,
+    (global_id, network): (i32, [u8; 32]),
+    pools: Vec<PoolRecord>,
+    master: [u8; 32],
+) -> anyhow::Result<()> {
     let birth = birth_from_master(profile, &master, derive_context(global_id, network, 7))?;
     let identity = Identity {
         schema: identity_schema(profile).to_owned(),

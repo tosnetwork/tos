@@ -76,7 +76,8 @@ def add_runtime(out):
 
 
 def exercise(out):
-    """The packaged files themselves: a true proof, a false one, and three new wallets."""
+    """The packaged files themselves: a true proof, a false one, three new wallets and three
+    whose keys are known."""
     spec = importlib.util.spec_from_file_location(
         "quantum_wallet_tools", ROOT / "scripts/quantum-wallet-tools-package.py"
     )
@@ -103,6 +104,7 @@ def exercise(out):
         require(json.loads(text).get("status") == answer, f"{request} was not {answer}")
     with tempfile.TemporaryDirectory(prefix="tos-wallet-") as scratch:
         shared.smoke_wallet(out / "tosctl.exe", Path(scratch))
+        shared.golden_wallets(out / "tosctl.exe", Path(scratch))
 
 
 def main():

@@ -685,6 +685,16 @@ checkout and an undeclared DLL, and uses the packaged files to check a true and
 a false proof and to create and restore a wallet of each algorithm. A second job
 runs the wallet tests on Windows.
 
+Golden vectors tie the systems together. From 24 public words,
+`scripts/offline-wallet-golden.py` computes the private seeds, the public keys and
+a payment and a rescue signature of each algorithm with Python and the `openssl`
+command, without the wallet's code. The wallet tests restore the same words on
+Linux and on Windows, sign with the same fixed randomness and compare the private
+seed of the daily key and every byte of the signed message. Every package
+check has the packaged `tosctl` restore the same words and compare the keys.
+Outside the tests a signature takes fresh randomness, so two signatures of one
+request differ and both are valid.
+
 What differs from the other systems:
 
 - No owner and no mode of a file or directory is checked. Use a machine with one

@@ -7,7 +7,7 @@ use super::super::{
     utils::test_vault::process_test_guard,
     wallet_self_pay_cmd::{
         CreateOptions, OnlyKey, RestoreCmd, Restored, RestoredAs, check_network, enroll_fixture,
-        role_id, send_config_params, successor_fixture,
+        enroll_master_fixture, role_id, send_config_params, successor_fixture,
     },
 };
 use super::*;
@@ -603,6 +603,11 @@ struct Setup {
 
 impl Setup {
     async fn new(profile: Profile) -> Self {
+        Self::with_master(profile, [0x5a; 32]).await
+    }
+
+    /// The wallet whose first keys `master` derives.
+    async fn with_master(profile: Profile, master: [u8; 32]) -> Self {
         let guard = process_test_guard();
         crash::reset();
         let dir = private_directory();
@@ -613,7 +618,8 @@ impl Setup {
             name: "main".to_owned(),
             initial_operator: account(-1, OPERATOR).to_string(),
         }];
-        enroll_fixture(&vault_url, &path("identity.json"), profile, (GLOBAL_ID, NAMESPACE), pools)
+        let (identity, network) = (path("identity.json"), (GLOBAL_ID, NAMESPACE));
+        enroll_master_fixture(&vault_url, &identity, profile, network, pools, master)
             .await
             .unwrap();
         // Each machine has its own copy of the identity file, and changes only that one.
@@ -7989,4 +7995,206 @@ async fn a_new_daily_key_is_handed_over_and_leaves_the_vault_after_the_migration
     setup.sign_on(&daily, "withdraw-1").await.unwrap();
     let outcome = setup.submit("withdraw-1").await;
     assert_result(&outcome, OrderResult::Confirmed, "the pool paid 30.000000000 TOS");
+}
+
+/// The randomness of signatures, replaced on one thread by the bytes 0, 1, 2 and so on.
+mod fixed_randomness {
+    use std::{
+        cell::Cell,
+        ffi::{c_double, c_int, c_void},
+        sync::Once,
+    };
+
+    /// `RAND_METHOD` of OpenSSL.
+    #[repr(C)]
+    struct Method {
+        seed: Option<unsafe extern "C" fn(*const c_void, c_int) -> c_int>,
+        bytes: Option<unsafe extern "C" fn(*mut u8, c_int) -> c_int>,
+        cleanup: Option<unsafe extern "C" fn()>,
+        add: Option<unsafe extern "C" fn(*const c_void, c_int, c_double) -> c_int>,
+        pseudorand: Option<unsafe extern "C" fn(*mut u8, c_int) -> c_int>,
+        status: Option<unsafe extern "C" fn() -> c_int>,
+    }
+
+    unsafe extern "C" {
+        fn RAND_set_rand_method(method: *const Method) -> c_int;
+        fn RAND_OpenSSL() -> *const Method;
+    }
+
+    thread_local! {
+        /// How often this thread was given fixed bytes, while it asks for them.
+        static CALLS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    unsafe extern "C" fn bytes(output: *mut u8, size: c_int) -> c_int {
+        let Some(calls) = CALLS.get() else {
+            // SAFETY: the method that OpenSSL uses by itself, with the caller's own buffer.
+            return unsafe {
+                RAND_OpenSSL()
+                    .as_ref()
+                    .and_then(|method| method.bytes)
+                    .map_or(0, |bytes| bytes(output, size))
+            };
+        };
+        CALLS.set(Some(calls + 1));
+        for at in 0..size {
+            // SAFETY: the caller's buffer holds `size` bytes.
+            unsafe { output.add(at as usize).write(at as u8) };
+        }
+        1
+    }
+
+    unsafe extern "C" fn status() -> c_int {
+        1
+    }
+
+    static METHOD: Method = Method {
+        seed: None,
+        bytes: Some(bytes),
+        cleanup: None,
+        add: None,
+        pseudorand: Some(bytes),
+        status: Some(status),
+    };
+
+    /// Fixed bytes for this thread until it is dropped. Every other thread, and this one
+    /// before and after, gets true randomness.
+    pub struct Fixed;
+
+    impl Fixed {
+        pub fn start() -> Self {
+            static INSTALLED: Once = Once::new();
+            // SAFETY: the method is static and has the layout that OpenSSL reads.
+            INSTALLED.call_once(|| assert_eq!(unsafe { RAND_set_rand_method(&METHOD) }, 1));
+            CALLS.set(Some(0));
+            Self
+        }
+
+        pub fn calls(&self) -> usize {
+            CALLS.get().unwrap()
+        }
+    }
+
+    impl Drop for Fixed {
+        fn drop(&mut self) {
+            CALLS.set(None);
+        }
+    }
+}
+
+/// From 24 known words, through the commands of a signing machine, to the exact bytes of
+/// each signed message. The expected keys and signatures were made by
+/// `scripts/offline-wallet-golden.py` with other software, and every system that runs this
+/// test reads the same file: a wallet restored on one of them has the private keys it has
+/// on any other, and signs the same bytes.
+async fn golden_wallet(profile: Profile, algorithm: &str) {
+    use wallet_pq_signer::kdf::{DerivationContext, Material, derive_seed_and_wipe};
+
+    let golden: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/owner-orders/golden-wallets.json"
+    ))
+    .unwrap();
+    let words = golden["words"].as_str().unwrap();
+    let wallets = golden["wallets"].as_array().unwrap();
+    let wallet = wallets.iter().find(|wallet| wallet["algorithm"] == algorithm).unwrap();
+
+    // The private seeds.
+    let master = tos_native_mnemonic::private_seed(words, "").unwrap();
+    assert_eq!(hex::encode(master), golden["master"]);
+    let context = DerivationContext {
+        network: NAMESPACE,
+        global_id: GLOBAL_ID,
+        account_index: 7,
+        key_generation: 0,
+    };
+    let daily_material = match profile {
+        Profile::MlDsa44 => Material::Primary,
+        Profile::MlDsa65 => Material::Primary65,
+        Profile::MlDsa87 => Material::Primary87,
+    };
+    for (material, name) in [(daily_material, "daily_seed"), (Material::Rescue, "rescue_seed")] {
+        let mut seed = vec![0; material.seed_bytes()];
+        derive_seed_and_wipe(&mut { master }, context, material, &mut seed).unwrap();
+        assert_eq!(hex::encode(seed), wallet[name], "{name}");
+    }
+
+    // The public keys and the address.
+    let setup = Setup::with_master(profile, master).await;
+    let identity = setup.identity("offline");
+    for (field, expected) in wallet["identity"].as_object().unwrap() {
+        if field != "pools" {
+            assert_eq!(&identity[field], expected, "{field}");
+        }
+    }
+    setup.deploy().await;
+
+    // A new signing machine that has the words, the public identity file and nothing else.
+    let machine = setup.machine("restored", "offline");
+    let backup = setup.path("golden.words");
+    super::super::wallet_pq_cmd::save_new_backup(&backup, words).unwrap();
+    let restored = Restored::read(&machine.0.quantum_identity, &backup).unwrap();
+    {
+        let vault = SecretVaultBuilder::from_url(&machine.1).await.unwrap();
+        restored.store(&vault, None).await.unwrap();
+    }
+    {
+        // The private key as the encrypted file gives it back.
+        let vault = SecretVaultBuilder::from_url(&machine.1).await.unwrap();
+        let role = primary_role(profile);
+        let id = role_id(&restored.address, role);
+        let key = hex::decode(identity["primary_key"].as_str().unwrap()).unwrap();
+        let mut seed = vault::export_daily_seed(&vault, &id, role, &key).await.unwrap();
+        let seed = hex::encode(&*seed.lock_mut().await.unwrap());
+        assert_eq!(seed, wallet["daily_seed"]);
+    }
+
+    let friend = setup.friend();
+    for (operation, order, role, name) in [
+        ("pay-1", transfer(&friend, 3), PaymentRole::Primary, "daily"),
+        ("pause-1", OrderArgs::Pause, PaymentRole::Rescue, "rescue"),
+    ] {
+        setup.world().advance(60);
+        setup.prepare(operation, order).await.unwrap();
+        let fixed = fixed_randomness::Fixed::start();
+        setup.sign_on(&machine, operation).await.unwrap();
+        assert_eq!(fixed.calls(), 1, "one signature takes randomness once");
+        drop(fixed);
+
+        let signed: SignedFile = read_json(&setup.path(&format!("{operation}.signed"))).unwrap();
+        let message = STANDARD.decode(&signed.message_boc).unwrap();
+        let root = read_single_root_boc(&message).unwrap();
+        let parsed = Message::construct_from_cell(root).unwrap();
+        let body = parsed.body().unwrap();
+        let request = body.reference(0).unwrap();
+        assert_eq!(hash_text(&request), wallet[name]["request_hash"], "{operation}");
+        // The whole message, built again around the signature that other software made.
+        let signature = STANDARD.decode(wallet[name]["signature"].as_str().unwrap()).unwrap();
+        let expected = wallet_self_pay::external(
+            profile,
+            role,
+            setup.wallet.clone(),
+            request,
+            &signature,
+            None,
+        )
+        .unwrap();
+        assert_eq!(hex::encode(&message), hex::encode(write_boc(&expected).unwrap()));
+        // And the wallet's contract executes it.
+        assert_eq!(setup.submit(operation).await.result, OrderResult::Confirmed, "{operation}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_words_give_the_golden_keys_and_signatures_mldsa44() {
+    golden_wallet(Profile::MlDsa44, "ML-DSA-44").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_words_give_the_golden_keys_and_signatures_mldsa65() {
+    golden_wallet(Profile::MlDsa65, "ML-DSA-65").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn golden_words_give_the_golden_keys_and_signatures_mldsa87() {
+    golden_wallet(Profile::MlDsa87, "ML-DSA-87").await;
 }
