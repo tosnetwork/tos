@@ -417,6 +417,57 @@ async fn protocol_command_refuses_failed_or_undecodable_current_reads() {
     }
 }
 
+async fn refuse_present_unknown_or_partial_current_entries(bind: bool) {
+    for shard in [false, true] {
+        for damage in ["unknown", "bits", "reference"] {
+            let mut child = if damage == "unknown" {
+                let mut builder = BuilderData::new();
+                builder.append_u8(0x23).unwrap();
+                builder
+            } else {
+                chain_block::SliceData::load_cell(SimplexConfig::default().serialize().unwrap())
+                    .unwrap()
+                    .as_builder()
+                    .unwrap()
+            };
+            if damage == "bits" {
+                child.append_bit_one().unwrap();
+            } else if damage == "reference" {
+                child.checked_append_reference(chain_block::Cell::default()).unwrap();
+            }
+            let mut outer = BuilderData::new();
+            outer.append_u8(0x10).unwrap();
+            outer.append_bit_bool(!shard).unwrap();
+            outer.append_bit_bool(shard).unwrap();
+            outer.checked_append_reference(child.into_cell().unwrap()).unwrap();
+            let current = outer.into_cell().unwrap();
+            let mut flags = vec!["--assume-all-validators-upgraded", "--skip-value-check"];
+            if bind {
+                flags.push("--bind-current");
+            }
+            let cmd = command(&value(3), &flags);
+            let fixture = Fixture::new(current, &cmd, false).await;
+            let error = format!(
+                "{:#}",
+                cmd.run(&fixture.path()).await.expect_err("present malformed entry accepted")
+            );
+            assert!(error.contains("current ConfigParam 30"), "{bind}/{shard}/{damage}: {error}");
+            assert_eq!(fixture.reads(30), 1);
+            assert_eq!(fixture.quotes(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn protocol_command_refuses_present_unknown_or_partial_current_entries_unbound() {
+    refuse_present_unknown_or_partial_current_entries(false).await;
+}
+
+#[tokio::test]
+async fn protocol_command_refuses_present_unknown_or_partial_current_entries_bound() {
+    refuse_present_unknown_or_partial_current_entries(true).await;
+}
+
 #[tokio::test]
 async fn protocol_command_refuses_zero_slots_for_both_constructors() {
     for legacy in [false, true] {
