@@ -4,6 +4,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <optional>
 #include <spawn.h>
@@ -2476,7 +2477,12 @@ int main(int argc, char **argv) {
     }
     const auto proof_root = require_ok(td::mkdtemp(".", "c04-protocol-three-"), "protocol 3 proof database");
     bool verified = false;
-    std::optional<td::Result<td::Unit>> seeded;
+    auto seed_completion = std::make_shared<std::promise<td::Result<td::Unit>>>();
+    auto seeded = seed_completion->get_future();
+    auto proof_completion = std::make_shared<std::promise<td::Result<BlockHandle>>>();
+    auto checked = proof_completion->get_future();
+    // Only this polling thread owns verdict. Futures synchronize both completion
+    // paths, including the result read for a timeout diagnostic.
     std::optional<td::Result<BlockHandle>> verdict;
     {
       td::actor::Scheduler scheduler({1});
@@ -2484,23 +2490,29 @@ int main(int argc, char **argv) {
       scheduler.run_in_context([&] {
         checker =
             td::actor::create_actor<PendingFinalityManagerActorProbe>("protocol 3 proof checker", id0, proof_root);
-        td::actor::send_closure(
-            checker, &PendingFinalityManagerActorProbe::seed_zerostate, id0, state0, boc.clone(),
-            td::PromiseCreator::lambda([&](td::Result<td::Unit> result) { seeded.emplace(std::move(result)); }));
+        td::actor::send_closure(checker, &PendingFinalityManagerActorProbe::seed_zerostate, id0, state0, boc.clone(),
+                                td::PromiseCreator::lambda([seed_completion](td::Result<td::Unit> result) {
+                                  seed_completion->set_value(std::move(result));
+                                }));
       });
       auto deadline = td::Timestamp::in(30.0);
-      while (!seeded && !deadline.is_in_past()) {
+      while (seeded.wait_for(std::chrono::seconds(0)) != std::future_status::ready && !deadline.is_in_past()) {
         scheduler.run(0.01);
       }
-      if (seeded && seeded->is_ok()) {
+      if (seeded.wait_for(std::chrono::seconds(0)) == std::future_status::ready && seeded.get().is_ok()) {
         scheduler.run_in_context([&] {
-          td::actor::send_closure(
-              checker, &PendingFinalityManagerActorProbe::check_n5_proof_from_restored_state, id1, parsed_proof,
-              td::PromiseCreator::lambda([&](td::Result<BlockHandle> result) { verdict.emplace(std::move(result)); }));
+          td::actor::send_closure(checker, &PendingFinalityManagerActorProbe::check_n5_proof_from_restored_state, id1,
+                                  parsed_proof,
+                                  td::PromiseCreator::lambda([proof_completion](td::Result<BlockHandle> result) {
+                                    proof_completion->set_value(std::move(result));
+                                  }));
         });
         deadline = td::Timestamp::in(30.0);
-        while (!verdict && !deadline.is_in_past()) {
+        while (checked.wait_for(std::chrono::seconds(0)) != std::future_status::ready && !deadline.is_in_past()) {
           scheduler.run(0.01);
+        }
+        if (checked.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+          verdict.emplace(checked.get());
         }
         verified = verdict && verdict->is_ok() && verdict->ok()->id() == id1 && verdict->ok()->inited_proof();
       }
