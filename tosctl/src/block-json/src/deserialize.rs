@@ -665,6 +665,9 @@ impl StateParser {
         }))
     }
 
+    /// JSON is a projection of the named parameters: importing it authors a full
+    /// #22 entry. It preserves neither a legacy #21 constructor nor unknown
+    /// dictionary keys. Use the binary vote path to preserve the wire form.
     fn parse_simplex_config(p: &PathMap) -> Result<SimplexConfig> {
         let d = NoncriticalParams::default();
         let version = p

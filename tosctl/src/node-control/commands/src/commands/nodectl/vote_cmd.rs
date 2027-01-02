@@ -146,11 +146,13 @@ pub struct VoteOfferCreateCmd {
     /// Confirm sending non-interactively
     #[arg(long)]
     yes: bool,
-    /// Do not require the new value to decode as the parameter's known type
+    /// Skip the known-type check for parameters other than 30.
+    /// ConfigParam 30 always requires exact decoding and the rollout check.
     #[arg(long)]
     skip_value_check: bool,
-    /// Required for ConfigParam 46, 49, 50 or 84, or a raised consensus version
-    /// in ConfigParam 30: confirm all affected programs support the new value.
+    /// Confirm all affected programs support the new value. Required for ConfigParam
+    /// 46, 49, 50 or 84, or a raised consensus version in ConfigParam 30, including a
+    /// previously absent entry at any version.
     #[arg(long)]
     assume_all_validators_upgraded: bool,
     /// Output format: table or json
@@ -184,8 +186,13 @@ pub(crate) fn check_value_shape(param_id: i32, value: &chain_block::Cell) -> any
     let Ok(index) = u32::try_from(param_id) else {
         return Ok(());
     };
-    let parsed = decode_exact_value(index, value)
-        .map_err(|e| anyhow::anyhow!("{e:#}; pass --skip-value-check to propose it anyway"))?;
+    let parsed = decode_exact_value(index, value).map_err(|e| {
+        if index == 30 {
+            anyhow::anyhow!("{e:#}; exact decoding is required for ConfigParam 30")
+        } else {
+            anyhow::anyhow!("{e:#}; pass --skip-value-check to propose it anyway")
+        }
+    })?;
     if let chain_block::ConfigParamEnum::ConfigParam50(request) = &parsed {
         anyhow::ensure!(!request.acknowledged, "only Elector can acknowledge a suite retirement");
     }
@@ -2202,6 +2209,32 @@ mod offer_create_tests {
         assert!(!registration_confirmed(Some(10), Some(10)), "an existing proposal unchanged");
         assert!(registration_confirmed(Some(10), Some(11)));
         assert!(!registration_confirmed(Some(10), None));
+    }
+
+    #[test]
+    fn consensus_decode_error_does_not_suggest_a_bypass() {
+        let malformed = BuilderData::new().into_cell().unwrap();
+        let error = check_value_shape(30, &malformed).unwrap_err().to_string();
+        assert!(error.contains("exact decoding is required for ConfigParam 30"), "{error}");
+        assert!(!error.contains("pass --skip-value-check"), "{error}");
+        let other = check_value_shape(15, &malformed).unwrap_err().to_string();
+        assert!(other.contains("pass --skip-value-check"), "{other}");
+    }
+
+    #[test]
+    fn consensus_help_explains_checks_that_cannot_be_skipped() {
+        use clap::{Args, Command};
+        let help = VoteOfferCreateCmd::augment_args(Command::new("create"))
+            .render_long_help()
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            help.contains("ConfigParam 30 always requires exact decoding and the rollout check"),
+            "{help}"
+        );
+        assert!(help.contains("previously absent entry at any version"), "{help}");
     }
 
     #[test]

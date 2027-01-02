@@ -345,8 +345,13 @@ Protocol changes are activated by configuration votes.
   refuse: a parameter listed in ConfigParam 10 without `--critical`, a parameter
   listed in ConfigParam 9 that does not name the value it replaces
   (`--bind-current` or `--if-hash-equal`), and a value that does not decode as
-  the parameter's type (`--skip-value-check` overrides only the last). With
-  `--wallet` it sends from a configured masterchain wallet after confirmation;
+  the parameter's type. `--skip-value-check` overrides the type check except
+  for ConfigParam 30: its exact decode and consensus rollout check always apply,
+  including when that flag is given. Raising either the masterchain or shard
+  consensus version requires `--assume-all-validators-upgraded`; adding a
+  previously absent entry requires the same confirmation at any version.
+  An equal or lower version in an existing entry needs no such confirmation.
+  With `--wallet` it sends from a configured masterchain wallet after confirmation;
   without it, it prints the body and value for an external masterchain wallet.
 - List proposals with `tosctl vote offer ls` and inspect one with
   `tosctl vote offer diff --hash HASH`. Both read at one masterchain block. The
