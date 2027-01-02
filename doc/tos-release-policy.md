@@ -654,7 +654,8 @@ client tools with clang-cl and lld-link on `windows-2022` on every `v*` tag
 `create-state`, `json2tlo`, `toslib-cli`, `toslibjson.dll` and `emulator.dll`,
 with the `smartcont` and `lib` directories and `BUILD-INFO`. There is no
 `validator-engine`, no daemon that links node code and no `tosctl`: Windows
-cannot host a node ([Windows](Validator.md#windows)).
+cannot host a node ([Windows](Validator.md#windows)). The `tosctl` of an offline
+signing machine is a [package of its own](#windows-wallet-tools).
 
 The script refuses to finish unless every listed file was built, the tools
 with `-V` report the tagged commit, the checkout is clean, and every file
@@ -670,6 +671,34 @@ semantics in many places and is not built there.
 The artifact joins the `full` set as `tos-windows-x86-64.zip` once the
 workflow has succeeded on a tag, as [Cutting a release](#cutting-a-release)
 requires of every new build input.
+
+### Windows wallet tools
+
+`.github/workflows/build-tos-wallet-tools-windows.yml` builds `tosctl.exe` with
+the Quantum wallet commands and `tos-proof-verify.exe`, for a Windows x86-64
+machine that holds wallet keys, never has a network and exchanges files by USB
+drive. The artifact `tos-wallet-tools-x86_64-windows` holds both programs, the
+Visual C++ runtime DLLs they load, `BUILD-INFO`, `SHA256SUMS` and the licenses,
+so the machine needs no installation: copy the directory and compare its hashes.
+`scripts/windows-wallet-tools-package.py` refuses another commit, a changed
+checkout and an undeclared DLL, and uses the packaged files to check a true and
+a false proof and to create and restore a wallet of each algorithm. A second job
+runs the wallet tests on Windows.
+
+What differs from the other systems:
+
+- No owner and no mode of a file or directory is checked. Use a machine with one
+  user, and encrypt its disk (BitLocker): the vault is encrypted, but its key and
+  a mnemonic backup file are as private as the disk they are on.
+- A secret is read from a file or typed, never from a file descriptor.
+- The commands that serve a node (`backup`, `node sync`, `node dump`), the
+  custody journal of Agent Accounts and the rescue fee journal
+  (`pq-restore-fee-initial`, `pq-fee-session-initial`) are absent or refuse to run.
+- Secrets that `tosctl` keeps in its protected memory are locked against the page
+  file. Turn hibernation off (`powercfg /h off`), which writes all memory to disk.
+
+Like every new build input, the artifact joins a release set once the workflow
+has succeeded on a tag.
 
 ### Cutting a release
 

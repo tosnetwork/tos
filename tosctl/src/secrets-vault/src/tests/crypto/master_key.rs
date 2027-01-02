@@ -24,6 +24,8 @@ macro_rules! with_env_var {
     }};
 }
 
+// On Windows a change of the environment does not reach the copy that `getenv` reads.
+#[cfg(unix)]
 #[tokio::test]
 async fn test_from_config_environment_valid_key() {
     let test_key = "abcdef00000000000011223344556677889900112233445566778899001122ff";

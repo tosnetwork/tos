@@ -22,15 +22,20 @@
 //! Environment variables are deliberately not offered: they are inherited by
 //! every child process and readable through `/proc/<pid>/environ`.
 //!
+//! On Windows there is no owner and mode to check: a named file must be a regular
+//! file and no link, and a descriptor is not accepted.
+//!
 //! Errors produced here never contain any byte of the secret.
 
 use std::{
     fs::File,
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 /// Upper bound on the bytes read from any secret source. Key material and
 /// mnemonics are far smaller; the bound stops an unexpected source (a device,
@@ -127,6 +132,29 @@ pub fn decode_hex(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretInputError> {
     hex::decode(trim_ascii(data)).map(Zeroizing::new).map_err(|_| SecretInputError::Encoding("hex"))
 }
 
+#[cfg(windows)]
+fn read_protected_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, SecretInputError> {
+    let shown = path.display().to_string();
+    let unreadable = |error: std::io::Error| SecretInputError::FileUnreadable {
+        path: shown.clone(),
+        reason: error.kind().to_string(),
+    };
+    let kind = std::fs::symlink_metadata(path).map_err(unreadable)?.file_type();
+    if !kind.is_file() {
+        return Err(SecretInputError::UnprotectedFile {
+            path: shown,
+            reason: if kind.is_symlink() { "is a symbolic link" } else { "is not a regular file" }
+                .into(),
+        });
+    }
+    let file = File::open(path).map_err(unreadable)?;
+    read_bounded(file).map_err(|error| match error {
+        ReadError::TooLarge => SecretInputError::TooLarge,
+        ReadError::Io(kind) => SecretInputError::FileUnreadable { path: shown, reason: kind },
+    })
+}
+
+#[cfg(unix)]
 fn read_protected_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, SecretInputError> {
     let shown = path.display().to_string();
     // O_NOFOLLOW refuses a symlink at the final component, so the checks
@@ -160,6 +188,7 @@ fn read_protected_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, SecretInputErr
     })
 }
 
+#[cfg(unix)]
 fn check_protected(metadata: &std::fs::Metadata, shown: &str) -> Result<(), SecretInputError> {
     let unprotected =
         |reason: String| SecretInputError::UnprotectedFile { path: shown.to_owned(), reason };
@@ -183,6 +212,12 @@ fn check_protected(metadata: &std::fs::Metadata, shown: &str) -> Result<(), Secr
     Ok(())
 }
 
+#[cfg(windows)]
+fn read_fd(fd: i32) -> Result<Zeroizing<Vec<u8>>, SecretInputError> {
+    Err(SecretInputError::BadFd { fd, reason: "is not supported on Windows; name a file".into() })
+}
+
+#[cfg(unix)]
 fn read_fd(fd: i32) -> Result<Zeroizing<Vec<u8>>, SecretInputError> {
     if fd == 1 || fd == 2 || fd < 0 {
         return Err(SecretInputError::BadFd {
@@ -248,7 +283,7 @@ fn read_bounded(file: File) -> Result<Zeroizing<Vec<u8>>, ReadError> {
     Ok(data)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{io::Write, os::unix::fs::PermissionsExt};
@@ -482,5 +517,24 @@ mod tests {
         let error = decode_hex(b"00ffzz-secret-tail").expect_err("invalid");
         assert_eq!(error.to_string(), "secret is not valid hex");
         assert_eq!(&decode_hex(b" 00ff\n").expect("valid")[..], &[0x00, 0xff]);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_file_is_read_and_a_descriptor_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("phrase");
+        std::fs::write(&path, b"some words\r\n").unwrap();
+        let secret = read_secret(&SecretSource::File(path)).unwrap();
+        assert!(secret.starts_with(b"some words"));
+        assert!(read_secret(&SecretSource::File(directory.path().to_path_buf())).is_err());
+        assert!(matches!(
+            read_secret(&SecretSource::Fd(3)),
+            Err(SecretInputError::BadFd { fd: 3, .. })
+        ));
     }
 }

@@ -1,8 +1,12 @@
+#[cfg(unix)]
 use std::{
     ffi::{CStr, CString},
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    fs::OpenOptions,
     os::fd::{AsRawFd, FromRawFd},
+};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
     path::Path,
 };
 
@@ -35,6 +39,22 @@ const PREDICTION_CUSTODY_EFFECT_PROFILE_V1: &str = "tos.prediction.checked-call.
 /// A native send authorized through the account's ML-DSA-44 module. Its exact
 /// artifact is the module submission, not an external message to the account.
 pub const MLDSA44_NATIVE_SEND_ACTION_KIND: &str = "agent-mldsa44-native-send";
+
+// How a file of the custody directory is opened. Other systems never get that
+// far: `AgentAccountCustodyJournal::open` refuses there.
+#[cfg(unix)]
+const OPEN_READ: i32 = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+#[cfg(unix)]
+const OPEN_NEW: i32 =
+    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+#[cfg(unix)]
+const OPEN_LOCK: i32 = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+#[cfg(not(unix))]
+const OPEN_READ: i32 = 0;
+#[cfg(not(unix))]
+const OPEN_NEW: i32 = 1;
+#[cfg(not(unix))]
+const OPEN_LOCK: i32 = 2;
 
 const SCHEMA: &str = "tos.agent-account.controller-journal.v3";
 const JOURNAL_FILE: &str = "controller-actions.json";
@@ -486,11 +506,7 @@ impl AgentAccountCustodyJournal {
                 );
             }
             let journal = Self { directory_fd };
-            let lock = journal.openat_file(
-                LOCK_FILE,
-                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )?;
+            let lock = journal.openat_file(LOCK_FILE, OPEN_LOCK, 0o600)?;
             validate_private_regular_file(&lock, true, LOCK_FILE)?;
             drop(lock);
             journal.with_document(|_| Ok(()))?;
@@ -1960,11 +1976,7 @@ impl AgentAccountCustodyJournal {
         stable_action_id: &str,
     ) -> anyhow::Result<Option<EconomicActionTombstone>> {
         let filename = economic_action_tombstone_filename(stable_action_id)?;
-        let file = match self.openat_file(
-            &filename,
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0,
-        ) {
+        let file = match self.openat_file(&filename, OPEN_READ, 0) {
             Ok(file) => file,
             Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -2047,30 +2059,14 @@ impl AgentAccountCustodyJournal {
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
         );
-        let mut file = self.openat_file(
-            &temporary,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
-        )?;
+        let mut file = self.openat_file(&temporary, OPEN_NEW, 0o600)?;
         let write_result = file.write_all(raw).and_then(|_| file.sync_all());
         drop(file);
         if let Err(error) = write_result {
             unlinkat_best_effort(&self.directory_fd, &temporary);
             return Err(error.into());
         }
-        let temporary_c = c_filename(&temporary)?;
-        let filename_c = c_filename(filename)?;
-        // SAFETY: both names are validated and both descriptors remain open.
-        if unsafe {
-            libc::renameat(
-                self.directory_fd.as_raw_fd(),
-                temporary_c.as_ptr(),
-                self.directory_fd.as_raw_fd(),
-                filename_c.as_ptr(),
-            )
-        } != 0
-        {
-            let error = std::io::Error::last_os_error();
+        if let Err(error) = self.rename_file(&temporary, filename) {
             unlinkat_best_effort(&self.directory_fd, &temporary);
             return Err(error.into());
         }
@@ -2200,22 +2196,14 @@ impl AgentAccountCustodyJournal {
         &self,
         operation: impl FnOnce(&mut JournalDocument) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let lock = self.openat_file(
-            LOCK_FILE,
-            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
-        )?;
+        let lock = self.openat_file(LOCK_FILE, OPEN_LOCK, 0o600)?;
         validate_private_regular_file(&lock, true, LOCK_FILE)?;
         lock.lock_exclusive()?;
         // Reject an already-overfull permanent ledger before loading hot
         // state or executing an operation. This is both a startup bound and a
         // guard against out-of-band file injection.
         enforce_economic_tombstone_capacity(self.economic_action_tombstone_usage()?, false)?;
-        let mut document = match self.openat_file(
-            JOURNAL_FILE,
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0,
-        ) {
+        let mut document = match self.openat_file(JOURNAL_FILE, OPEN_READ, 0) {
             Ok(file) => {
                 validate_private_regular_file(&file, false, JOURNAL_FILE)?;
                 let metadata = file.metadata()?;
@@ -2279,45 +2267,49 @@ impl AgentAccountCustodyJournal {
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
         );
-        let mut file = self.openat_file(
-            &temporary,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
-        )?;
+        let mut file = self.openat_file(&temporary, OPEN_NEW, 0o600)?;
         let write_result = file.write_all(&raw).and_then(|_| file.sync_all());
         drop(file);
         if let Err(error) = write_result {
-            let temporary_c = c_filename(&temporary)?;
-            // SAFETY: validated directory descriptor and NUL-free filename.
-            unsafe {
-                libc::unlinkat(self.directory_fd.as_raw_fd(), temporary_c.as_ptr(), 0);
-            }
+            unlinkat_best_effort(&self.directory_fd, &temporary);
             return Err(error.into());
         }
-        let temporary_c = c_filename(&temporary)?;
-        let journal_c = c_filename(JOURNAL_FILE)?;
-        // SAFETY: both names are validated, NUL-free C strings and both
-        // directory descriptors remain open for the duration of renameat.
-        let renamed = unsafe {
-            libc::renameat(
-                self.directory_fd.as_raw_fd(),
-                temporary_c.as_ptr(),
-                self.directory_fd.as_raw_fd(),
-                journal_c.as_ptr(),
-            )
-        };
-        if renamed != 0 {
-            let error = std::io::Error::last_os_error();
-            // SAFETY: same validated directory/name pair as above. Best effort.
-            unsafe {
-                libc::unlinkat(self.directory_fd.as_raw_fd(), temporary_c.as_ptr(), 0);
-            }
+        if let Err(error) = self.rename_file(&temporary, JOURNAL_FILE) {
+            unlinkat_best_effort(&self.directory_fd, &temporary);
             return Err(error.into());
         }
         self.directory_fd.sync_all()?;
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn rename_file(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let from = c_filename(from).map_err(std::io::Error::other)?;
+        let to = c_filename(to).map_err(std::io::Error::other)?;
+        // SAFETY: both names are validated, NUL-free C strings and the
+        // directory descriptor remains open for the duration of renameat.
+        let renamed = unsafe {
+            libc::renameat(
+                self.directory_fd.as_raw_fd(),
+                from.as_ptr(),
+                self.directory_fd.as_raw_fd(),
+                to.as_ptr(),
+            )
+        };
+        if renamed == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+
+    #[cfg(not(unix))]
+    fn rename_file(&self, _from: &str, _to: &str) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(not(unix))]
+    fn openat_file(&self, _name: &str, _flags: i32, _mode: u32) -> std::io::Result<File> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(unix)]
     fn openat_file(&self, name: &str, flags: i32, mode: libc::mode_t) -> std::io::Result<File> {
         let name = c_filename(name).map_err(std::io::Error::other)?;
         // SAFETY: `name` is NUL-terminated and the returned owned descriptor is
@@ -2381,6 +2373,10 @@ fn enforce_economic_tombstone_capacity(
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn unlinkat_best_effort(_directory: &File, _filename: &str) {}
+
+#[cfg(unix)]
 fn unlinkat_best_effort(directory: &File, filename: &str) {
     let Ok(filename) = c_filename(filename) else {
         return;
@@ -3919,6 +3915,7 @@ fn validate_resolution_evidence(
     Ok(())
 }
 
+#[cfg(unix)]
 fn c_filename(name: &str) -> anyhow::Result<CString> {
     if name.is_empty() || name.as_bytes().contains(&b'/') {
         anyhow::bail!("invalid custody journal filename");
@@ -3926,6 +3923,16 @@ fn c_filename(name: &str) -> anyhow::Result<CString> {
     CString::new(name.as_bytes()).context("custody journal filename contains NUL")
 }
 
+#[cfg(not(unix))]
+fn validate_private_regular_file(
+    _file: &File,
+    _allow_empty: bool,
+    label: &str,
+) -> anyhow::Result<()> {
+    anyhow::bail!("private Agent Account custody files require Unix: {label}")
+}
+
+#[cfg(unix)]
 fn validate_private_regular_file(
     file: &File,
     allow_empty: bool,

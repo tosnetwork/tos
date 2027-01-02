@@ -16,6 +16,9 @@ use std::{
 /// must be owned by the user or by root, and not group- or other-writable
 /// unless it is a root-owned sticky directory such as `/tmp`. A missing
 /// directory is created with mode 0700.
+///
+/// Windows has no owner and mode of this kind, and only the kind of the
+/// directory is checked there: the machine is expected to have one user.
 pub fn prepare_parent(path: &Path) -> anyhow::Result<PathBuf> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if !parent.exists() {
@@ -29,7 +32,7 @@ pub fn prepare_parent(path: &Path) -> anyhow::Result<PathBuf> {
     // Resolve once and write relative to the resolved path: it contains no
     // symbolic links, and every component is checked below, so no other user
     // can redirect it between the check and the write.
-    let resolved = fs::canonicalize(parent)?;
+    let resolved = resolve(parent)?;
     check_directory(&resolved)?;
     #[cfg(unix)]
     for ancestor in resolved.ancestors().skip(1) {
@@ -107,6 +110,56 @@ fn check_target(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The absolute path of an existing entry, without links. Windows answers in a form
+/// that starts with `\\?\`, in which '/' separates nothing and whose '?' ends the path of
+/// a vault URL; the usual form of the same path is returned where there is one.
+pub fn resolve(path: &Path) -> std::io::Result<PathBuf> {
+    let resolved = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let on_disk = matches!(
+            resolved.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+        );
+        // A longer path works in the other form only.
+        let usual = resolved.to_str().filter(|text| on_disk && text.len() < 240);
+        if let Some(usual) = usual.and_then(|text| text.strip_prefix(r"\\?\")) {
+            return Ok(PathBuf::from(usual));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Returns once the directory entry of `placed`, a file that was just renamed
+/// into its place, is on the disk.
+pub fn sync_entry(placed: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        let parent = placed.parent().filter(|p| !p.as_os_str().is_empty());
+        fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()
+    }
+    // A directory cannot be flushed on Windows. Flushing the file under its new
+    // name writes the log of the file system, and the rename with it.
+    #[cfg(windows)]
+    if fs::metadata(placed)?.is_dir() {
+        Ok(())
+    } else {
+        fs::OpenOptions::new().write(true).open(placed)?.sync_all()
+    }
+}
+
+/// Returns once the entries of `directory` are on the disk. On Windows a file that
+/// was flushed after it was created is there with its entry, and a directory
+/// cannot be flushed.
+pub fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    fs::File::open(directory)?.sync_all()?;
+    #[cfg(windows)]
+    let _ = directory;
+    Ok(())
+}
+
 pub fn write_private_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     persist_private(path, data, true)
 }
@@ -133,12 +186,14 @@ fn persist_private(path: &Path, data: &[u8], replace: bool) -> anyhow::Result<()
     } else {
         file.persist_noclobber(&target).map_err(|e| e.error)?;
     }
-    fs::File::open(&parent)?.sync_all()?;
+    sync_entry(&target)?;
     Ok(())
 }
 
 pub fn read_regular(path: &Path) -> anyhow::Result<String> {
     use std::io::Read;
+    #[cfg(windows)]
+    check_target(path)?;
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -168,7 +223,7 @@ pub fn write_private_backup(path: &Path, data: &[u8], version: u32) -> anyhow::R
     backup.write_all(data)?;
     backup.as_file().sync_all()?;
     let (_, name) = backup.keep().map_err(|e| e.error)?;
-    fs::File::open(parent)?.sync_all()?;
+    sync_entry(&name)?;
     Ok(name)
 }
 
@@ -257,5 +312,31 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), b"vault");
         assert_eq!(fs::metadata(backup).unwrap().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(dir.path()).unwrap().mode() & 0o777, 0o700);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn a_private_file_is_written_replaced_and_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("new").join("vault.json");
+        write_private_new_atomic(&path, b"one").unwrap();
+        assert!(write_private_new_atomic(&path, b"two").is_err());
+        assert_eq!(read_regular(&path).unwrap().as_bytes(), b"one");
+        write_private_atomic(&path, b"two").unwrap();
+        assert_eq!(read_regular(&path).unwrap().as_bytes(), b"two");
+        sync_directory(directory.path()).unwrap();
+        let resolved = resolve(&path).unwrap();
+        assert!(resolved.is_absolute() && !resolved.to_str().unwrap().contains('?'));
+        assert_eq!(fs::canonicalize(&resolved).unwrap(), fs::canonicalize(&path).unwrap());
+    }
+
+    #[test]
+    fn a_directory_is_not_read_as_a_file() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(read_regular(directory.path()).is_err());
     }
 }

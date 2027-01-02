@@ -168,7 +168,9 @@ def smoke_wallet(cli, private):
         require(
             len(bytes.fromhex(enrolled["primary_key"])) == public_key_bytes, "wrong wallet key size"
         )
-        require(words.stat().st_mode & 0o777 == 0o600, "wallet backup is not private")
+        # Windows has no such mode.
+        private_mode = os.name == "nt" or words.stat().st_mode & 0o777 == 0o600
+        require(private_mode, "wallet backup is not private")
         run(cli, "wallet", "self-pay-restore", *options, env=restore_env)
         require(restored_vault.is_file(), "wallet recovery produced no vault")
     require(

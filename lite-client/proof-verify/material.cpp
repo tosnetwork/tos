@@ -3,12 +3,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
-#include <dirent.h>
-#include <fcntl.h>
+#include <filesystem>
 #include <set>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 
 #include "auto/tl/lite_api.hpp"
 #include "auto/tl/tos_api_json.h"
@@ -21,6 +18,7 @@
 #include "tl-utils/lite-utils.hpp"
 #include "tos/lite-tl.hpp"
 
+#include "file-compat.h"
 #include "material.h"
 
 namespace tos::proofverify {
@@ -96,24 +94,24 @@ std::string numbered(const char* prefix, std::size_t index) {
 }
 
 td::Status write_new_file(const std::string& path, td::Slice data) {
-  int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  int fd = files::create_new(path);
   if (fd < 0) {
     return td::Status::PosixError(errno, PSLICE() << "cannot create " << path);
   }
   std::size_t written = 0;
   while (written < data.size()) {
-    auto result = ::write(fd, data.data() + written, data.size() - written);
+    auto result = files::write(fd, data.data() + written, data.size() - written);
     if (result < 0) {
       if (errno == EINTR) {
         continue;
       }
       auto status = td::Status::PosixError(errno, PSLICE() << "cannot write " << path);
-      ::close(fd);
+      files::close(fd);
       return status;
     }
     written += static_cast<std::size_t>(result);
   }
-  if (::fsync(fd) != 0 || ::close(fd) != 0) {
+  if (!files::sync(fd) || !files::close(fd)) {
     return td::Status::PosixError(errno, PSLICE() << "cannot finish " << path);
   }
   return td::Status::OK();
@@ -122,32 +120,31 @@ td::Status write_new_file(const std::string& path, td::Slice data) {
 }  // namespace
 
 td::Result<std::string> read_bounded_file(const std::string& path, std::size_t max_bytes) {
-  int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  int fd = files::open_read(path);
   if (fd < 0) {
     return td::Status::PosixError(errno, PSLICE() << "cannot open " << path);
   }
-  struct stat info{};
-  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
-      static_cast<std::uint64_t>(info.st_size) > max_bytes) {
-    ::close(fd);
+  unsigned long long size = 0;
+  if (!files::regular_size(fd, size) || size > max_bytes) {
+    files::close(fd);
     return td::Status::Error(PSLICE() << path << " is not a bounded regular file");
   }
-  std::string data(static_cast<std::size_t>(info.st_size), '\0');
+  std::string data(static_cast<std::size_t>(size), '\0');
   std::size_t done = 0;
   while (done < data.size()) {
-    auto result = ::read(fd, data.data() + done, data.size() - done);
+    auto result = files::read(fd, data.data() + done, data.size() - done);
     if (result < 0 && errno == EINTR) {
       continue;
     }
     if (result <= 0) {
-      ::close(fd);
+      files::close(fd);
       return td::Status::Error(PSLICE() << path << " changed while it was read");
     }
     done += static_cast<std::size_t>(result);
   }
   char extra = 0;
-  auto tail = ::read(fd, &extra, 1);
-  ::close(fd);
+  auto tail = files::read(fd, &extra, 1);
+  files::close(fd);
   if (tail != 0) {
     return td::Status::Error(PSLICE() << path << " changed while it was read");
   }
@@ -173,26 +170,26 @@ td::Result<std::unique_ptr<LiteTransport>> connect_liteserver(const std::string&
 }
 
 td::Result<Material> read_material(const std::string& directory) {
-  DIR* dir = ::opendir(directory.c_str());
-  if (dir == nullptr) {
-    return td::Status::PosixError(errno, PSLICE() << "cannot open material directory " << directory);
+  std::error_code failed;
+  const auto at = std::filesystem::path(reinterpret_cast<const char8_t*>(directory.c_str()));
+  std::filesystem::directory_iterator entry(at, failed);
+  if (failed) {
+    return td::Status::Error(PSLICE() << "cannot open material directory " << directory << ": " << failed.message());
   }
   std::set<std::string> names;
-  while (auto* entry = ::readdir(dir)) {
-    std::string name = entry->d_name;
-    if (name == "." || name == "..") {
-      continue;
-    }
-    names.insert(name);
+  for (; !failed && entry != std::filesystem::directory_iterator(); entry.increment(failed)) {
+    const auto name = entry->path().filename().u8string();
+    names.emplace(reinterpret_cast<const char*>(name.data()), name.size());
     if (names.size() > kMaxChainResponses + 16) {
-      ::closedir(dir);
       return td::Status::Error("material directory has too many entries");
     }
   }
-  ::closedir(dir);
+  if (failed) {
+    return td::Status::Error(PSLICE() << "cannot list material directory " << directory << ": " << failed.message());
+  }
   Material material;
   auto load = [&](const std::string& name) -> td::Result<td::BufferSlice> {
-    TRY_RESULT(data, read_bounded_file(directory + "/" + name, kMaxFileBytes));
+    TRY_RESULT(data, read_bounded_file(files::entry(directory, name), kMaxFileBytes));
     names.erase(name);
     return td::BufferSlice(data);
   };
@@ -223,11 +220,11 @@ td::Result<Material> read_material(const std::string& directory) {
 }
 
 td::Status write_material(const std::string& directory, const Material& material) {
-  if (::mkdir(directory.c_str(), 0700) != 0) {
+  if (!files::make_private_directory(directory)) {
     return td::Status::PosixError(errno, PSLICE() << "cannot create material directory " << directory);
   }
   auto put = [&](const std::string& name, const td::BufferSlice& data) {
-    return write_new_file(directory + "/" + name, data.as_slice());
+    return write_new_file(files::entry(directory, name), data.as_slice());
   };
   if (material.masterchain_info) {
     TRY_STATUS(put("masterchain-info.tl", *material.masterchain_info));

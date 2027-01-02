@@ -76,7 +76,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::File,
     io::{BufRead, IsTerminal, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -556,11 +555,11 @@ fn payment_role(rescue: bool) -> PaymentRole {
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     // Without O_NONBLOCK, opening a pipe would wait for its other end.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("cannot open {path:?}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path).with_context(|| format!("cannot open {path:?}"))?;
     ensure!(file.metadata()?.is_file(), "{path:?} is not a regular file");
     let mut bytes = Vec::new();
     file.take(MAX_JSON_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
@@ -1810,7 +1809,7 @@ async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
     file.sync_all()?;
     unused_output(&output)?;
     std::fs::rename(bundle.path(), &output).context("cannot place the request directory")?;
-    File::open(parent)?.sync_all()?;
+    secrets_vault::private_file::sync_directory(parent)?;
     crash::at("prepare-placed")?;
     println!("request {}", output.display());
     if let Built::Order(built) = &evaluated.built
@@ -1881,7 +1880,8 @@ async fn sign(
     require_file_vault(vault_url)?;
     let output = unused_output(&cmd.output)?;
     // The verifier takes absolute paths only.
-    let directory = cmd.request.canonicalize().context("cannot open the request directory")?;
+    let directory = secrets_vault::private_file::resolve(&cmd.request)
+        .context("cannot open the request directory")?;
     let request: RequestFile = read_json(&directory.join(REQUEST_FILE))?;
     ensure!(request.schema == REQUEST_SCHEMA, "unsupported request format");
     check_name(&request.operation, "the operation id")?;

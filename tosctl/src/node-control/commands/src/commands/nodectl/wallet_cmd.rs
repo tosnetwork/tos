@@ -75,14 +75,14 @@ pub enum WalletAction {
     SelfPayRestore(super::wallet_self_pay_cmd::RestoreCmd),
     #[cfg(feature = "pq-wallet")]
     SelfPaySend(super::wallet_self_pay_cmd::SendCmd),
-    #[cfg(all(unix, feature = "pq-wallet"))]
+    #[cfg(feature = "pq-wallet")]
     Owner(super::wallet_owner_cmd::OwnerCmd),
     /// Restore one enrolled PQ key into an encrypted local Vault
     #[cfg(feature = "pq-wallet")]
     PqRestoreKey(super::wallet_pq_cmd::PqRestoreKeyCmd),
     #[cfg(feature = "pq-wallet")]
     PqRestoreInitial(super::wallet_pq_cmd::PqRestoreInitialCmd),
-    #[cfg(feature = "pq-wallet")]
+    #[cfg(all(unix, feature = "pq-wallet"))]
     PqRestoreFeeInitial(super::wallet_pq_cmd::PqRestoreFeeInitialCmd),
     #[cfg(feature = "pq-wallet")]
     PqPrepareInitial(super::wallet_pq_cmd::PqPrepareInitialCmd),
@@ -92,7 +92,7 @@ pub enum WalletAction {
     PqSignPrimaryInitial(super::wallet_pq_cmd::PqSignPrimaryInitialCmd),
     #[cfg(feature = "pq-wallet")]
     PqLockPrimaryInitial(super::wallet_pq_cmd::PqLockPrimaryInitialCmd),
-    #[cfg(feature = "pq-wallet")]
+    #[cfg(all(unix, feature = "pq-wallet"))]
     PqFeeSessionInitial(super::wallet_pq_cmd::PqFeeSessionInitialCmd),
     #[cfg(feature = "pq-wallet")]
     PqVerifyPopInitial(super::wallet_pq_cmd::PqVerifyPopInitialCmd),
@@ -483,13 +483,13 @@ impl WalletCmd {
             WalletAction::SelfPayRestore(cmd) => cmd.run(&self.config).await,
             #[cfg(feature = "pq-wallet")]
             WalletAction::SelfPaySend(cmd) => cmd.run(&self.config).await,
-            #[cfg(all(unix, feature = "pq-wallet"))]
+            #[cfg(feature = "pq-wallet")]
             WalletAction::Owner(cmd) => cmd.run(&self.config).await,
             #[cfg(feature = "pq-wallet")]
             WalletAction::PqRestoreKey(cmd) => cmd.run().await,
             #[cfg(feature = "pq-wallet")]
             WalletAction::PqRestoreInitial(cmd) => cmd.run().await,
-            #[cfg(feature = "pq-wallet")]
+            #[cfg(all(unix, feature = "pq-wallet"))]
             WalletAction::PqRestoreFeeInitial(cmd) => cmd.run().await,
             #[cfg(feature = "pq-wallet")]
             WalletAction::PqPrepareInitial(cmd) => cmd.run().await,
@@ -499,7 +499,7 @@ impl WalletCmd {
             WalletAction::PqSignPrimaryInitial(cmd) => cmd.run().await,
             #[cfg(feature = "pq-wallet")]
             WalletAction::PqLockPrimaryInitial(cmd) => cmd.run().await,
-            #[cfg(feature = "pq-wallet")]
+            #[cfg(all(unix, feature = "pq-wallet"))]
             WalletAction::PqFeeSessionInitial(cmd) => cmd.run(_cancellation_ctx).await,
             #[cfg(feature = "pq-wallet")]
             WalletAction::PqVerifyPopInitial(cmd) => cmd.run().await,
@@ -2081,7 +2081,7 @@ mod wallet_send_cli_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod wallet_secret_input_tests {
     use super::{WalletImportCmd, WalletMnemonicImportCmd};
     use clap::{Args, Command, FromArgMatches};
@@ -2166,7 +2166,7 @@ mod wallet_secret_input_tests {
 
 /// `wallet import` stores the key only after every check, and never replaces
 /// an entry of the vault.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod wallet_import_store_tests {
     use super::{AutoCryptoFactory, CryptoFactory, WalletImportCmd, parse_wallet_identity};
     use crate::commands::nodectl::utils::{calculate_wallet_address, save_config, test_vault};

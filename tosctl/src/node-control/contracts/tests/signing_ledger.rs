@@ -1,6 +1,6 @@
 // Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
 //! The rules of the signing ledger, on files as they are in use.
-#![cfg(all(unix, feature = "native-wallet-vault"))]
+#![cfg(feature = "native-wallet-vault")]
 
 use contracts::{
     owner_orders::OwnerOrder,
@@ -9,10 +9,9 @@ use contracts::{
         SlotRole, WalletObservation, fate,
     },
 };
-use std::{
-    os::unix::fs::{PermissionsExt, symlink},
-    path::{Path, PathBuf},
-};
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 
 /// A machine that holds both keys of the wallet.
 const BOTH: [SlotRole; 2] = [SlotRole::Daily, SlotRole::Rescue];
@@ -65,10 +64,13 @@ struct Scratch {
 }
 
 fn scratch() -> Scratch {
+    #[cfg(unix)]
     let dir = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
+    #[cfg(not(unix))]
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger.json");
     Scratch { _dir: dir, path }
 }
@@ -89,6 +91,7 @@ fn a_missing_ledger_is_not_silently_replaced() {
     assert_refused(SigningLedger::open(&at.path, &wallet(), false), "there is no signing ledger");
     assert!(!at.path.exists());
     drop(new_ledger(&at.path));
+    #[cfg(unix)]
     assert_eq!(at.path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     // Repeating the first command is harmless until something was signed.
     let mut ledger = new_ledger(&at.path);
@@ -125,6 +128,7 @@ fn a_second_user_is_locked_out() {
     drop(SigningLedger::open(&at.path, &wallet(), false).unwrap());
 }
 
+#[cfg(unix)]
 #[test]
 fn links_are_not_followed() {
     let at = scratch();
@@ -507,6 +511,7 @@ fn an_adopted_request_is_history_and_never_shares_a_name_that_may_have_executed(
     ] {
         let copy = scratch();
         std::fs::write(&copy.path, &base).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&copy.path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut ledger = SigningLedger::open(&copy.path, &wallet(), false).unwrap();
         assert_eq!(fate(&paid, seen), first);
@@ -743,6 +748,7 @@ fn a_ledger_written_before_expiries_were_kept_is_read() {
         "prepared": [{"operation": "two", "request_hash": hash('5'), "deadline": 2_500}],
     });
     std::fs::write(&at.path, serde_json::to_vec_pretty(&previous).unwrap()).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&at.path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut ledger = SigningLedger::open(&at.path, &wallet(), false).unwrap();
     assert!(ledger.stored(&hash('4'), "one", &pay(1)).unwrap().is_some());

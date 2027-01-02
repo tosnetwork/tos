@@ -19,9 +19,11 @@ use contracts::{
     nominator::NominatorWrapperImpl,
     owner_orders::{PoolRecord, WALLET_SEND_MODE},
 };
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
-    os::unix::fs::PermissionsExt,
+    path::Component,
     sync::{
         Mutex, MutexGuard,
         atomic::{AtomicI64, Ordering},
@@ -30,6 +32,46 @@ use std::{
 use tos_sandbox::{Blockchain, MessageBuilder};
 
 const TOS: u64 = 1_000_000_000;
+
+fn private_directory() -> tempfile::TempDir {
+    #[cfg(unix)]
+    return tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    #[cfg(not(unix))]
+    tempfile::tempdir().unwrap()
+}
+
+/// The stand-in for the proof verifier, as a program that can be started.
+fn fake_verifier(directory: &Path) -> PathBuf {
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/owner-orders/fake_verifier.py");
+    #[cfg(unix)]
+    let _ = directory;
+    // A script is no program on Windows; a command file beside the other files starts it.
+    #[cfg(windows)]
+    let script = {
+        let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|entry| entry.join("python.exe"))
+            .find(|python| python.is_file())
+            .expect("these tests need python.exe on PATH");
+        let start = directory.join("fake-verifier.cmd");
+        let line = format!("@\"{}\" \"{}\" %*\r\n", python.display(), script.display());
+        std::fs::write(&start, line).unwrap();
+        start
+    };
+    script
+}
+
+/// Nobody but the owner has any access to `file`. Windows has no such mode.
+fn assert_private(file: &Path) {
+    #[cfg(unix)]
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600, "{}", file.display());
+    #[cfg(not(unix))]
+    assert!(file.is_file(), "{}", file.display());
+}
+
 const GLOBAL_ID: i32 = 42;
 const NAMESPACE: [u8; 32] = [0x42; 32];
 const START: u32 = 1_800_000_000;
@@ -563,10 +605,7 @@ impl Setup {
     async fn new(profile: Profile) -> Self {
         let guard = process_test_guard();
         crash::reset();
-        let dir = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let dir = private_directory();
         let path = |name: &str| dir.path().join(name);
         let vault_url =
             format!("file://{}?master_key={}", path("vault.json").display(), "ab".repeat(32));
@@ -600,8 +639,7 @@ impl Setup {
                 namespace: hex::encode(NAMESPACE),
                 ledger: path(&format!("{name}-ledger.json")),
                 proof: ProofSection {
-                    executable: Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("tests/fixtures/owner-orders/fake_verifier.py"),
+                    executable: fake_verifier(dir.path()),
                     anchor_file: path("anchor.json"),
                     timeout_seconds: 60,
                 },
@@ -1596,7 +1634,17 @@ async fn proofs_must_be_for_this_wallet_and_this_pool() {
     let proof = setup.path("deposit-1").join(POOL_PROOF);
     std::fs::rename(&proof, setup.path("moved")).unwrap();
     assert!(setup.refused("deposit-1").await.contains("the proof of the pool does not hold"));
-    std::os::unix::fs::symlink(setup.path("deposit-1").join(WALLET_PROOF), &proof).unwrap();
+    let other = setup.path("deposit-1").join(WALLET_PROOF);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(other, &proof).unwrap();
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(&proof).unwrap();
+        for entry in other.read_dir().unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), proof.join(entry.file_name())).unwrap();
+        }
+    }
     assert!(setup.refused("deposit-1").await.contains("the proof of the pool does not hold"));
 }
 
@@ -1843,8 +1891,7 @@ async fn the_offline_machine_has_no_way_to_the_network() {
         }
     }
     for file in ["deploy-1.signed", "offline-ledger.json"] {
-        let mode = setup.path(file).metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "{file}");
+        assert_private(&setup.path(file));
     }
     // An existing output is never replaced.
     let error = setup.sign("deploy-1").await.unwrap_err().to_string();
@@ -2029,11 +2076,21 @@ fn a_transaction_with_a_foreign_message_is_not_this_order() {
     assert!(wallet_step(&built(message([2; 32])), &transaction).is_err());
 }
 
+/// A path as the commands show it. Windows separates names with a backslash, which is
+/// shown escaped.
+fn shown_path(path: &Path) -> String {
+    let path = path.display().to_string();
+    if cfg!(windows) { path.replace('/', "\\").replace('\\', r"\\") } else { path }
+}
+
 /// The same place as a path that starts at the current directory.
 fn relative(path: &Path) -> PathBuf {
-    let here = std::env::current_dir().unwrap().canonicalize().unwrap();
-    let up: PathBuf = here.components().skip(1).map(|_| "..").collect();
-    up.join(path.canonicalize().unwrap().strip_prefix("/").unwrap())
+    let names = |path: &Path| -> PathBuf {
+        let path = path.canonicalize().unwrap();
+        path.components().filter(|part| matches!(part, Component::Normal(_))).collect()
+    };
+    let here = names(&std::env::current_dir().unwrap());
+    here.components().map(|_| "..").collect::<PathBuf>().join(names(path))
 }
 
 fn signed_message(setup: &Setup, name: &str) -> Message {
@@ -2086,6 +2143,8 @@ async fn a_new_ledger_is_asked_for_and_survives_a_refused_first_order() {
     assert!(error.to_string().contains("already has signed orders"), "{error}");
 }
 
+// Windows takes no name with a control character.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn names_from_the_request_directory_cannot_control_the_terminal() {
     let setup = Setup::new(Profile::MlDsa87).await;
@@ -2145,6 +2204,7 @@ async fn names_from_the_request_directory_cannot_control_the_terminal() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn only_a_regular_file_is_read() {
     let _guard = process_test_guard();
@@ -2532,8 +2592,7 @@ async fn the_new_keys_command_makes_keys_that_a_migration_installs() {
     new_keys(&cmd, &setup.vault_url).await.unwrap();
     let words = std::fs::read_to_string(&cmd.mnemonic_backup_file).unwrap();
     assert_eq!(words.split(' ').count(), 24);
-    let mode = cmd.mnemonic_backup_file.metadata().unwrap().permissions().mode();
-    assert_eq!(mode & 0o077, 0, "the words are private");
+    assert_private(&cmd.mnemonic_backup_file);
     let keys: Successor = read_json(&cmd.output).unwrap();
     assert_eq!(keys.address, setup.wallet.to_string());
     let first = setup.identity("offline");
@@ -3401,6 +3460,7 @@ async fn an_expired_request_points_to_the_request_that_replaced_it() {
     assert!(!outcome.detail.contains("prepare it again"), "{outcome:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_refused_vault_directory_is_named() {
     let dir = tempfile::Builder::new()
@@ -5489,7 +5549,7 @@ async fn a_wallet_without_an_account_is_paid_with(payer: Profile, theirs: Profil
     let reference = setup.path("trusted-recipient.json");
     std::fs::copy(&file, &reference).unwrap();
     let text = setup.shown("first", Some(&reference)).await.unwrap();
-    let matched = format!("recipient matches the trusted file {}", reference.display());
+    let matched = format!("recipient matches the trusted file {}", shown_path(&reference));
     assert!(text.contains(&matched), "{text}");
     assert!(!text.contains("no trusted recipient file"), "{text}");
     if payer == Profile::MlDsa87 {
@@ -6343,7 +6403,18 @@ impl Checked {
 
     /// With the lock on, neither the file nor its directory takes a write.
     fn lock(&self, on: bool) {
-        let (file, directory) = if on { (0o400, 0o500) } else { (0o600, 0o700) };
+        #[cfg(not(unix))]
+        if self.file.exists() {
+            let mut permissions = self.file.metadata().unwrap().permissions();
+            permissions.set_readonly(on);
+            std::fs::set_permissions(&self.file, permissions).unwrap();
+        }
+        #[cfg(unix)]
+        self.set_modes(if on { (0o400, 0o500) } else { (0o600, 0o700) });
+    }
+
+    #[cfg(unix)]
+    fn set_modes(&self, (file, directory): (u32, u32)) {
         if self.file.exists() {
             std::fs::set_permissions(&self.file, std::fs::Permissions::from_mode(file)).unwrap();
         }
@@ -6755,7 +6826,8 @@ fn a_file_that_is_no_identity_is_refused_with_its_own_reason() {
     checked.lock(false);
     std::fs::remove_file(&checked.file).unwrap();
     let (status, text) = checked.refusal();
-    assert!(status == 1 && text.contains("is refused: No such file"), "{status} {text}");
+    let missing = std::io::Error::from_raw_os_error(2).to_string();
+    assert!(status == 1 && text.contains(&format!("is refused: {missing}")), "{status} {text}");
 }
 
 #[test]
@@ -6975,6 +7047,7 @@ fn a_result_line_that_cannot_be_written_is_an_ordinary_failure() {
     assert_eq!(full.0, b"line\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_check_reads_a_regular_file_only_and_never_waits_for_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -7076,11 +7149,10 @@ impl Handover {
 
     /// The machines of another wallet, in a test that has its machines from `new`.
     async fn beside(profile: Profile, namespace: [u8; 32]) -> Self {
-        let dir = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = private_directory();
+        // The resolved form of a Windows path has a '?', which ends the path of a vault URL.
+        let root =
+            if cfg!(windows) { dir.path().to_owned() } else { dir.path().canonicalize().unwrap() };
         for machine in ["made", "signing"] {
             std::fs::create_dir(root.join(machine)).unwrap();
         }
@@ -7214,8 +7286,7 @@ async fn the_daily_key_goes_to_the_signing_machine_in_a_sealed_file() {
         let lines = export_lines(&exported);
         assert_eq!(lines.last().map(String::as_str), Some(daily_key::KEY_REMAINS));
         assert_eq!(Handover::records(&pair.made).await, both);
-        let mode = pair.path("made/daily.key").metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        assert_private(&pair.path("made/daily.key"));
         let file = pair.file("made/daily.key");
         assert_eq!(file.schema, daily_key::TRANSFER_SCHEMA);
         assert_eq!(file.wallet, pair.address);
@@ -7451,7 +7522,7 @@ async fn a_transfer_file_that_does_not_read_back_takes_no_key_out_of_the_vault()
         let told = format!(
             "the transfer file {} was written and could not be checked. Destroy it; the vault \
              is unchanged",
-            pair.path(&name).display()
+            shown_path(&pair.path(&name))
         );
         assert!(error.starts_with(&told), "{case}: {error}");
         // The vault holds both keys as before, and the daily key still signs.
@@ -7492,7 +7563,7 @@ async fn a_removal_that_fails_leaves_a_good_transfer_file_and_says_what_the_vaul
             .await
             .unwrap_err();
         let error = format!("{error:#}");
-        let told = format!("the transfer file {} {told}", pair.path(&name).display());
+        let told = format!("the transfer file {} {told}", shown_path(&pair.path(&name)));
         assert!(error.starts_with(&told), "{failure:?}: {error}");
         assert_eq!(Handover::records(&pair.made).await, left, "{failure:?}");
         // The file is the key: the signing machine takes it, the first time and again.
@@ -7518,7 +7589,7 @@ async fn a_removal_that_reports_an_error_after_it_happened_does_not_say_the_key_
     let told = format!(
         "the transfer file {} is written and checked, but the removal of the daily key from \
          this vault was not confirmed. Read the vault with `key ls`",
-        pair.path("daily.key").display()
+        shown_path(&pair.path("daily.key"))
     );
     assert!(error.starts_with(&told), "{error}");
     assert!(!error.contains("was not taken out"), "{error}");

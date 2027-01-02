@@ -36,7 +36,7 @@ pub mod elector;
 #[cfg(unix)]
 pub mod lms_fee_journal;
 pub mod lms_fee_schedule;
-#[cfg(feature = "native-wallet-vault")]
+#[cfg(all(unix, feature = "native-wallet-vault"))]
 pub mod lms_fee_vault;
 pub mod native_registry;
 pub mod nominator;
@@ -55,7 +55,7 @@ pub mod service_actor;
 pub mod service_actor_token;
 pub mod settlement_assets;
 pub mod shielded_pool;
-#[cfg(all(unix, feature = "native-wallet-vault"))]
+#[cfg(feature = "native-wallet-vault")]
 pub mod signing_ledger;
 pub mod smart_contract;
 pub mod stack_utils;

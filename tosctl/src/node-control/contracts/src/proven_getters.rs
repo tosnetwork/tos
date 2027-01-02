@@ -485,6 +485,13 @@ impl ProvenGetterProvider {
             // verifier, and only the machine-readable answer is evidence.
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        // Windows starts no socket, and finds no library of its own, without these.
+        #[cfg(windows)]
+        for name in ["SystemRoot", "windir"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
 
         let mut child = command.spawn().with_context(|| {
             format!("cannot start the proof verifier {}", self.config.executable.display())
@@ -3274,6 +3281,7 @@ mod fee_state_tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn proven_fee_signing_uses_journal_and_bound_key() {
         use crate::lms_fee_journal::FeeJournal;

@@ -36,10 +36,11 @@ use anyhow::{Context, ensure};
 use fs2::FileExt;
 use secrets_vault::private_file::{prepare_parent, read_regular, write_private_atomic};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::BTreeSet,
     fs::File,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -380,13 +381,11 @@ impl SigningLedger {
         let path = prepare_parent(path)?.join(name);
         let mut lock_name = name.to_os_string();
         lock_name.push(".lock");
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let lock = options
             .open(path.with_file_name(lock_name))
             .context("cannot open the ledger's lock file")?;
         FileExt::try_lock_exclusive(&lock)

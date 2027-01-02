@@ -12,6 +12,7 @@ mod address_flag_tests;
 pub(crate) mod admin_cmd;
 pub(crate) mod agent_cmd;
 pub(crate) mod auth_cmd;
+#[cfg(unix)]
 pub(crate) mod backup_cmd;
 pub(crate) mod capability_registry_cmd;
 pub(crate) mod config_bind_cmd;
@@ -50,13 +51,15 @@ pub(crate) mod tx_cmd;
 mod utils;
 pub(crate) mod vote_cmd;
 pub(crate) mod wallet_cmd;
-#[cfg(all(unix, feature = "pq-wallet"))]
+#[cfg(feature = "pq-wallet")]
 pub(crate) mod wallet_owner_cmd;
 mod wallet_receipt_cmd;
 #[cfg(feature = "pq-wallet")]
 mod wallet_self_pay_cmd;
 
+#[cfg(unix)]
 pub(crate) mod node_dump_cmd;
+#[cfg(unix)]
 pub(crate) mod node_sync_cmd;
 #[cfg(feature = "shielded")]
 pub(crate) mod shield;

@@ -1,0 +1,101 @@
+name: Windows wallet tools (x86-64)
+
+# The tools of an offline signing machine that runs Windows: tosctl.exe with the
+# Quantum wallet commands and tos-proof-verify.exe, built and packaged as the
+# artifact tos-wallet-tools-x86_64-windows. The second job runs the wallet tests
+# on Windows itself. It runs on every version tag, and on changes of its inputs.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - '.github/workflows/build-tos-wallet-tools-windows.yml'
+      - 'assembly/native/build-windows-wallet-tools.bat'
+      - 'scripts/windows-wallet-tools-package.py'
+      - 'scripts/quantum-wallet-tools-package.py'
+      - 'CMakeLists.txt'
+      - 'CMake/**'
+      - 'rust-toolchain.toml'
+      - 'crypto/**'
+      - 'lite-client/**'
+      - 'tdutils/**'
+      - 'third-party/**'
+      - 'tosctl/**'
+  push:
+    branches: [main, feat/tosctl-windows]
+    tags: ['v*']
+  workflow_dispatch:
+  workflow_call:
+
+defaults:
+  run:
+    shell: cmd
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The scripts read the output of the tools, which is UTF-8.
+  PYTHONUTF8: '1'
+
+jobs:
+  tools:
+    name: ${{ matrix.part }}
+    runs-on: windows-2022
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [build, test]
+    steps:
+    - name: Check out repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+
+    # The community feed can fail for a while without failing the command.
+    - name: Install build tools
+      shell: pwsh
+      run: |
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+          choco install -y --no-progress ninja nasm
+          $nasm = Test-Path "C:\Program Files\NASM\nasm.exe"
+          $ninja = $null -ne (Get-Command ninja -ErrorAction SilentlyContinue)
+          if ($nasm -and $ninja) { exit 0 }
+          Write-Host "after attempt ${attempt}: nasm present=$nasm, ninja present=$ninja"
+          if ($attempt -lt 3) { Start-Sleep -Seconds (60 * $attempt) }
+        }
+        Write-Error "ninja or NASM could not be installed from Chocolatey after 3 attempts"
+        exit 1
+
+    # rustup reads the version and the components from rust-toolchain.toml.
+    - name: Install repository-pinned Rust toolchain
+      run: |
+        rustup toolchain install
+        if errorlevel 1 exit /b 1
+        cargo --version
+
+    - name: Build or test
+      run: |
+        call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+        if errorlevel 1 exit /b 1
+        set "PATH=%PATH%;C:\Program Files\NASM"
+        call assembly\native\build-windows-wallet-tools.bat ${{ matrix.part }}
+        if errorlevel 1 exit /b 1
+        if not "${{ matrix.part }}"=="build" exit /b 0
+        python scripts\windows-wallet-tools-package.py --build build-windows-wallet --out tos-wallet-tools
+        if errorlevel 1 exit /b 1
+
+    - name: Upload artifacts
+      if: matrix.part == 'build'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: tos-wallet-tools-x86_64-windows
+        path: tos-wallet-tools
+        if-no-files-found: error
+        retention-days: 14

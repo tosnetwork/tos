@@ -77,8 +77,10 @@ pub enum NodeAction {
     /// Node status summary
     Status(StandaloneNodeStatusCmd),
     /// Coherent sync status and node-data restoration
+    #[cfg(unix)]
     Sync(super::node_sync_cmd::NodeSyncCmd),
     /// Verify and manage signed chain-data generations
+    #[cfg(unix)]
     Dump(super::node_dump_cmd::NodeDumpCmd),
     /// Ping node
     Ping,
@@ -422,7 +424,9 @@ impl NodeCmd {
 
                 Ok(())
             }
+            #[cfg(unix)]
             NodeAction::Sync(cmd) => cmd.run(&self.target()).await,
+            #[cfg(unix)]
             NodeAction::Dump(cmd) => cmd.run().await,
             NodeAction::Ping => {
                 use colored::Colorize;

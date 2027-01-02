@@ -222,7 +222,7 @@ pub(super) fn save_new_backup(path: &Path, phrase: &str) -> anyhow::Result<()> {
     temporary.write_all(phrase.as_bytes())?;
     temporary.as_file().sync_all()?;
     temporary.persist_noclobber(path)?;
-    std::fs::File::open(parent)?.sync_all()?;
+    secrets_vault::private_file::sync_entry(path)?;
     let saved = secret_input::read_secret(&secret_input::SecretSource::File(path.to_path_buf()))?;
     anyhow::ensure!(saved.as_slice() == phrase.as_bytes(), "mnemonic backup readback mismatch");
     Ok(())
@@ -444,13 +444,13 @@ impl PqPrepareInitialCmd {
                 "prepared bundle readback mismatch"
             );
         }
-        std::fs::File::open(&self.output_dir)?.sync_all()?;
+        secrets_vault::private_file::sync_directory(&self.output_dir)?;
         let parent = self
             .output_dir
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        std::fs::File::open(parent)?.sync_all()?;
+        secrets_vault::private_file::sync_directory(parent)?;
         println!(
             "{}",
             serde_json::json!({"status":"initial_wallet_prepared", "workchain":0,
@@ -491,8 +491,11 @@ async fn open_vault_file(
     Ok(vault)
 }
 
+// The rescue fee journal locks a directory by its descriptor, which Windows has not.
+#[cfg(unix)]
 #[path = "wallet_pq_fee_cmd.rs"]
 mod fee;
+#[cfg(unix)]
 pub use fee::PqRestoreFeeInitialCmd;
 
 #[path = "wallet_pq_inspect_cmd.rs"]
@@ -507,8 +510,10 @@ pub use sign::PqSignPrimaryInitialCmd;
 mod lock;
 pub use lock::PqLockPrimaryInitialCmd;
 
+#[cfg(unix)]
 #[path = "wallet_pq_fee_session.rs"]
 mod fee_session;
+#[cfg(unix)]
 pub use fee_session::PqFeeSessionInitialCmd;
 
 #[path = "wallet_pq_pop_receipt_cmd.rs"]
