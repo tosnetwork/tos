@@ -149,8 +149,8 @@ pub struct VoteOfferCreateCmd {
     /// Do not require the new value to decode as the parameter's known type
     #[arg(long)]
     skip_value_check: bool,
-    /// Required to propose ConfigParam 46, 49, 50 or 84: confirm that every current
-    /// validator runs a node that understands the parameter.
+    /// Required for ConfigParam 46, 49, 50 or 84, or a raised consensus version
+    /// in ConfigParam 30: confirm all affected programs support the new value.
     #[arg(long)]
     assume_all_validators_upgraded: bool,
     /// Output format: table or json
@@ -243,6 +243,59 @@ pub(crate) fn require_schema_rollout(param_id: i32, assume_upgraded: bool) -> an
          the masterchain."
     );
     Ok(())
+}
+
+fn require_consensus_protocol_rollout(
+    current: &chain_block::NewConsensusConfigAll,
+    proposed: &chain_block::NewConsensusConfigAll,
+    assume_upgraded: bool,
+) -> anyhow::Result<()> {
+    let raises = |before: &Option<chain_block::SimplexConfig>,
+                  after: &Option<chain_block::SimplexConfig>| {
+        after.as_ref().is_some_and(|after| {
+            before.as_ref().is_none_or(|before| after.protocol_version > before.protocol_version)
+        })
+    };
+    if raises(&current.mc, &proposed.mc) || raises(&current.shard, &proposed.shard) {
+        anyhow::ensure!(
+            assume_upgraded,
+            "ConfigParam 30 raises a consensus protocol version. Upgrade every validator, full node \
+             and finality-proof verifier first, then pass --assume-all-validators-upgraded. \
+             Unsupported builds stop validating the affected committee; if more than one third \
+             of its weight has not upgraded, that committee stops finalizing."
+        );
+        eprintln!(
+            "WARNING: raising ConfigParam 30 on the operator's confirmation that every \
+                   validator, full node and finality-proof verifier supports the new version."
+        );
+    }
+    Ok(())
+}
+
+async fn check_consensus_protocol_rollout(
+    read_current: impl std::future::Future<
+        Output = anyhow::Result<Option<chain_block::ConfigParamEnum>>,
+    >,
+    value: Option<&chain_block::Cell>,
+    assume_upgraded: bool,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use chain_block::{ConfigParamEnum, NewConsensusConfigAll};
+    let current = match read_current.await.context(
+        "cannot read and decode current ConfigParam 30 for the consensus protocol rollout guard",
+    )? {
+        Some(ConfigParamEnum::ConfigParam30(config)) => config,
+        None => NewConsensusConfigAll::default(),
+        Some(_) => anyhow::bail!("current ConfigParam 30 has an unexpected representation"),
+    };
+    let proposed = match value {
+        Some(cell) => match decode_exact_value(30, cell)? {
+            ConfigParamEnum::ConfigParam30(config) => config,
+            _ => anyhow::bail!("proposed ConfigParam 30 has an unexpected representation"),
+        },
+        None => NewConsensusConfigAll::default(),
+    };
+    require_consensus_protocol_rollout(&current, &proposed, assume_upgraded)
 }
 
 /// A parameter that must only ever change by a critical vote is proposed only on a
@@ -368,6 +421,15 @@ impl VoteOfferCreateCmd {
         let config = AppConfig::load(Path::new(config_path))?;
         let rpc_client = try_create_rpc_client(&config).await?;
         let chain = DefaultChainProvider::new(rpc_client.clone());
+
+        if self.param == 30 {
+            check_consensus_protocol_rollout(
+                chain.get_optional_config_param(30),
+                value.as_ref(),
+                self.assume_all_validators_upgraded,
+            )
+            .await?;
+        }
 
         let config_address = match chain.get_config_param(0).await? {
             ConfigParamEnum::ConfigParam0(param) => {
@@ -2271,6 +2333,107 @@ mod offer_create_tests {
         assert!(parse(&["--remove", "--value-boc", "AA=="]).is_err());
         assert!(parse(&["--bind-current", "--if-hash-equal", "00"]).is_err());
         assert!(parse(&[]).unwrap().new_value().is_err());
+    }
+}
+
+#[cfg(test)]
+mod consensus_rollout_tests {
+    use super::*;
+    use chain_block::{NewConsensusConfigAll, Serializable, SimplexConfig};
+
+    fn entry(version: u8) -> SimplexConfig {
+        SimplexConfig { protocol_version: version, ..Default::default() }
+    }
+
+    #[test]
+    fn protocol_rollout_compares_both_entries() {
+        for before in 0..=3 {
+            for after in 0..=3 {
+                for shard in [false, true] {
+                    let current = NewConsensusConfigAll {
+                        mc: Some(entry(before)),
+                        shard: Some(entry(before)),
+                    };
+                    let mut proposed = current.clone();
+                    if shard {
+                        proposed.shard = Some(entry(after));
+                    } else {
+                        proposed.mc = Some(entry(after));
+                    }
+                    let result = require_consensus_protocol_rollout(&current, &proposed, false);
+                    assert_eq!(
+                        result.is_err(),
+                        after > before,
+                        "before={before} after={after} shard={shard}"
+                    );
+                    if let Err(error) = result {
+                        assert!(error.to_string().contains("--assume-all-validators-upgraded"));
+                    }
+                    require_consensus_protocol_rollout(&current, &proposed, true).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn protocol_rollout_new_entry_is_a_raise() {
+        let current = NewConsensusConfigAll::default();
+        for shard in [false, true] {
+            let proposed = if shard {
+                NewConsensusConfigAll { mc: None, shard: Some(entry(0)) }
+            } else {
+                NewConsensusConfigAll { mc: Some(entry(0)), shard: None }
+            };
+            assert!(require_consensus_protocol_rollout(&current, &proposed, false).is_err());
+            require_consensus_protocol_rollout(&current, &proposed, true).unwrap();
+            require_consensus_protocol_rollout(&proposed, &current, false).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_rollout_requires_a_successful_current_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let called = AtomicBool::new(false);
+        let result = check_consensus_protocol_rollout(
+            async {
+                called.store(true, Ordering::SeqCst);
+                anyhow::bail!("undecodable response")
+            },
+            None,
+            true,
+        )
+        .await;
+        assert!(called.load(Ordering::SeqCst));
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("current ConfigParam 30") && error.contains("undecodable response"),
+            "{error}"
+        );
+        let wrong_type = check_consensus_protocol_rollout(
+            async { Ok(Some(chain_block::ConfigParamEnum::ConfigParam19(1))) },
+            None,
+            true,
+        )
+        .await;
+        assert!(wrong_type.unwrap_err().to_string().contains("unexpected representation"));
+    }
+
+    #[tokio::test]
+    async fn protocol_rollout_decodes_the_proposal_even_when_acknowledged() {
+        let value = NewConsensusConfigAll { mc: Some(entry(3)), shard: None }.serialize().unwrap();
+        let current = NewConsensusConfigAll { mc: Some(entry(2)), shard: None };
+        check_consensus_protocol_rollout(
+            async { Ok(Some(chain_block::ConfigParamEnum::ConfigParam30(current))) },
+            Some(&value),
+            true,
+        )
+        .await
+        .unwrap();
+        let malformed = chain_block::BuilderData::new().into_cell().unwrap();
+        let error = check_consensus_protocol_rollout(async { Ok(None) }, Some(&malformed), true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("does not decode as ConfigParam 30"), "{error}");
     }
 }
 
