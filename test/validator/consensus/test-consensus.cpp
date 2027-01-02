@@ -3787,7 +3787,17 @@ int main(int argc, char* argv[]) {
   CHECK(NewConsensusConfig{.protocol_version = 1}.enable_block_sync());
   CHECK(NewConsensusConfig{.protocol_version = 2}.protocol_version_supported());
   CHECK(NewConsensusConfig{.protocol_version = 2}.enable_plumtree_broadcast());
-  CHECK(!NewConsensusConfig{.protocol_version = 3}.protocol_version_supported());
+  CHECK(NewConsensusConfig{.protocol_version = 3}.protocol_version_supported());
+  CHECK(!NewConsensusConfig{.protocol_version = 4}.protocol_version_supported());
+  for (td::uint32 version = 0; version <= 3; ++version) {
+    CHECK(NewConsensusConfig{.protocol_version = version}.twostep_sign_overlay_id() == (version == 3));
+  }
+  const NewConsensusConfig version2{.protocol_version = 2};
+  const NewConsensusConfig version3{.protocol_version = 3};
+  CHECK(version3.enable_block_sync() == version2.enable_block_sync());
+  CHECK(version3.use_new_db_names() == version2.use_new_db_names());
+  CHECK(version3.observers_in_private_overlay() == version2.observers_in_private_overlay());
+  CHECK(version3.enable_plumtree_broadcast() == version2.enable_plumtree_broadcast());
 
   auto wrap_config_param30 = [](td::Ref<vm::Cell> simplex) {
     vm::CellBuilder all;
@@ -3993,7 +4003,7 @@ int main(int argc, char* argv[]) {
     auto loaded = decode_config_param30(std::move(cell));
     CHECK(loaded);
     CHECK(loaded.value().protocol_version == 3);
-    CHECK(!loaded.value().protocol_version_supported());
+    CHECK(loaded.value().protocol_version_supported());
   }
 
   {
