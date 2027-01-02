@@ -2035,6 +2035,9 @@ tos_test(test-custom-overlay-relay-dedup)
 tos_test(test-candidate-data-cache)
 tos_test(test-shard-block-confirmations)
 tos_test(test-c04-real-state-proof ${CMAKE_CURRENT_SOURCE_DIR}/test/pq-native/data/c04-pq-genesis.boc)
+add_test(NAME test-c04-real-state-proof-protocol-three COMMAND test-c04-real-state-proof --protocol-three
+         ${CMAKE_CURRENT_SOURCE_DIR}/test/pq-native/data/c04-pq-genesis.boc)
+set_tests_properties(test-c04-real-state-proof-protocol-three PROPERTIES TIMEOUT 120)
 # N01's short production AcceptBlock/#13/RootDb cut uses C04's exact PQ
 # seq0→seq1 fixture, but runs as a separate CTest from C04's 60-second
 # finality-retention control.

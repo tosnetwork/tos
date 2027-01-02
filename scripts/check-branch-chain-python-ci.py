@@ -1054,7 +1054,7 @@ def main() -> int:
         "uv run python test/integration/test_pq_consensus_key_rotation.py" in text,
         "real-engine PQ consensus key rotation gate is absent",
     )
-    real_state_ctest = "ctest --test-dir build --output-on-failure -R '^test-c04-real-state-proof$'"
+    real_state_ctest = "ctest --test-dir build --output-on-failure -R '^test-c04-real-state-proof(-protocol-three)?$'"
     require(
         re.search(rf"(?m)^\s*run: {re.escape(real_state_ctest)}\s*$", text) is not None,
         "real PQ predecessor and BlockProof component gate is absent",
