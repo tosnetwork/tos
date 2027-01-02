@@ -667,7 +667,14 @@ impl StateParser {
 
     fn parse_simplex_config(p: &PathMap) -> Result<SimplexConfig> {
         let d = NoncriticalParams::default();
+        let version = p
+            .get_item("protocol_version")?
+            .as_u64()
+            .filter(|version| *version <= 3)
+            .ok_or_else(|| error!("Simplex protocol_version must be an integer in 0..=3"))?;
         Ok(SimplexConfig {
+            protocol_version: version as u8,
+            encoding: chain_block::SimplexConfigEncoding::V2(None),
             use_quic: p.get_num32("use_quic").unwrap_or(0) != 0,
             slots_per_leader_window: p.get_num32("slots_per_leader_window")?,
             noncritical_params: NoncriticalParams {
