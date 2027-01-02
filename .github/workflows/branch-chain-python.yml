@@ -1021,6 +1021,9 @@ jobs:
       - name: Boot a four-validator PQ chain and exercise a transfer
         run: uv run python test/integration/test_basic.py
 
+      - name: Verify protocol three from genesis with a following full node
+        run: uv run python test/integration/test_basic.py --protocol-version 3 --working-dir build/protocol-three-genesis
+
       # Independent RPC/index processes replay while validators serve only operator RPC.
       - name: Exercise standalone wallet services and crash recovery
         run: uv run python test/integration/test_json_rpc_without_wallet_index.py --working-dir build/json-rpc-without-wallet-index

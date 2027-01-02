@@ -957,6 +957,11 @@ def main() -> int:
         "four-validator PQ chain regression is absent",
     )
     require(
+        "uv run python test/integration/test_basic.py --protocol-version 3 --working-dir build/protocol-three-genesis"
+        in text,
+        "protocol three genesis and following full-node gate is absent",
+    )
+    require(
         "uv run python test/integration/test_json_rpc_without_wallet_index.py" in text,
         "validator JSON-RPC without the wallet index gate is absent",
     )
