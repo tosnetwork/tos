@@ -243,8 +243,8 @@ MUTATIONS = [
         [
             (
                 MAIN,
-                "  if (!synced) {\n    return td::Status::PosixError(sync_errno",
-                "  if (false) {\n    return td::Status::PosixError(sync_errno",
+                "  if (!synced) {\n    return files::failure(sync_errno",
+                "  if (false) {\n    return files::failure(sync_errno",
             )
         ],
         ["live-commit:directory-sync-failure"],

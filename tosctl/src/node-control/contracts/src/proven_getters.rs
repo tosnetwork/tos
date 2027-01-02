@@ -4354,7 +4354,8 @@ pub(crate) mod transaction_receipt_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-wallet-signer"))]
+// The fee tests in it use the fee journal.
+#[cfg(all(test, unix, feature = "native-wallet-signer"))]
 #[path = "wallet_quantum_recorded_migration_tests.rs"]
 mod recorded_migration_tests;
 

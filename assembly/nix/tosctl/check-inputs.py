@@ -144,9 +144,12 @@ def packages():
         seen.add(directory)
         manifest = tomllib.loads((directory / "Cargo.toml").read_text())
 
+        # A dependency of one platform stands in a table of its own.
+        platforms = [manifest, *manifest.get("target", {}).values()]
+
         def local(table):
             names = set()
-            for name, spec in manifest.get(table, {}).items():
+            for name, spec in (item for part in platforms for item in part.get(table, {}).items()):
                 base = directory
                 if isinstance(spec, dict) and spec.get("workspace"):
                     spec, base = shared.get(name, {}), WORKSPACE

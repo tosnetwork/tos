@@ -292,6 +292,6 @@ fn recorded_migration_submission_executed() {
     assert_eq!(installed.seqno(), 0);
 }
 
-#[cfg(all(unix, feature = "native-wallet-vault"))]
+#[cfg(feature = "native-wallet-vault")]
 #[path = "wallet_quantum_recorded_fee_tests.rs"]
 mod recorded_fee_tests;

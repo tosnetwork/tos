@@ -71,7 +71,7 @@ impl InitialRecoveryManifest {
     /// Return its public key only after new-only storage, flush and bound readback.
     /// Even unpolled cancellation wipes master. Current proofs, device takeover,
     /// journal restore barriers and funded rescue remain separate requirements.
-    #[cfg(all(unix, feature = "native-wallet-vault"))]
+    #[cfg(feature = "native-wallet-vault")]
     pub fn restore_initial_fee_master_to_vault<'a>(
         &'a self,
         vault: &'a secrets_vault::vault::SecretVault,
@@ -93,7 +93,7 @@ impl InitialRecoveryManifest {
     }
 }
 
-#[cfg(all(test, unix, feature = "native-wallet-vault"))]
+#[cfg(all(test, feature = "native-wallet-vault"))]
 mod tests {
     use super::*;
     use crate::wallet_quantum_genesis::tests::{bundle, parameters};
