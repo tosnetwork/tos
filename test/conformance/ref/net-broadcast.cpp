@@ -344,7 +344,7 @@ td::Result<std::string> overlay_bound_signed_bytes(td::Slice data, const td::Bit
     to_sign = tos::create_serialize_tl_object<tos_api::overlay_broadcastTwostepSimple_toSignV2>(overlay_id, id,
                                                                                                 packet->data_.clone());
     signature = packet->signature_.clone();
-  } else {
+  } else if (message_type(data) == "overlay.broadcastTwostepFec") {
     TRY_RESULT(packet, tos::fetch_tl_object<tos_api::overlay_broadcastTwostepFec>(body, true));
     key = tos::PublicKey(packet->src_);
     auto id = tos::get_tl_object_sha_bits256(tos::create_tl_object<tos_api::overlay_broadcastTwostep_id>(
@@ -353,6 +353,8 @@ td::Result<std::string> overlay_bound_signed_bytes(td::Slice data, const td::Bit
     to_sign = tos::create_serialize_tl_object<tos_api::overlay_broadcastTwostepFec_toSignV2>(
         overlay_id, id, packet->seqno_, packet->part_.clone());
     signature = packet->signature_.clone();
+  } else {
+    return td::Status::Error("overlay-bound signed bytes require a two-step constructor");
   }
   TRY_RESULT(verifier, key.create_encryptor());
   TRY_STATUS(verifier->check_signature(to_sign.as_slice(), signature.as_slice()));
@@ -747,14 +749,14 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
   std::string emitted = "[";
   for (const auto &message : record->emitted) {
     std::string signed_bytes;
-    if (sign_overlay_id) {
+    const auto type = message_type(message.data);
+    if (sign_overlay_id && (type == "overlay.broadcastTwostepSimple" || type == "overlay.broadcastTwostepFec")) {
       TRY_RESULT(bytes, overlay_bound_signed_bytes(message.data, overlay_id.bits256_value()));
       signed_bytes = ",\"to_sign\":" + quote(bytes);
     }
     emitted += (emitted.size() > 1 ? "," : "") + std::string("{\"src\":") + member_text(members, message.src) +
                ",\"dst\":" + member_text(members, message.dst) + ",\"via\":" + quote(message.via) +
-               ",\"type\":" + quote(message_type(message.data)) + ",\"canonical\":" + quote(hex(message.data)) +
-               signed_bytes + "}";
+               ",\"type\":" + quote(type) + ",\"canonical\":" + quote(hex(message.data)) + signed_bytes + "}";
   }
   emitted += "]";
   std::string delivered = "[";

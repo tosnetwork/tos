@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -189,6 +190,40 @@ class FamilyTests(unittest.TestCase):
     def test_every_op_is_exercised(self) -> None:
         ops = {f["context"]["op"] for fam in families().values() for f in fam.fixtures}
         self.assertEqual(ops, set(h.OP_REQUIRED))
+
+
+class ReferenceBroadcastTests(unittest.TestCase):
+    def test_signing_option_keeps_ordinary_constructors(self) -> None:
+        reference = Path(
+            os.environ.get(
+                "CONFORMANCE_REFERENCE",
+                str(HERE.parents[2] / "build/test/conformance/conformance-ref-cli"),
+            )
+        )
+        if not reference.is_file():
+            self.skipTest("conformance-ref-cli not built")
+        base = next(
+            fixture
+            for fixture in families()["overlay-broadcast"].fixtures
+            if fixture["metadata"]["fixture_id"] == "twostep/old-simple"
+        )
+        for fec, flags, constructor in (
+            (False, 0, "overlay.broadcast"),
+            (True, 256, "overlay.broadcastFec"),
+        ):
+            with self.subTest(fec=fec):
+                context = {
+                    **base["context"],
+                    "sign_overlay_id": True,
+                    "broadcast": {**base["context"]["broadcast"], "fec": fec, "flags": flags},
+                }
+                effect = c.run_target(str(reference), "net", [context])[0]
+                self.assertEqual(effect["outcome"], "broadcast", effect)
+                self.assertEqual(effect["delivered"], base["effects"]["delivered"])
+                self.assertTrue(effect["emitted"])
+                for message in effect["emitted"]:
+                    self.assertEqual(message["type"], constructor)
+                    self.assertNotIn("to_sign", message)
 
 
 class CrossCheckControlTests(unittest.TestCase):
