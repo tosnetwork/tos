@@ -4101,8 +4101,6 @@ impl Deserializable for AcceleratedConsensusConfig {
 
 /// TL-B tags for NewConsensusConfig variants
 const NEW_CONSENSUS_CONFIG_ALL_TAG: u8 = 0x10;
-#[allow(dead_code)] // Used in deserialization logic - null consensus means fallback to catchain
-const NULL_CONSENSUS_CONFIG_TAG: u8 = 0x20;
 const SIMPLEX_CONFIG_TAG: u8 = 0x21;
 const SIMPLEX_CONFIG_V2_TAG: u8 = 0x22;
 
@@ -4262,9 +4260,17 @@ impl PartialEq for SimplexConfig {
 
 impl Eq for SimplexConfig {}
 
+fn check_simplex_slots(slots: u32) -> Result<()> {
+    if slots == 0 {
+        fail!("Simplex slots_per_leader_window must be at least 1");
+    }
+    Ok(())
+}
+
 /// Retains the original constructor and dictionary, changing only edited fields.
 impl Serializable for SimplexConfig {
     fn write_to(&self, cell: &mut BuilderData) -> Result<()> {
+        check_simplex_slots(self.slots_per_leader_window)?;
         if self.protocol_version > 3 {
             fail!("Simplex protocol_version must be in 0..=3");
         }
@@ -4313,7 +4319,7 @@ impl Serializable for SimplexConfig {
 impl Deserializable for SimplexConfig {
     fn construct_from(slice: &mut SliceData) -> Result<Self> {
         let tag = slice.get_next_byte()?;
-        match tag {
+        let config = match tag {
             SIMPLEX_CONFIG_TAG => {
                 let flags_byte = slice.get_next_byte()?;
                 if flags_byte & !1 != 0 {
@@ -4322,9 +4328,10 @@ impl Deserializable for SimplexConfig {
                 let use_quic = (flags_byte & 1) != 0;
                 let target_rate_ms = u32::construct_from(slice)?;
                 let slots_per_leader_window = u32::construct_from(slice)?;
+                check_simplex_slots(slots_per_leader_window)?;
                 let first_block_timeout_ms = u32::construct_from(slice)?;
                 let max_leader_window_desync = u32::construct_from(slice)?;
-                Ok(Self {
+                Self {
                     protocol_version: 0,
                     use_quic,
                     slots_per_leader_window,
@@ -4335,7 +4342,7 @@ impl Deserializable for SimplexConfig {
                         ..Default::default()
                     },
                     encoding: SimplexConfigEncoding::Legacy,
-                })
+                }
             }
             SIMPLEX_CONFIG_V2_TAG => {
                 let flags_byte = slice.get_next_byte()?;
@@ -4344,6 +4351,7 @@ impl Deserializable for SimplexConfig {
                 }
                 let use_quic = (flags_byte & 1) != 0;
                 let slots_per_leader_window = u32::construct_from(slice)?;
+                check_simplex_slots(slots_per_leader_window)?;
                 let has_params = slice.get_next_bit()?;
                 let params_cell =
                     if has_params { Some(slice.checked_drain_reference()?) } else { None };
@@ -4356,16 +4364,20 @@ impl Deserializable for SimplexConfig {
                     }
                     Ok(true)
                 })?;
-                Ok(Self {
+                Self {
                     protocol_version: (flags_byte >> 1) & 3,
                     use_quic,
                     slots_per_leader_window,
                     noncritical_params: NoncriticalParams::from_raw_map(&raw),
                     encoding: SimplexConfigEncoding::V2(Some(params_map)),
-                })
+                }
             }
             _ => fail!(Self::invalid_tag(tag as u32)),
+        };
+        if slice.remaining_bits() != 0 || slice.remaining_references() != 0 {
+            fail!("trailing data in Simplex configuration cell");
         }
+        Ok(config)
     }
 }
 
@@ -4376,8 +4388,8 @@ impl Deserializable for SimplexConfig {
 ///       shard:(Maybe ^NewConsensusConfig) = NewConsensusConfigAll;
 ///       _ NewConsensusConfigAll = ConfigParam 30;
 ///
-/// Note: If the inner config is null_consensus_config#20, we store None
-/// (Rust only supports SimplexConfig; null consensus falls back to catchain)
+/// Only the node's two Simplex constructors are valid present entries.
+/// An absent Maybe entry is represented by None.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NewConsensusConfigAll {
     pub mc: Option<SimplexConfig>,
@@ -4415,21 +4427,15 @@ impl Deserializable for NewConsensusConfigAll {
         // mc:(Maybe ^NewConsensusConfig)
         if slice.get_next_bit()? {
             let cell = slice.checked_drain_reference()?;
-            let mut inner = SliceData::load_cell(cell)?;
-            let inner_tag = inner.clone().get_next_byte()?;
-            if inner_tag == SIMPLEX_CONFIG_TAG || inner_tag == SIMPLEX_CONFIG_V2_TAG {
-                result.mc = Some(SimplexConfig::construct_from(&mut inner)?);
-            }
-            // else null_consensus_config#20 or unknown → None (catchain fallback)
+            result.mc = Some(SimplexConfig::construct_from_cell(cell)?);
         }
         // shard:(Maybe ^NewConsensusConfig)
         if slice.get_next_bit()? {
             let cell = slice.checked_drain_reference()?;
-            let mut inner = SliceData::load_cell(cell)?;
-            let inner_tag = inner.clone().get_next_byte()?;
-            if inner_tag == SIMPLEX_CONFIG_TAG || inner_tag == SIMPLEX_CONFIG_V2_TAG {
-                result.shard = Some(SimplexConfig::construct_from(&mut inner)?);
-            }
+            result.shard = Some(SimplexConfig::construct_from_cell(cell)?);
+        }
+        if slice.remaining_bits() != 0 || slice.remaining_references() != 0 {
+            fail!("trailing data in ConfigParam 30 cell");
         }
         Ok(result)
     }

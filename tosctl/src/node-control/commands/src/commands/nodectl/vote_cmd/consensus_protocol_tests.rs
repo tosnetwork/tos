@@ -39,6 +39,28 @@ fn value(version: u8) -> chain_block::Cell {
     all.into_cell().unwrap()
 }
 
+fn slot_value(legacy: bool, slots: u32) -> chain_block::Cell {
+    let mut child = BuilderData::new();
+    if legacy {
+        child.append_u8(0x21).unwrap();
+        child.append_u8(0).unwrap();
+        for value in [2400, slots, 1000, 250] {
+            child.append_u32(value).unwrap();
+        }
+    } else {
+        child.append_u8(0x22).unwrap();
+        child.append_u8(4).unwrap();
+        child.append_u32(slots).unwrap();
+        child.append_bit_zero().unwrap();
+    }
+    let mut outer = BuilderData::new();
+    outer.append_u8(0x10).unwrap();
+    outer.append_bit_one().unwrap();
+    outer.checked_append_reference(child.into_cell().unwrap()).unwrap();
+    outer.append_bit_zero().unwrap();
+    outer.into_cell().unwrap()
+}
+
 fn command(cell: &chain_block::Cell, flags: &[&str]) -> VoteOfferCreateCmd {
     let boc =
         base64::engine::general_purpose::STANDARD.encode(chain_block::write_boc(cell).unwrap());
@@ -325,5 +347,30 @@ async fn protocol_command_refuses_failed_or_undecodable_current_reads() {
         assert!(error.contains("current ConfigParam 30"), "{error}");
         assert_eq!(fixture.reads(30), 1);
         assert_eq!(fixture.quotes(), 0);
+    }
+}
+
+#[tokio::test]
+async fn protocol_command_refuses_zero_slots_for_both_constructors() {
+    for legacy in [false, true] {
+        for slots in [0, 1] {
+            for skip in [false, true] {
+                let mut flags = vec!["--assume-all-validators-upgraded"];
+                if skip {
+                    flags.push("--skip-value-check");
+                }
+                let cmd = command(&slot_value(legacy, slots), &flags);
+                let fixture = Fixture::new(value(2), &cmd, false).await;
+                let result = cmd.run(&fixture.path()).await;
+                if slots == 0 {
+                    let error = format!("{:#}", result.expect_err("zero slots accepted"));
+                    assert!(error.contains("slots_per_leader_window"), "{error}");
+                    assert_eq!(fixture.quotes(), 0);
+                } else {
+                    result.unwrap();
+                    assert_eq!(fixture.quotes(), 1);
+                }
+            }
+        }
     }
 }

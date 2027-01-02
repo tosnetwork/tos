@@ -1141,6 +1141,10 @@ fn test_new_consensus_config_all_empty() {
 // ===================== simplex_config v2 serialization tests =====================
 
 fn simplex_wire_v2(flags: u8, entries: &BTreeMap<u8, u32>) -> Cell {
+    simplex_wire_v2_slots(flags, 4, entries)
+}
+
+fn simplex_wire_v2_slots(flags: u8, slots: u32, entries: &BTreeMap<u8, u32>) -> Cell {
     let mut dictionary = HashmapE::with_bit_len(8);
     for (&key, &value) in entries {
         dictionary
@@ -1153,9 +1157,94 @@ fn simplex_wire_v2(flags: u8, entries: &BTreeMap<u8, u32>) -> Cell {
     let mut cell = BuilderData::new();
     cell.append_u8(0x22).unwrap();
     cell.append_u8(flags).unwrap();
-    cell.append_u32(4).unwrap();
+    cell.append_u32(slots).unwrap();
     dictionary.write_hashmap_data(&mut cell).unwrap();
     cell.into_cell().unwrap()
+}
+
+#[test]
+fn simplex_slots_decode_matches_node_bound() {
+    for slots in [0, 1] {
+        for cell in [
+            build_v1_cell(false, 300, slots, 1000, 100),
+            simplex_wire_v2_slots(4, slots, &BTreeMap::new()),
+        ] {
+            let parsed = SimplexConfig::construct_from_cell(cell);
+            if slots == 0 {
+                assert!(parsed.unwrap_err().to_string().contains("slots_per_leader_window"));
+            } else {
+                assert_eq!(parsed.unwrap().slots_per_leader_window, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn simplex_slots_encode_matches_node_bound() {
+    for encoding in [SimplexConfigEncoding::Legacy, SimplexConfigEncoding::V2(None)] {
+        for slots in [0, 1] {
+            let config = SimplexConfig {
+                protocol_version: 0,
+                slots_per_leader_window: slots,
+                encoding: encoding.clone(),
+                ..Default::default()
+            };
+            let encoded = config.serialize();
+            if slots == 0 {
+                assert!(encoded.unwrap_err().to_string().contains("slots_per_leader_window"));
+            } else {
+                assert_eq!(
+                    SimplexConfig::construct_from_cell(encoded.unwrap())
+                        .unwrap()
+                        .slots_per_leader_window,
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn consensus_config_rejects_unknown_child_constructors() {
+    for tag in [0x20, 0x23, 0xff] {
+        for shard in [false, true] {
+            let mut child = BuilderData::new();
+            child.append_u8(tag).unwrap();
+            let mut outer = BuilderData::new();
+            outer.append_u8(0x10).unwrap();
+            outer.append_bit_bool(!shard).unwrap();
+            outer.append_bit_bool(shard).unwrap();
+            outer.checked_append_reference(child.into_cell().unwrap()).unwrap();
+            assert!(
+                NewConsensusConfigAll::construct_from_cell(outer.into_cell().unwrap()).is_err(),
+                "unknown child tag {tag:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn consensus_config_rejects_trailing_bits_and_references() {
+    let legacy = build_v1_cell(false, 300, 4, 1000, 100);
+    let v2 = simplex_wire_v2(4, &BTreeMap::new());
+    let outer = NewConsensusConfigAll::default().serialize().unwrap();
+    for (cell, wrapper) in [(legacy, false), (v2, false), (outer, true)] {
+        for reference in [false, true] {
+            let mut builder = SliceData::load_cell(cell.clone()).unwrap().as_builder().unwrap();
+            if reference {
+                builder.checked_append_reference(Cell::default()).unwrap();
+            } else {
+                builder.append_bit_one().unwrap();
+            }
+            let cell = builder.into_cell().unwrap();
+            let error = if wrapper {
+                NewConsensusConfigAll::construct_from_cell(cell).unwrap_err().to_string()
+            } else {
+                SimplexConfig::construct_from_cell(cell).unwrap_err().to_string()
+            };
+            assert!(error.contains("trailing"), "{error}");
+        }
+    }
 }
 
 #[test]
