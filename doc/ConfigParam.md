@@ -372,6 +372,22 @@ of the same document gives the bound and the order the two move in.
 | 30 | `NewConsensusConfigAll` | optional masterchain and shard Simplex configurations; `simplex_config#21` and `simplex_config_v2#22` are defined in TL-B |
 | 31 | `fundamental_smc_addr:(HashmapE 256 True)` | fundamental smart-contract addresses |
 
+ConfigParam 30 selects the consensus protocol separately for the masterchain and
+shards. It is independent of ConfigParam 8's global execution version.
+
+| Consensus protocol version | Behavior |
+|---|---|
+| 0 | Original consensus protocol. |
+| 1 | Separate block-sync overlay; no private-overlay observers or Plumtree broadcasts. |
+| 2 | New database names, observers in the private consensus overlay, and Plumtree broadcasts; no separate block-sync overlay. Canonical genesis remains at this version. |
+| 3 | Version 2 plus overlay-id-bound two-step signatures in the session-derived private consensus overlay only. |
+
+The `simplex_config#21` constructor implies version 0. The `#22` constructor
+stores two protocol-version bits, so 3 is the last representable version.
+Support for version 3 does not activate it: activation requires a separate
+ConfigParam 30 change after every consumer has upgraded; see
+[Activating a consensus protocol version](tos-upgrade-process.md#activating-a-consensus-protocol-version).
+
 **Execution safety limits**
 
 | Param | Type | Purpose |
