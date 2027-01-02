@@ -238,7 +238,6 @@ void FullNodeCustomOverlay::init() {
   overlay_options.name_ = "custom." + name_;
   overlay_options.broadcast_speed_multiplier_ = opts_.private_broadcast_speed_multiplier_;
   overlay_options.send_twostep_broadcast_ = true;
-  overlay_options.twostep_sign_overlay_id_ = twostep_sign_overlay_id_;
   td::actor::send_closure(
       overlays_, &overlay::Overlays::create_private_overlay_ex, local_id_, overlay_id_full_.clone(), nodes_,
       std::make_unique<Callback>(actor_id(this)), rules,

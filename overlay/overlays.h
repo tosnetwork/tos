@@ -237,6 +237,8 @@ struct OverlayOptions {
   // Empty: all permanent peers. Non-empty: restrict to these permanent peers.
   std::set<adnl::AdnlNodeIdShort> twostep_intermediate_nodes_ = {};
   bool send_twostep_broadcast_ = false;
+  // Enable only when the overlay id is derived from the validator session. Otherwise a protocol
+  // switch can make peers in the same overlay use incompatible signing forms and ban each other.
   bool twostep_sign_overlay_id_ = false;
   bool allow_old_broadcasts_ = true;  // non-twostep broadcasts
 

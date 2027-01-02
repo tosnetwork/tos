@@ -122,7 +122,9 @@ OP_REQUIRED: dict[str, frozenset[str]] = {
 OP_OPTIONAL: dict[str, frozenset[str]] = {
     "adnl_id": frozenset({"id", "text"}),
     "adnl_channel": frozenset({"datagram", "send"}),
-    "overlay_broadcast": frozenset({"broadcast", "inbound", "checks", "max_unchecked_fec"}),
+    "overlay_broadcast": frozenset(
+        {"broadcast", "inbound", "checks", "max_unchecked_fec", "sign_overlay_id"}
+    ),
     "fec_decode": frozenset({"regenerate"}),
     "rldp2_receive": frozenset({"budget", "default_mtu", "requests"}),
 }
@@ -297,6 +299,7 @@ def text(value: object, where: str) -> None:
 
 
 FIELD_CHECKS: dict[str, Callable[[object, str], None]] = {
+    "sign_overlay_id": boolean,
     "public_key": hex_bytes,
     "private_key": hex_bytes,
     "message": hex_bytes,

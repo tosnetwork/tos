@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -10,6 +11,7 @@ import shutil
 from pathlib import Path
 
 from contract import WalletV1Blueprint, tos
+from pytosiq_core import Cell
 from tostester.install import Install
 from tostester.n6_cluster import (
     SustainedObservationConfig,
@@ -30,6 +32,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sustain-blocks", type=int, default=10)
     parser.add_argument("--working-dir", type=Path)
     parser.add_argument("--trace-adnl-queries", action="store_true")
+    parser.add_argument("--protocol-version", type=int, choices=(2, 3), default=2)
+    parser.add_argument("--base-port", type=int, default=2000)
     return parser.parse_args()
 
 
@@ -39,6 +43,81 @@ def require(condition: bool, message: str) -> None:
 
 
 SHARD_CLIENT_STATE_CAPABILITY = 8  # liteserver capability: getMasterchainInfoExt mode 1
+
+
+async def verify_protocol_chain(install, network, observer, directory, version):
+    """Verify a following non-validator's head from this run's zero state."""
+    client = await observer.toslib_client()
+    head = (await client.get_masterchain_info()).last
+    require(head is not None and head.seqno > 0, "observer has no finalized head")
+    verifier = install.build_dir / "lite-client/proof-verify/tos-proof-verify"
+
+    async def invoke(label, *arguments):
+        process = await asyncio.create_subprocess_exec(
+            str(verifier),
+            *map(str, arguments),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 90)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        (directory / f"{label}.stdout").write_bytes(stdout)
+        (directory / f"{label}.stderr").write_bytes(stderr)
+        require(process.returncode == 0, f"{label} failed: {stderr.decode(errors='replace')}")
+        return stdout
+
+    anchor = directory / "protocol-anchor.json"
+    anchor.write_bytes(
+        await invoke("protocol-anchor", "anchor", "--zerostate", network.zerostate.masterchain.file)
+    )
+    lite = directory / "protocol-lite.json"
+    lite.write_text(observer.liteserver_config.to_json())
+    target = {
+        "workchain": -1,
+        "shard": "8000000000000000",
+        "seqno": head.seqno,
+        "root_hash": head.root_hash.hex(),
+        "file_hash": head.file_hash.hex(),
+    }
+    request = directory / "protocol-request.json"
+    request.write_text(json.dumps({"mode": "historical", "target": target, "config_params": [30]}))
+    receipt = json.loads(
+        await invoke(
+            "protocol-proof",
+            "verify",
+            "--anchor",
+            anchor,
+            "--request",
+            request,
+            "--liteserver",
+            lite,
+            "--save-material",
+            directory / "protocol-proof-material",
+            "--timeout-seconds",
+            "60",
+        )
+    )
+    require(receipt.get("status") == "verified", "proof chain was not verified")
+    require(
+        all(receipt["target"][key] == value for key, value in target.items()),
+        "proof target differs from observer's head",
+    )
+    encoded = next(entry["boc"] for entry in receipt["config_params"] if entry["index"] == 30)
+    cell = Cell.one_from_boc(base64.b64decode(encoded)).begin_parse()
+    require(cell.load_uint(8) == 0x10, "unexpected ConfigParam 30 constructor")
+    for key in (0, 1):
+        require(bool(cell.load_bit()), f"missing consensus entry {key}")
+        entry = cell.load_ref().begin_parse()
+        require(entry.load_uint(8) == 0x22, "unexpected consensus config constructor")
+        require(entry.load_uint(5) == 0, "reserved consensus flags are not zero")
+        require(
+            entry.load_uint(2) == version, f"expected protocol version {version} in entry {key}"
+        )
+    return {"target": target, "status": receipt["status"], "protocol_version": version}
 
 
 async def check_shard_client_state(client, node: FullNode, install: Install) -> dict[str, object]:
@@ -132,12 +211,18 @@ async def main(args: argparse.Namespace):
         datefmt="%Y-%m-%d %H-%M-%S",
     )
 
-    async with Network(install, working_dir) as network:
+    async with Network(install, working_dir, base_port=args.base_port) as network:
         dht = network.create_dht_node()
 
         network.config.shard_validators = args.validators
         consensus = network.config.mc_consensus
         require(consensus is not None, "functional Genesis does not enable Simplex consensus")
+        if args.protocol_version == 3:
+            shard_consensus = network.config.shard_consensus
+            if consensus is None or shard_consensus is None:
+                raise RuntimeError("protocol three needs both consensus entries")
+            consensus.protocol_version = 3
+            shard_consensus.protocol_version = 3
 
         nodes: list[FullNode] = []
         for index in range(args.validators):
@@ -152,6 +237,10 @@ async def main(args: argparse.Namespace):
             len(nodes) == args.validators and network.config.shard_validators == args.validators,
             "requested functional committee size did not control the booted topology",
         )
+        observer = None
+        if args.protocol_version == 3:
+            observer = network.create_full_node()
+            observer.announce_to(dht)
 
         async with asyncio.TaskGroup() as start_group:
             _ = start_group.create_task(dht.run())
@@ -159,6 +248,17 @@ async def main(args: argparse.Namespace):
                 _ = start_group.create_task(
                     node.run(StartOptions(verbosity=4 if args.trace_adnl_queries else 3))
                 )
+            if observer is not None:
+                _ = start_group.create_task(observer.run(StartOptions(threads=1)))
+
+        (working_dir / "node-pids.json").write_text(
+            json.dumps(
+                {
+                    node.name: node.process_id
+                    for node in [dht, *nodes, *([observer] if observer else [])]
+                }
+            )
+        )
 
         await network.wait_mc_block(seqno=1)
 
@@ -229,6 +329,24 @@ async def main(args: argparse.Namespace):
             "evidence_class": "COLOCATED_DIAGNOSTIC_ONLY",
             "release_evidence_eligible": False,
         }
+        if observer is not None:
+            target = (await client.get_masterchain_info()).last
+            if target is None:
+                raise RuntimeError("validator has no head")
+            target_seqno = target.seqno
+
+            async def follows():
+                while True:
+                    head = (await (await observer.toslib_client()).get_masterchain_info()).last
+                    if head is not None and head.seqno >= target_seqno:
+                        return
+                    await asyncio.sleep(0.25)
+
+            await asyncio.wait_for(follows(), 60)
+            result["protocol_chain"] = await verify_protocol_chain(
+                install, network, observer, working_dir, args.protocol_version
+            )
+        (working_dir / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True))
         print(json.dumps(result, indent=2, sort_keys=True))
 
 

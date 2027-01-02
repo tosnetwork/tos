@@ -964,9 +964,21 @@ def main() -> int:
         is not None,
         "E04 exact cancellation and expiry behavior gate is absent",
     )
+    # Each chain run is its own exact step: the protocol three command contains the default
+    # command as a prefix, so a substring test would let one stand in for the other.
     require(
-        "uv run python test/integration/test_basic.py" in text,
+        re.search(r"(?m)^\s*run: uv run python test/integration/test_basic\.py\s*$", text)
+        is not None,
         "four-validator PQ chain regression is absent",
+    )
+    require(
+        re.search(
+            r"(?m)^\s*run: uv run python test/integration/test_basic\.py --protocol-version 3 "
+            r"--working-dir build/protocol-three-genesis\s*$",
+            text,
+        )
+        is not None,
+        "protocol three genesis and following full-node gate is absent",
     )
     require(
         "uv run python test/integration/test_json_rpc_without_wallet_index.py" in text,
@@ -1066,7 +1078,7 @@ def main() -> int:
         "uv run python test/integration/test_pq_consensus_key_rotation.py" in text,
         "real-engine PQ consensus key rotation gate is absent",
     )
-    real_state_ctest = "ctest --test-dir build --output-on-failure -R '^test-c04-real-state-proof$'"
+    real_state_ctest = "ctest --test-dir build --output-on-failure -R '^test-c04-real-state-proof(-protocol-three)?$'"
     require(
         re.search(rf"(?m)^\s*run: {re.escape(real_state_ctest)}\s*$", text) is not None,
         "real PQ predecessor and BlockProof component gate is absent",

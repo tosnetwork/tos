@@ -159,6 +159,10 @@ struct Created {
   td::uint64 owner;
   Log received = std::make_shared<std::vector<std::string>>();
   Log checked = std::make_shared<std::vector<std::string>>();
+  OverlayIdShort overlay{};
+  bool signs_overlay_id = false;
+  bool sends_twostep = false;
+  std::string name{};
 };
 
 class Tap final : public Overlays::Callback {
@@ -193,16 +197,23 @@ class NotingManager final : public OverlayManager {
                                 std::unique_ptr<Callback> callback, OverlayPrivacyRules rules, td::string scope,
                                 OverlayOptions opts) override {
     opts.announce_self_ = false;
-    auto noted = note(local_id, opts.owner_number_, std::move(callback));
+    auto noted = note(local_id, overlay_id.compute_short_id(), opts, std::move(callback));
     OverlayManager::create_public_overlay_ex(local_id, std::move(overlay_id), std::move(noted), std::move(rules),
                                              std::move(scope), std::move(opts));
   }
   void create_semiprivate_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
                                   std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
                                   OverlayPrivacyRules rules, td::string scope, OverlayOptions opts) override {
-    auto noted = note(local_id, opts.owner_number_, std::move(callback));
+    auto noted = note(local_id, overlay_id.compute_short_id(), opts, std::move(callback));
     OverlayManager::create_semiprivate_overlay(local_id, std::move(overlay_id), std::move(nodes), std::move(noted),
                                                std::move(rules), std::move(scope), std::move(opts));
+  }
+  void create_private_overlay_ex(adnl::AdnlNodeIdShort local_id, OverlayIdFull overlay_id,
+                                 std::vector<adnl::AdnlNodeIdShort> nodes, std::unique_ptr<Callback> callback,
+                                 OverlayPrivacyRules rules, td::string scope, OverlayOptions opts) override {
+    auto noted = note(local_id, overlay_id.compute_short_id(), opts, std::move(callback));
+    OverlayManager::create_private_overlay_ex(local_id, std::move(overlay_id), std::move(nodes), std::move(noted),
+                                              std::move(rules), std::move(scope), std::move(opts));
   }
   void delete_numbered_overlay(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay_id,
                                td::uint64 owner_number) override {
@@ -222,8 +233,14 @@ class NotingManager final : public OverlayManager {
   std::size_t deletes = 0;
 
  private:
-  std::unique_ptr<Callback> note(adnl::AdnlNodeIdShort local_id, td::uint64 owner, std::unique_ptr<Callback> callback) {
-    creates.push_back(Created{local_id, owner});
+  std::unique_ptr<Callback> note(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, const OverlayOptions &options,
+                                 std::unique_ptr<Callback> callback) {
+    creates.push_back(Created{.local_id = local_id,
+                              .owner = options.owner_number_,
+                              .overlay = overlay,
+                              .signs_overlay_id = options.twostep_sign_overlay_id_,
+                              .sends_twostep = options.send_twostep_broadcast_,
+                              .name = options.name_});
     return std::make_unique<Tap>(creates.back(), std::move(callback));
   }
 };
@@ -296,6 +313,7 @@ class Fixture {
       shards_.clear();
       internal_.clear();
       node_.reset();
+      peer_node_.reset();
       manager_.reset();
       validator_manager_.reset();
       dht_.reset();
@@ -471,8 +489,8 @@ class Fixture {
     scheduler_.run_in_context([&] {
       internal_.push_back(td::actor::create_actor<FullNodeFastSyncOverlay>(
           "internal", id(node), ShardIdFull{masterchainId}, kZeroStateFileHash, members(), std::move(relays), false,
-          false, /*send_twostep_sign_overlay_id=*/false, true, 1.0, keyring_.get(), adnl_.get(), manager_.get(),
-          validator_manager_.get(), td::actor::ActorId<FullNode>{}, 65535, owner,
+          false, true, 1.0, keyring_.get(), adnl_.get(), manager_.get(), validator_manager_.get(),
+          td::actor::ActorId<FullNode>{}, 65535, owner,
           make_full_node_rate_limiter(full_node_rate_limits(1.0, k_default_ratelimit_global, k_default_ratelimit_heavy,
                                                             k_default_ratelimit_medium)),
           std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{},
@@ -529,12 +547,15 @@ class Fixture {
     settle();
   }
 
-  void start_node() {
+  void start_node(std::size_t node = kLocal) {
     bool started = false;
     scheduler_.run_in_context([&] {
-      node_ = td::actor::create_actor<FullNodeImpl>(
-          "full node", id(kLocal), kZeroStateFileHash, FullNodeOptions{}, keyring_.get(), adnl_.get(), dht_.get(),
-          manager_.get(), validator_manager_.get(), td::actor::ActorId<adnl::AdnlExtClient>{}, directory_,
+      auto &target = node == kLocal ? node_ : peer_node_;
+      auto directory = node == kLocal ? directory_ : directory_ + "/peer";
+      td::mkdir(directory).ensure();
+      target = td::actor::create_actor<FullNodeImpl>(
+          "full node", id(node), kZeroStateFileHash, FullNodeOptions{}, keyring_.get(), adnl_.get(), dht_.get(),
+          manager_.get(), validator_manager_.get(), td::actor::ActorId<adnl::AdnlExtClient>{}, directory,
           td::PromiseCreator::lambda([&started](td::Result<td::Unit> result) {
             result.ensure();
             started = true;
@@ -552,6 +573,138 @@ class Fixture {
     }
     const BlockIdExt id{masterchainId, shardIdAll, 0, root->get_hash().bits(), FileHash::zero()};
     return MasterchainStateQ::fetch(id, td::BufferSlice{}, root).move_as_ok();
+  }
+
+  // Change only the in-memory test state's protocol and transport addresses;
+  // the retained genesis fixture is never rewritten.
+  td::Ref<MasterchainState> protocol_state(unsigned protocol, bool use_fixture_transports = false) {
+    auto root = genesis()->root_cell();
+    block::gen::ShardStateUnsplit::Record shard;
+    block::gen::McStateExtra::Record extra;
+    block::gen::ConfigParams::Record params;
+    CHECK(tlb::unpack_cell(root, shard));
+    CHECK(tlb::unpack_cell(shard.custom->prefetch_ref(), extra));
+    CHECK(tlb::csr_unpack(extra.config, params));
+    vm::Dictionary config{params.config, 32};
+    auto outer = vm::load_cell_slice(config.lookup_ref(td::BitArray<32>{30}));
+    CHECK(outer.fetch_ulong(8) == 0x10);
+    vm::CellBuilder changed;
+    CHECK(changed.store_long_bool(0x10, 8));
+    for (unsigned entry = 0; entry < 2; ++entry) {
+      CHECK(outer.fetch_ulong(1) == 1);
+      auto value = vm::load_cell_slice(outer.fetch_ref());
+      CHECK(value.fetch_ulong(8) == 0x22);
+      vm::CellBuilder selected;
+      CHECK(selected.store_long_bool(0x22, 8));
+      CHECK(selected.store_long_bool(value.fetch_ulong(5), 5));
+      CHECK(value.fetch_ulong(2) == 2);
+      CHECK(selected.store_long_bool(protocol, 2));
+      CHECK(selected.append_cellslice_bool(value));
+      CHECK(changed.store_long_bool(1, 1));
+      CHECK(changed.store_ref_bool(selected.finalize()));
+    }
+    CHECK(config.set_ref(td::BitArray<32>{30}, changed.finalize()));
+    if (use_fixture_transports) {
+      block::gen::ValidatorSet::Record_validators_ext validators;
+      CHECK(tlb::unpack_cell(config.lookup_ref(td::BitArray<32>{34}), validators));
+      vm::Dictionary list{validators.list, 16};
+      for (unsigned i = 0; i < kNodes; ++i) {
+        const td::BitArray<16> key{i};
+        block::gen::ValidatorDescr::Record_validator_pq validator;
+        CHECK(tlb::csr_unpack(list.lookup(key), validator));
+        validator.adnl_addr = id(i).bits256_value();
+        vm::CellBuilder encoded;
+        CHECK(tlb::pack(encoded, validator));
+        CHECK(list.set_builder(key, encoded));
+      }
+      validators.list = std::move(list).extract_root();
+      td::Ref<vm::Cell> encoded;
+      CHECK(tlb::pack_cell(encoded, validators));
+      CHECK(config.set_ref(td::BitArray<32>{34}, encoded));
+    }
+    params.config = std::move(config).extract_root_cell();
+    td::Ref<vm::Cell> cell;
+    CHECK(tlb::pack_cell(cell, params));
+    extra.config = vm::load_cell_slice_ref(cell);
+    CHECK(tlb::pack_cell(cell, extra));
+    shard.custom = vm::load_cell_slice_ref(vm::CellBuilder().store_long(1, 1).store_ref(cell).finalize());
+    CHECK(tlb::pack_cell(root, shard));
+    const BlockIdExt block{masterchainId, shardIdAll, 0, root->get_hash().bits(), FileHash::zero()};
+    return MasterchainStateQ::fetch(block, td::BufferSlice{}, root).move_as_ok();
+  }
+
+  void custom_state(std::size_t node, unsigned protocol) {
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node == kLocal ? node_.get() : peer_node_.get(), &FullNodeImpl::on_new_masterchain_block,
+                              protocol_state(protocol), std::set<ShardIdFull>{ShardIdFull{masterchainId}});
+    });
+    settle();
+  }
+
+  void add_custom(std::size_t node) {
+    bool done = false;
+    CustomOverlayParams params;
+    params.name_ = "protocol-switch";
+    params.nodes_ = members();
+    for (const auto &member : members()) {
+      params.block_senders_.insert(member);
+    }
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(node == kLocal ? node_.get() : peer_node_.get(), &FullNodeImpl::add_custom_overlay,
+                              std::move(params), td::PromiseCreator::lambda([&](td::Result<td::Unit> result) {
+                                result.ensure();
+                                done = true;
+                              }));
+    });
+    settle();
+    CHECK(done);
+  }
+
+  std::size_t registration(std::size_t node, td::Slice name) {
+    for (std::size_t i = 0; i < creates().size(); ++i) {
+      if (creates()[i].local_id == id(node) && creates()[i].name == name) {
+        return i;
+      }
+    }
+    UNREACHABLE();
+  }
+
+  bool deliver_twostep(std::size_t from, std::size_t destination, td::Slice payload) {
+    const auto overlay = creates().at(destination).overlay;
+    ASSERT_TRUE(creates().at(destination).sends_twostep);
+    scheduler_.run_in_context([&] {
+      td::actor::send_closure(manager_, &NotingManager::send_broadcast_fec_ex, id(from), overlay,
+                              id(from).pubkey_hash(), 0, td::BufferSlice(payload));
+    });
+    unsigned twostep = 0;
+    for (unsigned step = 0; step < 256; ++step) {
+      pump_scheduler(scheduler_, 8);
+      td::Time::jump_in_future(td::Time::now() + 0.005);
+      auto events = network_->pop_due_events(network_->now_s());
+      scheduler_.run_in_context([&] {
+        for (auto &event : events) {
+          if (event.kind != SimEventKind::Message) {
+            continue;
+          }
+          td::Slice data = event.data.as_slice();
+          auto prefix = fetch_tl_prefix<tos_api::overlay_message>(data, true);
+          if (prefix.is_ok()) {
+            auto object = fetch_tl_object<tos_api::overlay_Broadcast>(data, true);
+            if (object.is_ok() && object.ok()->get_id() == tos_api::overlay_broadcastTwostepSimple::ID) {
+              ++twostep;
+            }
+          }
+          if (std::find(ids_.begin(), ids_.end(), event.dst) != ids_.end()) {
+            td::actor::send_closure(manager_, &NotingManager::receive_message, event.src, event.dst,
+                                    std::move(event.data));
+          }
+        }
+      });
+    }
+    settle();
+    CHECK(twostep > 0);
+    const auto &received = *creates().at(destination).received;
+    return std::count(received.begin(), received.end(), payload.str()) == 1;
   }
   // The internal overlays of a node with this identity, or none, at genesis.
   void update_internal(FullNodeFastSyncOverlays &overlays, td::Ref<MasterchainState> state,
@@ -793,6 +946,7 @@ class Fixture {
   td::actor::ActorOwn<NotingManager> manager_;
   td::actor::ActorOwn<QuietManager> validator_manager_;
   td::actor::ActorOwn<FullNodeImpl> node_;
+  td::actor::ActorOwn<FullNodeImpl> peer_node_;
   std::vector<td::actor::ActorOwn<FullNodeShard>> shards_;
   std::vector<td::actor::ActorOwn<FullNodeFastSyncOverlay>> internal_;
 };
@@ -1090,6 +1244,57 @@ TEST(InternalOverlaySwitch, NodeNumbersItsActors) {
   f.update_internal(overlays, state, {seat});
   ASSERT_EQ(2u, FastSyncSelectionTest::last_number(overlays));
   f.update_internal(overlays, state, {});
+}
+
+TEST(ProtocolSigning, FastSyncRegistrationSurvivesProtocolSwitch) {
+  Fixture f;
+  FullNodeFastSyncOverlays overlays;
+  auto version2 = f.protocol_state(2, true);
+  auto version3 = f.protocol_state(3, true);
+  ASSERT_EQ(version2->get_new_consensus_config(masterchainId).value().protocol_version, 2u);
+  ASSERT_EQ(version3->get_new_consensus_config(masterchainId).value().protocol_version, 3u);
+  f.update_internal(overlays, version2, {f.id(kLocal), f.id(kPeer)});
+  const auto local = overlays.get_masterchain_overlay_for(f.id(kLocal));
+  const auto peer = overlays.get_masterchain_overlay_for(f.id(kPeer));
+  ASSERT_TRUE(!local.empty() && !peer.empty());
+  ASSERT_EQ(f.creates().size(), 2u);
+  const auto name = "fast-sync" + ShardIdFull{masterchainId}.to_str();
+  const auto local_registration = f.registration(kLocal, name);
+  const auto peer_registration = f.registration(kPeer, name);
+  ASSERT_TRUE(f.deliver_twostep(kLocal, peer_registration, "before protocol switch"));
+  const auto deleted = f.deletes();
+  f.update_internal(overlays, version3, {f.id(kLocal), f.id(kPeer)});
+  ASSERT_TRUE(overlays.get_masterchain_overlay_for(f.id(kLocal)) == local);
+  ASSERT_TRUE(overlays.get_masterchain_overlay_for(f.id(kPeer)) == peer);
+  ASSERT_EQ(f.creates().size(), 2u);
+  ASSERT_EQ(f.deletes(), deleted);
+  ASSERT_TRUE(f.deliver_twostep(kPeer, local_registration, "after protocol switch"));
+  for (const auto &registration : f.creates()) {
+    ASSERT_TRUE(!registration.signs_overlay_id);
+  }
+  f.update_internal(overlays, version3, {});
+}
+
+TEST(ProtocolSigning, CustomCreationOrderKeepsLegacySigning) {
+  for (const auto early : {kLocal, kPeer}) {
+    Fixture f;
+    f.start_node(kLocal);
+    f.start_node(kPeer);
+    const auto late = 1 - early;
+    f.add_custom(early);
+    f.custom_state(early, 3);
+    f.custom_state(late, 3);
+    f.add_custom(late);
+    const auto first = f.registration(early, "custom.protocol-switch");
+    const auto second = f.registration(late, "custom.protocol-switch");
+    const bool forward = f.deliver_twostep(early, second, "early to late");
+    const bool backward = f.deliver_twostep(late, first, "late to early");
+    LOG(INFO) << "custom creation order early=" << early << " forward=" << forward << " backward=" << backward;
+    ASSERT_TRUE(forward);
+    ASSERT_TRUE(backward);
+    ASSERT_TRUE(!f.creates().at(first).signs_overlay_id);
+    ASSERT_TRUE(!f.creates().at(second).signs_overlay_id);
+  }
 }
 
 // The public and the internal overlays have allowances of their own: what the public has spent is

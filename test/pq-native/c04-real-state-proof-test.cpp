@@ -4,6 +4,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <optional>
 #include <spawn.h>
@@ -1286,9 +1287,46 @@ bool n5_cold_joined_journal(const std::string &path, ValidatorSessionId session,
   return matched;
 }
 
+td::Ref<vm::Cell> protocol_three_state(td::Ref<vm::Cell> root) {
+  block::gen::ShardStateUnsplit::Record state;
+  block::gen::McStateExtra::Record extra;
+  block::gen::ConfigParams::Record params;
+  CHECK(tlb::unpack_cell(root, state));
+  CHECK(tlb::unpack_cell(state.custom->prefetch_ref(), extra));
+  CHECK(tlb::csr_unpack(extra.config, params));
+  vm::Dictionary config{params.config, 32};
+  auto source = vm::load_cell_slice(config.lookup_ref(td::BitArray<32>{30}));
+  CHECK(source.fetch_ulong(8) == 0x10);
+  vm::CellBuilder outer;
+  CHECK(outer.store_long_bool(0x10, 8));
+  for (unsigned entry = 0; entry < 2; ++entry) {
+    CHECK(source.fetch_ulong(1) == 1);
+    auto value = vm::load_cell_slice(source.fetch_ref());
+    CHECK(value.fetch_ulong(8) == 0x22);
+    vm::CellBuilder selected;
+    CHECK(selected.store_long_bool(0x22, 8));
+    CHECK(selected.store_long_bool(value.fetch_ulong(5), 5));
+    CHECK(value.fetch_ulong(2) == 2);
+    CHECK(selected.store_long_bool(3, 2));
+    CHECK(selected.append_cellslice_bool(value));
+    CHECK(outer.store_long_bool(1, 1));
+    CHECK(outer.store_ref_bool(selected.finalize()));
+  }
+  CHECK(config.set_ref(td::BitArray<32>{30}, outer.finalize()));
+  params.config = std::move(config).extract_root_cell();
+  td::Ref<vm::Cell> cell;
+  CHECK(tlb::pack_cell(cell, params));
+  extra.config = vm::load_cell_slice_ref(cell);
+  CHECK(tlb::pack_cell(cell, extra));
+  state.custom = vm::load_cell_slice_ref(vm::CellBuilder().store_long(1, 1).store_ref(cell).finalize());
+  CHECK(tlb::pack_cell(root, state));
+  return root;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+  const bool protocol_three = argc == 3 && std::string_view(argv[1]) == "--protocol-three";
   const bool n5_accept = argc == 3 && std::string_view(argv[1]) == "--n5-accept";
   const bool n5_joined = argc == 3 && std::string_view(argv[1]) == "--n5-joined";
   const bool n5_cut1 = argc == 3 && std::string_view(argv[1]) == "--n5-cut1";
@@ -1318,20 +1356,20 @@ int main(int argc, char **argv) {
                     std::string_view(argv[1]) == "--n5-reopen-absent");
   const bool reopen =
       argc == 5 && (std::string_view(argv[1]) == "--reopen" || std::string_view(argv[1]) == "--reopen-absent");
-  if (!(argc == 2 || reopen || n5_accept || n5_joined || n5_cut1 || n5_cut2 || n5_cut3 || n5_cut4 || n5_cut5 ||
-        n5_cut6 || n5_cut6_check || n5_continue || n5_continue_resume || n5_continue_reopen || n5_cut1_reopen ||
-        n5_cut2_reopen || n5_cut3_reopen || n5_cut1_resume || n5_cut2_resume || n5_cut3_resume || n5_cut4_resume ||
-        n5_cut5_rebuild || n5_cut5_absent || n5_cut5_no_archive || n5_reopen || n5_joined_reopen)) {
-    std::cerr << "usage: c04-real-state-proof-test GENESIS_BOC | "
+  if (!(argc == 2 || protocol_three || reopen || n5_accept || n5_joined || n5_cut1 || n5_cut2 || n5_cut3 || n5_cut4 ||
+        n5_cut5 || n5_cut6 || n5_cut6_check || n5_continue || n5_continue_resume || n5_continue_reopen ||
+        n5_cut1_reopen || n5_cut2_reopen || n5_cut3_reopen || n5_cut1_resume || n5_cut2_resume || n5_cut3_resume ||
+        n5_cut4_resume || n5_cut5_rebuild || n5_cut5_absent || n5_cut5_no_archive || n5_reopen || n5_joined_reopen)) {
+    std::cerr << "usage: c04-real-state-proof-test GENESIS_BOC | --protocol-three GENESIS_BOC | "
                  "--n5-accept|--n5-joined|--n5-cut1|--n5-cut2|--n5-cut3|--n5-cut4 GENESIS_BOC | --n5-reopen "
                  "GENESIS_BOC DB_ROOT PROOF_HASH | --reopen[|-absent] GENESIS_BOC DB_ROOT PROOF_HASH\n";
     return 2;
   }
   std::ifstream input(
-      (reopen || n5_accept || n5_joined || n5_cut1 || n5_cut2 || n5_cut3 || n5_cut4 || n5_cut5 || n5_cut6 ||
-       n5_cut6_check || n5_continue || n5_continue_resume || n5_continue_reopen || n5_cut1_reopen || n5_cut2_reopen ||
-       n5_cut3_reopen || n5_cut1_resume || n5_cut2_resume || n5_cut3_resume || n5_cut4_resume || n5_cut5_rebuild ||
-       n5_cut5_absent || n5_cut5_no_archive || n5_reopen || n5_joined_reopen)
+      (protocol_three || reopen || n5_accept || n5_joined || n5_cut1 || n5_cut2 || n5_cut3 || n5_cut4 || n5_cut5 ||
+       n5_cut6 || n5_cut6_check || n5_continue || n5_continue_resume || n5_continue_reopen || n5_cut1_reopen ||
+       n5_cut2_reopen || n5_cut3_reopen || n5_cut1_resume || n5_cut2_resume || n5_cut3_resume || n5_cut4_resume ||
+       n5_cut5_rebuild || n5_cut5_absent || n5_cut5_no_archive || n5_reopen || n5_joined_reopen)
           ? argv[2]
           : argv[1],
       std::ios::binary);
@@ -1343,6 +1381,13 @@ int main(int argc, char **argv) {
   }
   td::BufferSlice boc{bytes.str()};
   auto root0 = require_ok(vm::std_boc_deserialize(boc.as_slice()), "genesis BOC");
+  td::Ref<MasterchainStateQ> version2_state;
+  if (protocol_three) {
+    const BlockIdExt version2_id{masterchainId, shardIdAll, 0, root0->get_hash().bits(), block::compute_file_hash(boc)};
+    version2_state = require_ok(MasterchainStateQ::fetch(version2_id, boc.clone(), root0), "protocol 2 state");
+    root0 = protocol_three_state(root0);
+    boc = require_ok(vm::std_boc_serialize(root0, 31), "in-memory protocol 3 state");
+  }
   auto id0 =
       BlockIdExt{masterchainId, shardIdAll, 0, td::Bits256(root0->get_hash().bits()), block::compute_file_hash(boc)};
   auto state0 = require_ok(MasterchainStateQ::fetch(id0, boc.clone(), root0), "genesis state fetch");
@@ -2397,6 +2442,95 @@ int main(int argc, char **argv) {
       envelope.signatures->get_validator_set_hash() != vset->get_validator_set_hash()) {
     std::cerr << "C04_REAL_PROOF_FAILED: generated BlockProof coordinates differ\n";
     return 1;
+  }
+  if (protocol_three) {
+    const auto selected2 = require_ok(version2_state->get_config_holder(), "protocol 2 config")
+                               ->get_selected_new_consensus_config(masterchainId);
+    const auto selected3 =
+        require_ok(state0->get_config_holder(), "protocol 3 config")->get_selected_new_consensus_config(masterchainId);
+    if (!selected2 || !selected3 || selected2.value().config.protocol_version != 2 ||
+        selected3.value().config.protocol_version != 3 || selected2.value().cell_hash == selected3.value().cell_hash) {
+      std::cerr << "C04_PROTOCOL_THREE_FAILED: selected protocol cells are not distinct\n";
+      return 1;
+    }
+    const auto version2_context =
+        require_ok(derive_pq_finality_context(*version2_state, vset, id1, 0, 0), "protocol 2 session");
+    if (version2_context.expected_session_id == context.expected_session_id) {
+      std::cerr << "C04_PROTOCOL_THREE_FAILED: protocol 2 session was reused\n";
+      return 1;
+    }
+    auto version2_pairs = keys->sign({0, 1, 2}, version2_context.expected_session_id,
+                                     pq_block_signature_test::Fixture::slot, candidate, true, id1);
+    auto version2_cell =
+        require_ok(block::BlockSignatureSet::serialize_simplex_pq(version2_pairs, cc, vset->get_validator_set_hash(),
+                                                                  quorum_weight, version2_context.expected_session_id,
+                                                                  pq_block_signature_test::Fixture::slot, candidate),
+                   "protocol 2 signature set");
+    auto version2_signatures =
+        require_ok(block::BlockSignatureSet::fetch(version2_cell, parsed_weight), "parse protocol 2 signature set");
+    require_ok(block::verify_pq_finality(version2_context, *version2_signatures, block::FinalityRole::Final),
+               "protocol 2 signature control");
+    auto crossed = block::verify_pq_finality(context, *version2_signatures, block::FinalityRole::Final);
+    if (crossed.is_ok() || crossed.error().to_string().find("session") == std::string::npos) {
+      std::cerr << "C04_PROTOCOL_THREE_FAILED: protocol 2 signatures were not refused for their session\n";
+      return 1;
+    }
+    const auto proof_root = require_ok(td::mkdtemp(".", "c04-protocol-three-"), "protocol 3 proof database");
+    bool verified = false;
+    auto seed_completion = std::make_shared<std::promise<td::Result<td::Unit>>>();
+    auto seeded = seed_completion->get_future();
+    auto proof_completion = std::make_shared<std::promise<td::Result<BlockHandle>>>();
+    auto checked = proof_completion->get_future();
+    // Only this polling thread owns verdict. Futures synchronize both completion
+    // paths, including the result read for a timeout diagnostic.
+    std::optional<td::Result<BlockHandle>> verdict;
+    {
+      td::actor::Scheduler scheduler({1});
+      td::actor::ActorOwn<PendingFinalityManagerActorProbe> checker;
+      scheduler.run_in_context([&] {
+        checker =
+            td::actor::create_actor<PendingFinalityManagerActorProbe>("protocol 3 proof checker", id0, proof_root);
+        td::actor::send_closure(checker, &PendingFinalityManagerActorProbe::seed_zerostate, id0, state0, boc.clone(),
+                                td::PromiseCreator::lambda([seed_completion](td::Result<td::Unit> result) {
+                                  seed_completion->set_value(std::move(result));
+                                }));
+      });
+      auto deadline = td::Timestamp::in(30.0);
+      while (seeded.wait_for(std::chrono::seconds(0)) != std::future_status::ready && !deadline.is_in_past()) {
+        scheduler.run(0.01);
+      }
+      if (seeded.wait_for(std::chrono::seconds(0)) == std::future_status::ready && seeded.get().is_ok()) {
+        scheduler.run_in_context([&] {
+          td::actor::send_closure(checker, &PendingFinalityManagerActorProbe::check_n5_proof_from_restored_state, id1,
+                                  parsed_proof,
+                                  td::PromiseCreator::lambda([proof_completion](td::Result<BlockHandle> result) {
+                                    proof_completion->set_value(std::move(result));
+                                  }));
+        });
+        deadline = td::Timestamp::in(30.0);
+        while (checked.wait_for(std::chrono::seconds(0)) != std::future_status::ready && !deadline.is_in_past()) {
+          scheduler.run(0.01);
+        }
+        if (checked.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+          verdict.emplace(checked.get());
+        }
+        verified = verdict && verdict->is_ok() && verdict->ok()->id() == id1 && verdict->ok()->inited_proof();
+      }
+      if (!verified) {
+        std::cerr << "C04_PROTOCOL_THREE_FAILED: CheckProof "
+                  << (verdict && verdict->is_error() ? verdict->error().to_string() : "seed failure or timeout")
+                  << '\n';
+      }
+      scheduler.run_in_context([&] { checker.reset(); });
+      scheduler.stop();
+    }
+    td::rmrf(proof_root).ensure();
+    if (!verified) {
+      return 1;
+    }
+    std::cout << "C04_PROTOCOL_THREE_PROOF_OK session=" << context.expected_session_id.to_hex()
+              << " rejected_protocol_two_session=" << version2_context.expected_session_id.to_hex() << '\n';
+    return 0;
   }
   auto bad_cell =
       require_ok(block::BlockSignatureSet::serialize_simplex_pq(

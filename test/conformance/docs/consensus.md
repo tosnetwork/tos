@@ -15,7 +15,7 @@ implementations must agree on the class of a refusal, not on its wording; a mess
 |---|---|---|---|
 | `quorum` | `total_weight`, `signed_weight` (u64 decimals) | `threshold`, `has_quorum` | `tos::quorum_threshold` (checked equal to the portable form), `tos::has_quorum` |
 | `weight_total` | `weights` | `total`, or refused `weight_refused` | `tos::checked_add_validator_weight` |
-| `protocol_version` | `protocol_version` | the five Simplex version predicates, `max_supported` | `tos::NewConsensusConfig` |
+| `protocol_version` | `protocol_version` | the six Simplex version predicates (including `twostep_sign_overlay_id`), `max_supported` | `tos::NewConsensusConfig` |
 | `validator_set` | `validators`, `catchain_seqno`, `shard` | `validator_set_hash` (the short hash block headers carry), `total_weight`, `threshold` | `block::ValidatorSet` |
 | `session` | `global_id`, ConfigParam 29 `options`, `simplex_config_hash`, `shard`, `catchain_seqno`, `vertical_seqno`, `last_key_block_seqno`, `validators` | `options_hash`, `session_config_hash`, `session_id` | `block::validator_session_options_hash`, `block::derive_validator_session_identity` |
 | `vote` | `session_id`, `slot`, `candidate` (TL `consensus.CandidateHashData`), `final`, `block`, optional `public_key` + `signature` | `candidate_hash`, `data_to_sign`, `signature_check` (`valid`/`invalid`/`malformed`/null) | `BlockSignatureSet::build_simplex_data_to_sign`, ML-DSA-44 under the Simplex signing context |
@@ -38,7 +38,7 @@ A family is frozen in one file per context source, `<family>-real` (`replay`), `
 |---|---|---|---|---|
 | `quorum` | | 59 | | 0..10 equal validators, 100..102, the protocol cap, 2^64-1, signed above total |
 | `weight-total` | | 7 | | empty, zero weight, exactly the cap, above it |
-| `protocol-version` | | 1 | 5 | RTOS `simplex-protocol-predicates.tsv` versions 0-4 (its values as expectations), 2^32-1 |
+| `protocol-version` | | 1 | 5 | Versions 0-4 and 2^32-1; version 3 is supported and binds two-step signatures to the overlay id; 4 and 2^32-1 are unsupported. Contexts originate in `simplex-protocol-predicates.tsv`. |
 | `validator-set` | 8 | | | the sets the epoch-5 proofs were checked against |
 | `session` | 8 | 17 | | each constructor and options-hash branch, other network, config, catchain seqno, key block, member order, classical members |
 | `vote` | 24 | 8 | 52 | every signature of the 8 real certificates; mutations; RTOS `pq-finality`, `live-pq`, `live-pq-chain` notarize/finalize rows |

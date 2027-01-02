@@ -89,14 +89,13 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
 
   void set_validators(std::vector<adnl::AdnlNodeIdShort> current_validators_adnl, td::uint32 max_user_message_size);
   void update_relays(std::vector<adnl::AdnlNodeIdShort> added, std::vector<adnl::AdnlNodeIdShort> removed);
-  void set_params(bool receive_broadcasts, bool send_twostep_broadcasts, bool send_twostep_sign_overlay_id,
-                  bool enable_plumtree_broadcast);
+  void set_params(bool receive_broadcasts, bool send_twostep_broadcasts, bool enable_plumtree_broadcast);
 
   FullNodeFastSyncOverlay(
       adnl::AdnlNodeIdShort local_id, ShardIdFull shard, FileHash zero_state_file_hash,
       std::vector<adnl::AdnlNodeIdShort> current_validators_adnl, std::set<adnl::AdnlNodeIdShort> relays,
-      bool receive_broadcasts, bool send_twostep_broadcasts, bool send_twostep_sign_overlay_id,
-      bool enable_plumtree_broadcast, double broadcast_speed_multiplier, td::actor::ActorId<keyring::Keyring> keyring,
+      bool receive_broadcasts, bool send_twostep_broadcasts, bool enable_plumtree_broadcast,
+      double broadcast_speed_multiplier, td::actor::ActorId<keyring::Keyring> keyring,
       td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<overlay::Overlays> overlays,
       td::actor::ActorId<ValidatorManagerInterface> validator_manager, td::actor::ActorId<FullNode> full_node,
       td::uint32 max_user_message_size, td::uint64 overlay_owner_number, std::shared_ptr<FullNodeRateLimiter> limiter,
@@ -108,7 +107,6 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
       , relays_(std::move(relays))
       , receive_broadcasts_(receive_broadcasts)
       , send_twostep_broadcasts_(send_twostep_broadcasts)
-      , send_twostep_sign_overlay_id_(send_twostep_sign_overlay_id)
       , enable_plumtree_broadcast_(enable_plumtree_broadcast)
       , broadcast_speed_multiplier_(broadcast_speed_multiplier)
       , zero_state_file_hash_(zero_state_file_hash)
@@ -134,7 +132,6 @@ class FullNodeFastSyncOverlay : public td::actor::Actor {
   std::set<adnl::AdnlNodeIdShort> relays_;
   bool receive_broadcasts_;
   bool send_twostep_broadcasts_;
-  bool send_twostep_sign_overlay_id_;
   bool enable_plumtree_broadcast_;
   double broadcast_speed_multiplier_;
   FileHash zero_state_file_hash_;
