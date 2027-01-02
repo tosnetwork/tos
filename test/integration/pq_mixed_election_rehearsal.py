@@ -607,7 +607,9 @@ async def current_head(client: ToslibClient):
     return head
 
 
-async def witness_frontier(reader, target_height, initial_shards, stopped_at):
+async def witness_frontier(
+    reader, target_height, initial_shards, stopped_at, workchain: int | None = None
+):
     """Return the masterchain head and the workchain blocks begun after the seats were stopped.
 
     Only the online seats can have signed these. Height alone does not show it.
@@ -628,7 +630,8 @@ async def witness_frontier(reader, target_height, initial_shards, stopped_at):
     advanced = [
         shard
         for shard in (await reader.get_shards(head)).shards
-        if shard.seqno > initial_shards.get((shard.workchain, shard.shard), head.seqno)
+        if (workchain is None or shard.workchain == workchain)
+        and shard.seqno > initial_shards.get((shard.workchain, shard.shard), head.seqno)
         and await begun_after_stop(shard)
     ]
     return (head, advanced) if advanced else None
@@ -972,6 +975,7 @@ class Rehearsal:
             expected_current=current,
             expected_version=16,
         )
+        activation_observed_at = time.time()
         upper = (await current_head(self.client)).seqno
         lower = before.seqno + 1
         while lower < upper:
@@ -1009,6 +1013,15 @@ class Rehearsal:
             ) == committee_members(committee)
             boundary.append(block)
         assert (await self.client.get_block_header(boundary[1])).is_key_block
+        activation_shards = [
+            shard
+            for shard in (await self.client.get_shards(boundary[1])).shards
+            if shard.workchain == 0
+        ]
+        assert activation_shards, "activation has no workchain 0 frontier"
+        activation_frontier = {
+            (shard.workchain, shard.shard): shard.seqno for shard in activation_shards
+        }
         expected = {wallet.address.hash_part.hex() for wallet in self.wallets}
         assert len(expected) == len(self.nodes) == 4
         legacy_id = self.wallets[-1].address.hash_part.hex() if self.legacy_install else None
@@ -1069,6 +1082,13 @@ class Rehearsal:
             return True if (await current_head(reader)).seqno >= end else None
 
         await eventually("observer follows protocol activation", followed, 120)
+        witness_head, witness_shards = await eventually(
+            "observer follows a workchain 0 block produced after the protocol switch",
+            lambda: witness_frontier(
+                reader, end, activation_frontier, activation_observed_at, workchain=0
+            ),
+            120,
+        )
         target = await self.client.lookup_block(-1, -(1 << 63), seqno=end)
         followed_target = await reader.lookup_block(-1, -(1 << 63), seqno=end)
         assert block_identity(followed_target) == block_identity(target)
@@ -1117,6 +1137,18 @@ class Rehearsal:
             "timings": timings,
             "largest_gap_seconds": max(row["seconds"] for row in intervals),
             "observer_target": crossing["target"],
+            "activation_observed_at": activation_observed_at,
+            "activation_shards": [block_identity(shard) for shard in activation_shards],
+            "observer_shard_witness": {
+                "head": block_identity(witness_head),
+                "shards": [
+                    {
+                        "block": block_identity(shard),
+                        "gen_utime": (await reader.get_block_header(shard)).gen_utime,
+                    }
+                    for shard in witness_shards
+                ],
+            },
             "proof_status": crossing["status"],
         }
         if legacy_id is not None:

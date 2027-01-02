@@ -104,6 +104,37 @@ def test_protocol_upgrade_preserves_both_entries(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, "height", "time", "workchain"])
+async def test_protocol_witness_requires_a_new_post_switch_workchain_block(monkeypatch, fault):
+    root = Path(__file__).resolve().parents[4]
+    monkeypatch.syspath_prepend(str(root))
+    spec = importlib.util.spec_from_file_location(
+        "pq_protocol_frontier", root / "test/integration/pq_mixed_election_rehearsal.py"
+    )
+    assert spec is not None and spec.loader is not None
+    rehearsal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rehearsal)
+    head = SimpleNamespace(seqno=30)
+    shard = SimpleNamespace(
+        workchain=1 if fault == "workchain" else 0,
+        shard=-(1 << 63),
+        seqno=20 if fault == "height" else 40,
+    )
+    reader = SimpleNamespace(
+        get_shards=AsyncMock(return_value=SimpleNamespace(shards=[shard])),
+        get_block_header=AsyncMock(
+            side_effect=[
+                SimpleNamespace(gen_utime=101),
+                SimpleNamespace(gen_utime=100 if fault == "time" else 101),
+            ]
+        ),
+    )
+    monkeypatch.setattr(rehearsal, "current_head", AsyncMock(return_value=head))
+    result = await rehearsal.witness_frontier(reader, 30, {(0, -(1 << 63)): 20}, 100, workchain=0)
+    assert result == ((head, [shard]) if fault is None else None)
+
+
+@pytest.mark.asyncio
 async def test_mixed_observer_retries_lookup_with_stale_anchor(monkeypatch):
     root = Path(__file__).resolve().parents[4]
     monkeypatch.syspath_prepend(str(root))
