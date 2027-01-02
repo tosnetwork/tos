@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -190,6 +192,40 @@ class FamilyTests(unittest.TestCase):
         self.assertEqual(ops, set(h.OP_REQUIRED))
 
 
+class ReferenceBroadcastTests(unittest.TestCase):
+    def test_signing_option_keeps_ordinary_constructors(self) -> None:
+        reference = Path(
+            os.environ.get(
+                "CONFORMANCE_REFERENCE",
+                str(HERE.parents[2] / "build/test/conformance/conformance-ref-cli"),
+            )
+        )
+        if not reference.is_file():
+            self.skipTest("conformance-ref-cli not built")
+        base = next(
+            fixture
+            for fixture in families()["overlay-broadcast"].fixtures
+            if fixture["metadata"]["fixture_id"] == "twostep/old-simple"
+        )
+        for fec, flags, constructor in (
+            (False, 0, "overlay.broadcast"),
+            (True, 256, "overlay.broadcastFec"),
+        ):
+            with self.subTest(fec=fec):
+                context = {
+                    **base["context"],
+                    "sign_overlay_id": True,
+                    "broadcast": {**base["context"]["broadcast"], "fec": fec, "flags": flags},
+                }
+                effect = c.run_target(str(reference), "net", [context])[0]
+                self.assertEqual(effect["outcome"], "broadcast", effect)
+                self.assertEqual(effect["delivered"], base["effects"]["delivered"])
+                self.assertTrue(effect["emitted"])
+                for message in effect["emitted"]:
+                    self.assertEqual(message["type"], constructor)
+                    self.assertNotIn("to_sign", message)
+
+
 class CrossCheckControlTests(unittest.TestCase):
     """net_contexts.py check passes on the frozen families and fails on each controlled defect."""
 
@@ -217,6 +253,43 @@ class CrossCheckControlTests(unittest.TestCase):
 
     def test_frozen_families_pass(self) -> None:
         self.assertEqual(nc.command_check(VECTORS), [])
+
+    def test_clean_checkout_check_needs_no_native_header(self) -> None:
+        root = self.copy.parent / "checkout"
+        script = root / "test/conformance/migrate/net_contexts.py"
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / "migrate/net_contexts.py", script)
+        schema = root / "tl/generate/scheme/tos_api.tl"
+        schema.parent.mkdir(parents=True)
+        shutil.copyfile(nc.TL_SCHEMA, schema)
+        self.assertFalse((root / "build").exists())
+        self.assertFalse((root / "tl/generate/auto").exists())
+        result = subprocess.run(
+            [sys.executable, "-B", str(script), "check", str(self.copy)],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_missing_simple_fixture_fails(self) -> None:
+        self.remove_signed_fixture("simple")
+
+    def test_missing_fec_fixture_fails(self) -> None:
+        self.remove_signed_fixture("fec")
+
+    def remove_signed_fixture(self, name: str) -> None:
+        path = self.copy / "fixtures/overlay-broadcast-v2-signing.jsonl"
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        path.write_text(
+            "".join(
+                json.dumps(record) + "\n"
+                for record in records
+                if record["metadata"]["fixture_id"] != name
+            )
+        )
+        problems = nc.command_check(self.copy)
+        self.assertTrue(any("expected exactly" in problem for problem in problems), problems)
 
     def test_wrong_known_answer_fails(self) -> None:
         def change(record: dict[str, Any]) -> None:

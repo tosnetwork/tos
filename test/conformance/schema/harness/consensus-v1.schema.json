@@ -467,6 +467,7 @@
             "use_new_db_names",
             "observers_in_private_overlay",
             "enable_plumtree_broadcast",
+            "twostep_sign_overlay_id",
             "max_supported"
           ],
           "additionalProperties": false,
@@ -487,6 +488,9 @@
               "type": "boolean"
             },
             "enable_plumtree_broadcast": {
+              "type": "boolean"
+            },
+            "twostep_sign_overlay_id": {
               "type": "boolean"
             },
             "max_supported": {

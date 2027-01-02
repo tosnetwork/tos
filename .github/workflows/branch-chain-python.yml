@@ -352,7 +352,7 @@ jobs:
       # C04 exercises the real Manager proof/apply path and cold RootDb
       # readback, including stale-context recovery and expiry controls.
       - name: Check real PQ predecessor and BlockProof fixture
-        run: ctest --test-dir build --output-on-failure -R '^test-c04-real-state-proof$'
+        run: ctest --test-dir build --output-on-failure -R '^test-c04-real-state-proof(-protocol-three)?$'
 
       # N01's two short cuts are still narrower than the full persistence
       # chain: one cold-reads the production FinalCert journal; the other
@@ -1020,6 +1020,9 @@ jobs:
 
       - name: Boot a four-validator PQ chain and exercise a transfer
         run: uv run python test/integration/test_basic.py
+
+      - name: Verify protocol three from genesis with a following full node
+        run: uv run python test/integration/test_basic.py --protocol-version 3 --working-dir build/protocol-three-genesis
 
       # Independent RPC/index processes replay while validators serve only operator RPC.
       - name: Exercise standalone wallet services and crash recovery

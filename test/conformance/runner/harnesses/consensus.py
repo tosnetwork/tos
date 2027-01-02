@@ -83,6 +83,7 @@ EFFECT_SHAPES: dict[str | None, frozenset[str]] = {
             "use_new_db_names",
             "observers_in_private_overlay",
             "enable_plumtree_broadcast",
+            "twostep_sign_overlay_id",
             "max_supported",
         }
     ),
@@ -285,6 +286,7 @@ def validate_effects(eff: Mapping[str, Any], where: str) -> None:
         "use_new_db_names",
         "observers_in_private_overlay",
         "enable_plumtree_broadcast",
+        "twostep_sign_overlay_id",
         "is_key",
     ):
         if key in eff:

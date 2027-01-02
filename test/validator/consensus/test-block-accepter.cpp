@@ -312,6 +312,7 @@ class Driver : public td::actor::Actor {
   BusHandle bus_;
 
   void start_bus(td::uint32 version) {
+    CHECK(NewConsensusConfig{.protocol_version = version}.protocol_version_supported());
     runtime_ = td::actor::Runtime{};
     runtime_.register_actor<AcceptedObserver>("AcceptedObserver");
     BlockAccepter::register_in(runtime_);
@@ -405,10 +406,10 @@ class Driver : public td::actor::Actor {
   }
 
   td::actor::Task<> run_inner() {
-    for (td::uint32 version : {0u, 1u}) {
+    for (td::uint32 version : {0u, 1u, 3u}) {
       start_bus(version);
-      co_await finalize(make_candidate(10 + version), Reply::accept, 0, "legacy leader");
-      co_await finalize(make_candidate(20 + version, OTHER_LEADER), Reply::accept, 0, "legacy non-leader");
+      co_await finalize(make_candidate(10 + version), Reply::accept, 0, "versioned leader");
+      co_await finalize(make_candidate(20 + version, OTHER_LEADER), Reply::accept, 0, "versioned non-leader");
       bus_.publish<StopRequested>();
       co_await drain();
     }

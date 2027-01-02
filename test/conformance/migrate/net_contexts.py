@@ -32,6 +32,7 @@ import re
 import struct
 import subprocess
 import sys
+import zlib
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -40,6 +41,12 @@ Json = dict[str, Any]
 
 ROOT = Path(__file__).resolve().parents[3]
 TL_HEADER = ROOT / "tl" / "generate" / "auto" / "tl" / "tos_api.h"
+TL_SCHEMA = ROOT / "tl" / "generate" / "scheme" / "tos_api.tl"
+CHECK_CONSTRUCTORS = {
+    "pub_overlay": "pub.overlay",
+    "overlay_broadcastTwostepSimple_toSignV2": "overlay.broadcastTwostepSimple.toSignV2",
+    "overlay_broadcastTwostepFec_toSignV2": "overlay.broadcastTwostepFec.toSignV2",
+}
 RFC8032_VECTORS = (
     ROOT
     / "third-party/openssl/cloudflare-quiche/quiche/deps/boringssl/src/crypto/curve25519/ed25519_tests.txt"
@@ -81,6 +88,7 @@ FAMILY_SOURCES = {
     "rldp2": "authored",
     "overlay-broadcast": "authored",
     "overlay-broadcast-inbound": "authored",
+    "overlay-broadcast-v2-signing": "authored",
 }
 
 
@@ -111,7 +119,25 @@ def load_tl_ids(path: Path) -> dict[str, int]:
 TL_IDS: dict[str, int] = {}
 
 
+def check_constructor_ids() -> dict[str, int]:
+    """These declarations have no TL normalization rules or explicit IDs."""
+    lines = TL_SCHEMA.read_text().splitlines()
+    result = {}
+    for name, declaration in CHECK_CONSTRUCTORS.items():
+        matches = [
+            line.strip().removesuffix(";")
+            for line in lines
+            if line.startswith(declaration + " ") and line.endswith(";")
+        ]
+        if len(matches) != 1:
+            fail(f"{TL_SCHEMA}: expected one declaration for {declaration}")
+        result[name] = zlib.crc32(matches[0].encode("ascii"))
+    return result
+
+
 def ctor(name: str) -> bytes:
+    if name in CHECK_CONSTRUCTORS:
+        return struct.pack("<I", check_constructor_ids()[name])
     if not TL_IDS:
         TL_IDS.update(load_tl_ids(TL_HEADER))
     if name not in TL_IDS:
@@ -2327,6 +2353,22 @@ def broadcast_send(data: bytes, flags: int = 0, fec: bool = False) -> Json:
     return {"data": data.hex(), "flags": flags, "fec": fec}
 
 
+def add_overlay_bound_broadcasts(family: Family) -> None:
+    for name, count, data in (("simple", 2, b"hello, overlay"), ("fec", 6, b"t" * 600)):
+        family.add(
+            name,
+            broadcast_ctx(
+                "twostep",
+                members=count,
+                sign_overlay_id=True,
+                broadcast=broadcast_send(data, fec=True),
+            ),
+            None,
+            delivered_to=list(range(count)),
+            data_sha256=hashlib.sha256(data).hexdigest(),
+        )
+
+
 def overlay_message_prefix() -> bytes:
     """overlay.message for the broadcast overlay: the bytes before every broadcast object."""
     overlay_short = hashlib.sha256(pub_overlay_full(BROADCAST_NAME)).digest()
@@ -2687,6 +2729,10 @@ def command_contexts(
         ),
         (("overlay-certificate",), lambda: add_overlay_certificates(f["overlay-certificate"], ref)),
         (("overlay-policy",), lambda: add_overlay_policy(f["overlay-policy"])),
+        (
+            ("overlay-broadcast-v2-signing",),
+            lambda: add_overlay_bound_broadcasts(f["overlay-broadcast-v2-signing"]),
+        ),
         (("fec-type",), lambda: add_fec_types(f["fec-type"])),
         (("fec-raptorq",), lambda: add_fec_code(f["fec-raptorq"], ref, "raptorq")),
         (
@@ -2834,6 +2880,12 @@ def broadcast_problems(senders: dict[str, Json], inbound: dict[str, Json]) -> li
 
 def command_check(directory: Path) -> list[str]:
     problems: list[str] = []
+    signed_path = directory / "fixtures" / "overlay-broadcast-v2-signing.jsonl"
+    signed_ids = [
+        json.loads(line)["metadata"]["fixture_id"] for line in signed_path.read_text().splitlines()
+    ]
+    if sorted(signed_ids) != ["fec", "simple"]:
+        return ["overlay-broadcast-v2-signing: expected exactly the simple and fec fixtures"]
     fams = {name: load(directory, name) for name in FAMILY_SOURCES}
     for name, records in fams.items():
         for fixture_id, record in records.items():
@@ -2898,6 +2950,23 @@ def command_check(directory: Path) -> list[str]:
         if len(delivered) != 1 or delivered[0]["data_sha256"] != note.get("data_sha256"):
             problems.append(f"rldp2/{fixture_id}: the transfer was not delivered intact")
     problems += broadcast_problems(fams["overlay-broadcast"], fams["overlay-broadcast-inbound"])
+    signed = fams["overlay-broadcast-v2-signing"]
+    problems += broadcast_problems(signed, {})
+    constructors = check_constructor_ids()
+    for name, record in signed.items():
+        emitted = record["effects"]["emitted"]
+        kind = "Simple" if name == "simple" else "Fec"
+        prefix = constructors[f"overlay_broadcastTwostep{kind}_toSignV2"].to_bytes(4, "little")
+        overlay_id = hashlib.sha256(
+            pub_overlay_full(bytes.fromhex(record["context"]["name"]))
+        ).digest()
+        if not emitted or any(
+            not bytes.fromhex(message.get("to_sign", "")).startswith(prefix + overlay_id)
+            for message in emitted
+        ):
+            problems.append(
+                f"overlay-broadcast-v2-signing/{name}: missing V2 signed bytes or wrong overlay"
+            )
     for fam_name in ("fec-raptorq", "fec-online", "fec-round-robin"):
         fam = fams[fam_name]
         for fixture_id, record in fam.items():

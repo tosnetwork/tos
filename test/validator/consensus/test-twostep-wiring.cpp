@@ -9,6 +9,7 @@
 #include "adnl/adnl-test-loopback-implementation.h"
 #include "auto/tl/tos_api.hpp"
 #include "block/validator-session-id.h"
+#include "common/delay.h"
 #include "common/errorlog.h"
 #include "keyring/keyring.h"
 #include "overlay/overlay-manager.h"
@@ -22,6 +23,7 @@
 #include "test/plumtree/util.h"
 #include "validator/consensus/bus.h"
 #include "validator/consensus/simplex/bus.h"
+#include "validator/db/rootdb.hpp"
 #include "validator/fabric.h"
 #include "validator/impl/applied-ext-message-cleanup.hpp"
 #include "validator/impl/ext-message-pool.hpp"
@@ -262,6 +264,8 @@ struct Observation {
   std::set<PublicKeyHash> authorized;
   std::string name;
   overlay::OverlayIdShort overlay;
+  bool twostep_sign_overlay_id;
+  bool retired = false;
 };
 class ObservedOverlays : public overlay::OverlayManager {
  public:
@@ -275,13 +279,28 @@ class ObservedOverlays : public overlay::OverlayManager {
                                  overlay::OverlayPrivacyRules rules, std::string scope,
                                  overlay::OverlayOptions options) override {
     std::lock_guard lock(observation_mutex);
-    Observation row{local, members, options.twostep_intermediate_nodes_, {}, options.name_, id.compute_short_id()};
+    Observation row{local,
+                    members,
+                    options.twostep_intermediate_nodes_,
+                    {},
+                    options.name_,
+                    id.compute_short_id(),
+                    options.twostep_sign_overlay_id_};
     for (const auto& key : rules.get_authorized_keys())
       row.authorized.insert(key);
     observations_.push_back(std::move(row));
     callback = std::make_unique<CandidateCapture>(local, std::move(callback), buses_, received_);
     OverlayManager::create_private_overlay_ex(local, std::move(id), std::move(members), std::move(callback),
                                               std::move(rules), std::move(scope), std::move(options));
+  }
+  void delete_overlay(adnl::AdnlNodeIdShort local, overlay::OverlayIdShort id) override {
+    std::lock_guard lock(observation_mutex);
+    OverlayManager::delete_overlay(local, id);
+    for (auto& row : observations_) {
+      if (row.local == local && row.overlay == id) {
+        row.retired = true;
+      }
+    }
   }
 
  private:
@@ -294,15 +313,37 @@ class ObservedOverlays : public overlay::OverlayManager {
 // Only the node's network-heavy startup and unresolved chain-state I/O are held.
 // The manager selection/reuse/retirement, RootDb, both factories, bus initialization
 // and overlay construction remain production code.
+class DelayedRetirementDb : public RootDb {
+ public:
+  using RootDb::RootDb;
+  void persist_validator_retirement(std::vector<ValidatorSessionId> sessions,
+                                    std::vector<consensus::PendingValidatorConsensusDbCleanup> records,
+                                    td::Promise<td::Unit> promise) override {
+    RootDb::persist_validator_retirement(
+        std::move(sessions), std::move(records), [promise = std::move(promise)](td::Result<td::Unit> result) mutable {
+          delay_action([promise = std::move(promise),
+                        result = std::move(result)]() mutable { promise.set_result(std::move(result)); },
+                       td::Timestamp::in(0.2));
+        });
+  }
+};
+
 class TwostepManagerProbe : public ValidatorManagerImpl {
  public:
   TwostepManagerProbe(std::string root, td::actor::ActorId<keyring::Keyring> keys, td::actor::ActorId<adnl::Adnl> adnl,
-                      td::actor::ActorId<quic::QuicSender> sender, td::actor::ActorId<overlay::Overlays> overlays)
+                      td::actor::ActorId<quic::QuicSender> sender, td::actor::ActorId<overlay::Overlays> overlays,
+                      bool delay_retirement)
       : ValidatorManagerImpl(ValidatorManagerOptions::create(BlockIdExt{}, BlockIdExt{}), root, keys, adnl, sender,
-                             overlays) {
+                             overlays)
+      , delay_retirement_(delay_retirement) {
   }
   void start_up() override {
-    db_ = create_db_actor(actor_id(this), db_root_, opts_);
+    if (delay_retirement_) {
+      db_ =
+          td::actor::create_actor<DelayedRetirementDb>("delayed retirement database", actor_id(this), db_root_, opts_);
+    } else {
+      db_ = create_db_actor(actor_id(this), db_root_, opts_);
+    }
     callback_ = std::make_unique<ValidatorManagerInterface::Callback>();
     ext_message_pool_ = td::actor::create_actor<ExtMessagePool>("relay fixture ext messages", opts_, actor_id(this));
     allow_validate_ = true;
@@ -381,6 +422,7 @@ class TwostepManagerProbe : public ValidatorManagerImpl {
   }
 
  private:
+  bool delay_retirement_;
   std::vector<td::Promise<td::Ref<ShardState>>> held_state_requests_;
   std::vector<td::Promise<td::Ref<BlockData>>> held_data_requests_;
 };
@@ -398,7 +440,7 @@ class Fixture {
   std::vector<BusHandle> buses;
   std::vector<ReceivedCandidate> received;
   std::set<adnl::AdnlNodeIdShort> first_hops;
-  Fixture()
+  explicit Fixture(bool delay_retirement = false)
       : root_(td::mkdtemp("/tmp", "twostep-wiring").move_as_ok())
       , scheduler_({1}, true)
       , network_(std::make_shared<SimNetwork>()) {
@@ -418,7 +460,7 @@ class Fixture {
           td::actor::create_actor<ObservedOverlays>("observed overlays", root_, keys_.get(), adnl_.get(), sender_.get(),
                                                     observed_overlays_, observed_buses_, observed_received_);
       manager_ = td::actor::create_actor<TwostepManagerProbe>("relay manager", root_, keys_.get(), adnl_.get(),
-                                                              sender_.get(), overlays_.get());
+                                                              sender_.get(), overlays_.get(), delay_retirement);
       auto address = adnl::TestLoopbackNetworkManager::generate_dummy_addr_list();
       for (const auto* epoch : {&old, &current, &next})
         for (size_t i = 0; i < epoch->members.size(); ++i) {
@@ -506,6 +548,14 @@ class Fixture {
                              [&](const auto& row) { return observed[row.first] >= row.second; });
         },
         "registered sessions or their overlays did not start");
+  }
+  void wait_retired(size_t count) {
+    wait_for(
+        [&] {
+          return overlays.size() >= count &&
+                 std::all_of(overlays.begin(), overlays.begin() + count, [](const auto& row) { return row.retired; });
+        },
+        "earlier overlay registrations did not retire");
   }
   std::vector<ValidatorSessionId> entries(bool future = false) {
     std::optional<std::vector<ValidatorSessionId>> result;
@@ -731,6 +781,58 @@ TEST(TwostepWiring, ManagerActiveObserverAndOptions) {
   }
   ASSERT_TRUE(f.buses[0]->is_validator() != f.buses[1]->is_validator());
 }
+
+TEST(TwostepWiring, PrivateSigningFormFollowsInitialProtocol) {
+  for (unsigned protocol : {2u, 3u}) {
+    Fixture f;
+    f.hold(f.current, 0);
+    f.hold(f.old, 0);
+    f.advance(f.initial(protocol));
+    ASSERT_EQ(f.entries().size(), 2u);
+    ASSERT_EQ(f.overlays.size(), 2u);
+    for (const auto& overlay : f.overlays) {
+      ASSERT_EQ(overlay.twostep_sign_overlay_id, protocol == 3);
+    }
+  }
+}
+
+TEST(TwostepWiring, ProtocolSwitchReplacesPrivateSessionsInBothDirections) {
+  Fixture f(/*delay_retirement=*/true);
+  f.hold(f.current, 0);
+  f.hold(f.old, 0);
+  f.advance(f.initial(2));
+  auto previous = f.entries();
+  ASSERT_EQ(previous.size(), 2u);
+  for (unsigned height : {2u, 3u}) {
+    const unsigned protocol = height == 2 ? 3 : 2;
+    const auto first_new_bus = f.buses.size();
+    const auto first_new_overlay = f.overlays.size();
+    f.advance(f.initial(protocol), height, true);
+    auto current = f.entries();
+    ASSERT_EQ(current.size(), previous.size());
+    ASSERT_EQ(f.buses.size(), first_new_bus + current.size());
+    ASSERT_EQ(f.overlays.size(), first_new_overlay + current.size());
+    f.wait_retired(first_new_overlay);
+    for (size_t i = 0; i < first_new_overlay; ++i) {
+      ASSERT_TRUE(f.overlays[i].retired);
+    }
+    for (const auto& id : current) {
+      ASSERT_TRUE(std::find(previous.begin(), previous.end(), id) == previous.end());
+    }
+    for (size_t i = first_new_bus; i < f.buses.size(); ++i) {
+      ASSERT_EQ(f.buses[i]->config.protocol_version, protocol);
+      ASSERT_TRUE(std::find(current.begin(), current.end(), f.buses[i]->session_id) != current.end());
+    }
+    for (size_t i = first_new_overlay; i < f.overlays.size(); ++i) {
+      ASSERT_EQ(f.overlays[i].twostep_sign_overlay_id, protocol == 3);
+      for (size_t j = 0; j < first_new_overlay; ++j) {
+        ASSERT_TRUE(f.overlays[i].overlay != f.overlays[j].overlay);
+      }
+    }
+    previous = std::move(current);
+  }
+}
+
 namespace {
 void check_manager_fallback(int condition) {
   Fixture f;

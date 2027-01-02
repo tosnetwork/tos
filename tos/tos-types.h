@@ -654,7 +654,10 @@ struct ValidatorSessionConfig {
 };
 
 struct NewConsensusConfig {
-  static constexpr td::uint32 MAX_SUPPORTED_PROTOCOL_VERSION = 2;
+  // Versions: 0 is the original protocol; 1 adds block sync; 2 adds private-overlay observers,
+  // new database names and plumtree broadcasts; 3 also binds two-step signatures to the overlay id.
+  // The protocol version occupies two bits, so 3 is the last representable value.
+  static constexpr td::uint32 MAX_SUPPORTED_PROTOCOL_VERSION = 3;
 
   td::uint32 max_block_size = (4 << 20);
   td::uint32 max_collated_data_size = (4 << 20);

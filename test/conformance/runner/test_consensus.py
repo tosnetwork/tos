@@ -46,6 +46,52 @@ def reference_cli() -> Path | None:
 
 
 class ValidatorTests(unittest.TestCase):
+    def test_protocol_version_requires_boolean_overlay_binding_gate(self) -> None:
+        effects = {
+            "outcome": "protocol_version",
+            "supported": True,
+            "enable_block_sync": False,
+            "use_new_db_names": True,
+            "observers_in_private_overlay": True,
+            "enable_plumtree_broadcast": True,
+            "twostep_sign_overlay_id": True,
+            "max_supported": 3,
+        }
+        c.validate_effects("consensus", effects)
+        missing = dict(effects)
+        del missing["twostep_sign_overlay_id"]
+        with self.assertRaises(c.FixtureError):
+            c.validate_effects("consensus", missing)
+        for bad in (0, 1, "true", None):
+            with self.subTest(value=bad), self.assertRaises(c.FixtureError):
+                c.validate_effects("consensus", {**effects, "twostep_sign_overlay_id": bad})
+
+    def test_protocol_version_schema_requires_overlay_binding_gate(self) -> None:
+        schema = json.loads((HERE.parent / "schema/harness/consensus-v1.schema.json").read_text())
+        shapes = [
+            shape
+            for shape in schema["$defs"]["effects"]["oneOf"]
+            if shape.get("properties", {}).get("outcome", {}).get("const") == "protocol_version"
+        ]
+        self.assertEqual(len(shapes), 1)
+        self.assertIn("twostep_sign_overlay_id", shapes[0]["required"])
+        self.assertEqual(shapes[0]["properties"]["twostep_sign_overlay_id"], {"type": "boolean"})
+
+    def test_protocol_version_reference_reports_overlay_binding_gate(self) -> None:
+        reference = reference_cli()
+        if reference is None:
+            self.skipTest("conformance-ref-cli not built")
+        versions = (0, 1, 2, 3, 4, 4294967295)
+        effects = c.run_target(
+            str(reference),
+            "consensus",
+            [{"op": "protocol_version", "protocol_version": version} for version in versions],
+        )
+        for version, effect in zip(versions, effects, strict=True):
+            with self.subTest(version=version):
+                c.validate_effects("consensus", effect)
+                self.assertEqual(effect["twostep_sign_overlay_id"], version >= 3)
+
     def test_minimal_contexts_of_each_op(self) -> None:
         c.validate_context("consensus", {"op": "quorum", "total_weight": "4", "signed_weight": "3"})
         c.validate_context("consensus", {"op": "weight_total", "weights": []})
