@@ -198,6 +198,25 @@ Between steps 2 and 3, inspect the build commits reported by `liteServer.getNode
 
 ### Activating a consensus protocol version
 
+The four-validator loopback transition is exercised by
+`test/integration/pq_mixed_election_rehearsal.py --protocol-upgrade`. A separate manual
+run also checks a partial upgrade and recovery, using a pre-upgrade build:
+
+```sh
+PYTHONPATH=. uv run python test/integration/pq_mixed_election_rehearsal.py \
+  --build build --protocol-upgrade --legacy-build "$BASE_BUILD" \
+  --out build/protocol-legacy-recovery
+```
+
+`BASE_BUILD` must contain the validator executable from a revision supporting only
+protocol versions through 2. The script records the old node's unsupported-version
+refusal and stationary head, checks that the other three validators keep finalizing,
+then restarts the old node with the current build on the same database. Recovery passes
+only when that node catches up and its seat signs a later certificate. Output directories
+must be new. The PID record includes both incarnations of the restarted node.
+This stays a manual run because it needs two builds; CI runs the ordinary transition
+with four current validators.
+
 Before voting to raise either ConfigParam 30 entry, every validator, full node
 and program that verifies finality proofs must run a build supporting the target
 version. This includes embedded verification libraries. Confirm readiness by

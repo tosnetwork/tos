@@ -10,6 +10,35 @@ from toslib.toslibjson import ToslibError
 from tostester.n6_cluster import LITE_LOOKUP_STALE_ANCHOR
 
 
+@pytest.mark.parametrize("fault", ["height", "count", "duration", "reason"])
+def test_protocol_legacy_stop_requires_complete_evidence(monkeypatch, fault):
+    root = Path(__file__).resolve().parents[4]
+    monkeypatch.syspath_prepend(str(root))
+    spec = importlib.util.spec_from_file_location(
+        "pq_protocol_legacy", root / "test/integration/pq_mixed_election_rehearsal.py"
+    )
+    assert spec is not None and spec.loader is not None
+    rehearsal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rehearsal)
+    samples = [{"height": 20, "monotonic_ns": i * 1_000_000_000} for i in range(10)]
+    reasons = ["protocol version is not supported by this build"]
+    rehearsal.check_legacy_stop(samples, 20, reasons)
+    if fault == "height":
+        samples[-1]["height"] = 21
+        message = "did not stop"
+    elif fault == "count":
+        samples = samples[:9]
+        message = "incomplete"
+    elif fault == "duration":
+        samples[-1]["monotonic_ns"] -= 1
+        message = "too short"
+    else:
+        reasons = []
+        message = "did not log"
+    with pytest.raises(AssertionError, match=message):
+        rehearsal.check_legacy_stop(samples, 20, reasons)
+
+
 def test_protocol_upgrade_gap_limit(monkeypatch):
     root = Path(__file__).resolve().parents[4]
     monkeypatch.syspath_prepend(str(root))

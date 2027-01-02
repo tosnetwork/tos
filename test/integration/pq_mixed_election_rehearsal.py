@@ -84,6 +84,17 @@ def check_protocol_gap(result):
     assert result["largest_gap_seconds"] <= 3.0, "protocol activation exceeded the 3 s gap limit"
 
 
+def check_legacy_stop(samples, activation, reasons):
+    assert len(samples) >= 10, "legacy observation is incomplete"
+    assert samples[-1]["monotonic_ns"] - samples[0]["monotonic_ns"] >= 9_000_000_000, (
+        "legacy observation is too short"
+    )
+    assert all(sample["height"] == activation for sample in samples), (
+        "legacy validator did not stop at activation"
+    )
+    assert reasons, "legacy node did not log its unsupported protocol refusal"
+
+
 def target_committee(value):
     identifiers = {name: suite for suite, name in SUITE_NAMES.items()}
     try:
@@ -1000,6 +1011,8 @@ class Rehearsal:
         assert (await self.client.get_block_header(boundary[1])).is_key_block
         expected = {wallet.address.hash_part.hex() for wallet in self.wallets}
         assert len(expected) == len(self.nodes) == 4
+        legacy_id = self.wallets[-1].address.hash_part.hex() if self.legacy_install else None
+        required = expected - ({legacy_id} if legacy_id else set())
         seen = set()
         certificates = []
         old_session = None
@@ -1032,6 +1045,7 @@ class Rehearsal:
                 old_session = archived["session_id"]
                 continue
             assert archived["session_id"] != old_session, "old session reused after activation"
+            assert legacy_id not in signers, "legacy seat signed a protocol three certificate"
             await self.prove(
                 self.client,
                 self.lite,
@@ -1042,9 +1056,11 @@ class Rehearsal:
             )
             seen.update(signers)
             certificates.append({"height": height, "signers": sorted(signers), **archived})
-            if seen == expected:
+            if seen == required:
                 break
-        assert seen == expected, "not every seat signed in the first 100 post-activation blocks"
+        assert seen == required, (
+            "not every supported seat signed in the first 100 post-activation blocks"
+        )
         end = max(activation + 20, certificates[-1]["height"])
         await asyncio.wait_for(net.wait_mc_block(end), 120)
         reader = await observer.toslib_client()
@@ -1103,6 +1119,8 @@ class Rehearsal:
             "observer_target": crossing["target"],
             "proof_status": crossing["status"],
         }
+        if legacy_id is not None:
+            result["legacy"] = await self.protocol_legacy_recovery(net, activation, end, legacy_id)
         (self.out / "protocol-result.json").write_text(json.dumps(result, indent=2) + "\n")
         check_protocol_gap(result)
         print(
@@ -1115,6 +1133,81 @@ class Rehearsal:
             ),
             flush=True,
         )
+
+    async def protocol_legacy_recovery(self, net, activation, end, legacy_id):
+        node = self.nodes[-1]
+        reader = await node.toslib_client()
+        samples = []
+        for _ in range(10):
+            head = await current_head(reader)
+            samples.append({"height": head.seqno, "monotonic_ns": time.monotonic_ns()})
+            await asyncio.sleep(1)
+        log = node.log_path.read_text(errors="replace")
+        reasons = [
+            line
+            for line in log.splitlines()
+            if "protocol version is not supported by this build" in line
+            or "selected ConfigParam 30 protocol version is unsupported" in line
+        ]
+        check_legacy_stop(samples, activation, reasons)
+        assert (await current_head(self.client)).seqno >= end > activation
+        old_pid = node.process_id
+        directory = node.directory
+        await node.stop()
+        shutil.copyfile(node.log_path, self.out / "protocol-legacy.log")
+        shutil.copyfile(node.session_log_path, self.out / "protocol-legacy-session-logs.jsonl")
+        (self.out / "protocol-legacy-stopped.json").write_text(
+            json.dumps({"pid": old_pid, "samples": samples, "reasons": reasons}, indent=2) + "\n"
+        )
+        restart_height = (await current_head(self.client)).seqno
+        await node.run(StartOptions(threads=1, verbosity=3))
+        assert node.directory == directory and node.process_id != old_pid
+        pids = json.loads((self.out / "node-pids.json").read_text())
+        pids[node.name + "-upgraded"] = node.process_id
+        (self.out / "node-pids.json").write_text(json.dumps(pids))
+        upgraded = await node.toslib_client()
+
+        async def caught_up():
+            try:
+                head = await current_head(upgraded)
+            except ToslibError as error:
+                if not _retryable_startup_lite_error(error):
+                    raise
+                return None
+            return head if head.seqno >= restart_height + 5 else None
+
+        await eventually("upgraded node catches up on its original database", caught_up, 120)
+        for height in range(restart_height + 1, restart_height + 101):
+            await asyncio.wait_for(net.wait_mc_block(height), 120)
+            block = await self.client.lookup_block(-1, -(1 << 63), seqno=height)
+
+            async def stored():
+                return read_block_certificate(self.nodes[0].directory, block)
+
+            certificate = await eventually(f"recovery certificate {height}", stored)
+            archived, signatures = decode_block_certificate(certificate)
+            if (legacy_id, MLDSA44) not in signatures:
+                continue
+            followed = await upgraded.lookup_block(-1, -(1 << 63), seqno=height)
+            assert block_identity(followed) == block_identity(block)
+            lite = self.out / "protocol-recovered-lite.json"
+            lite.write_text(node.liteserver_config.to_json())
+            proof = await self.prove(
+                upgraded, lite, "protocol-recovered", [8, 30, 34], block, expected_version=16
+            )
+            assert decode_governed_parameter(30, proven_config(proof, 30)) == (3, 3)
+            (self.out / "protocol-recovered-certificate.boc").write_bytes(certificate)
+            return {
+                "old_pid": old_pid,
+                "new_pid": node.process_id,
+                "stopped_samples": samples,
+                "refusal": reasons[0],
+                "restart_height": restart_height,
+                "recovered_height": height,
+                "certificate": archived,
+                "signers": sorted(signer for signer, _ in signatures),
+            }
+        raise AssertionError("upgraded seat did not sign within 100 recovery blocks")
 
     async def wallet_governance(self, faucet, critical_params, global_id, namespace):
         fixture_file = self.out / "wallet-fixture.json"
@@ -2135,10 +2228,10 @@ def main():
     if not args.protocol_upgrade and args.stake_order_tool is None:
         parser.error("--stake-order-tool is required for the election drill")
     if args.protocol_upgrade and (
-        args.legacy_build or args.legacy_genesis or args.wallet_governance or args.target_committee
+        args.legacy_genesis or args.wallet_governance or args.target_committee
     ):
         parser.error(
-            "--protocol-upgrade requires four current validators and the current genesis builder"
+            "--protocol-upgrade requires the current genesis builder and no other governance drill"
         )
     if args.target_committee and (args.wallet_governance or args.legacy_build):
         parser.error("--target-committee is incompatible with the legacy-node and wallet drills")
