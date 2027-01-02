@@ -218,9 +218,11 @@ async def main(args: argparse.Namespace):
         consensus = network.config.mc_consensus
         require(consensus is not None, "functional Genesis does not enable Simplex consensus")
         if args.protocol_version == 3:
-            require(network.config.shard_consensus is not None, "missing shard consensus")
+            shard_consensus = network.config.shard_consensus
+            if consensus is None or shard_consensus is None:
+                raise RuntimeError("protocol three needs both consensus entries")
             consensus.protocol_version = 3
-            network.config.shard_consensus.protocol_version = 3
+            shard_consensus.protocol_version = 3
 
         nodes: list[FullNode] = []
         for index in range(args.validators):
@@ -329,12 +331,14 @@ async def main(args: argparse.Namespace):
         }
         if observer is not None:
             target = (await client.get_masterchain_info()).last
-            require(target is not None, "validator has no head")
+            if target is None:
+                raise RuntimeError("validator has no head")
+            target_seqno = target.seqno
 
             async def follows():
                 while True:
                     head = (await (await observer.toslib_client()).get_masterchain_info()).last
-                    if head is not None and head.seqno >= target.seqno:
+                    if head is not None and head.seqno >= target_seqno:
                         return
                     await asyncio.sleep(0.25)
 
