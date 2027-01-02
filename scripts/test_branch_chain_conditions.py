@@ -27,13 +27,20 @@ class BranchConditionTests(unittest.TestCase):
             self.workflow,
         ).group("body")
         self.guard.validate_consensus_codec_tests(body)
-        for package, selection in (("chain_block", " config_params::tests"), ("chain_block_json", "")):
+        for package, selection in (
+            ("chain_block", " config_params::tests"),
+            ("chain_block_json", ""),
+        ):
             line = (
                 "        run: cargo test --manifest-path tosctl/src/Cargo.toml --locked "
                 f"-p {package} --lib{selection}\n"
             )
             self.assertEqual(body.count(line), 1)
-            for replacement in ("", line.replace("run:", "# run:"), line.replace("test", "check", 1)):
+            for replacement in (
+                "",
+                line.replace("run:", "# run:"),
+                line.replace("test", "check", 1),
+            ):
                 with self.subTest(package=package, replacement=replacement):
                     with self.assertRaisesRegex(RuntimeError, package):
                         self.guard.validate_consensus_codec_tests(body.replace(line, replacement))
