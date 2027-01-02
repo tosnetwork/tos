@@ -1807,6 +1807,8 @@ async fn prepare(cmd: &PrepareCmd, clock: LocalClock) -> anyhow::Result<()> {
     let mut file = File::create_new(bundle.path().join(REQUEST_FILE))?;
     file.write_all(&serde_json::to_vec_pretty(&request)?)?;
     file.sync_all()?;
+    // Windows renames no directory with an open file in it.
+    drop(file);
     unused_output(&output)?;
     std::fs::rename(bundle.path(), &output).context("cannot place the request directory")?;
     secrets_vault::private_file::sync_directory(parent)?;
