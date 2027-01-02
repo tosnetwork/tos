@@ -253,6 +253,12 @@ impl ProtectedMemoryInner {
 
         Self::protect_page(self.ptr, true, true)?; // ReadWrite
         Self::protect_page(new_ptr, true, true)?; // ReadWrite
+                                                  // Before the secret is in it.
+        if let Err(error) = Self::lock_page(new_ptr, new_size_allocated) {
+            Self::free_page(new_ptr);
+            Self::protect_page(self.ptr, false, false)?; // NoAccess
+            return Err(error);
+        }
 
         unsafe {
             copy_nonoverlapping(
@@ -270,7 +276,6 @@ impl ProtectedMemoryInner {
             Self::memzero(self.ptr.as_ptr() as *mut u8, self.size_allocated);
         }
 
-        Self::lock_page(new_ptr, new_size_allocated)?;
         Self::unlock_page(self.ptr, self.size_allocated).ok();
         Self::free_page(self.ptr);
 

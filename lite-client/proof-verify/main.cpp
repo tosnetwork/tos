@@ -16,6 +16,10 @@
 #include "material.h"
 #include "proof-verify.h"
 
+#ifdef _WIN32
+#include <shellapi.h>
+#endif
+
 namespace {
 
 using namespace tos::proofverify;
@@ -309,23 +313,27 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
   // The narrow arguments are in the code page of the machine and can lose
   // characters of a path. Take the real ones, as UTF-8.
+  int count = 0;
+  wchar_t** wide = ::CommandLineToArgvW(::GetCommandLineW(), &count);
+  if (wide == nullptr) {
+    return refuse("the command line cannot be read", kExitUsage);
+  }
   std::vector<std::string> arguments;
-  std::vector<char*> pointers;
-  for (int i = 0; i < __argc && __wargv != nullptr; ++i) {
-    auto text = td::from_wstring(__wargv[i]);
+  for (int i = 0; i < count; ++i) {
+    auto text = td::from_wstring(wide[i]);
     if (text.is_error()) {
       return refuse("an argument is not valid text", kExitUsage);
     }
     arguments.push_back(text.move_as_ok());
   }
-  if (!arguments.empty()) {
-    for (auto& text : arguments) {
-      pointers.push_back(text.data());
-    }
-    argc = static_cast<int>(pointers.size());
-    pointers.push_back(nullptr);
-    argv = pointers.data();
+  ::LocalFree(wide);
+  std::vector<char*> pointers;
+  for (auto& text : arguments) {
+    pointers.push_back(text.data());
   }
+  argc = static_cast<int>(pointers.size());
+  pointers.push_back(nullptr);
+  argv = pointers.data();
 #endif
   if (argc < 2) {
     return refuse(usage, kExitUsage);

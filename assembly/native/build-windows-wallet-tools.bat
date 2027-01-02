@@ -45,6 +45,8 @@ set "OPENSSL_DIR=%CD%\build-windows-wallet\third-party\openssl"
 set "OPENSSL_STATIC=1"
 set "CC=clang-cl"
 set "CXX=clang-cl"
+REM cl and clang-cl leave C++ exceptions off unless they are asked for.
+set "CXXFLAGS=/EHsc"
 set "CARGO_TARGET_DIR=%CD%\build-windows-wallet\tosctl-target"
 set "CARGO_INCREMENTAL=0"
 if "%~1"=="test" goto :test
@@ -64,6 +66,15 @@ if errorlevel 1 (
   echo Can't compile tosctl
   exit /b 1
 )
+REM The verifier as tosctl starts it, with paths that no code page holds.
+set "TOS_PROOF_VERIFY=%CD%\build-windows-wallet\lite-client\proof-verify\tos-proof-verify.exe"
+cargo test --manifest-path tosctl\src\Cargo.toml --locked -p contracts ^
+  --test proof_verifier_process -- --ignored
+if errorlevel 1 exit /b 1
+REM The golden vectors against the OpenSSL that was just built.
+set "OPENSSL=%CD%\build-windows-wallet\third-party\openssl\bin\openssl.exe"
+python scripts\offline-wallet-golden.py check
+if errorlevel 1 exit /b 1
 exit /b 0
 
 :test

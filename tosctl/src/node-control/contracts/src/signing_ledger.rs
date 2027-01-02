@@ -379,6 +379,7 @@ impl SigningLedger {
         ensure!(path.is_absolute(), "the ledger path must be absolute");
         let name = path.file_name().context("the ledger path names no file")?;
         let path = prepare_parent(path)?.join(name);
+        secrets_vault::private_file::refuse_other_names(&path)?;
         let mut lock_name = name.to_os_string();
         lock_name.push(".lock");
         let mut options = std::fs::OpenOptions::new();

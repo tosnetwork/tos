@@ -499,6 +499,13 @@ jobs:
         # hash assertions and nothing else.
         run: cargo test --manifest-path tosctl/src/Cargo.toml -p contracts --locked --no-fail-fast
 
+      - name: The built proof verifier, started as the commands start it
+        env:
+          TOS_PROOF_VERIFY: ${{ github.workspace }}/build/lite-client/proof-verify/tos-proof-verify
+        run: |
+          cargo test --manifest-path tosctl/src/Cargo.toml -p contracts --locked \
+            --test proof_verifier_process -- --ignored
+
       - name: Verify v17 self-pay admission, recovery and paid execution
         env:
           TOS_ROOT: ${{ github.workspace }}

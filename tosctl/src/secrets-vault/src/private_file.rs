@@ -122,13 +122,64 @@ pub fn resolve(path: &Path) -> std::io::Result<PathBuf> {
             resolved.components().next(),
             Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
         );
-        // A longer path works in the other form only.
-        let usual = resolved.to_str().filter(|text| on_disk && text.len() < 240);
+        // From 260 characters on a path works in the other form only, and names are still
+        // added to this one.
+        let usual = resolved.to_str().filter(|text| on_disk && text.len() < 180);
         if let Some(usual) = usual.and_then(|text| text.strip_prefix(r"\\?\")) {
             return Ok(PathBuf::from(usual));
         }
     }
     Ok(resolved)
+}
+
+/// Refuse a second name of the file `path`, whose lock file is named after it: under two
+/// names one file would have two locks. Windows also opens a file under its short name
+/// and under its name with dots or spaces at the end, and ':' names a part of a file.
+/// Elsewhere the callers check the number of links themselves.
+#[cfg(windows)]
+pub fn refuse_other_names(path: &Path) -> anyhow::Result<()> {
+    use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+    use winapi::um::fileapi::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let name = path.file_name().and_then(|name| name.to_str());
+    let name = name.ok_or_else(|| anyhow::anyhow!("{} names no file", path.display()))?;
+    anyhow::ensure!(
+        !name.ends_with(['.', ' ']) && !name.contains(':'),
+        "the file name '{name}' must not end with a dot or a space, nor contain ':'"
+    );
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        // The callers say what is wrong with it.
+        Ok(meta) if !meta.is_file() => return Ok(()),
+        Ok(_) => {}
+    }
+    let own = fs::canonicalize(path)?;
+    let own = own.file_name().unwrap_or_default().to_string_lossy();
+    anyhow::ensure!(
+        own.to_lowercase() == name.to_lowercase(),
+        "'{name}' is another name of the file '{own}'; use that one"
+    );
+    let file = fs::File::open(path)?;
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: the handle is open, and the structure is plain data of the stated type.
+    let info = unsafe {
+        if GetFileInformationByHandle(file.as_raw_handle().cast(), info.as_mut_ptr()) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        info.assume_init()
+    };
+    anyhow::ensure!(
+        info.nNumberOfLinks == 1,
+        "{} has {} names (hard links); keep one",
+        path.display(),
+        info.nNumberOfLinks
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn refuse_other_names(_path: &Path) -> anyhow::Result<()> {
+    Ok(())
 }
 
 /// Returns once the directory entry of `placed`, a file that was just renamed
@@ -332,6 +383,30 @@ mod windows_tests {
         let resolved = resolve(&path).unwrap();
         assert!(resolved.is_absolute() && !resolved.to_str().unwrap().contains('?'));
         assert_eq!(fs::canonicalize(&resolved).unwrap(), fs::canonicalize(&path).unwrap());
+    }
+
+    #[test]
+    fn a_file_has_one_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("signing ledger.json");
+        refuse_other_names(&path).unwrap();
+        fs::write(&path, b"{}").unwrap();
+        refuse_other_names(&path).unwrap();
+        refuse_other_names(&directory.path().join("Signing Ledger.json")).unwrap();
+        for other in ["signing ledger.json.", "signing ledger.json ", "signing ledger.json::$DATA"]
+        {
+            assert!(refuse_other_names(&directory.path().join(other)).is_err(), "{other}");
+        }
+        // Not every drive has short names.
+        let short = directory.path().join("SIGNIN~1.JSO");
+        if short.exists() {
+            assert!(refuse_other_names(&short).is_err());
+        }
+        let second = directory.path().join("second.json");
+        fs::hard_link(&path, &second).unwrap();
+        for name in [&path, &second] {
+            assert!(refuse_other_names(name).unwrap_err().to_string().contains("hard links"));
+        }
     }
 
     #[test]

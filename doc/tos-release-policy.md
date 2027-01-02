@@ -680,15 +680,16 @@ machine that holds wallet keys, never has a network and exchanges files by USB
 drive. The artifact `tos-wallet-tools-x86_64-windows` holds both programs, the
 Visual C++ runtime DLLs they load, `BUILD-INFO`, `SHA256SUMS` and the licenses,
 so the machine needs no installation: copy the directory and compare its hashes.
-`scripts/windows-wallet-tools-package.py` refuses another commit, a changed
-checkout and an undeclared DLL, and uses the packaged files to check a true and
+`scripts/windows-wallet-tools-package.py` refuses a `tosctl.exe` of another
+commit, a changed checkout and an undeclared DLL, and uses the packaged files to check a true and
 a false proof and to create and restore a wallet of each algorithm. A second job
 runs the wallet tests on Windows.
 
 Golden vectors tie the systems together. From 24 public words,
 `scripts/offline-wallet-golden.py` computes the private seeds, the public keys and
 a payment and a rescue signature of each algorithm with Python and the `openssl`
-command, without the wallet's code. The wallet tests restore the same words on
+command, without the wallet's code, and the Windows build checks the stored file
+against that script. The wallet tests restore the same words on
 Linux and on Windows, sign with the same fixed randomness and compare the private
 seed of the daily key and every byte of the signed message. Every package
 check has the packaged `tosctl` restore the same words and compare the keys.
@@ -705,7 +706,10 @@ What differs from the other systems:
   custody journal of Agent Accounts and the rescue fee journal
   (`pq-restore-fee-initial`, `pq-fee-session-initial`) are absent or refuse to run.
 - Secrets that `tosctl` keeps in its protected memory are locked against the page
-  file. Turn hibernation off (`powercfg /h off`), which writes all memory to disk.
+  file. The master key of a vault is not among them: it comes in the environment
+  variable `VAULT_URL`, which the command prompt holds too. Set that with `set` for
+  one window, never with `setx`, which writes it to the registry. Turn hibernation
+  (`powercfg /h off`) and the page file off: both write memory to disk.
 
 Like every new build input, the artifact joins a release set once the workflow
 has succeeded on a tag.

@@ -2228,6 +2228,15 @@ fn only_a_regular_file_is_read() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn only_a_regular_file_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in [dir.path().to_owned(), PathBuf::from(r"\\.\NUL"), dir.path().join("NUL")] {
+        assert!(read_json::<serde_json::Value>(&path).is_err(), "{}", path.display());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_that_arrived_in_another_envelope_is_found() {
     let setup = Setup::new(Profile::MlDsa87).await;

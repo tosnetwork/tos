@@ -122,7 +122,10 @@ inline bool replace(const std::string& from, const std::string& to) {
     return false;
   }
   if (!::MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    errno = EACCES;
+    const auto code = ::GetLastError();
+    errno = code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL             ? ENOSPC
+            : code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND ? ENOENT
+                                                                           : EACCES;
     return false;
   }
   return true;
