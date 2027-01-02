@@ -1,5 +1,5 @@
 /*
- * Copyright 2001-2025 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright 2001-2026 The OpenSSL Project Authors. All Rights Reserved.
  * Copyright (c) 2002, Oracle and/or its affiliates. All rights reserved
  *
  * Licensed under the Apache License 2.0 (the "License").  You may not use
@@ -174,6 +174,8 @@ int EC_GROUP_copy(EC_GROUP *dest, const EC_GROUP *src)
 
     dest->libctx = src->libctx;
     dest->curve_name = src->curve_name;
+
+    EC_pre_comp_free(dest);
 
     /* Copy precomputed */
     dest->pre_comp_type = src->pre_comp_type;
@@ -670,10 +672,17 @@ int EC_GROUP_cmp(const EC_GROUP *a, const EC_GROUP *b, BN_CTX *ctx)
     if (r || BN_cmp(a1, b1) != 0 || BN_cmp(a2, b2) != 0 || BN_cmp(a3, b3) != 0)
         r = 1;
 
-    /* XXX EC_POINT_cmp() assumes that the methods are equal */
     /* return 1 if the generators are different */
-    if (r || EC_POINT_cmp(a, EC_GROUP_get0_generator(a), EC_GROUP_get0_generator(b), ctx) != 0)
-        r = 1;
+    if (!r) {
+        const EC_POINT *ag = EC_GROUP_get0_generator(a);
+        const EC_POINT *bg = EC_GROUP_get0_generator(b);
+
+        if (ag == NULL || bg == NULL)
+            r = -1;
+        /* XXX EC_POINT_cmp() assumes that the methods are equal */
+        else if (EC_POINT_cmp(a, ag, bg, ctx) != 0)
+            r = 1;
+    }
 
     if (!r) {
         const BIGNUM *ao, *bo, *ac, *bc;
@@ -1681,7 +1690,8 @@ EC_GROUP *EC_GROUP_new_from_params(const OSSL_PARAM params[],
     /* generator base point */
     ptmp = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_EC_GENERATOR);
     if (ptmp == NULL
-        || ptmp->data_type != OSSL_PARAM_OCTET_STRING) {
+        || ptmp->data_type != OSSL_PARAM_OCTET_STRING
+        || ptmp->data_size == 0) {
         ERR_raise(ERR_LIB_EC, EC_R_INVALID_GENERATOR);
         goto err;
     }
