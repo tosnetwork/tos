@@ -25,7 +25,8 @@
 // These tests drive real ConfigParam 30 cells through the real parser
 // (block::Config::get_new_consensus_config) into the admission predicate that
 // ValidatorManagerImpl uses for both validator and observer groups, so they
-// cover the whole decision path rather than a hand-built struct.
+// cover the whole decision path. The unsupported-version case uses a struct
+// because the two-bit on-chain field cannot encode a version above 3.
 
 #include <initializer_list>
 #include <utility>
@@ -171,6 +172,23 @@ TEST(ConsensusConfigAdmission, selection_keeps_the_exact_parsed_cell_hash) {
   ASSERT_EQ(shard.value().config.protocol_version, 0u);
 }
 
+TEST(ConsensusConfigAdmission, protocol_three_cell_is_admissible_and_has_distinct_identity) {
+  auto version2 = make_simplex_v2(0, 2);
+  auto version3 = make_simplex_v2(0, 3);
+  const td::Bits256 version2_hash{version2->get_hash().bits()};
+  const td::Bits256 version3_hash{version3->get_hash().bits()};
+  ASSERT_TRUE(version2_hash != version3_hash);
+  auto config = make_config(make_param30(version3, version3));
+  for (const auto wc : {tos::masterchainId, tos::basechainId}) {
+    ASSERT_TRUE(admissible(config, wc));
+    auto selected = config->get_selected_new_consensus_config(wc);
+    ASSERT_TRUE(static_cast<bool>(selected));
+    ASSERT_EQ(selected.value().config.protocol_version, 3u);
+    ASSERT_EQ(selected.value().cell_hash, version3_hash);
+    ASSERT_TRUE(selected.value().cell_hash != version2_hash);
+  }
+}
+
 TEST(ConsensusConfigAdmission, canonical_genesis_entries_are_admissible) {
   // The masterchain and shard entries of crypto/smartcont/gen-zerostate.fif.
   // The shard entry runs protocol 2 with 16-slot leader windows and a 64-window
@@ -226,8 +244,7 @@ TEST(ConsensusConfigAdmission, twostep_sign_overlay_id_gate_turns_on_at_protocol
   // The overlay-id-bound two-step signing form turns on exactly at protocol
   // version 3, read here through the real ConfigParam 30 parser. Versions 0-2
   // keep the legacy form; version 3 (the 2-bit field maximum) binds the overlay
-  // id. Admissibility is a separate predicate -- this build does not yet run
-  // version 3 -- so the parsed config is read directly, not through admissible().
+  // id. This reads the gate independently of the admission predicate.
   for (unsigned v = 0; v <= 2; ++v) {
     auto config = make_config(make_param30(make_simplex_v2(0, v), make_simplex_v2(0, v)));
     auto parsed = config->get_new_consensus_config(tos::masterchainId);
@@ -243,15 +260,11 @@ TEST(ConsensusConfigAdmission, twostep_sign_overlay_id_gate_turns_on_at_protocol
 }
 
 TEST(ConsensusConfigAdmission, newer_protocol_version_fails_closed) {
-  // The load-bearing case: governance activates a version this build does not
-  // implement. protocol_version is a 2-bit field, so MAX_SUPPORTED + 1 is a
-  // value that really can appear on chain. It must not reach the bridge, whose
-  // version check aborts the process.
-  constexpr unsigned future = tos::NewConsensusConfig::MAX_SUPPORTED_PROTOCOL_VERSION + 1;
-  static_assert(future <= 3, "protocol_version is a 2-bit field");
-  auto config = make_config(make_param30(make_simplex_v2(0, future), make_simplex_v2(0, future)));
-  ASSERT_TRUE(!admissible(config, tos::masterchainId));
-  ASSERT_TRUE(!admissible(config, tos::basechainId));
+  // Version 4 cannot be encoded in the two-bit field. Check the admission
+  // boundary directly so a future in-memory configuration still fails closed.
+  const tos::NewConsensusConfig future{.protocol_version = 4};
+  ASSERT_TRUE(!future.protocol_version_supported());
+  ASSERT_TRUE(!tos::consensus_group_admissible(td::optional<tos::NewConsensusConfig>{future}));
 }
 
 TEST(ConsensusConfigAdmission, reserved_flag_bits_fail_closed) {
