@@ -2800,3 +2800,7 @@ mod offer_list_tests {
 #[cfg(test)]
 #[path = "vote_cmd/proposal_control_tests.rs"]
 mod proposal_control_tests;
+
+#[cfg(test)]
+#[path = "vote_cmd/consensus_protocol_tests.rs"]
+mod consensus_protocol_tests;
