@@ -1299,6 +1299,41 @@ fn simplex_wire_round_trip_retains_legacy_constructor() {
 }
 
 #[test]
+fn legacy_noncritical_edits_must_be_representable() {
+    for quic in [false, true] {
+        let cell = build_v1_cell(quic, 300, 4, 1000, 100);
+        let parsed = SimplexConfig::construct_from_cell(cell.clone()).unwrap();
+        assert_eq!(parsed.serialize().unwrap().repr_hash(), cell.repr_hash());
+        // The cap is first so this case directly exercises a lost legacy edit.
+        for key in [3, 2, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14] {
+            let mut edited = parsed.clone();
+            let mut raw = edited.noncritical_params.to_raw_map();
+            *raw.get_mut(&key).unwrap() ^= 1;
+            edited.noncritical_params = NoncriticalParams::from_raw_map(&raw);
+            let error =
+                edited.serialize().expect_err("legacy edit was silently discarded").to_string();
+            assert!(error.contains("#21") && error.contains("cannot represent"), "{error}");
+            edited.encoding = SimplexConfigEncoding::V2(None);
+            let decoded = SimplexConfig::construct_from_cell(edited.serialize().unwrap()).unwrap();
+            assert_eq!(decoded.noncritical_params, edited.noncritical_params);
+        }
+        for key in [0, 1, 10] {
+            let mut edited = parsed.clone();
+            let mut raw = edited.noncritical_params.to_raw_map();
+            *raw.get_mut(&key).unwrap() ^= 1;
+            edited.noncritical_params = NoncriticalParams::from_raw_map(&raw);
+            let encoded = edited.serialize().unwrap();
+            assert_eq!(
+                SliceData::load_cell(encoded.clone()).unwrap().get_next_byte().unwrap(),
+                0x21
+            );
+            let decoded = SimplexConfig::construct_from_cell(encoded).unwrap();
+            assert_eq!(decoded.noncritical_params, edited.noncritical_params);
+        }
+    }
+}
+
+#[test]
 fn simplex_wire_reserved_flags_are_refused() {
     for bit in 3..8 {
         let error = SimplexConfig::construct_from_cell(simplex_wire_v2(1 << bit, &BTreeMap::new()))

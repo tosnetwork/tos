@@ -4278,6 +4278,16 @@ impl Serializable for SimplexConfig {
             if self.protocol_version != 0 {
                 fail!("legacy Simplex constructor requires protocol_version 0");
             }
+            let representable = NoncriticalParams {
+                target_rate_ms: self.noncritical_params.target_rate_ms,
+                first_block_timeout_ms: self.noncritical_params.first_block_timeout_ms,
+                max_leader_window_desync: self.noncritical_params.max_leader_window_desync,
+                ..Default::default()
+            };
+            if self.noncritical_params != representable {
+                fail!("legacy Simplex #21 cannot represent changed noncritical parameters other than \
+                       target_rate_ms, first_block_timeout_ms and max_leader_window_desync");
+            }
             cell.append_u8(SIMPLEX_CONFIG_TAG)?;
             cell.append_u8(u8::from(self.use_quic))?;
             self.noncritical_params.target_rate_ms.write_to(cell)?;
