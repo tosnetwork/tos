@@ -78,7 +78,7 @@ inline bool lock(int) {
   return true;
 }
 inline bool regular_size(int fd, unsigned long long& size) {
-  struct _stat64 info {};
+  struct _stat64 info{};
   if (::_fstat64(fd, &info) != 0 || (info.st_mode & _S_IFMT) != _S_IFREG || info.st_size < 0) {
     return false;
   }
@@ -123,7 +123,7 @@ inline bool replace(const std::string& from, const std::string& to) {
   }
   if (!::MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
     const auto code = ::GetLastError();
-    errno = code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL             ? ENOSPC
+    errno = code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL      ? ENOSPC
             : code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND ? ENOENT
                                                                            : EACCES;
     return false;
