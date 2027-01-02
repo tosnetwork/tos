@@ -116,7 +116,7 @@ class StateLock {
   td::Status acquire(const std::string& path) {
     fd_ = files::open_lock(path + ".lock");
     if (fd_ < 0) {
-      return td::Status::PosixError(errno, "cannot open live state lock");
+      return files::failure(errno, "cannot open live state lock");
     }
     if (!files::lock(fd_)) {
       return td::Status::Error("live state record is in use by another verifier");
@@ -131,7 +131,7 @@ class StateLock {
 td::Result<std::optional<LiveState>> load_state(const std::string& path, const Anchor& anchor) {
   if (!files::exists(path)) {
     if (errno != ENOENT) {
-      return td::Status::PosixError(errno, "cannot inspect live state record");
+      return files::failure(errno, "cannot inspect live state record");
     }
     // First live run for this anchor: nothing has been authenticated yet.
     LiveState state;
@@ -153,13 +153,13 @@ td::Status sync_directory_of(const std::string& path) {
   const std::string directory = slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash);
   int fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (fd < 0) {
-    return td::Status::PosixError(errno, "cannot open live state directory");
+    return files::failure(errno, "cannot open live state directory");
   }
   const bool synced = ::fsync(fd) == 0;
   const int sync_errno = errno;
   const bool closed = ::close(fd) == 0;
   if (!synced) {
-    return td::Status::PosixError(sync_errno, "cannot sync live state directory");
+    return files::failure(sync_errno, "cannot sync live state directory");
   }
   if (!closed) {
     return td::Status::Error("cannot close live state directory");
@@ -173,7 +173,7 @@ td::Status commit_state(const std::string& path, const LiveState& state) {
   files::remove(temporary);
   int fd = files::create_new(temporary);
   if (fd < 0) {
-    return td::Status::PosixError(errno, "cannot create live state record");
+    return files::failure(errno, "cannot create live state record");
   }
   auto text = render_state(state) + "\n";
   std::size_t done = 0;
@@ -194,7 +194,7 @@ td::Status commit_state(const std::string& path, const LiveState& state) {
     return td::Status::Error("cannot flush live state record");
   }
   if (!files::replace(temporary, path)) {
-    return td::Status::PosixError(errno, "cannot commit live state record");
+    return files::failure(errno, "cannot commit live state record");
   }
   // The replacement is durable only once the directory entry is: without this
   // a power loss can bring back the previous head and reopen a rollback.

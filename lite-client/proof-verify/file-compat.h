@@ -5,16 +5,18 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
+
+#include "td/utils/Status.h"
 
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
 #include <share.h>
 
-#include "td/utils/port/platform.h"
 #include "td/utils/port/config.h"
 #include "td/utils/port/wstring_convert.h"
 #else
@@ -26,7 +28,15 @@ namespace tos::proofverify::files {
 
 #ifdef _WIN32
 
-// A resolved Windows path, one that starts with \\?\, is taken as it stands: '/' separates nothing in it.
+// The calls below leave their reason in errno, which is no Windows error code.
+inline td::Status failure(int code, td::Slice what) {
+  char reason[128] = "";
+  ::strerror_s(reason, sizeof(reason), code);
+  return td::Status::Error(code, PSLICE() << what << ": " << reason);
+}
+
+// A resolved Windows path, one that starts with \\?\, is taken as it stands: '/'
+// separates nothing in it.
 inline std::string entry(const std::string& directory, const std::string& name) {
   return directory + "\\" + name;
 }
@@ -120,6 +130,9 @@ inline bool replace(const std::string& from, const std::string& to) {
 
 #else
 
+inline td::Status failure(int code, td::Slice what) {
+  return td::Status::PosixError(code, what);
+}
 inline std::string entry(const std::string& directory, const std::string& name) {
   return directory + "/" + name;
 }

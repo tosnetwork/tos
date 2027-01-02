@@ -96,7 +96,7 @@ std::string numbered(const char* prefix, std::size_t index) {
 td::Status write_new_file(const std::string& path, td::Slice data) {
   int fd = files::create_new(path);
   if (fd < 0) {
-    return td::Status::PosixError(errno, PSLICE() << "cannot create " << path);
+    return files::failure(errno, PSLICE() << "cannot create " << path);
   }
   std::size_t written = 0;
   while (written < data.size()) {
@@ -105,14 +105,14 @@ td::Status write_new_file(const std::string& path, td::Slice data) {
       if (errno == EINTR) {
         continue;
       }
-      auto status = td::Status::PosixError(errno, PSLICE() << "cannot write " << path);
+      auto status = files::failure(errno, PSLICE() << "cannot write " << path);
       files::close(fd);
       return status;
     }
     written += static_cast<std::size_t>(result);
   }
   if (!files::sync(fd) || !files::close(fd)) {
-    return td::Status::PosixError(errno, PSLICE() << "cannot finish " << path);
+    return files::failure(errno, PSLICE() << "cannot finish " << path);
   }
   return td::Status::OK();
 }
@@ -122,7 +122,7 @@ td::Status write_new_file(const std::string& path, td::Slice data) {
 td::Result<std::string> read_bounded_file(const std::string& path, std::size_t max_bytes) {
   int fd = files::open_read(path);
   if (fd < 0) {
-    return td::Status::PosixError(errno, PSLICE() << "cannot open " << path);
+    return files::failure(errno, PSLICE() << "cannot open " << path);
   }
   unsigned long long size = 0;
   if (!files::regular_size(fd, size) || size > max_bytes) {
@@ -221,7 +221,7 @@ td::Result<Material> read_material(const std::string& directory) {
 
 td::Status write_material(const std::string& directory, const Material& material) {
   if (!files::make_private_directory(directory)) {
-    return td::Status::PosixError(errno, PSLICE() << "cannot create material directory " << directory);
+    return files::failure(errno, PSLICE() << "cannot create material directory " << directory);
   }
   auto put = [&](const std::string& name, const td::BufferSlice& data) {
     return write_new_file(files::entry(directory, name), data.as_slice());
