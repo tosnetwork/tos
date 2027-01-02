@@ -224,6 +224,14 @@ build commit, not the global `supported_version` field of node build records.
 Keep canonical genesis at version 2; installing a build supporting version 3
 does not itself activate version 3.
 
+Before any live vote, the actual operator tool must successfully round-trip
+ConfigParam 30 proposals containing version 2 and version 3, preserving each
+proposal's cell hash through decoding and re-encoding. Test both masterchain and
+shard entries. Both successful round trips are prerequisites to voting; do not
+bypass value checks to submit a proposal. The `tosctl` on this revision cannot
+perform these required round trips yet. Wait for the separate ConfigParam 30
+codec update and verify it with the operator tool that will submit the vote.
+
 A build that does not support the activated version stops at the activation
 block: it cannot validate subsequent blocks or finality proofs. If validators
 with more than one third of the weight have not upgraded, the chain stops and
