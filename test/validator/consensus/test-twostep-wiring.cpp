@@ -262,6 +262,8 @@ struct Observation {
   std::set<PublicKeyHash> authorized;
   std::string name;
   overlay::OverlayIdShort overlay;
+  bool twostep_sign_overlay_id;
+  bool retired = false;
 };
 class ObservedOverlays : public overlay::OverlayManager {
  public:
@@ -275,13 +277,28 @@ class ObservedOverlays : public overlay::OverlayManager {
                                  overlay::OverlayPrivacyRules rules, std::string scope,
                                  overlay::OverlayOptions options) override {
     std::lock_guard lock(observation_mutex);
-    Observation row{local, members, options.twostep_intermediate_nodes_, {}, options.name_, id.compute_short_id()};
+    Observation row{local,
+                    members,
+                    options.twostep_intermediate_nodes_,
+                    {},
+                    options.name_,
+                    id.compute_short_id(),
+                    options.twostep_sign_overlay_id_};
     for (const auto& key : rules.get_authorized_keys())
       row.authorized.insert(key);
     observations_.push_back(std::move(row));
     callback = std::make_unique<CandidateCapture>(local, std::move(callback), buses_, received_);
     OverlayManager::create_private_overlay_ex(local, std::move(id), std::move(members), std::move(callback),
                                               std::move(rules), std::move(scope), std::move(options));
+  }
+  void delete_overlay(adnl::AdnlNodeIdShort local, overlay::OverlayIdShort id) override {
+    std::lock_guard lock(observation_mutex);
+    OverlayManager::delete_overlay(local, id);
+    for (auto& row : observations_) {
+      if (row.local == local && row.overlay == id) {
+        row.retired = true;
+      }
+    }
   }
 
  private:
@@ -731,6 +748,57 @@ TEST(TwostepWiring, ManagerActiveObserverAndOptions) {
   }
   ASSERT_TRUE(f.buses[0]->is_validator() != f.buses[1]->is_validator());
 }
+
+TEST(TwostepWiring, PrivateSigningFormFollowsInitialProtocol) {
+  for (unsigned protocol : {2u, 3u}) {
+    Fixture f;
+    f.hold(f.current, 0);
+    f.hold(f.old, 0);
+    f.advance(f.initial(protocol));
+    ASSERT_EQ(f.entries().size(), 2u);
+    ASSERT_EQ(f.overlays.size(), 2u);
+    for (const auto& overlay : f.overlays) {
+      ASSERT_EQ(overlay.twostep_sign_overlay_id, protocol == 3);
+    }
+  }
+}
+
+TEST(TwostepWiring, ProtocolSwitchReplacesPrivateSessionsInBothDirections) {
+  Fixture f;
+  f.hold(f.current, 0);
+  f.hold(f.old, 0);
+  f.advance(f.initial(2));
+  auto previous = f.entries();
+  ASSERT_EQ(previous.size(), 2u);
+  for (unsigned height : {2u, 3u}) {
+    const unsigned protocol = height == 2 ? 3 : 2;
+    const auto first_new_bus = f.buses.size();
+    const auto first_new_overlay = f.overlays.size();
+    f.advance(f.initial(protocol), height, true);
+    auto current = f.entries();
+    ASSERT_EQ(current.size(), previous.size());
+    ASSERT_EQ(f.buses.size(), first_new_bus + current.size());
+    ASSERT_EQ(f.overlays.size(), first_new_overlay + current.size());
+    for (size_t i = 0; i < first_new_overlay; ++i) {
+      ASSERT_TRUE(f.overlays[i].retired);
+    }
+    for (const auto& id : current) {
+      ASSERT_TRUE(std::find(previous.begin(), previous.end(), id) == previous.end());
+    }
+    for (size_t i = first_new_bus; i < f.buses.size(); ++i) {
+      ASSERT_EQ(f.buses[i]->config.protocol_version, protocol);
+      ASSERT_TRUE(std::find(current.begin(), current.end(), f.buses[i]->session_id) != current.end());
+    }
+    for (size_t i = first_new_overlay; i < f.overlays.size(); ++i) {
+      ASSERT_EQ(f.overlays[i].twostep_sign_overlay_id, protocol == 3);
+      for (size_t j = 0; j < first_new_overlay; ++j) {
+        ASSERT_TRUE(f.overlays[i].overlay != f.overlays[j].overlay);
+      }
+    }
+    previous = std::move(current);
+  }
+}
+
 namespace {
 void check_manager_fallback(int condition) {
   Fixture f;
