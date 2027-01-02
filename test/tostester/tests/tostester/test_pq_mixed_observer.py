@@ -10,6 +10,20 @@ from toslib.toslibjson import ToslibError
 from tostester.n6_cluster import LITE_LOOKUP_STALE_ANCHOR
 
 
+def test_protocol_upgrade_gap_limit(monkeypatch):
+    root = Path(__file__).resolve().parents[4]
+    monkeypatch.syspath_prepend(str(root))
+    spec = importlib.util.spec_from_file_location(
+        "pq_protocol_gap", root / "test/integration/pq_mixed_election_rehearsal.py"
+    )
+    assert spec is not None and spec.loader is not None
+    rehearsal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rehearsal)
+    rehearsal.check_protocol_gap({"largest_gap_seconds": 3.0})
+    with pytest.raises(AssertionError, match="3 s gap limit"):
+        rehearsal.check_protocol_gap({"largest_gap_seconds": 3.000001})
+
+
 def test_protocol_upgrade_preserves_both_entries(monkeypatch):
     root = Path(__file__).resolve().parents[4]
     monkeypatch.syspath_prepend(str(root))

@@ -78,6 +78,12 @@ PQ_CONFIG_VOTE = 0x5051766F
 CONFIG_VOTE_COUNTED = 0xD6745242
 
 
+def check_protocol_gap(result):
+    # The first loopback maximum was 0.945056 s: twice that plus the configured
+    # 1 s first-block timeout, rounded up, gives a 3 s limit for this fixture.
+    assert result["largest_gap_seconds"] <= 3.0, "protocol activation exceeded the 3 s gap limit"
+
+
 def target_committee(value):
     identifiers = {name: suite for suite, name in SUITE_NAMES.items()}
     try:
@@ -1098,6 +1104,7 @@ class Rehearsal:
             "proof_status": crossing["status"],
         }
         (self.out / "protocol-result.json").write_text(json.dumps(result, indent=2) + "\n")
+        check_protocol_gap(result)
         print(
             "PROTOCOL_THREE_VOTE_OK",
             json.dumps(
