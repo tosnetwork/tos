@@ -1130,6 +1130,12 @@ fn serialize_simplex_config(cfg: &SimplexConfig) -> Result<Value> {
         "standstill_max_egress_bytes_per_s",
         np.standstill_max_egress_bytes_per_s,
     );
+    serialize_field(&mut map, "certificate_gossip_neighbors", np.certificate_gossip_neighbors);
+    serialize_field(
+        &mut map,
+        "standstill_min_egress_bytes_per_s",
+        np.standstill_min_egress_bytes_per_s,
+    );
     serialize_field(&mut map, "max_leader_window_desync", np.max_leader_window_desync);
     serialize_field(&mut map, "bad_signature_ban_duration_ms", np.bad_signature_ban_duration_ms);
     serialize_field(&mut map, "candidate_resolve_rate_limit", np.candidate_resolve_rate_limit);

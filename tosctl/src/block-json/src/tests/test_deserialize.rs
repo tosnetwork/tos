@@ -20,6 +20,27 @@ use std::fmt::Debug;
 include!("./test_common.rs");
 
 #[test]
+fn simplex_json_named_gossip_and_egress_parameters() {
+    for (gossip, egress) in [(20, 1 << 17), (21, (1 << 17) + 1)] {
+        let input = serde_json::json!({"p30": {"mc": {
+            "protocol_version": 3, "slots_per_leader_window": 1,
+            "target_rate_ms": 400, "first_block_timeout_ms": 1000,
+            "max_leader_window_desync": 250,
+            "certificate_gossip_neighbors": gossip,
+            "standstill_min_egress_bytes_per_s": egress
+        }}});
+        let parsed = parse_config_with_mandatory_params(input.as_object().unwrap(), &[30]).unwrap();
+        let output: Value =
+            serde_json::from_str(&serialize_config_param(&parsed, 30).unwrap()).unwrap();
+        assert_eq!(output["p30"]["mc"]["certificate_gossip_neighbors"], gossip);
+        assert_eq!(output["p30"]["mc"]["standstill_min_egress_bytes_per_s"], egress);
+        let reparsed =
+            parse_config_with_mandatory_params(output.as_object().unwrap(), &[30]).unwrap();
+        assert_eq!(parsed.config_params, reparsed.config_params);
+    }
+}
+
+#[test]
 fn simplex_protocol_json_round_trip() {
     for version in 0..=3 {
         for quic in [0, 1] {

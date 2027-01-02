@@ -1248,6 +1248,63 @@ fn consensus_config_rejects_trailing_bits_and_references() {
 }
 
 #[test]
+fn simplex_sparse_defaults_match_node() {
+    let expected = BTreeMap::from([
+        (0, 400),
+        (1, 1000),
+        (2, (1.2f32).to_bits()),
+        (3, 100_000),
+        (4, 1000),
+        (5, (1.2f32).to_bits()),
+        (6, 10_000),
+        (7, 10),
+        (8, 10_000),
+        (9, 50 << 17),
+        (10, 250),
+        (11, 5000),
+        (12, 10),
+        (13, 0),
+        (14, 15_000),
+        (15, 20),
+        (16, 1 << 17),
+    ]);
+    let cell = simplex_wire_v2(0, &BTreeMap::new());
+    let decoded = SimplexConfig::construct_from_cell(cell.clone()).unwrap();
+    assert_eq!(decoded.serialize().unwrap().repr_hash(), cell.repr_hash());
+    assert_eq!(decoded.noncritical_params.to_raw_map(), expected);
+}
+
+#[test]
+fn simplex_sparse_target_rate_edit_is_written() {
+    assert_sparse_edit_written(0, 2400);
+}
+
+#[test]
+fn simplex_sparse_certificate_gossip_edit_is_written() {
+    assert_sparse_edit_written(15, 21);
+}
+
+#[test]
+fn simplex_sparse_min_egress_edit_is_written() {
+    assert_sparse_edit_written(16, (1 << 17) + 1);
+}
+
+fn assert_sparse_edit_written(key: u8, value: u32) {
+    let mut decoded =
+        SimplexConfig::construct_from_cell(simplex_wire_v2(0, &BTreeMap::new())).unwrap();
+    decoded.noncritical_params.set(key, value);
+    let encoded = decoded.serialize().unwrap();
+    let parsed = SimplexConfig::construct_from_cell(encoded).unwrap();
+    assert_eq!(parsed.noncritical_params.to_raw_map().get(&key), Some(&value));
+    let SimplexConfigEncoding::V2(Some(dictionary)) = parsed.encoding else {
+        panic!("missing dictionary");
+    };
+    let mut stored =
+        dictionary.get(SliceData::from_raw(vec![key], 8)).unwrap().expect("edited key was omitted");
+    assert_eq!(u32::construct_from(&mut stored).unwrap(), value);
+}
+
+#[test]
 fn simplex_wire_round_trip_retains_version_and_dictionary() {
     for version in 0..=3 {
         for quic in [false, true] {
@@ -1305,7 +1362,7 @@ fn legacy_noncritical_edits_must_be_representable() {
         let parsed = SimplexConfig::construct_from_cell(cell.clone()).unwrap();
         assert_eq!(parsed.serialize().unwrap().repr_hash(), cell.repr_hash());
         // The cap is first so this case directly exercises a lost legacy edit.
-        for key in [3, 2, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14] {
+        for key in [3, 2, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16] {
             let mut edited = parsed.clone();
             let mut raw = edited.noncritical_params.to_raw_map();
             *raw.get_mut(&key).unwrap() ^= 1;
