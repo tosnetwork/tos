@@ -952,13 +952,20 @@ def main() -> int:
         is not None,
         "E04 exact cancellation and expiry behavior gate is absent",
     )
+    # Each chain run is its own exact step: the protocol three command contains the default
+    # command as a prefix, so a substring test would let one stand in for the other.
     require(
-        "uv run python test/integration/test_basic.py" in text,
+        re.search(r"(?m)^\s*run: uv run python test/integration/test_basic\.py\s*$", text)
+        is not None,
         "four-validator PQ chain regression is absent",
     )
     require(
-        "uv run python test/integration/test_basic.py --protocol-version 3 --working-dir build/protocol-three-genesis"
-        in text,
+        re.search(
+            r"(?m)^\s*run: uv run python test/integration/test_basic\.py --protocol-version 3 "
+            r"--working-dir build/protocol-three-genesis\s*$",
+            text,
+        )
+        is not None,
         "protocol three genesis and following full-node gate is absent",
     )
     require(
