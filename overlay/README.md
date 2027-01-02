@@ -70,6 +70,13 @@ Validators publish candidates via Plumtree FEC (30 source parts, 45 encoded
 parts) and publish finality evidence separately on public and fast-sync overlays.
 Finalization can supply the candidate if the earlier event was missed.
 This applies across session versions independently of the global VM version.
+
+Consensus protocol version 3 adds the overlay id to two-step broadcast signatures.
+Only an overlay whose id is derived from the validator session may enable
+`twostep_sign_overlay_id_`: a protocol change gives it a different id, so peers
+cannot mix signing forms in one overlay. Fast-sync, custom and block-sync overlays
+keep the old signing form. Their ids do not change with the protocol version;
+changing the form there would reject and temporarily ban peers during a switch.
 Full block and shard description broadcast constructors have been retired.
 Nodes can still fetch complete blocks, reconstruct proofs and process local
 shard descriptions. Custom overlays keep their sender allowlists.
@@ -165,7 +172,7 @@ chain database, keys and genesis state.
 
 | Boundary | Check |
 | --- | --- |
-| Finalization routes of leaders and non-leaders for protocol versions 0, 1 and 2 | `test-block-accepter` |
+| Finalization routes of leaders and non-leaders for protocol versions 0, 1, 2 and 3 | `test-block-accepter` |
 | Signed flags, serialization, freshness and old-format rejection | `test-overlay-peer-cleanup` |
 | Two public publishers and one observer, Simple/FEC/repair, ordinary broadcasts, shared receive budgets and invalid cache startup | `test-overlay-plumtree-policy` |
 | Public DHT signature validation and updates | `test-dht` and Rust `test_dht::dht_session` |
