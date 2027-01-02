@@ -4211,44 +4211,95 @@ impl NoncriticalParams {
     }
 }
 
-/// Unified Simplex consensus config — the single output type
-/// produced by deserializing either `simplex_config#21` (v1) or
-/// `simplex_config_v2#22` (v2) from ConfigParam 30.
-///
-/// Mirrors C++ `NewConsensusConfig` in `tos-types.h`: critical fields
-/// (`use_quic`, `slots_per_leader_window`) live at top level; all tunable
-/// timing/rate parameters live inside `noncritical_params`.
+/// Wire representation retained when decoding ConfigParam 30.
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SimplexConfigEncoding {
+    Legacy,
+    /// None denotes a newly authored configuration with all named parameters.
+    V2(Option<HashmapE>),
+}
+
+#[derive(Clone, Debug)]
+/// Simplex consensus fields plus their original constructor and parameter map.
 pub struct SimplexConfig {
+    pub protocol_version: u8,
     pub use_quic: bool,
     pub slots_per_leader_window: u32,
     pub noncritical_params: NoncriticalParams,
+    pub encoding: SimplexConfigEncoding,
 }
 
 impl Default for SimplexConfig {
     fn default() -> Self {
         Self {
+            protocol_version: 0,
             use_quic: false,
             slots_per_leader_window: 4,
             noncritical_params: NoncriticalParams::default(),
+            encoding: SimplexConfigEncoding::V2(None),
         }
     }
 }
 
-/// Maximum noncritical param key defined in the C++ reference.
-const NONCRITICAL_PARAMS_MAX_KEY: u8 = 14;
+// Equality includes the effective wire value, while treating a newly authored
+// full dictionary and the same decoded dictionary alike.
+impl PartialEq for SimplexConfig {
+    fn eq(&self, other: &Self) -> bool {
+        if self.protocol_version != other.protocol_version
+            || self.use_quic != other.use_quic
+            || self.slots_per_leader_window != other.slots_per_leader_window
+            || self.noncritical_params != other.noncritical_params
+        {
+            return false;
+        }
+        match (self.serialize(), other.serialize()) {
+            (Ok(left), Ok(right)) => left.repr_hash() == right.repr_hash(),
+            (Err(_), Err(_)) => self.encoding == other.encoding,
+            _ => false,
+        }
+    }
+}
 
-/// Always serializes as simplex_config_v2#22 (the current on-chain format).
+impl Eq for SimplexConfig {}
+
+/// Retains the original constructor and dictionary, changing only edited fields.
 impl Serializable for SimplexConfig {
     fn write_to(&self, cell: &mut BuilderData) -> Result<()> {
+        if self.protocol_version > 3 {
+            fail!("Simplex protocol_version must be in 0..=3");
+        }
+        if matches!(self.encoding, SimplexConfigEncoding::Legacy) {
+            if self.protocol_version != 0 {
+                fail!("legacy Simplex constructor requires protocol_version 0");
+            }
+            cell.append_u8(SIMPLEX_CONFIG_TAG)?;
+            cell.append_u8(u8::from(self.use_quic))?;
+            self.noncritical_params.target_rate_ms.write_to(cell)?;
+            self.slots_per_leader_window.write_to(cell)?;
+            self.noncritical_params.first_block_timeout_ms.write_to(cell)?;
+            self.noncritical_params.max_leader_window_desync.write_to(cell)?;
+            return Ok(());
+        }
         cell.append_u8(SIMPLEX_CONFIG_V2_TAG)?;
-        let flags_byte = if self.use_quic { 1u8 } else { 0u8 };
+        let flags_byte = (self.protocol_version << 1) | u8::from(self.use_quic);
         cell.append_u8(flags_byte)?;
         self.slots_per_leader_window.write_to(cell)?;
-        let raw_map = self.noncritical_params.to_raw_map();
-        let mut params_hashmap = HashmapE::with_bit_len(8);
-        for (&key, &value) in &raw_map {
+        let mut params_hashmap = match &self.encoding {
+            SimplexConfigEncoding::V2(Some(original)) => original.clone(),
+            _ => HashmapE::with_bit_len(8),
+        };
+        let defaults = NoncriticalParams::default().to_raw_map();
+        for (key, value) in self.noncritical_params.to_raw_map() {
             let key_slice = SliceData::from_raw(vec![key], 8);
+            if let Some(mut original) = params_hashmap.get(key_slice.clone())? {
+                if u32::construct_from(&mut original)? == value {
+                    continue;
+                }
+            } else if matches!(self.encoding, SimplexConfigEncoding::V2(Some(_)))
+                && defaults.get(&key) == Some(&value)
+            {
+                continue;
+            }
             let mut vb = BuilderData::new();
             value.write_to(&mut vb)?;
             params_hashmap.set(key_slice, &SliceData::load_builder(vb)?)?;
@@ -4265,12 +4316,16 @@ impl Deserializable for SimplexConfig {
         match tag {
             SIMPLEX_CONFIG_TAG => {
                 let flags_byte = slice.get_next_byte()?;
+                if flags_byte & !1 != 0 {
+                    fail!("reserved legacy Simplex flags must be zero");
+                }
                 let use_quic = (flags_byte & 1) != 0;
                 let target_rate_ms = u32::construct_from(slice)?;
                 let slots_per_leader_window = u32::construct_from(slice)?;
                 let first_block_timeout_ms = u32::construct_from(slice)?;
                 let max_leader_window_desync = u32::construct_from(slice)?;
                 Ok(Self {
+                    protocol_version: 0,
                     use_quic,
                     slots_per_leader_window,
                     noncritical_params: NoncriticalParams {
@@ -4279,10 +4334,14 @@ impl Deserializable for SimplexConfig {
                         max_leader_window_desync,
                         ..Default::default()
                     },
+                    encoding: SimplexConfigEncoding::Legacy,
                 })
             }
             SIMPLEX_CONFIG_V2_TAG => {
                 let flags_byte = slice.get_next_byte()?;
+                if flags_byte & 0xf8 != 0 {
+                    fail!("reserved Simplex flags must be zero");
+                }
                 let use_quic = (flags_byte & 1) != 0;
                 let slots_per_leader_window = u32::construct_from(slice)?;
                 let has_params = slice.get_next_bit()?;
@@ -4290,16 +4349,19 @@ impl Deserializable for SimplexConfig {
                     if has_params { Some(slice.checked_drain_reference()?) } else { None };
                 let params_map = HashmapE::with_hashmap(8, params_cell);
                 let mut raw = BTreeMap::new();
-                for key_idx in 0..=NONCRITICAL_PARAMS_MAX_KEY {
-                    let key = SliceData::from_raw(vec![key_idx], 8);
-                    if let Some(mut vs) = params_map.get(key)? {
-                        raw.insert(key_idx, u32::construct_from(&mut vs)?);
+                params_map.iterate_slices(|mut key, mut value| {
+                    raw.insert(key.get_next_byte()?, u32::construct_from(&mut value)?);
+                    if value.remaining_bits() != 0 || value.remaining_references() != 0 {
+                        fail!("Simplex noncritical parameter must contain exactly uint32");
                     }
-                }
+                    Ok(true)
+                })?;
                 Ok(Self {
+                    protocol_version: (flags_byte >> 1) & 3,
                     use_quic,
                     slots_per_leader_window,
                     noncritical_params: NoncriticalParams::from_raw_map(&raw),
+                    encoding: SimplexConfigEncoding::V2(Some(params_map)),
                 })
             }
             _ => fail!(Self::invalid_tag(tag as u32)),
