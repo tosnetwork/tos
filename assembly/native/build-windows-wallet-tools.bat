@@ -71,10 +71,6 @@ set "TOS_PROOF_VERIFY=%CD%\build-windows-wallet\lite-client\proof-verify\tos-pro
 cargo test --manifest-path tosctl\src\Cargo.toml --locked -p contracts ^
   --test proof_verifier_process -- --ignored
 if errorlevel 1 exit /b 1
-REM The golden vectors against the OpenSSL that was just built.
-set "OPENSSL=%CD%\build-windows-wallet\third-party\openssl\bin\openssl.exe"
-python scripts\offline-wallet-golden.py check
-if errorlevel 1 exit /b 1
 exit /b 0
 
 :test

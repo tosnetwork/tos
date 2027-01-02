@@ -14,7 +14,6 @@ on:
       - 'assembly/native/build-windows-wallet-tools.bat'
       - 'scripts/windows-wallet-tools-package.py'
       - 'scripts/quantum-wallet-tools-package.py'
-      - 'scripts/offline-wallet-golden.py'
       - 'test/pq-native/data/proof-verify-real/**'
       - 'CMakeLists.txt'
       - 'CMake/**'

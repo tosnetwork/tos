@@ -688,7 +688,7 @@ runs the wallet tests on Windows.
 Golden vectors tie the systems together. From 24 public words,
 `scripts/offline-wallet-golden.py` computes the private seeds, the public keys and
 a payment and a rescue signature of each algorithm with Python and the `openssl`
-command, without the wallet's code, and the Windows build checks the stored file
+command, without the wallet's code, and the contract job checks the stored file
 against that script. The wallet tests restore the same words on
 Linux and on Windows, sign with the same fixed randomness and compare the private
 seed of the daily key and every byte of the signed message. Every package
