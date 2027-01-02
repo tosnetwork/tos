@@ -41,6 +41,22 @@ fn simplex_json_named_gossip_and_egress_parameters() {
 }
 
 #[test]
+fn simplex_json_requires_nonzero_slots() {
+    for slots in [0, 1] {
+        let entry = serde_json::json!({"protocol_version": 3,
+            "slots_per_leader_window": slots, "target_rate_ms": 400,
+            "first_block_timeout_ms": 1000, "max_leader_window_desync": 250});
+        let parsed = StateParser::parse_simplex_config(&PathMap::new(entry.as_object().unwrap()));
+        if slots == 0 {
+            let error = parsed.expect_err("JSON accepted zero slots").to_string();
+            assert!(error.contains("slots_per_leader_window"), "{error}");
+        } else {
+            assert_eq!(parsed.unwrap().slots_per_leader_window, 1);
+        }
+    }
+}
+
+#[test]
 fn simplex_protocol_json_round_trip() {
     for version in 0..=3 {
         for quic in [0, 1] {

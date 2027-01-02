@@ -672,11 +672,15 @@ impl StateParser {
             .as_u64()
             .filter(|version| *version <= 3)
             .ok_or_else(|| error!("Simplex protocol_version must be an integer in 0..=3"))?;
+        let slots_per_leader_window = p.get_num32("slots_per_leader_window")?;
+        if slots_per_leader_window == 0 {
+            fail!("Simplex slots_per_leader_window must be at least 1");
+        }
         Ok(SimplexConfig {
             protocol_version: version as u8,
             encoding: chain_block::SimplexConfigEncoding::V2(None),
             use_quic: p.get_num32("use_quic").unwrap_or(0) != 0,
-            slots_per_leader_window: p.get_num32("slots_per_leader_window")?,
+            slots_per_leader_window,
             noncritical_params: NoncriticalParams {
                 target_rate_ms: p.get_num32("target_rate_ms")?,
                 first_block_timeout_ms: p.get_num32("first_block_timeout_ms")?,
