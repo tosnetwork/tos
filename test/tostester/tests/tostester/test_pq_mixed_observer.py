@@ -4,9 +4,60 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from pytosiq_core import HashMap, begin_cell
 from tosapi.toslib_api import Error
 from toslib.toslibjson import ToslibError
 from tostester.n6_cluster import LITE_LOOKUP_STALE_ANCHOR
+
+
+def test_protocol_upgrade_preserves_both_entries(monkeypatch):
+    root = Path(__file__).resolve().parents[4]
+    monkeypatch.syspath_prepend(str(root))
+    spec = importlib.util.spec_from_file_location(
+        "pq_protocol_rehearsal", root / "test/integration/pq_mixed_election_rehearsal.py"
+    )
+    assert spec is not None and spec.loader is not None
+    rehearsal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rehearsal)
+    for quic in (False, True):
+        for dictionary in (None, {0: 400, 1: 1000, 10: 250, 255: 123}):
+
+            def entry(use_quic, slots):
+                return (
+                    begin_cell()
+                    .store_uint(0x22, 8)
+                    .store_uint(0, 5)
+                    .store_uint(2, 2)
+                    .store_bit(use_quic)
+                    .store_uint(slots, 32)
+                    .store_dict(
+                        None
+                        if dictionary is None
+                        else HashMap(
+                            8,
+                            map_={
+                                key: begin_cell().store_uint(value, 32).end_cell()
+                                for key, value in dictionary.items()
+                            },
+                        ).serialize(),
+                    )
+                    .end_cell()
+                )
+
+            original = (
+                begin_cell()
+                .store_uint(0x10, 8)
+                .store_bit(1)
+                .store_ref(entry(quic, 4))
+                .store_bit(1)
+                .store_ref(entry(not quic, 9))
+                .end_cell()
+            )
+            changed = rehearsal.with_consensus_protocol(original, 3)
+            assert rehearsal.decode_governed_parameter(30, original) == (2, 2)
+            assert rehearsal.decode_governed_parameter(30, changed) == (3, 3)
+            assert changed.hash != original.hash
+            assert rehearsal.with_consensus_protocol(changed, 2).hash == original.hash
 
 
 @pytest.mark.asyncio

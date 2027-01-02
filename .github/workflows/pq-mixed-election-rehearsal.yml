@@ -91,6 +91,14 @@ jobs:
             targets+=(validator-engine)
           fi
           cmake --build legacy-build --parallel 4 --target "${targets[@]}"
+      - name: Vote consensus protocol three with four validators and an observer
+        timeout-minutes: 10
+        env:
+          PYTHONPATH: .
+        run: |
+          uv run python test/integration/pq_mixed_election_rehearsal.py \
+            --build build --protocol-upgrade --base-port 31100 \
+            --out election-artifacts/protocol-three
       - name: Activate v17 and rotate each seat on a four-validator loopback chain
         timeout-minutes: 36
         env:
