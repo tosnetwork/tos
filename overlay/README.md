@@ -74,9 +74,11 @@ This applies across session versions independently of the global VM version.
 Consensus protocol version 3 adds the overlay id to two-step broadcast signatures.
 Only an overlay whose id is derived from the validator session may enable
 `twostep_sign_overlay_id_`: a protocol change gives it a different id, so peers
-cannot mix signing forms in one overlay. Fast-sync, custom and block-sync overlays
-keep the old signing form. Their ids do not change with the protocol version;
-changing the form there would reject and temporarily ban peers during a switch.
+cannot mix signing forms in one overlay. Fast-sync and custom overlays keep the
+old signing form: their ids do not change with the protocol version, so changing
+the form there would reject and temporarily ban peers during a switch.
+The block-sync overlay derives its id from the validator session and exists only
+at protocol version 1, where it also keeps the old signing form.
 Full block and shard description broadcast constructors have been retired.
 Nodes can still fetch complete blocks, reconstruct proofs and process local
 shard descriptions. Custom overlays keep their sender allowlists.
