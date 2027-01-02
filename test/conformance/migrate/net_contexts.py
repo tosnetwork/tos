@@ -32,6 +32,7 @@ import re
 import struct
 import subprocess
 import sys
+import zlib
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -40,6 +41,12 @@ Json = dict[str, Any]
 
 ROOT = Path(__file__).resolve().parents[3]
 TL_HEADER = ROOT / "tl" / "generate" / "auto" / "tl" / "tos_api.h"
+TL_SCHEMA = ROOT / "tl" / "generate" / "scheme" / "tos_api.tl"
+CHECK_CONSTRUCTORS = {
+    "pub_overlay": "pub.overlay",
+    "overlay_broadcastTwostepSimple_toSignV2": "overlay.broadcastTwostepSimple.toSignV2",
+    "overlay_broadcastTwostepFec_toSignV2": "overlay.broadcastTwostepFec.toSignV2",
+}
 RFC8032_VECTORS = (
     ROOT
     / "third-party/openssl/cloudflare-quiche/quiche/deps/boringssl/src/crypto/curve25519/ed25519_tests.txt"
@@ -112,7 +119,25 @@ def load_tl_ids(path: Path) -> dict[str, int]:
 TL_IDS: dict[str, int] = {}
 
 
+def check_constructor_ids() -> dict[str, int]:
+    """These declarations have no TL normalization rules or explicit IDs."""
+    lines = TL_SCHEMA.read_text().splitlines()
+    result = {}
+    for name, declaration in CHECK_CONSTRUCTORS.items():
+        matches = [
+            line.strip().removesuffix(";")
+            for line in lines
+            if line.startswith(declaration + " ") and line.endswith(";")
+        ]
+        if len(matches) != 1:
+            fail(f"{TL_SCHEMA}: expected one declaration for {declaration}")
+        result[name] = zlib.crc32(matches[0].encode("ascii"))
+    return result
+
+
 def ctor(name: str) -> bytes:
+    if name in CHECK_CONSTRUCTORS:
+        return struct.pack("<I", check_constructor_ids()[name])
     if not TL_IDS:
         TL_IDS.update(load_tl_ids(TL_HEADER))
     if name not in TL_IDS:
@@ -2855,6 +2880,12 @@ def broadcast_problems(senders: dict[str, Json], inbound: dict[str, Json]) -> li
 
 def command_check(directory: Path) -> list[str]:
     problems: list[str] = []
+    signed_path = directory / "fixtures" / "overlay-broadcast-v2-signing.jsonl"
+    signed_ids = [
+        json.loads(line)["metadata"]["fixture_id"] for line in signed_path.read_text().splitlines()
+    ]
+    if sorted(signed_ids) != ["fec", "simple"]:
+        return ["overlay-broadcast-v2-signing: expected exactly the simple and fec fixtures"]
     fams = {name: load(directory, name) for name in FAMILY_SOURCES}
     for name, records in fams.items():
         for fixture_id, record in records.items():
@@ -2921,7 +2952,7 @@ def command_check(directory: Path) -> list[str]:
     problems += broadcast_problems(fams["overlay-broadcast"], fams["overlay-broadcast-inbound"])
     signed = fams["overlay-broadcast-v2-signing"]
     problems += broadcast_problems(signed, {})
-    constructors = load_tl_ids(TL_HEADER)
+    constructors = check_constructor_ids()
     for name, record in signed.items():
         emitted = record["effects"]["emitted"]
         kind = "Simple" if name == "simple" else "Fec"
