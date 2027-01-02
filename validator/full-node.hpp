@@ -328,7 +328,6 @@ class FullNodeImpl : public FullNode {
   std::map<std::string, CustomOverlayInfo> custom_overlays_;
   // Protocol version >= 3 binds the overlay id into two-step broadcast signatures; cached from the
   // latest masterchain state so custom overlays set the same gate as the consensus and fast-sync ones.
-  bool custom_overlay_twostep_sign_overlay_id_ = false;
   void relay_verified_finality(BlockFinalityBroadcast finality, BroadcastSource source);
   static RebroadcasterMetrics::Source rebroadcast_source(BroadcastSource source);
   RebroadcasterMetrics rebroadcaster_metrics_;
