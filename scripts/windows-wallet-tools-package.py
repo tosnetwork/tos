@@ -26,7 +26,7 @@ RUNTIME = re.compile(r"^(vcruntime140(_1)?|msvcp140(_[0-9a-z]+)?)\.dll$")
 SYSTEM = re.compile(
     r"^(api-ms-win-.*|ucrtbase|kernel32|ntdll|user32|advapi32|ole32|oleaut32|shell32|ws2_32|"
     r"mswsock|iphlpapi|bcrypt|bcryptprimitives|crypt32|secur32|ncrypt|userenv|dbghelp|psapi|"
-    r"powrprof|ktmw32|combase)\.dll$"
+    r"powrprof|ktmw32|combase|normaliz)\.dll$"
 )
 LICENSES = {
     "mldsa-native.txt": "third-party/mldsa-native/LICENSE",
@@ -59,19 +59,19 @@ def add_runtime(out):
     """Copy what the programs need of the runtime, and what that needs in turn."""
     source = Path(os.environ["VCToolsRedistDir"]) / "x64"
     found = {path.name.lower(): path for path in source.glob("Microsoft.VC*.CRT/*.dll")}
-    record, pending = {}, sorted(TOOLS)
+    record, pending, unknown = {}, sorted(TOOLS), []
     while pending:
         name = pending.pop()
         record[name] = needed(out / name)
         for library in record[name]:
             if SYSTEM.match(library) or library in record or library in pending:
                 continue
-            require(
-                RUNTIME.match(library) and library in found,
-                f"{name} loads {library}, which a new Windows does not have",
-            )
+            if not RUNTIME.match(library) or library not in found:
+                unknown.append(f"{name} loads {library}")
+                continue
             shutil.copyfile(found[library], out / library)
             pending.append(library)
+    require(not unknown, f"not known to be in a new Windows: {', '.join(unknown)}")
     return record
 
 
