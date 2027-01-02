@@ -20,6 +20,101 @@ use std::fmt::Debug;
 include!("./test_common.rs");
 
 #[test]
+fn simplex_json_named_gossip_and_egress_parameters() {
+    for (gossip, egress) in [(20, 1 << 17), (21, (1 << 17) + 1)] {
+        let input = serde_json::json!({"p30": {"mc": {
+            "protocol_version": 3, "slots_per_leader_window": 1,
+            "target_rate_ms": 400, "first_block_timeout_ms": 1000,
+            "max_leader_window_desync": 250,
+            "certificate_gossip_neighbors": gossip,
+            "standstill_min_egress_bytes_per_s": egress
+        }}});
+        let parsed = parse_config_with_mandatory_params(input.as_object().unwrap(), &[30]).unwrap();
+        let output: Value =
+            serde_json::from_str(&serialize_config_param(&parsed, 30).unwrap()).unwrap();
+        assert_eq!(output["p30"]["mc"]["certificate_gossip_neighbors"], gossip);
+        assert_eq!(output["p30"]["mc"]["standstill_min_egress_bytes_per_s"], egress);
+        let reparsed =
+            parse_config_with_mandatory_params(output.as_object().unwrap(), &[30]).unwrap();
+        assert_eq!(parsed.config_params, reparsed.config_params);
+    }
+}
+
+#[test]
+fn simplex_json_requires_nonzero_slots() {
+    for slots in [0, 1] {
+        let entry = serde_json::json!({"protocol_version": 3,
+            "slots_per_leader_window": slots, "target_rate_ms": 400,
+            "first_block_timeout_ms": 1000, "max_leader_window_desync": 250});
+        let parsed = StateParser::parse_simplex_config(&PathMap::new(entry.as_object().unwrap()));
+        if slots == 0 {
+            let error = parsed.expect_err("JSON accepted zero slots").to_string();
+            assert!(error.contains("slots_per_leader_window"), "{error}");
+        } else {
+            assert_eq!(parsed.unwrap().slots_per_leader_window, 1);
+        }
+    }
+}
+
+#[test]
+fn simplex_protocol_json_round_trip() {
+    for version in 0..=3 {
+        for quic in [0, 1] {
+            let input = serde_json::json!({"p30": {
+                "mc": {"protocol_version": version, "use_quic": quic,
+                    "slots_per_leader_window": 4, "target_rate_ms": 300,
+                    "first_block_timeout_ms": 1000, "max_leader_window_desync": 10},
+                "shard": {"protocol_version": version, "use_quic": quic,
+                    "slots_per_leader_window": 8, "target_rate_ms": 500,
+                    "first_block_timeout_ms": 2000, "max_leader_window_desync": 20}
+            }});
+            let parsed =
+                parse_config_with_mandatory_params(input.as_object().unwrap(), &[30]).unwrap();
+            let output: Value =
+                serde_json::from_str(&serialize_config_param(&parsed, 30).unwrap()).unwrap();
+            for entry in ["mc", "shard"] {
+                assert_eq!(output["p30"][entry]["protocol_version"], version);
+            }
+            let reparsed =
+                parse_config_with_mandatory_params(output.as_object().unwrap(), &[30]).unwrap();
+            assert_eq!(parsed.config_params, reparsed.config_params);
+        }
+    }
+}
+
+#[test]
+fn simplex_protocol_json_requires_explicit_version() {
+    let entry = serde_json::json!({"slots_per_leader_window": 4,
+        "target_rate_ms": 300, "first_block_timeout_ms": 1000, "max_leader_window_desync": 10});
+    let error = StateParser::parse_simplex_config(&PathMap::new(entry.as_object().unwrap()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("protocol_version"), "{error}");
+}
+
+#[test]
+fn simplex_protocol_json_refuses_invalid_versions() {
+    for value in [
+        serde_json::json!(-1),
+        serde_json::json!(4),
+        serde_json::json!(256),
+        serde_json::json!(4294967296u64),
+        serde_json::json!(u64::MAX),
+        Value::Null,
+        serde_json::json!({}),
+        serde_json::json!("2"),
+    ] {
+        let entry = serde_json::json!({"protocol_version": value,
+            "slots_per_leader_window": 4, "target_rate_ms": 300,
+            "first_block_timeout_ms": 1000, "max_leader_window_desync": 10});
+        let error = StateParser::parse_simplex_config(&PathMap::new(entry.as_object().unwrap()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("protocol_version"), "{error}");
+    }
+}
+
+#[test]
 fn test_parse_zerostate() {
     let ethalon = std::fs::read_to_string("src/tests/data/zerostate-ethalon.json").unwrap();
     let map = serde_json::from_str::<Map<String, Value>>(&ethalon).unwrap();
@@ -41,6 +136,7 @@ fn test_parse_zerostate_p30_use_quic_survives_into_v2_boc() {
         serde_json::json!({
             "mc": {
                 "use_quic": 1,
+                "protocol_version": 0,
                 "slots_per_leader_window": 8,
                 "target_rate_ms": 200,
                 "first_block_timeout_ms": 500,
@@ -50,6 +146,7 @@ fn test_parse_zerostate_p30_use_quic_survives_into_v2_boc() {
             },
             "shard": {
                 "use_quic": 1,
+                "protocol_version": 0,
                 "slots_per_leader_window": 16,
                 "target_rate_ms": 200,
                 "first_block_timeout_ms": 500,
@@ -370,6 +467,7 @@ fn get_config_param63() -> AcceleratedConsensusConfig {
 fn get_config_param30() -> NewConsensusConfigAll {
     NewConsensusConfigAll {
         mc: Some(SimplexConfig {
+            protocol_version: 0,
             slots_per_leader_window: 4,
             noncritical_params: NoncriticalParams {
                 target_rate_ms: 300,
@@ -382,6 +480,7 @@ fn get_config_param30() -> NewConsensusConfigAll {
             ..Default::default()
         }),
         shard: Some(SimplexConfig {
+            protocol_version: 0,
             slots_per_leader_window: 8,
             noncritical_params: NoncriticalParams {
                 target_rate_ms: 200,

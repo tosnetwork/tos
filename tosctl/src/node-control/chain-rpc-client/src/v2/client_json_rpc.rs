@@ -456,17 +456,29 @@ impl ClientJsonRpc {
         decode_config_param_cell(config_info)
     }
 
-    /// Reads an optional configuration parameter without conflating an
+    /// Typed view of the same optional raw read, without fetching it again.
+    pub async fn get_optional_config_param(
+        &self,
+        param_id: u32,
+    ) -> anyhow::Result<Option<ConfigParamEnum>> {
+        self.get_optional_config_param_cell(param_id)
+            .await?
+            .map(|cell| ConfigParamEnum::construct_from_cell_and_number(cell, param_id))
+            .transpose()
+            .map_err(anyhow::Error::from)
+    }
+
+    /// Reads an optional raw configuration cell without conflating an
     /// on-chain absence with a transport or protocol failure.
     ///
     /// The node reports an absent parameter as a request-bound JSON-RPC error
     /// with the typed reason `CONFIG_PARAM_ABSENT` (code -32004) at HTTP 200.
     /// Accept that result only when every configured endpoint returns it; any
     /// other endpoint failure remains fail-closed.
-    pub async fn get_optional_config_param(
+    pub async fn get_optional_config_param_cell(
         &self,
         param_id: u32,
-    ) -> anyhow::Result<Option<ConfigParamEnum>> {
+    ) -> anyhow::Result<Option<Cell>> {
         let total = self.endpoints.len();
         let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % total;
         let request_id = serde_json::json!(uuid::Uuid::new_v4().to_string());
@@ -482,7 +494,7 @@ impl ClientJsonRpc {
                 .json_rpc("getConfigParam", params.clone(), request_id.clone())
                 .await
             {
-                Ok(response) => return decode_config_param(response, param_id).map(Some),
+                Ok(response) => return decode_config_param_cell(response).map(Some),
                 Err(error) if is_explicit_missing_config_param(&error) => {
                     absent += 1;
                 }
@@ -2026,6 +2038,74 @@ mod tests {
         let client = ClientJsonRpc::connect(url, None).expect("client");
         let read = client.get_optional_config_param_cell_at(84, 7).await.expect("absence");
         assert!(read.is_none());
+    }
+
+    #[tokio::test]
+    async fn optional_raw_config_param_preserves_an_opaque_cell() {
+        let mut builder = BuilderData::new();
+        builder.append_u32(0x12345678).unwrap();
+        let cell = builder.into_cell().unwrap();
+        let body = serde_json::json!({"jsonrpc":"2.0","id":"@@ID@@",
+            "result":served_config_info(&cell)})
+        .to_string();
+        for raw in [true, false] {
+            let (url, handle) = spawn_reply_server("200 OK", body.clone()).await;
+            let client = ClientJsonRpc::connect(url, None).unwrap();
+            let param = if raw {
+                let observed = client.get_optional_config_param_cell(30).await.unwrap().unwrap();
+                assert_eq!(observed.repr_hash(), cell.repr_hash());
+                30
+            } else {
+                assert!(matches!(
+                    client.get_optional_config_param(19).await.unwrap(),
+                    Some(ConfigParamEnum::ConfigParam19(0x12345678))
+                ));
+                19
+            };
+            let request = handle.await.unwrap();
+            assert_eq!(request["method"], "getConfigParam");
+            assert_eq!(request["params"], serde_json::json!({"config_id":param}));
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_raw_config_param_requires_unanimous_absence() {
+        for (first_absent, second_absent) in [(true, true), (true, false), (false, true)] {
+            let (first, first_task) = spawn_reply_server(
+                "200 OK",
+                if first_absent {
+                    typed_error_body("@@ID@@", -32004, "CONFIG_PARAM_ABSENT", false)
+                } else {
+                    typed_error_body("@@ID@@", -32603, "INTERNAL_ERROR", false)
+                },
+            )
+            .await;
+            let (second, second_task) = spawn_reply_server(
+                "200 OK",
+                if second_absent {
+                    typed_error_body("@@ID@@", -32004, "CONFIG_PARAM_ABSENT", false)
+                } else {
+                    typed_error_body("@@ID@@", -32603, "INTERNAL_ERROR", false)
+                },
+            )
+            .await;
+            let client =
+                ClientJsonRpc::connect_many(vec![(first, None), (second, None)], None).unwrap();
+            let result = client.get_optional_config_param_cell(30).await;
+            if first_absent && second_absent {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(
+                    result.unwrap_err().to_string().contains("failed without unanimous absence")
+                );
+            }
+            for task in [first_task, second_task] {
+                tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                    .await
+                    .expect("every endpoint must answer before absence is accepted")
+                    .unwrap();
+            }
+        }
     }
 
     #[tokio::test]

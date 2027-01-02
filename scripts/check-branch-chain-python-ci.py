@@ -920,6 +920,18 @@ def validate_node_data_sync_modes(root: Path) -> None:
     require("self.describe(expected)?;" in service, "service start bypasses checked description")
 
 
+def validate_consensus_codec_tests(rust_job: str) -> None:
+    for package, selection in (("chain_block", " config_params::tests"), ("chain_block_json", "")):
+        command = (
+            "cargo test --manifest-path tosctl/src/Cargo.toml --locked "
+            f"-p {package} --lib{selection}"
+        )
+        require(
+            re.search(r"(?m)^        run: " + re.escape(command) + r"\s*$", rust_job) is not None,
+            f"consensus codec behavior gate is absent: {package}",
+        )
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     workflow = root / ".github/workflows/branch-chain-python.yml"
@@ -1325,6 +1337,7 @@ def main() -> int:
         text,
     )
     require(rust_job is not None, "all-crate Rust test compilation job is absent")
+    validate_consensus_codec_tests(rust_job.group("body"))
     require(
         re.search(
             r"(?m)^\s*run: cargo check --manifest-path tosctl/src/Cargo.toml --workspace --tests --locked\s*$",

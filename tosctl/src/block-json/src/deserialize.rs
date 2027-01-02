@@ -665,11 +665,25 @@ impl StateParser {
         }))
     }
 
+    /// JSON is a projection of the named parameters: importing it authors a full
+    /// #22 entry. It preserves neither a legacy #21 constructor nor unknown
+    /// dictionary keys. Use the binary vote path to preserve the wire form.
     fn parse_simplex_config(p: &PathMap) -> Result<SimplexConfig> {
         let d = NoncriticalParams::default();
+        let version = p
+            .get_item("protocol_version")?
+            .as_u64()
+            .filter(|version| *version <= 3)
+            .ok_or_else(|| error!("Simplex protocol_version must be an integer in 0..=3"))?;
+        let slots_per_leader_window = p.get_num32("slots_per_leader_window")?;
+        if slots_per_leader_window == 0 {
+            fail!("Simplex slots_per_leader_window must be at least 1");
+        }
         Ok(SimplexConfig {
+            protocol_version: version as u8,
+            encoding: chain_block::SimplexConfigEncoding::V2(None),
             use_quic: p.get_num32("use_quic").unwrap_or(0) != 0,
-            slots_per_leader_window: p.get_num32("slots_per_leader_window")?,
+            slots_per_leader_window,
             noncritical_params: NoncriticalParams {
                 target_rate_ms: p.get_num32("target_rate_ms")?,
                 first_block_timeout_ms: p.get_num32("first_block_timeout_ms")?,
@@ -707,6 +721,12 @@ impl StateParser {
                 min_block_interval_ms: p
                     .get_num32("min_block_interval_ms")
                     .unwrap_or(d.min_block_interval_ms),
+                certificate_gossip_neighbors: p
+                    .get_num32("certificate_gossip_neighbors")
+                    .unwrap_or(d.certificate_gossip_neighbors),
+                standstill_min_egress_bytes_per_s: p
+                    .get_num32("standstill_min_egress_bytes_per_s")
+                    .unwrap_or(d.standstill_min_egress_bytes_per_s),
                 no_empty_blocks_on_error_timeout_ms: p
                     .get_num32("no_empty_blocks_on_error_timeout_ms")
                     .unwrap_or(d.no_empty_blocks_on_error_timeout_ms),
