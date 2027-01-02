@@ -567,7 +567,6 @@ void FullNodeFastSyncOverlay::init() {
   options.authorized_semiprivate_nodes_ = relays_;
   options.broadcast_speed_multiplier_ = broadcast_speed_multiplier_;
   options.send_twostep_broadcast_ = send_twostep_broadcasts_;
-  options.twostep_sign_overlay_id_ = send_twostep_sign_overlay_id_;
   options.enable_plumtree_broadcast_ = enable_plumtree_broadcast_;
   options.is_original_sender_ = is_validator(local_id_);
   options.max_unchecked_fec_broadcasts_per_peer_ = kMaxUncheckedUserMessagesPerPeer;
@@ -648,15 +647,13 @@ void FullNodeFastSyncOverlay::update_relays(std::vector<adnl::AdnlNodeIdShort> a
 }
 
 void FullNodeFastSyncOverlay::set_params(bool receive_broadcasts, bool send_twostep_broadcasts,
-                                         bool send_twostep_sign_overlay_id, bool enable_plumtree_broadcast) {
+                                         bool enable_plumtree_broadcast) {
   if (receive_broadcasts == receive_broadcasts_ && send_twostep_broadcasts == send_twostep_broadcasts_ &&
-      send_twostep_sign_overlay_id == send_twostep_sign_overlay_id_ &&
       enable_plumtree_broadcast == enable_plumtree_broadcast_) {
     return;
   }
   receive_broadcasts_ = receive_broadcasts;
   send_twostep_broadcasts_ = send_twostep_broadcasts;
-  send_twostep_sign_overlay_id_ = send_twostep_sign_overlay_id;
   enable_plumtree_broadcast_ = enable_plumtree_broadcast;
   if (inited_) {
     td::actor::send_closure(overlays_, &overlay::Overlays::delete_numbered_overlay, local_id_, overlay_id_,
@@ -888,8 +885,6 @@ void FullNodeFastSyncOverlays::update_overlays(
       // Enable twostep broadcasts by ConfigParam 30
       auto new_consensus_config = state->get_new_consensus_config(shard.workchain);
       bool send_twostep_broadcasts = (bool)new_consensus_config;
-      bool send_twostep_sign_overlay_id =
-          new_consensus_config && new_consensus_config.value().twostep_sign_overlay_id();
       bool enable_plumtree_broadcast = true;
       bool receive_broadcasts = enable_plumtree_broadcast
                                     ? !overlays_info.is_validator_ && monitoring_shards.contains(shard)
@@ -900,13 +895,12 @@ void FullNodeFastSyncOverlays::update_overlays(
         source_count = std::make_shared<std::atomic<size_t>>(0);
         overlay = td::actor::create_actor<FullNodeFastSyncOverlay>(
             PSTRING() << "FastSyncOv" << shard.to_str(), local_id, shard, zero_state_file_hash,
-            current_validators_adnl_, relays_, receive_broadcasts, send_twostep_broadcasts,
-            send_twostep_sign_overlay_id, enable_plumtree_broadcast, broadcast_speed_multiplier, keyring, adnl,
-            overlays, validator_manager, full_node, max_user_message_size_, ++last_actor_number_, limiter,
-            refusal_answers, local_ids_, archive_budget, source_count);
+            current_validators_adnl_, relays_, receive_broadcasts, send_twostep_broadcasts, enable_plumtree_broadcast,
+            broadcast_speed_multiplier, keyring, adnl, overlays, validator_manager, full_node, max_user_message_size_,
+            ++last_actor_number_, limiter, refusal_answers, local_ids_, archive_budget, source_count);
       } else {
         td::actor::send_closure(overlay, &FullNodeFastSyncOverlay::set_params, receive_broadcasts,
-                                send_twostep_broadcasts, send_twostep_sign_overlay_id, enable_plumtree_broadcast);
+                                send_twostep_broadcasts, enable_plumtree_broadcast);
       }
     }
   }

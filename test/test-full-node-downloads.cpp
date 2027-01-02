@@ -620,10 +620,10 @@ class Harness {
         own_ = td::actor::create_actor<FullNodeFastSyncOverlay>(
             "own overlay", kLocal, ShardIdFull{basechainId}, bits(0x5a),
             std::vector<adnl::AdnlNodeIdShort>{kLocal, kPeer, kOtherPeer}, std::set<adnl::AdnlNodeIdShort>{}, false,
-            false, /*send_twostep_sign_overlay_id=*/false, true, 1.0, td::actor::ActorId<keyring::Keyring>{},
-            adnl_.get(), overlays_.get(), manager_.get(), td::actor::ActorId<FullNode>{}, 65535, 1, limiter,
-            std::make_shared<RefusalAnswerBudget>(), std::set<adnl::AdnlNodeIdShort>{kLocal},
-            ArchiveBudget<adnl::AdnlNodeIdShort>{}, std::make_shared<std::atomic<size_t>>(0));
+            false, true, 1.0, td::actor::ActorId<keyring::Keyring>{}, adnl_.get(), overlays_.get(), manager_.get(),
+            td::actor::ActorId<FullNode>{}, 65535, 1, limiter, std::make_shared<RefusalAnswerBudget>(),
+            std::set<adnl::AdnlNodeIdShort>{kLocal}, ArchiveBudget<adnl::AdnlNodeIdShort>{},
+            std::make_shared<std::atomic<size_t>>(0));
         return;
       }
       shard_ = td::actor::create_actor<FullNodeShardImpl>(

@@ -176,7 +176,7 @@ All changes must be deployed to testnet before mainnet. There are no exceptions 
 
 **Additional staging requirements for protocol changes:**
 
-- Demonstrate correct behavior during the upgrade transition (mixed old/new validator sets).
+- Demonstrate mixed-build operation before activation, and the expected stop of unsupported builds after activation. Upgrade every consumer before activating a consensus protocol version on a live network.
 - Demonstrate that the rollback path works if the upgrade must be reverted.
 - Verify that the config parameter voting mechanism correctly activates the change at the intended block or time.
 
@@ -186,15 +186,64 @@ The release mechanism depends on the change category.
 
 **Protocol changes:**
 
-1. Binary containing the new protocol logic is released and made available to validators.
-2. Validators upgrade their binaries. The new protocol logic remains dormant until activated.
+1. Binary containing the new protocol logic is released and made available to every consumer.
+2. Every validator, full node and finality-proof verifier upgrades its binary. The new protocol logic remains dormant until activated.
 3. A config parameter proposal is created with `tosctl vote offer create` (see [section 7](#7-config-parameter-changes)).
 4. Validators vote with their consensus keys (`tos-pq-vote config`).
 5. When the proposal has passed the number of voting rounds ConfigParam 11 requires, the config parameter change takes effect and the new protocol logic activates.
 
-This two-phase approach (binary update, then config activation) ensures that the network does not fork during the upgrade window.
+This two-phase approach separates binary deployment from activation. It requires readiness checks for every consumer before voting.
 
-Between steps 2 and 3, the builds the validator seats report and the protocol version each supports can be read from a node of a build that serves the query and whose backend is available (a node of an older build answers with an error); see "For operators" in [node-build-record.md](node-build-record.md#for-operators). The figures are self-reported and are neither a vote nor a forecast of one.
+Between steps 2 and 3, inspect the build commits reported by `liteServer.getNodeBuildRecords`; see "For operators" in [node-build-record.md](node-build-record.md#for-operators). Its `supported_version` field is the global version from ConfigParam 8, not the consensus protocol version from ConfigParam 30. Map each reported build commit to its consensus support. Records are self-reported and do not establish readiness of unreported full nodes or proof verifiers.
+
+### Activating a consensus protocol version
+
+The four-validator loopback transition is exercised by
+`test/integration/pq_mixed_election_rehearsal.py --protocol-upgrade`. A separate manual
+run also checks a partial upgrade and recovery, using a pre-upgrade build:
+
+```sh
+PYTHONPATH=. uv run python test/integration/pq_mixed_election_rehearsal.py \
+  --build build --protocol-upgrade --legacy-build "$BASE_BUILD" \
+  --out build/protocol-legacy-recovery
+```
+
+`BASE_BUILD` must contain the validator executable from a revision supporting only
+protocol versions through 2. The script records the old node's unsupported-version
+refusal and stationary head, checks that the other three validators keep finalizing,
+then restarts the old node with the current build on the same database. Recovery passes
+only when that node catches up and its seat signs a later certificate. Output directories
+must be new. The PID record includes both incarnations of the restarted node.
+This stays a manual run because it needs two builds; CI runs the ordinary transition
+with four current validators.
+
+Before voting to raise either ConfigParam 30 entry, every validator, full node
+and program that verifies finality proofs must run a build supporting the target
+version. This includes embedded verification libraries. Confirm readiness by
+build commit, not the global `supported_version` field of node build records.
+Keep canonical genesis at version 2; installing a build supporting version 3
+does not itself activate version 3.
+
+Before any live vote, the actual operator tool must successfully round-trip
+ConfigParam 30 proposals containing version 2 and version 3, preserving each
+proposal's cell hash through decoding and re-encoding. Test both masterchain and
+shard entries. Both successful round trips are prerequisites to voting; do not
+bypass value checks to submit a proposal. The `tosctl` on this revision cannot
+perform these required round trips yet. Wait for the separate ConfigParam 30
+codec update and verify it with the operator tool that will submit the vote.
+
+A build that does not support the activated version cannot validate subsequent
+blocks or finality proofs for the affected committee. A shard-only change leaves
+masterchain proof selection on the masterchain entry of ConfigParam 30.
+If validators with more than one third of the affected committee's weight have
+not upgraded, that committee stops finalizing. If the masterchain committee stops,
+a vote cannot undo the activation while the masterchain is stopped. These
+committee-specific effects do not relax the fleet-wide readiness requirement above.
+
+Rolling back the consensus version requires another vote. It works only while
+all nodes run builds supporting both versions and the chain can still finalize
+blocks. A binary rollback to a build that lacks the active version is not a
+protocol rollback. Rehearse the forward switch and rollback before a live vote.
 
 **API changes:**
 
@@ -365,9 +414,10 @@ TOS does not yet use semantic versioning. The current version identifiers are:
 |---|---|---|
 | Binary | Git commit hash | `8e4a75a9` |
 | API | OpenAPI spec version | `1.0.0` |
-| Protocol | ConfigParam 8 (global_version) | integer version number |
+| Global execution version | ConfigParam 8 (global_version) | integer version number |
+| Consensus protocol version | ConfigParam 30, per masterchain/shard entry | 0, 1, 2 or 3 |
 
-A formal semantic versioning policy may be introduced in Q3. Until then, binary compatibility is determined by the release notes and the protocol version is determined by ConfigParam 8.
+A formal semantic versioning policy may be introduced in Q3. Until then, binary compatibility is determined by the release notes. ConfigParam 8 selects the global execution version; ConfigParam 30 independently selects the consensus protocol version.
 
 ## 9. Stability Level of This Document
 

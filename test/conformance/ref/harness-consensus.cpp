@@ -440,6 +440,7 @@ td::Result<std::string> op_protocol_version(td::JsonObject &ctx) {
          ",\"use_new_db_names\":" + conformance::json_bool(config.use_new_db_names()) +
          ",\"observers_in_private_overlay\":" + conformance::json_bool(config.observers_in_private_overlay()) +
          ",\"enable_plumtree_broadcast\":" + conformance::json_bool(config.enable_plumtree_broadcast()) +
+         ",\"twostep_sign_overlay_id\":" + conformance::json_bool(config.twostep_sign_overlay_id()) +
          ",\"max_supported\":" + std::to_string(tos::NewConsensusConfig::MAX_SUPPORTED_PROTOCOL_VERSION) + "}";
 }
 

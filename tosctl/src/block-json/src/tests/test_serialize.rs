@@ -1220,6 +1220,7 @@ fn test_serialize_new_consensus_config_all_includes_new_timing_fields() {
 
     let cfg = NewConsensusConfigAll {
         mc: Some(SimplexConfig {
+            protocol_version: 0,
             use_quic: true,
             slots_per_leader_window: 4,
             noncritical_params: NoncriticalParams {
@@ -1227,8 +1228,10 @@ fn test_serialize_new_consensus_config_all_includes_new_timing_fields() {
                 no_empty_blocks_on_error_timeout_ms: 21_000,
                 ..Default::default()
             },
+            encoding: chain_block::SimplexConfigEncoding::V2(None),
         }),
         shard: Some(SimplexConfig {
+            protocol_version: 0,
             use_quic: false,
             slots_per_leader_window: 8,
             noncritical_params: NoncriticalParams {
@@ -1236,6 +1239,7 @@ fn test_serialize_new_consensus_config_all_includes_new_timing_fields() {
                 no_empty_blocks_on_error_timeout_ms: 22_000,
                 ..Default::default()
             },
+            encoding: chain_block::SimplexConfigEncoding::V2(None),
         }),
     };
 

@@ -1027,6 +1027,7 @@ fn test_accelerated_consensus_config() {
 #[test]
 fn test_simplex_config() {
     let config = SimplexConfig {
+        protocol_version: 0,
         slots_per_leader_window: 4,
         noncritical_params: NoncriticalParams {
             target_rate_ms: 300,
@@ -1044,6 +1045,7 @@ fn test_simplex_config() {
 #[test]
 fn test_simplex_config_with_quic() {
     let config = SimplexConfig {
+        protocol_version: 0,
         use_quic: true,
         slots_per_leader_window: 4,
         noncritical_params: NoncriticalParams {
@@ -1063,6 +1065,7 @@ fn test_simplex_config_with_quic() {
 #[test]
 fn test_new_consensus_config_all_both() {
     let mc_config = SimplexConfig {
+        protocol_version: 0,
         slots_per_leader_window: 4,
         noncritical_params: NoncriticalParams {
             target_rate_ms: 300,
@@ -1073,6 +1076,7 @@ fn test_new_consensus_config_all_both() {
         ..Default::default()
     };
     let shard_config = SimplexConfig {
+        protocol_version: 0,
         slots_per_leader_window: 8,
         noncritical_params: NoncriticalParams {
             target_rate_ms: 200,
@@ -1091,6 +1095,7 @@ fn test_new_consensus_config_all_both() {
 #[test]
 fn test_new_consensus_config_all_shard_only() {
     let shard_config = SimplexConfig {
+        protocol_version: 0,
         slots_per_leader_window: 8,
         noncritical_params: NoncriticalParams {
             target_rate_ms: 200,
@@ -1109,6 +1114,7 @@ fn test_new_consensus_config_all_shard_only() {
 #[test]
 fn test_new_consensus_config_all_mc_only() {
     let mc_config = SimplexConfig {
+        protocol_version: 0,
         slots_per_leader_window: 4,
         noncritical_params: NoncriticalParams {
             target_rate_ms: 300,
@@ -1134,9 +1140,298 @@ fn test_new_consensus_config_all_empty() {
 
 // ===================== simplex_config v2 serialization tests =====================
 
+fn simplex_wire_v2(flags: u8, entries: &BTreeMap<u8, u32>) -> Cell {
+    simplex_wire_v2_slots(flags, 4, entries)
+}
+
+fn simplex_wire_v2_slots(flags: u8, slots: u32, entries: &BTreeMap<u8, u32>) -> Cell {
+    let mut dictionary = HashmapE::with_bit_len(8);
+    for (&key, &value) in entries {
+        dictionary
+            .set(
+                SliceData::from_raw(vec![key], 8),
+                &SliceData::load_builder(value.write_to_new_cell().unwrap()).unwrap(),
+            )
+            .unwrap();
+    }
+    let mut cell = BuilderData::new();
+    cell.append_u8(0x22).unwrap();
+    cell.append_u8(flags).unwrap();
+    cell.append_u32(slots).unwrap();
+    dictionary.write_hashmap_data(&mut cell).unwrap();
+    cell.into_cell().unwrap()
+}
+
+#[test]
+fn simplex_slots_decode_matches_node_bound() {
+    for slots in [0, 1] {
+        for cell in [
+            build_v1_cell(false, 300, slots, 1000, 100),
+            simplex_wire_v2_slots(4, slots, &BTreeMap::new()),
+        ] {
+            let parsed = SimplexConfig::construct_from_cell(cell);
+            if slots == 0 {
+                assert!(parsed.unwrap_err().to_string().contains("slots_per_leader_window"));
+            } else {
+                assert_eq!(parsed.unwrap().slots_per_leader_window, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn simplex_slots_encode_matches_node_bound() {
+    for encoding in [SimplexConfigEncoding::Legacy, SimplexConfigEncoding::V2(None)] {
+        for slots in [0, 1] {
+            let config = SimplexConfig {
+                protocol_version: 0,
+                slots_per_leader_window: slots,
+                encoding: encoding.clone(),
+                ..Default::default()
+            };
+            let encoded = config.serialize();
+            if slots == 0 {
+                assert!(encoded.unwrap_err().to_string().contains("slots_per_leader_window"));
+            } else {
+                assert_eq!(
+                    SimplexConfig::construct_from_cell(encoded.unwrap())
+                        .unwrap()
+                        .slots_per_leader_window,
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn consensus_config_rejects_unknown_child_constructors() {
+    for tag in [0x20, 0x23, 0xff] {
+        for shard in [false, true] {
+            let mut child = BuilderData::new();
+            child.append_u8(tag).unwrap();
+            let mut outer = BuilderData::new();
+            outer.append_u8(0x10).unwrap();
+            outer.append_bit_bool(!shard).unwrap();
+            outer.append_bit_bool(shard).unwrap();
+            outer.checked_append_reference(child.into_cell().unwrap()).unwrap();
+            assert!(
+                NewConsensusConfigAll::construct_from_cell(outer.into_cell().unwrap()).is_err(),
+                "unknown child tag {tag:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn consensus_config_rejects_trailing_bits_and_references() {
+    let legacy = build_v1_cell(false, 300, 4, 1000, 100);
+    let v2 = simplex_wire_v2(4, &BTreeMap::new());
+    let outer = NewConsensusConfigAll::default().serialize().unwrap();
+    for (cell, wrapper) in [(legacy, false), (v2, false), (outer, true)] {
+        for reference in [false, true] {
+            let mut builder = SliceData::load_cell(cell.clone()).unwrap().as_builder().unwrap();
+            if reference {
+                builder.checked_append_reference(Cell::default()).unwrap();
+            } else {
+                builder.append_bit_one().unwrap();
+            }
+            let cell = builder.into_cell().unwrap();
+            let error = if wrapper {
+                NewConsensusConfigAll::construct_from_cell(cell).unwrap_err().to_string()
+            } else {
+                SimplexConfig::construct_from_cell(cell).unwrap_err().to_string()
+            };
+            assert!(error.contains("trailing"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn simplex_sparse_defaults_match_node() {
+    let expected = BTreeMap::from([
+        (0, 400),
+        (1, 1000),
+        (2, (1.2f32).to_bits()),
+        (3, 100_000),
+        (4, 1000),
+        (5, (1.2f32).to_bits()),
+        (6, 10_000),
+        (7, 10),
+        (8, 10_000),
+        (9, 50 << 17),
+        (10, 250),
+        (11, 5000),
+        (12, 10),
+        (13, 0),
+        (14, 15_000),
+        (15, 20),
+        (16, 1 << 17),
+    ]);
+    let cell = simplex_wire_v2(0, &BTreeMap::new());
+    let decoded = SimplexConfig::construct_from_cell(cell.clone()).unwrap();
+    assert_eq!(decoded.serialize().unwrap().repr_hash(), cell.repr_hash());
+    assert_eq!(decoded.noncritical_params.to_raw_map(), expected);
+}
+
+#[test]
+fn simplex_sparse_target_rate_edit_is_written() {
+    assert_sparse_edit_written(0, 2400);
+}
+
+#[test]
+fn simplex_sparse_certificate_gossip_edit_is_written() {
+    assert_sparse_edit_written(15, 21);
+}
+
+#[test]
+fn simplex_sparse_min_egress_edit_is_written() {
+    assert_sparse_edit_written(16, (1 << 17) + 1);
+}
+
+fn assert_sparse_edit_written(key: u8, value: u32) {
+    let mut decoded =
+        SimplexConfig::construct_from_cell(simplex_wire_v2(0, &BTreeMap::new())).unwrap();
+    decoded.noncritical_params.set(key, value);
+    let encoded = decoded.serialize().unwrap();
+    let parsed = SimplexConfig::construct_from_cell(encoded).unwrap();
+    assert_eq!(parsed.noncritical_params.to_raw_map().get(&key), Some(&value));
+    let SimplexConfigEncoding::V2(Some(dictionary)) = parsed.encoding else {
+        panic!("missing dictionary");
+    };
+    let mut stored =
+        dictionary.get(SliceData::from_raw(vec![key], 8)).unwrap().expect("edited key was omitted");
+    assert_eq!(u32::construct_from(&mut stored).unwrap(), value);
+}
+
+#[test]
+fn simplex_wire_round_trip_retains_version_and_dictionary() {
+    for version in 0..=3 {
+        for quic in [false, true] {
+            for entries in [
+                BTreeMap::new(),
+                BTreeMap::from([(0, 300), (255, 123456)]),
+                NoncriticalParams::default().to_raw_map(),
+            ] {
+                let cell = simplex_wire_v2(version << 1 | u8::from(quic), &entries);
+                let mut parsed = SimplexConfig::construct_from_cell(cell.clone()).unwrap();
+                assert_eq!(parsed.protocol_version, version);
+                assert_eq!(parsed.use_quic, quic);
+                assert_eq!(parsed.serialize().unwrap().repr_hash(), cell.repr_hash());
+                parsed.noncritical_params.target_rate_ms += 1;
+                let edited =
+                    SimplexConfig::construct_from_cell(parsed.serialize().unwrap()).unwrap();
+                assert_eq!(
+                    edited.noncritical_params.target_rate_ms,
+                    parsed.noncritical_params.target_rate_ms
+                );
+                let SimplexConfigEncoding::V2(Some(dictionary)) = edited.encoding else {
+                    panic!("decoded v2 dictionary missing");
+                };
+                let unknown = dictionary.get(SliceData::from_raw(vec![255], 8)).unwrap();
+                assert_eq!(unknown.is_some(), entries.contains_key(&255));
+                if let Some(mut value) = unknown {
+                    assert_eq!(u32::construct_from(&mut value).unwrap(), 123456);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn simplex_wire_round_trip_retains_legacy_constructor() {
+    for quic in [false, true] {
+        let legacy = build_v1_cell(quic, 300, 4, 1000, 100);
+        let shard = SimplexConfig::construct_from_cell(legacy.clone()).unwrap();
+        assert_eq!(shard.protocol_version, 0);
+        assert_eq!(shard.serialize().unwrap().repr_hash(), legacy.repr_hash());
+        let mc = SimplexConfig::construct_from_cell(simplex_wire_v2(4, &BTreeMap::new())).unwrap();
+        let mut all = NewConsensusConfigAll { mc: Some(mc), shard: Some(shard) };
+        all.mc.as_mut().unwrap().protocol_version = 3;
+        let proposed = all.serialize().unwrap();
+        assert_eq!(proposed.reference(1).unwrap().repr_hash(), legacy.repr_hash());
+        let decoded = NewConsensusConfigAll::construct_from_cell(proposed.clone()).unwrap();
+        assert_eq!(decoded.serialize().unwrap().repr_hash(), proposed.repr_hash());
+    }
+}
+
+#[test]
+fn legacy_noncritical_edits_must_be_representable() {
+    for quic in [false, true] {
+        let cell = build_v1_cell(quic, 300, 4, 1000, 100);
+        let parsed = SimplexConfig::construct_from_cell(cell.clone()).unwrap();
+        assert_eq!(parsed.serialize().unwrap().repr_hash(), cell.repr_hash());
+        // The cap is first so this case directly exercises a lost legacy edit.
+        for key in [3, 2, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16] {
+            let mut edited = parsed.clone();
+            let mut raw = edited.noncritical_params.to_raw_map();
+            *raw.get_mut(&key).unwrap() ^= 1;
+            edited.noncritical_params = NoncriticalParams::from_raw_map(&raw);
+            let error =
+                edited.serialize().expect_err("legacy edit was silently discarded").to_string();
+            assert!(error.contains("#21") && error.contains("cannot represent"), "{error}");
+            edited.encoding = SimplexConfigEncoding::V2(None);
+            let decoded = SimplexConfig::construct_from_cell(edited.serialize().unwrap()).unwrap();
+            assert_eq!(decoded.noncritical_params, edited.noncritical_params);
+        }
+        for key in [0, 1, 10] {
+            let mut edited = parsed.clone();
+            let mut raw = edited.noncritical_params.to_raw_map();
+            *raw.get_mut(&key).unwrap() ^= 1;
+            edited.noncritical_params = NoncriticalParams::from_raw_map(&raw);
+            let encoded = edited.serialize().unwrap();
+            assert_eq!(
+                SliceData::load_cell(encoded.clone()).unwrap().get_next_byte().unwrap(),
+                0x21
+            );
+            let decoded = SimplexConfig::construct_from_cell(encoded).unwrap();
+            assert_eq!(decoded.noncritical_params, edited.noncritical_params);
+        }
+    }
+}
+
+#[test]
+fn simplex_wire_reserved_flags_are_refused() {
+    for bit in 3..8 {
+        let error = SimplexConfig::construct_from_cell(simplex_wire_v2(1 << bit, &BTreeMap::new()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("reserved"), "{error}");
+    }
+    for bit in 1..8 {
+        let original = build_v1_cell(false, 300, 4, 1000, 100);
+        let mut slice = SliceData::load_cell(original).unwrap();
+        slice.get_next_byte().unwrap();
+        slice.get_next_byte().unwrap();
+        let mut builder = BuilderData::new();
+        builder.append_u8(0x21).unwrap();
+        builder.append_u8(1 << bit).unwrap();
+        builder.append_builder(&slice.as_builder().unwrap()).unwrap();
+        let error = SimplexConfig::construct_from_cell(builder.into_cell().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("reserved"), "{error}");
+    }
+}
+
+#[test]
+fn simplex_wire_refuses_unrepresentable_version() {
+    for version in [4, 255] {
+        let config = SimplexConfig { protocol_version: version, ..Default::default() };
+        assert!(config.serialize().unwrap_err().to_string().contains("protocol_version"));
+    }
+    let config = SimplexConfig {
+        protocol_version: 1,
+        encoding: SimplexConfigEncoding::Legacy,
+        ..Default::default()
+    };
+    assert!(config.serialize().unwrap_err().to_string().contains("legacy"));
+}
+
 #[test]
 fn test_simplex_config_v2_round_trip() {
     let config = SimplexConfig {
+        protocol_version: 0,
         use_quic: true,
         slots_per_leader_window: 8,
         noncritical_params: NoncriticalParams {
@@ -1166,6 +1461,7 @@ fn test_simplex_config_default_round_trip() {
 #[test]
 fn test_simplex_config_custom_noncritical_params() {
     let config = SimplexConfig {
+        protocol_version: 0,
         use_quic: true,
         slots_per_leader_window: 6,
         noncritical_params: NoncriticalParams {
@@ -1223,6 +1519,7 @@ fn test_deserialize_v1_cell_with_quic() {
 #[test]
 fn test_new_consensus_config_all_with_v2() {
     let config = SimplexConfig {
+        protocol_version: 0,
         use_quic: true,
         slots_per_leader_window: 8,
         noncritical_params: NoncriticalParams {
@@ -1245,6 +1542,7 @@ fn test_new_consensus_config_all_with_v2() {
 fn test_new_consensus_config_all_mixed_v1_mc_v2_shard() {
     let mc_cell = build_v1_cell(false, 300, 4, 1000, 100);
     let shard_config = SimplexConfig {
+        protocol_version: 0,
         slots_per_leader_window: 6,
         noncritical_params: NoncriticalParams {
             target_rate_ms: 500,

@@ -1098,6 +1098,7 @@ fn serialize_accelerator(acc: &AcceleratedConsensusConfig) -> Result<Value> {
 
 fn serialize_simplex_config(cfg: &SimplexConfig) -> Result<Value> {
     let mut map = Map::new();
+    serialize_field(&mut map, "protocol_version", cfg.protocol_version);
     if cfg.use_quic {
         serialize_field(&mut map, "use_quic", 1u32);
     }
@@ -1128,6 +1129,12 @@ fn serialize_simplex_config(cfg: &SimplexConfig) -> Result<Value> {
         &mut map,
         "standstill_max_egress_bytes_per_s",
         np.standstill_max_egress_bytes_per_s,
+    );
+    serialize_field(&mut map, "certificate_gossip_neighbors", np.certificate_gossip_neighbors);
+    serialize_field(
+        &mut map,
+        "standstill_min_egress_bytes_per_s",
+        np.standstill_min_egress_bytes_per_s,
     );
     serialize_field(&mut map, "max_leader_window_desync", np.max_leader_window_desync);
     serialize_field(&mut map, "bad_signature_ban_duration_ms", np.bad_signature_ban_duration_ms);

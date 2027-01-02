@@ -363,6 +363,10 @@
           "maximum": 4294967295,
           "description": "overlay_broadcast: the FEC broadcasts of one peer a member holds unchecked; no limit when 0 or absent"
         },
+        "sign_overlay_id": {
+          "type": "boolean",
+          "description": "overlay_broadcast: select the V2 two-step signature preimage and expose each signed to_sign value; absent means the frozen old form"
+        },
         "max_unauth_size": {
           "type": "integer",
           "minimum": 0,
@@ -1555,6 +1559,9 @@
                     "type": "string"
                   },
                   "canonical": {
+                    "$ref": "../common-v1.schema.json#/$defs/hex"
+                  },
+                  "to_sign": {
                     "$ref": "../common-v1.schema.json#/$defs/hex"
                   }
                 }

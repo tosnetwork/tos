@@ -18,6 +18,7 @@
 #include "adnl/adnl.h"
 #include "auto/tl/tos_api.hpp"
 #include "keyring/keyring.h"
+#include "keys/encryptor.h"
 #include "keys/keys.hpp"
 #include "overlay/overlay-manager.h"
 #include "overlay/overlay.hpp"
@@ -322,6 +323,44 @@ std::string message_type(td::Slice data) {
   }
 }
 
+// Reconstruct the V2 preimage from the packet and verify its actual signature before exposing
+// these bytes as a vector. The receiver also verifies and delivers through the production path.
+td::Result<std::string> overlay_bound_signed_bytes(td::Slice data, const td::Bits256 &overlay_id) {
+  auto body = data;
+  if (tos::fetch_tl_prefix<tos_api::overlay_messageWithExtra>(body, true).is_error()) {
+    body = data;
+    TRY_STATUS(tos::fetch_tl_prefix<tos_api::overlay_message>(body, true));
+  }
+  td::BufferSlice to_sign;
+  td::BufferSlice signature;
+  tos::PublicKey key;
+  if (message_type(data) == "overlay.broadcastTwostepSimple") {
+    TRY_RESULT(packet, tos::fetch_tl_object<tos_api::overlay_broadcastTwostepSimple>(body, true));
+    key = tos::PublicKey(packet->src_);
+    auto id = tos::get_tl_object_sha_bits256(tos::create_tl_object<tos_api::overlay_broadcastTwostep_id>(
+        packet->flags_, packet->date_, key.compute_short_id().bits256_value(), packet->src_adnl_id_,
+        td::sha256_bits256(packet->data_.as_slice()), static_cast<td::int32>(packet->data_.size()),
+        static_cast<td::int32>(packet->data_.size()), packet->extra_.clone()));
+    to_sign = tos::create_serialize_tl_object<tos_api::overlay_broadcastTwostepSimple_toSignV2>(overlay_id, id,
+                                                                                                packet->data_.clone());
+    signature = packet->signature_.clone();
+  } else if (message_type(data) == "overlay.broadcastTwostepFec") {
+    TRY_RESULT(packet, tos::fetch_tl_object<tos_api::overlay_broadcastTwostepFec>(body, true));
+    key = tos::PublicKey(packet->src_);
+    auto id = tos::get_tl_object_sha_bits256(tos::create_tl_object<tos_api::overlay_broadcastTwostep_id>(
+        packet->flags_, packet->date_, key.compute_short_id().bits256_value(), packet->src_adnl_id_, packet->data_hash_,
+        packet->data_size_, static_cast<td::int32>(packet->part_.size()), packet->extra_.clone()));
+    to_sign = tos::create_serialize_tl_object<tos_api::overlay_broadcastTwostepFec_toSignV2>(
+        overlay_id, id, packet->seqno_, packet->part_.clone());
+    signature = packet->signature_.clone();
+  } else {
+    return td::Status::Error("overlay-bound signed bytes require a two-step constructor");
+  }
+  TRY_RESULT(verifier, key.create_encryptor());
+  TRY_STATUS(verifier->check_signature(to_sign.as_slice(), signature.as_slice()));
+  return hex(to_sign.as_slice());
+}
+
 // Texts that open the overlay's log line for a message or broadcast it drops.
 constexpr td::Slice kDropMarkers[] = {
     "Failed to process broadcast",          "received message in private overlay from unknown source",
@@ -460,6 +499,13 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
   if (mode != "simple" && mode != "fec" && mode != "twostep" && mode != "plumtree") {
     return td::Status::Error("mode: simple, fec, twostep or plumtree required");
   }
+  bool sign_overlay_id = false;
+  if (ctx.has_field("sign_overlay_id")) {
+    TRY_RESULT_ASSIGN(sign_overlay_id, bool_field(ctx, "sign_overlay_id"));
+  }
+  if (sign_overlay_id && mode != "twostep") {
+    return td::Status::Error("sign_overlay_id: requires twostep mode");
+  }
   TRY_RESULT(max_unauth_size, uint32_field(ctx, "max_unauth_size"));
   TRY_RESULT(rule_flags, uint32_field(ctx, "flags"));
   TRY_RESULT(keys_value, array_field(ctx, "authorized_keys", 1024));
@@ -568,6 +614,7 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
         overlay::OverlayOptions options;
         if (mode == "twostep") {
           options.send_twostep_broadcast_ = true;
+          options.twostep_sign_overlay_id_ = sign_overlay_id;
         }
         if (mode == "plumtree") {
           options.enable_plumtree_broadcast_ = true;
@@ -701,9 +748,15 @@ td::Result<std::string> op_overlay_broadcast(td::JsonObject &ctx) {
 
   std::string emitted = "[";
   for (const auto &message : record->emitted) {
+    std::string signed_bytes;
+    const auto type = message_type(message.data);
+    if (sign_overlay_id && (type == "overlay.broadcastTwostepSimple" || type == "overlay.broadcastTwostepFec")) {
+      TRY_RESULT(bytes, overlay_bound_signed_bytes(message.data, overlay_id.bits256_value()));
+      signed_bytes = ",\"to_sign\":" + quote(bytes);
+    }
     emitted += (emitted.size() > 1 ? "," : "") + std::string("{\"src\":") + member_text(members, message.src) +
                ",\"dst\":" + member_text(members, message.dst) + ",\"via\":" + quote(message.via) +
-               ",\"type\":" + quote(message_type(message.data)) + ",\"canonical\":" + quote(hex(message.data)) + "}";
+               ",\"type\":" + quote(type) + ",\"canonical\":" + quote(hex(message.data)) + signed_bytes + "}";
   }
   emitted += "]";
   std::string delivered = "[";

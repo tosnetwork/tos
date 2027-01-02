@@ -21,6 +21,30 @@ class BranchConditionTests(unittest.TestCase):
         spec.loader.exec_module(cls.guard)
         cls.workflow = (path.parents[1] / ".github/workflows/branch-chain-python.yml").read_text()
 
+    def test_consensus_codec_tests_are_executed_in_the_rust_job(self):
+        body = re.search(
+            r"(?ms)^  rust-workspace-tests-compile:\s*\n(?P<body>.*?)(?=^  [\w-]+:\s*$|\Z)",
+            self.workflow,
+        ).group("body")
+        self.guard.validate_consensus_codec_tests(body)
+        for package, selection in (
+            ("chain_block", " config_params::tests"),
+            ("chain_block_json", ""),
+        ):
+            line = (
+                "        run: cargo test --manifest-path tosctl/src/Cargo.toml --locked "
+                f"-p {package} --lib{selection}\n"
+            )
+            self.assertEqual(body.count(line), 1)
+            for replacement in (
+                "",
+                line.replace("run:", "# run:"),
+                line.replace("test", "check", 1),
+            ):
+                with self.subTest(package=package, replacement=replacement):
+                    with self.assertRaisesRegex(RuntimeError, package):
+                        self.guard.validate_consensus_codec_tests(body.replace(line, replacement))
+
     def test_only_the_chain_job_can_skip_a_formal_pull_request(self):
         for old, new in (
             ("needs: proof-scope", "needs: rust-workspace-tests-compile"),

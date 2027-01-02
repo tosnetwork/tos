@@ -920,6 +920,18 @@ def validate_node_data_sync_modes(root: Path) -> None:
     require("self.describe(expected)?;" in service, "service start bypasses checked description")
 
 
+def validate_consensus_codec_tests(rust_job: str) -> None:
+    for package, selection in (("chain_block", " config_params::tests"), ("chain_block_json", "")):
+        command = (
+            "cargo test --manifest-path tosctl/src/Cargo.toml --locked "
+            f"-p {package} --lib{selection}"
+        )
+        require(
+            re.search(r"(?m)^        run: " + re.escape(command) + r"\s*$", rust_job) is not None,
+            f"consensus codec behavior gate is absent: {package}",
+        )
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     workflow = root / ".github/workflows/branch-chain-python.yml"
@@ -952,9 +964,21 @@ def main() -> int:
         is not None,
         "E04 exact cancellation and expiry behavior gate is absent",
     )
+    # Each chain run is its own exact step: the protocol three command contains the default
+    # command as a prefix, so a substring test would let one stand in for the other.
     require(
-        "uv run python test/integration/test_basic.py" in text,
+        re.search(r"(?m)^\s*run: uv run python test/integration/test_basic\.py\s*$", text)
+        is not None,
         "four-validator PQ chain regression is absent",
+    )
+    require(
+        re.search(
+            r"(?m)^\s*run: uv run python test/integration/test_basic\.py --protocol-version 3 "
+            r"--working-dir build/protocol-three-genesis\s*$",
+            text,
+        )
+        is not None,
+        "protocol three genesis and following full-node gate is absent",
     )
     require(
         "uv run python test/integration/test_json_rpc_without_wallet_index.py" in text,
@@ -1054,7 +1078,7 @@ def main() -> int:
         "uv run python test/integration/test_pq_consensus_key_rotation.py" in text,
         "real-engine PQ consensus key rotation gate is absent",
     )
-    real_state_ctest = "ctest --test-dir build --output-on-failure -R '^test-c04-real-state-proof$'"
+    real_state_ctest = "ctest --test-dir build --output-on-failure -R '^test-c04-real-state-proof(-protocol-three)?$'"
     require(
         re.search(rf"(?m)^\s*run: {re.escape(real_state_ctest)}\s*$", text) is not None,
         "real PQ predecessor and BlockProof component gate is absent",
@@ -1313,6 +1337,7 @@ def main() -> int:
         text,
     )
     require(rust_job is not None, "all-crate Rust test compilation job is absent")
+    validate_consensus_codec_tests(rust_job.group("body"))
     require(
         re.search(
             r"(?m)^\s*run: cargo check --manifest-path tosctl/src/Cargo.toml --workspace --tests --locked\s*$",

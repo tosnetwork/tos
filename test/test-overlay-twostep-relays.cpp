@@ -332,8 +332,8 @@ TEST(Twostep, CurrentRelaysAndObserverDelivery) {
 }
 
 // With the overlay-id-bound signing form on (as it is once the consensus protocol reaches 3),
-// a two-step broadcast still signs, relays and delivers end to end for both carriers. The
-// protocol-admission tests reject version 3, so without this the V2 sign-and-verify path is unrun.
+// a two-step broadcast still signs, relays and delivers end to end for both carriers. These
+// tests set the signing option directly, independent of protocol admission.
 TEST(Twostep, OverlayIdSignedDeliveryFec) {
   Fixture f(9, 9, {0, 1, 2, 3, 4, 5, 6, 9}, /*receiver_default=*/false, /*sender_default=*/false,
             /*authorize=*/true, /*twostep_sign=*/true);
