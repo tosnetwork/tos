@@ -232,10 +232,13 @@ bypass value checks to submit a proposal. The `tosctl` on this revision cannot
 perform these required round trips yet. Wait for the separate ConfigParam 30
 codec update and verify it with the operator tool that will submit the vote.
 
-A build that does not support the activated version stops at the activation
-block: it cannot validate subsequent blocks or finality proofs. If validators
-with more than one third of the weight have not upgraded, the chain stops and
-a vote cannot undo the activation while the chain is stopped.
+A build that does not support the activated version cannot validate subsequent
+blocks or finality proofs for the affected committee. A shard-only change leaves
+masterchain proof selection on the masterchain entry of ConfigParam 30.
+If validators with more than one third of the affected committee's weight have
+not upgraded, that committee stops finalizing. If the masterchain committee stops,
+a vote cannot undo the activation while the masterchain is stopped. These
+committee-specific effects do not relax the fleet-wide readiness requirement above.
 
 Rolling back the consensus version requires another vote. It works only while
 all nodes run builds supporting both versions and the chain can still finalize
