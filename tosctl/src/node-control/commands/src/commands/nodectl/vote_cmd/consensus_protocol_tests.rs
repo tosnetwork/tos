@@ -128,6 +128,14 @@ impl Fixture {
         cmd: &VoteOfferCreateCmd,
         fail_read: bool,
     ) -> Self {
+        Self::optional_sequence(currents.into_iter().map(Some).collect(), cmd, fail_read).await
+    }
+
+    async fn optional_sequence(
+        currents: Vec<Option<chain_block::Cell>>,
+        cmd: &VoteOfferCreateCmd,
+        fail_read: bool,
+    ) -> Self {
         let current = currents[0].clone();
         let listener =
             tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -138,7 +146,11 @@ impl Fixture {
         mandatory.mandatory_params.set(&0, &()).unwrap();
         let mut critical = ConfigParam10::new();
         critical.critical_params.set(&8, &()).unwrap();
-        let hash = if cmd.bind_current { Some(*current.repr_hash().as_slice()) } else { None };
+        let hash = if cmd.bind_current {
+            Some(current.as_ref().map(|cell| *cell.repr_hash().as_slice()).unwrap_or([0; 32]))
+        } else {
+            None
+        };
         let prepared = prepare_proposal(
             ProposalRequest {
                 param_id: 30,
@@ -158,7 +170,6 @@ impl Fixture {
             (9, mandatory.serialize().unwrap()),
             (10, critical.serialize().unwrap()),
             (11, ConfigVotingSetup::new(&setup(), &setup()).unwrap().serialize().unwrap()),
-            (30, current),
         ]);
         let server = tokio::spawn(async move {
             let mut current_reads = 0;
@@ -173,10 +184,16 @@ impl Fixture {
                 let result = match query["method"].as_str() {
                     Some("getConfigParam") => {
                         let id = query["params"]["config_id"].as_u64().unwrap();
-                        if id == 30 && fail_read {
+                        let current = &currents[current_reads.min(currents.len() - 1)];
+                        if id == 30 && (fail_read || current.is_none()) {
+                            let (code, reason) = if fail_read {
+                                (-32603, "INTERNAL_ERROR")
+                            } else {
+                                (-32004, "CONFIG_PARAM_ABSENT")
+                            };
                             let body = serde_json::json!({"jsonrpc":"2.0","id":query["id"],
-                                "error":{"code":-32603,"message":"current value unavailable",
-                                "data":{"schema_version":1,"reason":"INTERNAL_ERROR","retryable":false}}});
+                                "error":{"code":code,"message":"current value unavailable",
+                                "data":{"schema_version":1,"reason":reason,"retryable":false}}});
                             let body = body.to_string();
                             let response = format!(
                                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -186,7 +203,7 @@ impl Fixture {
                             continue;
                         }
                         if id == 30 {
-                            let cell = &currents[current_reads.min(currents.len() - 1)];
+                            let cell = current.as_ref().unwrap();
                             current_reads += 1;
                             config_response(cell)
                         } else {
@@ -338,15 +355,65 @@ async fn protocol_command_binding_and_rollout_share_one_changing_read() {
 }
 
 #[tokio::test]
+async fn protocol_command_first_proposal_binds_confirmed_absence_to_zero() {
+    use chain_block::{Deserializable, SliceData, UInt256};
+    // A present empty configuration needs its actual hash, not the absence sentinel.
+    for current in [None, Some(chain_block::NewConsensusConfigAll::default().serialize().unwrap())]
+    {
+        let expected = current.as_ref().map(|cell| cell.repr_hash()).unwrap_or_default();
+        for acknowledged in [true, false] {
+            let mut flags = vec!["--bind-current"];
+            if acknowledged {
+                flags.push("--assume-all-validators-upgraded");
+            }
+            let cmd = command(&value(3), &flags);
+            let fixture = Fixture::optional_sequence(vec![current.clone()], &cmd, false).await;
+            let mut binding = None;
+            let result = cmd
+                .run_with_proposal_observer(&fixture.path(), |prepared| {
+                    let mut proposal =
+                        SliceData::load_cell(prepared.body.reference(0).unwrap()).unwrap();
+                    assert_eq!(proposal.get_next_byte().unwrap(), 0xf3);
+                    assert_eq!(proposal.get_next_i32().unwrap(), 30);
+                    assert!(proposal.get_next_bit().unwrap());
+                    proposal.checked_drain_reference().unwrap();
+                    assert!(proposal.get_next_bit().unwrap());
+                    binding = Some(UInt256::construct_from(&mut proposal).unwrap());
+                })
+                .await;
+            assert_eq!(fixture.reads(30), 1);
+            if acknowledged {
+                result.expect("confirmed absence must allow the first proposal");
+                assert_eq!(binding.as_ref(), Some(&expected));
+                assert_eq!(fixture.quotes(), 1);
+            } else {
+                assert!(
+                    result.unwrap_err().to_string().contains("--assume-all-validators-upgraded")
+                );
+                assert!(binding.is_none());
+                assert_eq!(fixture.quotes(), 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn protocol_command_refuses_failed_or_undecodable_current_reads() {
-    for fail_read in [true, false] {
-        let current = if fail_read { value(2) } else { BuilderData::new().into_cell().unwrap() };
-        let cmd = command(&value(3), &["--assume-all-validators-upgraded", "--skip-value-check"]);
-        let fixture = Fixture::new(current, &cmd, fail_read).await;
-        let error = format!("{:#}", cmd.run(&fixture.path()).await.unwrap_err());
-        assert!(error.contains("current ConfigParam 30"), "{error}");
-        assert_eq!(fixture.reads(30), 1);
-        assert_eq!(fixture.quotes(), 0);
+    for bind in [false, true] {
+        for fail_read in [true, false] {
+            let current =
+                if fail_read { value(2) } else { BuilderData::new().into_cell().unwrap() };
+            let mut flags = vec!["--assume-all-validators-upgraded", "--skip-value-check"];
+            if bind {
+                flags.push("--bind-current");
+            }
+            let cmd = command(&value(3), &flags);
+            let fixture = Fixture::new(current, &cmd, fail_read).await;
+            let error = format!("{:#}", cmd.run(&fixture.path()).await.unwrap_err());
+            assert!(error.contains("current ConfigParam 30"), "{error}");
+            assert_eq!(fixture.reads(30), 1);
+            assert_eq!(fixture.quotes(), 0);
+        }
     }
 }
 

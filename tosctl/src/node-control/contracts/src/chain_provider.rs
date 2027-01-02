@@ -244,6 +244,11 @@ pub trait ChainProvider: Send + Sync {
         anyhow::bail!("exact config parameter cell is unsupported by this provider")
     }
 
+    /// Exact optional cell. None requires confirmed absence, never a failed read.
+    async fn get_optional_config_param_cell(&self, _param_id: u32) -> anyhow::Result<Option<Cell>> {
+        anyhow::bail!("optional raw config parameter read is unsupported by this provider")
+    }
+
     /// Missing is distinct from a transport or protocol error.
     async fn get_optional_config_param(
         &self,
@@ -486,6 +491,10 @@ impl ChainProvider for DefaultChainProvider {
 
     async fn get_config_param_cell(&self, param_id: u32) -> anyhow::Result<Cell> {
         self.client.get_config_param_cell(param_id).await
+    }
+
+    async fn get_optional_config_param_cell(&self, param_id: u32) -> anyhow::Result<Option<Cell>> {
+        self.client.get_optional_config_param_cell(param_id).await
     }
 
     async fn get_optional_config_param(

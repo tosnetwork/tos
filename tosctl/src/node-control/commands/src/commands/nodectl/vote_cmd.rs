@@ -432,18 +432,21 @@ impl VoteOfferCreateCmd {
 
         let consensus_binding = if self.param == 30 && self.bind_current {
             let current = chain
-                .get_config_param_cell(30)
+                .get_optional_config_param_cell(30)
                 .await
                 .context("cannot read current ConfigParam 30 for rollout and binding")?;
-            let decoded = ConfigParamEnum::construct_from_cell_and_number(current.clone(), 30)
+            let decoded = current
+                .as_ref()
+                .map(|cell| ConfigParamEnum::construct_from_cell_and_number(cell.clone(), 30))
+                .transpose()
                 .context("cannot decode current ConfigParam 30 for rollout and binding")?;
             check_consensus_protocol_rollout(
-                async { Ok(Some(decoded)) },
+                async { Ok(decoded) },
                 value.as_ref(),
                 self.assume_all_validators_upgraded,
             )
             .await?;
-            Some(*current.repr_hash().as_slice())
+            Some(current.map(|cell| *cell.repr_hash().as_slice()).unwrap_or([0; 32]))
         } else {
             if self.param == 30 {
                 check_consensus_protocol_rollout(
