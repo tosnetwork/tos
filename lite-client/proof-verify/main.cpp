@@ -7,15 +7,18 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <fcntl.h>
 #include <string>
-#include <sys/file.h>
-#include <unistd.h>
+#include <vector>
 
 #include "td/utils/logging.h"
 
+#include "file-compat.h"
 #include "material.h"
 #include "proof-verify.h"
+
+#ifdef _WIN32
+#include <shellapi.h>
+#endif
 
 namespace {
 
@@ -111,15 +114,15 @@ class StateLock {
  public:
   ~StateLock() {
     if (fd_ >= 0) {
-      ::close(fd_);
+      files::close(fd_);
     }
   }
   td::Status acquire(const std::string& path) {
-    fd_ = ::open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    fd_ = files::open_lock(path + ".lock");
     if (fd_ < 0) {
-      return td::Status::PosixError(errno, "cannot open live state lock");
+      return files::failure(errno, "cannot open live state lock");
     }
-    if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+    if (!files::lock(fd_)) {
       return td::Status::Error("live state record is in use by another verifier");
     }
     return td::Status::OK();
@@ -130,9 +133,9 @@ class StateLock {
 };
 
 td::Result<std::optional<LiveState>> load_state(const std::string& path, const Anchor& anchor) {
-  if (::access(path.c_str(), F_OK) != 0) {
+  if (!files::exists(path)) {
     if (errno != ENOENT) {
-      return td::Status::PosixError(errno, "cannot inspect live state record");
+      return files::failure(errno, "cannot inspect live state record");
     }
     // First live run for this anchor: nothing has been authenticated yet.
     LiveState state;
@@ -145,51 +148,57 @@ td::Result<std::optional<LiveState>> load_state(const std::string& path, const A
 }
 
 td::Status sync_directory_of(const std::string& path) {
+#ifdef _WIN32
+  // The replacement was written through; Windows has no call that flushes a directory.
+  (void)path;
+  return td::Status::OK();
+#else
   const auto slash = path.rfind('/');
   const std::string directory = slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash);
   int fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (fd < 0) {
-    return td::Status::PosixError(errno, "cannot open live state directory");
+    return files::failure(errno, "cannot open live state directory");
   }
   const bool synced = ::fsync(fd) == 0;
   const int sync_errno = errno;
   const bool closed = ::close(fd) == 0;
   if (!synced) {
-    return td::Status::PosixError(sync_errno, "cannot sync live state directory");
+    return files::failure(sync_errno, "cannot sync live state directory");
   }
   if (!closed) {
     return td::Status::Error("cannot close live state directory");
   }
   return td::Status::OK();
+#endif
 }
 
 td::Status commit_state(const std::string& path, const LiveState& state) {
   const auto temporary = path + ".tmp";
-  ::unlink(temporary.c_str());
-  int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  files::remove(temporary);
+  int fd = files::create_new(temporary);
   if (fd < 0) {
-    return td::Status::PosixError(errno, "cannot create live state record");
+    return files::failure(errno, "cannot create live state record");
   }
   auto text = render_state(state) + "\n";
   std::size_t done = 0;
   while (done < text.size()) {
-    auto written = ::write(fd, text.data() + done, text.size() - done);
+    auto written = files::write(fd, text.data() + done, text.size() - done);
     if (written < 0 && errno == EINTR) {
       continue;
     }
     if (written <= 0) {
-      ::close(fd);
+      files::close(fd);
       return td::Status::Error("cannot write live state record");
     }
     done += static_cast<std::size_t>(written);
   }
-  const bool synced = ::fsync(fd) == 0;
-  const bool closed = ::close(fd) == 0;
+  const bool synced = files::sync(fd);
+  const bool closed = files::close(fd);
   if (!synced || !closed) {
     return td::Status::Error("cannot flush live state record");
   }
-  if (::rename(temporary.c_str(), path.c_str()) != 0) {
-    return td::Status::PosixError(errno, "cannot commit live state record");
+  if (!files::replace(temporary, path)) {
+    return files::failure(errno, "cannot commit live state record");
   }
   // The replacement is durable only once the directory entry is: without this
   // a power loss can bring back the previous head and reopen a rollback.
@@ -301,6 +310,31 @@ int run_verify(int argc, char** argv) {
 
 int main(int argc, char** argv) {
   SET_VERBOSITY_LEVEL(VERBOSITY_NAME(FATAL));
+#ifdef _WIN32
+  // The narrow arguments are in the code page of the machine and can lose
+  // characters of a path. Take the real ones, as UTF-8.
+  int count = 0;
+  wchar_t** wide = ::CommandLineToArgvW(::GetCommandLineW(), &count);
+  if (wide == nullptr) {
+    return refuse("the command line cannot be read", kExitUsage);
+  }
+  std::vector<std::string> arguments;
+  for (int i = 0; i < count; ++i) {
+    auto text = td::from_wstring(wide[i]);
+    if (text.is_error()) {
+      return refuse("an argument is not valid text", kExitUsage);
+    }
+    arguments.push_back(text.move_as_ok());
+  }
+  ::LocalFree(wide);
+  std::vector<char*> pointers;
+  for (auto& text : arguments) {
+    pointers.push_back(text.data());
+  }
+  argc = static_cast<int>(pointers.size());
+  pointers.push_back(nullptr);
+  argv = pointers.data();
+#endif
   if (argc < 2) {
     return refuse(usage, kExitUsage);
   }

@@ -25,6 +25,11 @@ CONTENT = BINARIES | {
 }
 PLATFORMS = ("linux-x86_64", "linux-arm64", "macos-arm64")
 PROOF_FIXTURE = Path("test/pq-native/data/proof-verify-real")
+GOLDEN_FIXTURE = (
+    Path(__file__).resolve().parent.parent
+    / "tosctl/src/node-control/commands/tests/fixtures/owner-orders/golden-wallets.json"
+)
+OTHER_WORDS = "abandon " * 11 + "amateur"
 LINUX_LIBRARIES = {
     "ld-linux-x86-64.so.2",
     "ld-linux-aarch64.so.1",
@@ -168,12 +173,45 @@ def smoke_wallet(cli, private):
         require(
             len(bytes.fromhex(enrolled["primary_key"])) == public_key_bytes, "wrong wallet key size"
         )
-        require(words.stat().st_mode & 0o777 == 0o600, "wallet backup is not private")
+        # Windows has no such mode.
+        private_mode = os.name == "nt" or words.stat().st_mode & 0o777 == 0o600
+        require(private_mode, "wallet backup is not private")
         run(cli, "wallet", "self-pay-restore", *options, env=restore_env)
         require(restored_vault.is_file(), "wallet recovery produced no vault")
     require(
         "--proof-config" in run(cli, "wallet", "self-pay-send", "--help"), "missing payment command"
     )
+
+
+def golden_wallets(cli, private):
+    """The program derives from known words the keys that other software derived.
+
+    `self-pay-restore` stores nothing for words whose keys are not those of the identity.
+    """
+    golden = json.loads(GOLDEN_FIXTURE.read_bytes())
+    config = private / "golden.json"
+    run(cli, "config", "generate", "-o", config)
+    for name, phrase, status in (("golden", golden["words"], 0), ("other", OTHER_WORDS, 1)):
+        words = private / f"{name}-words"
+        words.touch(mode=0o600)
+        words.write_text(phrase)
+        for wallet in golden["wallets"]:
+            algorithm, identity = wallet["algorithm"], private / f"{wallet['algorithm']}.json"
+            identity.write_text(json.dumps(wallet["identity"]))
+            vault = private / f"{name}-{algorithm}.vault"
+            env = {
+                **os.environ,
+                "VAULT_URL": f"file://{vault}?master_key={secrets.token_hex(32)}",
+            }
+            options = ("--quantum-identity", identity, "--mnemonic-backup-file", words)
+            answer = run(
+                cli, "wallet", "self-pay-restore", *options, "-c", config, env=env, status=status
+            )
+            require(vault.is_file() == (status == 0), f"{algorithm}: wrong vault, {name} words")
+            require(
+                answer.split() == ([wallet["identity"]["address"]] if status == 0 else []),
+                f"{algorithm}: wrong address, {name} words",
+            )
 
 
 def verify_package(archive, platform, commit, default_cli):
@@ -250,6 +288,7 @@ def verify_package(archive, platform, commit, default_cli):
             refused.get("status") == "refused", "packaged proof verifier accepted another block"
         )
         smoke_wallet(cli, directory)
+        golden_wallets(cli, directory)
     return {
         "archive_sha256": digest(archive),
         "commit": commit,

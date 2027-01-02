@@ -1252,8 +1252,8 @@ td::Result<LiveState> parse_state(td::Slice json) {
   TRY_RESULT(value, decode_json(json, storage));
   auto& object = value.get_object();
   TRY_STATUS(only_fields(object, {"interface", "anchor", "head", "key_block"}, "live state"));
-  TRY_RESULT(interface, required_string(object, "interface"));
-  if (interface != kStateInterface) {
+  TRY_RESULT(stated_interface, required_string(object, "interface"));
+  if (stated_interface != kStateInterface) {
     return td::Status::Error("live state record has another interface version");
   }
   const auto* anchor_value = field(object, "anchor");

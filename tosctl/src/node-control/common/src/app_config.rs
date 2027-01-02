@@ -1347,6 +1347,14 @@ impl AppConfig {
     /// directory keeps its identity across rename. Drop the handle before any RPC.
     pub fn lock_for_update(path: &Path) -> anyhow::Result<fs::File> {
         let parent = secrets_vault::private_file::prepare_parent(path)?;
+        // A directory cannot be opened as a file on Windows, so a file in it is locked.
+        #[cfg(windows)]
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(parent.join(".config-update.lock"))?;
+        #[cfg(not(windows))]
         let lock = fs::File::open(parent)?;
         lock.lock().context("lock configuration directory")?;
         Ok(lock)
@@ -1369,6 +1377,12 @@ impl AppConfig {
         Self::parse(&data, &file_ext, &path.display().to_string())
     }
 
+    #[cfg(windows)]
+    pub fn load_fd(_fd: i32, _format: &str) -> anyhow::Result<Self> {
+        anyhow::bail!("a configuration descriptor is not supported on Windows; name a file")
+    }
+
+    #[cfg(not(windows))]
     pub fn load_fd(fd: i32, format: &str) -> anyhow::Result<Self> {
         use std::io::Read;
         use std::os::fd::FromRawFd;

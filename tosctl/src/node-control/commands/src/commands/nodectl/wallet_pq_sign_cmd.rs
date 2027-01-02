@@ -97,9 +97,9 @@ pub(super) fn write_submission(
             "signed output readback mismatch"
         );
     }
-    std::fs::File::open(output_dir)?.sync_all()?;
+    secrets_vault::private_file::sync_directory(output_dir)?;
     let parent =
         output_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    std::fs::File::open(parent)?.sync_all()?;
+    secrets_vault::private_file::sync_directory(parent)?;
     Ok(())
 }

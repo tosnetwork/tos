@@ -56,6 +56,7 @@ impl CommandManager {
                 cmd.run().await?;
                 Ok(None)
             }
+            #[cfg(unix)]
             Commands::Backup(cmd) => {
                 cmd.run().await?;
                 Ok(None)

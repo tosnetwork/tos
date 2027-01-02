@@ -27,6 +27,10 @@ target_link_libraries(proof-verify-core PUBLIC proof-material-acquisition lite-c
 
 add_executable(tos-proof-verify main.cpp)
 target_link_libraries(tos-proof-verify PRIVATE proof-verify-core)
+if(WIN32)
+  # CommandLineToArgvW
+  target_link_libraries(tos-proof-verify PRIVATE shell32)
+endif()
 
 install(TARGETS tos-proof-verify RUNTIME DESTINATION bin)
 

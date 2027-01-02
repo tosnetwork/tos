@@ -18,6 +18,7 @@ on:
       - '.github/scripts/ubuntu-install.sh'
       - 'scripts/install-llvm-toolchain.sh'
       - 'scripts/keys/apt-llvm-org.asc'
+      - 'scripts/offline-wallet-golden.py'
       - "tl/generate/scheme/**"
       - "tosctl/src/tl/**"
       - "scripts/check-tl-single-source.py"
@@ -112,6 +113,7 @@ on:
       - '.github/scripts/ubuntu-install.sh'
       - 'scripts/install-llvm-toolchain.sh'
       - 'scripts/keys/apt-llvm-org.asc'
+      - 'scripts/offline-wallet-golden.py'
       - "tl/generate/scheme/**"
       - "tosctl/src/tl/**"
       - "scripts/check-tl-single-source.py"
@@ -498,6 +500,18 @@ jobs:
         # that broke four deploy sandbox tests showed up here as three stale
         # hash assertions and nothing else.
         run: cargo test --manifest-path tosctl/src/Cargo.toml -p contracts --locked --no-fail-fast
+
+      - name: Golden vectors of the offline wallet against the vendored OpenSSL
+        env:
+          OPENSSL: ${{ github.workspace }}/build/third-party/openssl/bin/openssl
+        run: python3 scripts/offline-wallet-golden.py check
+
+      - name: The built proof verifier, started as the commands start it
+        env:
+          TOS_PROOF_VERIFY: ${{ github.workspace }}/build/lite-client/proof-verify/tos-proof-verify
+        run: |
+          cargo test --manifest-path tosctl/src/Cargo.toml -p contracts --locked \
+            --test proof_verifier_process -- --ignored
 
       - name: Verify v17 self-pay admission, recovery and paid execution
         env:

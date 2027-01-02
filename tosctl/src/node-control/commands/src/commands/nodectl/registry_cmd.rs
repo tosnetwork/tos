@@ -9,7 +9,7 @@
 //! number, one of them is not sent, and its run says so.
 mod live;
 mod relay;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 use super::config_wallet_cmd::resolve_pool_address;
@@ -30,11 +30,12 @@ use contracts::{
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     net::SocketAddrV4,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -386,13 +387,11 @@ impl Journal {
         let path = beside(&format!("network{network}.json"));
         secrets_vault::private_file::prepare_parent(&path)?;
         let lock_path = beside(&format!("network{network}.lock"));
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let lock = options
             .open(&lock_path)
             .with_context(|| format!("cannot open the lock file {}", lock_path.display()))?;
         fs2::FileExt::try_lock_exclusive(&lock).with_context(|| {

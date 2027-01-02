@@ -367,14 +367,14 @@ pub async fn wait_for_seqno_change(
 
 /// A file vault in a private temporary directory, for tests that need keys
 /// stored the way an operator stores them.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod test_vault {
     use secrets_vault::{
         types::{algorithm::Algorithm, secret_id::SecretId, secret_spec::SecretSpec},
         vault::SecretVault,
         vault_builder::SecretVaultBuilder,
     };
-    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+    use std::sync::Arc;
 
     /// A closed vault file: it is locked while open, so it is opened only
     /// where a test needs it.
@@ -394,10 +394,13 @@ pub(crate) mod test_vault {
     #[allow(clippy::await_holding_lock, reason = "keep forks outside the fixture's open and drop")]
     pub(crate) async fn with_ed25519_keys(keys: &[(&str, bool)]) -> TestVault {
         let _guard = process_test_guard();
+        #[cfg(unix)]
         let dir = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir()
             .expect("tempdir");
+        #[cfg(not(unix))]
+        let dir = tempfile::tempdir().expect("tempdir");
         let url = format!(
             "file://{}?master_key={}",
             dir.path().join("vault.json").display(),

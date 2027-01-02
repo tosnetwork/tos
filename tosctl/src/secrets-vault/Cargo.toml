@@ -88,7 +88,7 @@ chain_block = { path = '../block', optional = true }
 memsec = "0.7"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["memoryapi", "winnt"] }
+winapi = { version = "0.3", features = ["fileapi", "memoryapi", "processthreadsapi", "winbase", "winnt"] }
 
 [dev-dependencies]
 scopeguard = "1"

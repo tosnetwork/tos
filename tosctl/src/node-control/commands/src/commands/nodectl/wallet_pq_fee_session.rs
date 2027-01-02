@@ -149,9 +149,9 @@ fn put(directory: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
         bounded_public_file(&path, bytes.len())? == bytes,
         "fee output readback mismatch"
     );
-    std::fs::File::open(directory)?.sync_all()?;
+    secrets_vault::private_file::sync_directory(directory)?;
     let parent = directory.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    std::fs::File::open(parent)?.sync_all()?;
+    secrets_vault::private_file::sync_directory(parent)?;
     Ok(())
 }
 

@@ -1,5 +1,6 @@
 // Copyright 2026 TOS Blockchain Teams. SPDX-License-Identifier: GPL-3.0-only
 //! Encrypted fee-seed records. Journal state remains separate and mandatory.
+#[cfg(unix)]
 use crate::{
     lms_fee_journal::{FeeJournal, SignedFeeMessage},
     wallet_quantum_fee::FeePayload,
@@ -95,6 +96,8 @@ async fn load_bound(
     Ok(seed)
 }
 
+// The journal keeps its file by Unix means.
+#[cfg(unix)]
 impl FeeJournal {
     /// Select the authentication path from a validated public tree using the
     /// proof-bound journal plan. Reject a different tree before key loading.

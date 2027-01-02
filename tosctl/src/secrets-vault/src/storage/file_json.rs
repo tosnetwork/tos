@@ -223,6 +223,7 @@ impl FileJsonStorage {
     // deleting it would let a new opener lock a different inode concurrently.
     fn acquire_writer(requested: &Path) -> anyhow::Result<(PathBuf, std::fs::File)> {
         let (path, lock_path) = Self::persistence_paths(requested)?;
+        crate::private_file::refuse_other_names(&path)?;
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) => {
                 anyhow::ensure!(

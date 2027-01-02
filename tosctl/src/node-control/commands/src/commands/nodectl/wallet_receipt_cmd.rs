@@ -13,7 +13,6 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::{
     io::Read as _,
-    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -63,11 +62,16 @@ fn digest(text: &str) -> anyhow::Result<[u8; 32]> {
 }
 
 fn bounded(path: &Path, limit: usize) -> anyhow::Result<Vec<u8>> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .context("cannot open receipt input")?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(not(unix))]
+    anyhow::ensure!(!std::fs::symlink_metadata(path)?.is_symlink(), "receipt input is a link");
+    let mut file = options.open(path).context("cannot open receipt input")?;
     let meta = file.metadata()?;
     anyhow::ensure!(meta.is_file() && meta.len() <= limit as u64, "receipt input bound");
     let mut bytes = Vec::new();
@@ -447,6 +451,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn receipt_input_refuses_symlink_nonregular_and_oversize() {
         let dir = tempfile::tempdir().expect("tempdir");

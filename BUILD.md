@@ -248,8 +248,14 @@ package refuses a missing file, a tool whose `-V` does not report the commit,
 and any DLL other than Windows' own, the Microsoft C/C++ runtime (the Visual
 C++ 2015-2022 Redistributable, which a target machine needs) and the DLLs it
 ships. The artifact joins the release once the workflow has succeeded on a tag
-([release policy](doc/tos-release-policy.md)). `tosctl` is not part of the
-Windows build.
+([release policy](doc/tos-release-policy.md)).
+
+`assembly\native\build-windows-wallet-tools.bat build` builds the two programs
+of an offline signing machine, `tosctl.exe` with the Quantum wallet commands
+and `tos-proof-verify.exe`, into `build-windows-wallet\`; with `test` it runs
+the wallet tests. It also needs the pinned Rust toolchain. `tosctl` is not
+supported on Windows for anything else
+([release policy](doc/tos-release-policy.md#windows-wallet-tools)).
 
 ## Android toslib Build
 

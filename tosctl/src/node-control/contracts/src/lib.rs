@@ -55,7 +55,7 @@ pub mod service_actor;
 pub mod service_actor_token;
 pub mod settlement_assets;
 pub mod shielded_pool;
-#[cfg(all(unix, feature = "native-wallet-vault"))]
+#[cfg(feature = "native-wallet-vault")]
 pub mod signing_ledger;
 pub mod smart_contract;
 pub mod stack_utils;

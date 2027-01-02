@@ -269,7 +269,7 @@ pub(super) fn replace_identity(path: &Path, identity: &Identity) -> anyhow::Resu
     temporary.write_all(b"\n")?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
-    File::open(directory)?.sync_all()?;
+    secrets_vault::private_file::sync_entry(path)?;
     Ok(())
 }
 
@@ -281,14 +281,14 @@ fn write_identity(path: &Path, identity: &Identity) -> anyhow::Result<()> {
     temporary.write_all(b"\n")?;
     temporary.as_file().sync_all()?;
     temporary.persist_noclobber(path)?;
-    File::open(directory)?.sync_all()?;
+    secrets_vault::private_file::sync_entry(path)?;
     Ok(())
 }
 
 pub(super) fn unused_output(path: &Path) -> anyhow::Result<PathBuf> {
     let name = path.file_name().context("wallet output must name a file")?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let target = parent.canonicalize()?.join(name);
+    let target = secrets_vault::private_file::resolve(parent)?.join(name);
     match target.symlink_metadata() {
         Ok(_) => anyhow::bail!("wallet output already exists: {}", target.display()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(target),
@@ -932,7 +932,7 @@ impl SendCmd {
         temporary.write_all(&boc)?;
         temporary.as_file().sync_all()?;
         temporary.persist_noclobber(&self.output)?;
-        File::open(directory)?.sync_all()?;
+        secrets_vault::private_file::sync_entry(&self.output)?;
         println!("message_hash {}", hex::encode(message.repr_hash().as_array()));
         if let Some(pin) = pin {
             payment_deadline(checkpoint_time, std::time::UNIX_EPOCH.elapsed()?.as_secs())?;
@@ -1178,7 +1178,7 @@ fn write_successor(path: &Path, address: &str, keys: &Birth) -> anyhow::Result<S
     temporary.write_all(b"\n")?;
     temporary.as_file().sync_all()?;
     temporary.persist_noclobber(path)?;
-    File::open(directory)?.sync_all()?;
+    secrets_vault::private_file::sync_entry(path)?;
     Ok(successor)
 }
 
@@ -1208,10 +1208,22 @@ pub(super) async fn enroll_fixture(
     vault_url: &str,
     identity_path: &Path,
     profile: Profile,
-    (global_id, network): (i32, [u8; 32]),
+    network: (i32, [u8; 32]),
     pools: Vec<PoolRecord>,
 ) -> anyhow::Result<()> {
-    let master = [0x5a; 32];
+    enroll_master_fixture(vault_url, identity_path, profile, network, pools, [0x5a; 32]).await
+}
+
+/// The same from the master key of chosen words.
+#[cfg(all(test, feature = "owner-order-tests"))]
+pub(super) async fn enroll_master_fixture(
+    vault_url: &str,
+    identity_path: &Path,
+    profile: Profile,
+    (global_id, network): (i32, [u8; 32]),
+    pools: Vec<PoolRecord>,
+    master: [u8; 32],
+) -> anyhow::Result<()> {
     let birth = birth_from_master(profile, &master, derive_context(global_id, network, 7))?;
     let identity = Identity {
         schema: identity_schema(profile).to_owned(),

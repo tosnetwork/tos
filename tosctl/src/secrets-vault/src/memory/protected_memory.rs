@@ -8,8 +8,6 @@
  */
 
 use crate::crypto::prng::Prng;
-#[cfg(windows)]
-use std::alloc::Layout;
 use std::{
     fmt::{Debug, Formatter},
     ops::{Deref, DerefMut},
@@ -96,77 +94,110 @@ impl PlatformMemory for ProtectedMemoryInner {
 }
 
 #[cfg(windows)]
+mod windows_memory {
+    pub use winapi::um::{
+        memoryapi::{VirtualAlloc, VirtualFree, VirtualLock, VirtualProtect, VirtualUnlock},
+        winnt::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE},
+    };
+    use winapi::um::{
+        processthreadsapi::GetCurrentProcess,
+        winbase::{GetProcessWorkingSetSize, SetProcessWorkingSetSize},
+    };
+
+    pub const PAGE_SIZE: usize = 4096;
+
+    /// A process may lock about as many pages as the minimum of its working set,
+    /// which starts near 200 KiB. Raises both bounds by `size` and some room.
+    pub fn allow_more_locked(size: usize) -> bool {
+        const ROOM: usize = 1 << 20;
+        let (mut minimum, mut maximum) = (0, 0);
+        // SAFETY: the pseudo handle needs no closing and both results are ours.
+        unsafe {
+            let process = GetCurrentProcess();
+            if GetProcessWorkingSetSize(process, &mut minimum, &mut maximum) == 0 {
+                return false;
+            }
+            let more = size.saturating_add(ROOM);
+            SetProcessWorkingSetSize(
+                process,
+                minimum.saturating_add(more),
+                maximum.saturating_add(more),
+            ) != 0
+        }
+    }
+}
+
+#[cfg(windows)]
 impl PlatformMemory for ProtectedMemoryInner {
     fn alloc_page(size: usize) -> anyhow::Result<(NonNull<[u8]>, usize)> {
-        unsafe {
-            let page_size = 4096;
-            let num_pages = size.div_ceil(page_size);
-            let size_to_allocate = num_pages * page_size;
-
-            let layout = Layout::from_size_align(size_to_allocate, page_size)
-                .map_err(|e| anyhow::anyhow!("Layout creation failed: {}", e))?;
-
-            let ptr = std::alloc::alloc(layout);
-            if ptr.is_null() {
-                anyhow::bail!("Memory allocation failed");
-            }
-
-            let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, size_to_allocate);
-            let non_null = NonNull::new(slice_ptr)
-                .ok_or_else(|| anyhow::anyhow!("Failed to create NonNull pointer"))?;
-
-            Ok((non_null, size_to_allocate))
-        }
+        use windows_memory::*;
+        // An empty secret has a page too: a region of no size cannot be had.
+        let size_to_allocate = size
+            .max(1)
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or_else(|| anyhow::anyhow!("size overflow"))?;
+        // SAFETY: a new private region of whole pages, checked for null below.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null_mut(),
+                size_to_allocate,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        NonNull::new(std::ptr::slice_from_raw_parts_mut(ptr as *mut u8, size_to_allocate))
+            .map(|ptr| (ptr, size_to_allocate))
+            .ok_or_else(|| {
+                anyhow::anyhow!("VirtualAlloc failed: {}", std::io::Error::last_os_error())
+            })
     }
 
     fn free_page(ptr: NonNull<[u8]>) {
+        // SAFETY: the region came from VirtualAlloc and is released whole, once.
         unsafe {
-            let size = ptr.len();
-            let page_size = 4096;
-            let layout = Layout::from_size_align_unchecked(size, page_size);
-            std::alloc::dealloc(ptr.as_ptr() as *mut u8, layout);
+            windows_memory::VirtualFree(ptr.as_ptr() as *mut _, 0, windows_memory::MEM_RELEASE);
         }
     }
 
-    fn protect_page(_ptr: NonNull<[u8]>, _writable: bool, _readable: bool) -> anyhow::Result<()> {
-        /*unsafe {
-            let protect = match (readable, writable) {
-                (false, false) => PAGE_NOACCESS,
-                (true, false) => PAGE_READONLY,
-                (true, true) => PAGE_READWRITE,
-                (false, true) => PAGE_READWRITE, // Windows doesn't have write-only
-            };
-
-            let mut old_protect = 0u32;
-            if VirtualProtect(ptr.as_ptr() as *mut _, ptr.len(), protect, &mut old_protect) == 0 {
-                anyhow::bail!("protect_page: VirtualProtect failed: {}", io::Error::last_os_error())
-            }
-            Ok(())
-        }*/
+    fn protect_page(ptr: NonNull<[u8]>, writable: bool, readable: bool) -> anyhow::Result<()> {
+        use windows_memory::*;
+        let protect = match (readable, writable) {
+            // Windows takes a page that nobody may access out of the working set, which
+            // also ends its lock, and may then write it to the page file. So a secret at
+            // rest stays readable to this process: that it never reaches the disk counts
+            // for more here than a stray read being stopped.
+            (_, false) => PAGE_READONLY,
+            // There is no write-only page.
+            (_, true) => PAGE_READWRITE,
+        };
+        let mut previous = 0u32;
+        // SAFETY: the region is ours and a whole number of pages.
+        if unsafe { VirtualProtect(ptr.as_ptr() as *mut _, ptr.len(), protect, &mut previous) } == 0
+        {
+            anyhow::bail!("VirtualProtect failed: {}", std::io::Error::last_os_error())
+        }
         Ok(())
     }
 
-    fn lock_page(_ptr: NonNull<[u8]>, _size: usize) -> anyhow::Result<()> {
-        /*
+    fn lock_page(ptr: NonNull<[u8]>, size: usize) -> anyhow::Result<()> {
+        use windows_memory::*;
+        let address = ptr.as_ptr() as *mut _;
+        // SAFETY: the region is ours and accessible while it is being locked.
         unsafe {
-            if VirtualLock(ptr.as_ptr() as *mut _, size) == 0 {
-                anyhow::bail!("VirtualLock failed: {}", io::Error::last_os_error())
+            if VirtualLock(address, size) == 0
+                && !(allow_more_locked(size) && VirtualLock(address, size) != 0)
+            {
+                anyhow::bail!("VirtualLock failed: {}", std::io::Error::last_os_error())
             }
-            Ok(())
         }
-        */
         Ok(())
     }
 
-    fn unlock_page(_ptr: NonNull<[u8]>, _size: usize) -> anyhow::Result<()> {
-        /*
-        unsafe {
-            if VirtualUnlock(ptr.as_ptr() as *mut _, size) == 0 {
-                anyhow::bail!("VirtualUnlock failed: {}", io::Error::last_os_error())
-            }
-            Ok(())
+    fn unlock_page(ptr: NonNull<[u8]>, size: usize) -> anyhow::Result<()> {
+        // SAFETY: the region is ours and was locked with this size.
+        if unsafe { windows_memory::VirtualUnlock(ptr.as_ptr() as *mut _, size) } == 0 {
+            anyhow::bail!("VirtualUnlock failed: {}", std::io::Error::last_os_error())
         }
-        */
         Ok(())
     }
 }
@@ -222,6 +253,12 @@ impl ProtectedMemoryInner {
 
         Self::protect_page(self.ptr, true, true)?; // ReadWrite
         Self::protect_page(new_ptr, true, true)?; // ReadWrite
+                                                  // Before the secret is in it.
+        if let Err(error) = Self::lock_page(new_ptr, new_size_allocated) {
+            Self::free_page(new_ptr);
+            Self::protect_page(self.ptr, false, false)?; // NoAccess
+            return Err(error);
+        }
 
         unsafe {
             copy_nonoverlapping(
@@ -239,7 +276,6 @@ impl ProtectedMemoryInner {
             Self::memzero(self.ptr.as_ptr() as *mut u8, self.size_allocated);
         }
 
-        Self::lock_page(new_ptr, new_size_allocated)?;
         Self::unlock_page(self.ptr, self.size_allocated).ok();
         Self::free_page(self.ptr);
 
@@ -465,5 +501,48 @@ impl<'a> Drop for WriteGuard<'a> {
 impl<'a> Debug for WriteGuard<'a> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WriteGuard").finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_secret_is_kept_and_grows() {
+        let mut memory = ProtectedMemory::from_slice(&[7; 100]).await.unwrap();
+        memory.lock_mut().await.unwrap().extend_from_slice(&[9; 9000]).unwrap();
+        let held = memory.lock().await.unwrap();
+        assert_eq!(held.len(), 9100);
+        assert!(held[..100].iter().all(|b| *b == 7) && held[100..].iter().all(|b| *b == 9));
+    }
+
+    /// More than a process may lock before its working set is raised.
+    #[tokio::test]
+    async fn many_secrets_stay_locked_together() {
+        let mut held = Vec::new();
+        for value in 0..600u32 {
+            held.push(ProtectedMemory::from_slice(&value.to_le_bytes()).await.unwrap());
+        }
+        for (value, memory) in held.iter().enumerate() {
+            assert_eq!(memory.lock().await.unwrap()[..], (value as u32).to_le_bytes());
+        }
+    }
+
+    /// Windows unlocks only what is locked, and so tells whether a page still was.
+    #[test]
+    fn a_page_stays_locked_through_every_change_of_protection() {
+        let inner = ProtectedMemoryInner::new(32).unwrap();
+        let (ptr, size) = (inner.ptr, inner.size_allocated);
+        for (writable, readable) in
+            [(false, false), (true, true), (false, false), (false, true), (false, false)]
+        {
+            ProtectedMemoryInner::protect_page(ptr, writable, readable).unwrap();
+            ProtectedMemoryInner::unlock_page(ptr, size)
+                .unwrap_or_else(|error| panic!("{writable} {readable}: {error}"));
+            assert!(ProtectedMemoryInner::unlock_page(ptr, size).is_err());
+            ProtectedMemoryInner::lock_page(ptr, size).unwrap();
+        }
+        ProtectedMemoryInner::free_page(ptr);
     }
 }

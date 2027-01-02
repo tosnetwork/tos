@@ -13,7 +13,6 @@ use crate::commands::{
         admin_cmd::AdminCmd,
         agent_cmd::AgentCmd,
         auth_cmd::AuthCmd,
-        backup_cmd::BackupCmd,
         config_cmd::ConfigCmd,
         deploy_cmd::DeployCmd,
         domain_cmd::DomainCmd,
@@ -32,6 +31,8 @@ use crate::commands::{
     },
 };
 
+#[cfg(unix)]
+use crate::commands::nodectl::backup_cmd::BackupCmd;
 #[cfg(feature = "shielded")]
 use crate::commands::nodectl::shield::{ShieldCmd, UnshieldCmd};
 
@@ -68,6 +69,7 @@ pub enum Commands {
     #[command(name = "host")]
     Host(HostCmd),
     /// Backup and recovery
+    #[cfg(unix)]
     #[command(name = "backup")]
     Backup(BackupCmd),
     /// Imperative wallet operations
