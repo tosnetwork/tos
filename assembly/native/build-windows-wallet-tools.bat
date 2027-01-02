@@ -72,19 +72,21 @@ REM their temporary files.
 set "TEMP=%CD%\build-windows-wallet\tmp"
 set "TMP=%TEMP%"
 if not exist "%TEMP%" mkdir "%TEMP%"
+REM Every suite runs, so that one run shows every failure.
+set "FAILED=0"
 REM The storage tests of secrets-vault need a server; the ones named here do not.
 cargo test --manifest-path tosctl\src\Cargo.toml --locked -p secrets-vault --lib ^
   -- windows_tests vault_builder memory
-if errorlevel 1 exit /b 1
+if errorlevel 1 set "FAILED=1"
 cargo test --manifest-path tosctl\src\Cargo.toml --locked -p wallet-pq-signer
-if errorlevel 1 exit /b 1
+if errorlevel 1 set "FAILED=1"
 cargo test --manifest-path tosctl\src\Cargo.toml --locked -p contracts ^
   --features native-wallet-vault --test signing_ledger
-if errorlevel 1 exit /b 1
+if errorlevel 1 set "FAILED=1"
 cargo test --manifest-path tosctl\src\Cargo.toml --locked -p contracts ^
   --features native-wallet-vault --lib owner_order
-if errorlevel 1 exit /b 1
+if errorlevel 1 set "FAILED=1"
 cargo test --manifest-path tosctl\src\Cargo.toml --locked -p commands ^
   --features owner-order-tests --lib -- wallet_self_pay_cmd::tests wallet_owner_cmd::tests
-if errorlevel 1 exit /b 1
-exit /b 0
+if errorlevel 1 set "FAILED=1"
+exit /b %FAILED%

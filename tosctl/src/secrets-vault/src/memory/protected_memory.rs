@@ -97,9 +97,7 @@ impl PlatformMemory for ProtectedMemoryInner {
 mod windows_memory {
     pub use winapi::um::{
         memoryapi::{VirtualAlloc, VirtualFree, VirtualLock, VirtualProtect, VirtualUnlock},
-        winnt::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        },
+        winnt::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE},
     };
     use winapi::um::{
         processthreadsapi::GetCurrentProcess,
@@ -164,8 +162,11 @@ impl PlatformMemory for ProtectedMemoryInner {
     fn protect_page(ptr: NonNull<[u8]>, writable: bool, readable: bool) -> anyhow::Result<()> {
         use windows_memory::*;
         let protect = match (readable, writable) {
-            (false, false) => PAGE_NOACCESS,
-            (true, false) => PAGE_READONLY,
+            // Windows takes a page that nobody may access out of the working set, which
+            // also ends its lock, and may then write it to the page file. So a secret at
+            // rest stays readable to this process: that it never reaches the disk counts
+            // for more here than a stray read being stopped.
+            (_, false) => PAGE_READONLY,
             // There is no write-only page.
             (_, true) => PAGE_READWRITE,
         };
@@ -523,13 +524,20 @@ mod windows_tests {
         }
     }
 
+    /// Windows unlocks only what is locked, and so tells whether a page still was.
     #[test]
-    fn a_locked_page_says_so() {
+    fn a_page_stays_locked_through_every_change_of_protection() {
         let inner = ProtectedMemoryInner::new(32).unwrap();
-        // Unlocking succeeds only for pages that were locked.
-        ProtectedMemoryInner::protect_page(inner.ptr, true, true).unwrap();
-        ProtectedMemoryInner::unlock_page(inner.ptr, inner.size_allocated).unwrap();
-        assert!(ProtectedMemoryInner::unlock_page(inner.ptr, inner.size_allocated).is_err());
-        ProtectedMemoryInner::free_page(inner.ptr);
+        let (ptr, size) = (inner.ptr, inner.size_allocated);
+        for (writable, readable) in
+            [(false, false), (true, true), (false, false), (false, true), (false, false)]
+        {
+            ProtectedMemoryInner::protect_page(ptr, writable, readable).unwrap();
+            ProtectedMemoryInner::unlock_page(ptr, size)
+                .unwrap_or_else(|error| panic!("{writable} {readable}: {error}"));
+            assert!(ProtectedMemoryInner::unlock_page(ptr, size).is_err());
+            ProtectedMemoryInner::lock_page(ptr, size).unwrap();
+        }
+        ProtectedMemoryInner::free_page(ptr);
     }
 }
